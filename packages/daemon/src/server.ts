@@ -1,0 +1,713 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import {
+  AgentConfigInputSchema,
+  CloseTaskInputSchema,
+  CreateTaskInputSchema,
+  GlobalSettingsSchema,
+  isVaelError,
+  type JsonRpcErrorResponse,
+  JsonRpcRequestSchema,
+  type JsonRpcSuccessResponse,
+  MarkTaskReadyInputSchema,
+  MountTaskRepoInputSchema,
+  type NodeDescriptor,
+  type NormalizedRunEvent,
+  PROTOCOL_VERSION,
+  PublishArtifactInputSchema,
+  RegisterRepoInputSchema,
+  RequestDecisionInputSchema,
+  RespondDecisionInputSchema,
+  ScanReposInputSchema,
+  StartRunInputSchema,
+  TaskStatusSchema,
+  VaelError,
+} from "@vael/shared";
+import { Hono } from "hono";
+import { type WebSocket, WebSocketServer } from "ws";
+import { ZodError } from "zod";
+import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { RemoteWsNodeExecutor } from "./remote-node.js";
+
+export interface VaelServerOptions {
+  host?: string;
+  port?: number;
+  authToken?: string;
+  webDistDir?: string | null;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+function defaultWebDistDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, "../../web/dist");
+}
+
+export class VaelServer {
+  readonly app: Hono;
+  readonly controlPlane: VaelControlPlane;
+  private readonly host: string;
+  private readonly port: number;
+  private readonly authToken?: string;
+  private readonly webDistDir: string | null;
+  private httpServer: Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private unsubscribeEvents: (() => void) | null = null;
+  private readonly wsClients = new Set<WebSocket>();
+  private readonly wsNodes = new Set<WebSocket>();
+
+  constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
+    this.controlPlane = controlPlane;
+    this.host = options.host ?? "127.0.0.1";
+    this.port = options.port ?? 7420;
+    this.authToken = options.authToken;
+    this.webDistDir = options.webDistDir === undefined ? defaultWebDistDir() : options.webDistDir;
+    this.app = this.buildHttpApp();
+  }
+
+  private authenticateMcpHeader(authHeader: string | undefined): RunTokenClaims {
+    const token = (authHeader ?? "").replace(/^Bearer\s+/i, "").trim();
+    if (!token) {
+      throw new VaelError("UNAUTHORIZED", "Missing run bearer token");
+    }
+    return this.controlPlane.authenticateRunToken(token);
+  }
+
+  private buildHttpApp(): Hono {
+    const app = new Hono();
+
+    // User/Client API auth (MCP endpoints use their own run-scoped token)
+    app.use("/api/*", async (c, next) => {
+      if (c.req.path.startsWith("/api/mcp/")) {
+        await next();
+        return;
+      }
+      if (this.authToken) {
+        const header = c.req.header("authorization") ?? "";
+        if (header !== `Bearer ${this.authToken}`) {
+          return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
+        }
+      }
+      await next();
+    });
+
+    app.onError((err, c) => {
+      if (isVaelError(err)) {
+        return c.json({ error: err.toJSON() }, err.httpStatus as 400 | 401 | 404 | 409 | 500 | 503);
+      }
+      if (err instanceof ZodError) {
+        return c.json(
+          {
+            error: {
+              code: "VALIDATION_ERROR",
+              message: "Invalid request payload",
+              details: { issues: err.issues },
+            },
+          },
+          400,
+        );
+      }
+      this.controlPlane.logger.error({ err }, "Unhandled HTTP error");
+      return c.json(
+        { error: { code: "INTERNAL_ERROR", message: err.message || "Internal server error" } },
+        500,
+      );
+    });
+
+    app.get("/health", (c) => {
+      return c.json({
+        ok: true,
+        protocolVersion: PROTOCOL_VERSION,
+        nodes: this.controlPlane.listNodes().length,
+      });
+    });
+
+    // --- Settings & ACP Agent Catalog ---
+    app.get("/api/settings", (c) => c.json({ settings: this.controlPlane.getSettings() }));
+
+    app.put("/api/settings", async (c) => {
+      const body = GlobalSettingsSchema.partial().parse(await c.req.json());
+      const settings = this.controlPlane.updateSettings(body);
+      return c.json({ settings });
+    });
+
+    app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
+
+    app.get("/api/agents", async (c) => {
+      const refresh = c.req.query("refresh") === "true";
+      const nodeId = c.req.query("nodeId");
+      const agents = await this.controlPlane.listAgents({ nodeId, refreshRegistry: refresh });
+      return c.json({ agents });
+    });
+
+    app.post("/api/agents/:id/install", async (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = await this.controlPlane.installAgent(c.req.param("id"), nodeId);
+      return c.json({ result });
+    });
+
+    app.post("/api/agents/:id/probe", async (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = await this.controlPlane.probeAgent(c.req.param("id"), nodeId);
+      return c.json({ result });
+    });
+
+    app.put("/api/agents/:id/config", async (c) => {
+      const body = AgentConfigInputSchema.parse(await c.req.json());
+      const result = this.controlPlane.configureAgent(c.req.param("id"), body);
+      return c.json({ result });
+    });
+
+    // --- Inbox ---
+    app.get("/api/inbox", (c) => c.json({ inbox: this.controlPlane.getInbox() }));
+
+    // --- Repos ---
+    app.get("/api/repos", (c) => {
+      const q = c.req.query("q");
+      return c.json({ repos: this.controlPlane.listRepos(q) });
+    });
+
+    app.post("/api/repos/scan", async (c) => {
+      const body = ScanReposInputSchema.parse(await c.req.json());
+      const scanned = await this.controlPlane.scanRepos(body);
+      return c.json({ repos: scanned });
+    });
+
+    app.post("/api/repos", async (c) => {
+      const body = RegisterRepoInputSchema.parse(await c.req.json());
+      const repo = this.controlPlane.registerRepo(body);
+      return c.json({ repo }, 201);
+    });
+
+    // --- Tasks ---
+    app.get("/api/tasks", (c) => {
+      const rawStatus = c.req.query("status");
+      const status = rawStatus ? TaskStatusSchema.parse(rawStatus) : undefined;
+      return c.json({ tasks: this.controlPlane.listTasks(status) });
+    });
+
+    app.post("/api/tasks", async (c) => {
+      const body = CreateTaskInputSchema.parse(await c.req.json());
+      const task = await this.controlPlane.createTask(body);
+      return c.json({ task }, 201);
+    });
+
+    app.get("/api/tasks/:id", (c) => {
+      const task = this.controlPlane.getTask(c.req.param("id"));
+      return c.json({ task });
+    });
+
+    app.post("/api/tasks/:id/mounts", async (c) => {
+      const body = MountTaskRepoInputSchema.parse(await c.req.json());
+      const detailed = await this.controlPlane.mountTaskRepoDetailed(c.req.param("id"), body);
+      return c.json(detailed, 201);
+    });
+
+    app.delete("/api/tasks/:id/mounts/:slug", async (c) => {
+      const deleteBranch = c.req.query("deleteBranch") === "true";
+      await this.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch);
+      return c.json({ ok: true });
+    });
+
+    app.post("/api/tasks/:id/close", async (c) => {
+      const body = CloseTaskInputSchema.parse(await c.req.json());
+      const task = await this.controlPlane.closeTask(c.req.param("id"), body);
+      return c.json({ task });
+    });
+
+    // --- Runs, Decisions & Artifacts (Client API) ---
+    app.get("/api/tasks/:id/runs", (c) => {
+      return c.json({ runs: this.controlPlane.listRuns(c.req.param("id")) });
+    });
+
+    app.post("/api/tasks/:id/runs", async (c) => {
+      const body = StartRunInputSchema.parse(await c.req.json());
+      const run = await this.controlPlane.startRun(c.req.param("id"), body);
+      return c.json({ run }, 201);
+    });
+
+    app.post("/api/runs/:runId/cancel", async (c) => {
+      const run = await this.controlPlane.cancelRun(c.req.param("runId"));
+      return c.json({ run });
+    });
+
+    app.post("/api/decisions/:id/respond", async (c) => {
+      const body = RespondDecisionInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.respondDecision(c.req.param("id"), body);
+      return c.json(result);
+    });
+
+    app.post("/api/tasks/:id/artifacts", async (c) => {
+      const body = PublishArtifactInputSchema.parse(await c.req.json());
+      const artifact = this.controlPlane.publishArtifact(c.req.param("id"), body);
+      return c.json({ artifact }, 201);
+    });
+
+    app.post("/api/tasks/:id/ready", async (c) => {
+      const body = MarkTaskReadyInputSchema.parse(await c.req.json());
+      const task = this.controlPlane.markTaskReady(c.req.param("id"), body);
+      return c.json({ task });
+    });
+
+    // --- Run-Scoped MCP Bridge Endpoints (/api/mcp/*) ---
+    app.get("/api/mcp/nodes", (c) => {
+      this.authenticateMcpHeader(c.req.header("authorization"));
+      return c.json({ nodes: this.controlPlane.listNodes() });
+    });
+
+    app.get("/api/mcp/repos", (c) => {
+      this.authenticateMcpHeader(c.req.header("authorization"));
+      return c.json({ repos: this.controlPlane.listRepos(c.req.query("q")) });
+    });
+
+    app.post("/api/mcp/mount-repo", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = MountTaskRepoInputSchema.parse(await c.req.json());
+      const detailed = await this.controlPlane.mountTaskRepoDetailed(claims.taskId, body);
+      return c.json(detailed);
+    });
+
+    app.post("/api/mcp/spawn-run", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = StartRunInputSchema.parse({
+        ...(await c.req.json()),
+        parentRunId: claims.runId,
+      });
+      const run = await this.controlPlane.startRun(claims.taskId, body);
+      return c.json({ run }, 201);
+    });
+
+    app.get("/api/mcp/runs/:runId", (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const run = this.controlPlane.getRun(c.req.param("runId"));
+      if (run.taskId !== claims.taskId) {
+        throw new VaelError("UNAUTHORIZED", "Cannot inspect a run belonging to another task");
+      }
+      return c.json({ run });
+    });
+
+    app.get("/api/mcp/events", (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const sinceSeq = Number(c.req.query("sinceSeq") ?? "0");
+      const limit = Number(c.req.query("limit") ?? "100");
+      return c.json({
+        events: this.controlPlane.listEvents({
+          taskId: claims.taskId,
+          sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
+          limit: Number.isFinite(limit) ? limit : 100,
+        }),
+      });
+    });
+
+    app.post("/api/mcp/request-decision", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = RequestDecisionInputSchema.parse(await c.req.json());
+      const result = this.controlPlane.requestDecision(claims.taskId, claims.runId, body);
+      return c.json(result, 201);
+    });
+
+    app.post("/api/mcp/artifacts", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = PublishArtifactInputSchema.parse(await c.req.json());
+      const artifact = this.controlPlane.publishArtifact(claims.taskId, body, {
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+      });
+      return c.json({ artifact }, 201);
+    });
+
+    app.post("/api/mcp/mark-ready", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = MarkTaskReadyInputSchema.parse(await c.req.json());
+      const task = this.controlPlane.markTaskReady(claims.taskId, body, {
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+      });
+      return c.json({ task });
+    });
+
+    // --- Events / Outbox / Reconcile ---
+    app.get("/api/events", (c) => {
+      const sinceSeq = Number(c.req.query("sinceSeq") ?? "0");
+      const limit = Number(c.req.query("limit") ?? "200");
+      const taskId = c.req.query("taskId");
+      return c.json({
+        events: this.controlPlane.listEvents({
+          sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
+          limit: Number.isFinite(limit) ? limit : 200,
+          taskId,
+        }),
+      });
+    });
+
+    app.get("/api/outbox", (c) => {
+      const status = c.req.query("status");
+      return c.json({ commands: this.controlPlane.listOutboxCommands(status) });
+    });
+
+    app.post("/api/reconcile", async (c) => {
+      const result = await this.controlPlane.reconcileNode();
+      return c.json({ result });
+    });
+
+    // --- Same-Origin Web UI Static Hosting (packages/web/dist) ---
+    app.get("*", async (c) => {
+      if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/ws/")) {
+        return c.json({ error: { code: "NOT_FOUND", message: "Endpoint not found" } }, 404);
+      }
+      if (!this.webDistDir || !existsSync(this.webDistDir)) {
+        return c.text("Vael Web UI not built yet. Run `pnpm build:web`.", 404);
+      }
+
+      const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
+      const resolvedRoot = path.resolve(this.webDistDir);
+      let candidate = path.resolve(resolvedRoot, relPath);
+      if (
+        (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) ||
+        !existsSync(candidate)
+      ) {
+        candidate = path.join(resolvedRoot, "index.html");
+      }
+
+      if (!existsSync(candidate)) {
+        return c.text("index.html not found", 404);
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      const body = await readFile(candidate);
+      return c.body(body, 200, {
+        "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+      });
+    });
+
+    return app;
+  }
+
+  async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
+    await this.controlPlane.start();
+
+    const server = await new Promise<Server>((resolve) => {
+      const srv = serve(
+        {
+          fetch: this.app.fetch,
+          hostname: this.host,
+          port: this.port,
+        },
+        () => {
+          resolve(srv as Server);
+        },
+      );
+    });
+
+    this.httpServer = server;
+    this.wss = new WebSocketServer({ noServer: true });
+
+    server.on("upgrade", (req, socket, head) => {
+      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (reqUrl.pathname !== "/ws/client" && reqUrl.pathname !== "/ws/node") {
+        socket.destroy();
+        return;
+      }
+
+      if (this.authToken) {
+        const tokenFromQuery = reqUrl.searchParams.get("token");
+        const tokenFromHeader = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+        if (tokenFromQuery !== this.authToken && tokenFromHeader !== this.authToken) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+      }
+
+      this.wss?.handleUpgrade(req, socket, head, (ws) => {
+        if (reqUrl.pathname === "/ws/node") {
+          this.handleNodeWebSocket(ws);
+        } else {
+          this.handleClientWebSocket(ws);
+        }
+      });
+    });
+
+    this.unsubscribeEvents = this.controlPlane.subscribe((event) => {
+      const msg = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "vael.event",
+        params: event,
+      });
+      for (const client of this.wsClients) {
+        if (client.readyState === client.OPEN) {
+          client.send(msg);
+        }
+      }
+    });
+
+    const addr = server.address() as AddressInfo;
+    const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
+    const url = `http://${boundHost}:${addr.port}`;
+    this.controlPlane.setHubUrl(url);
+
+    return {
+      host: boundHost,
+      port: addr.port,
+      url,
+      wsUrl: `ws://${boundHost}:${addr.port}/ws/client`,
+    };
+  }
+
+  private handleNodeWebSocket(ws: WebSocket): void {
+    this.wsNodes.add(ws);
+    let remoteExecutor: RemoteWsNodeExecutor | null = null;
+
+    ws.on("close", () => {
+      this.wsNodes.delete(ws);
+      if (remoteExecutor) {
+        const nodeId = remoteExecutor.descriptor.id;
+        remoteExecutor.rejectAllPending();
+        try {
+          this.controlPlane.setNodeOffline(nodeId);
+        } catch {
+          // Ignore if control plane is shutting down
+        }
+        remoteExecutor = null;
+      }
+    });
+
+    ws.on("message", async (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      // Response to a Hub-initiated RPC call
+      if (!("method" in msg) && typeof msg.id === "number") {
+        remoteExecutor?.handleRpcResponse(
+          msg.id,
+          msg.result,
+          msg.error as { message?: string } | undefined,
+        );
+        return;
+      }
+
+      // Node-initiated notification
+      if (typeof msg.method === "string" && !("id" in msg)) {
+        if (msg.method === "node.heartbeat" && remoteExecutor) {
+          this.controlPlane.touchNodeHeartbeat(remoteExecutor.descriptor.id);
+        } else if (msg.method === "node.runEvent" && remoteExecutor) {
+          const params = msg.params as { runId?: string; event?: NormalizedRunEvent } | undefined;
+          if (params?.runId && params.event) {
+            await remoteExecutor.handleRunEventNotification(params.runId, params.event);
+          }
+        }
+        return;
+      }
+
+      // Node-initiated JSON-RPC request (node.register)
+      const parsedReq = JsonRpcRequestSchema.safeParse(msg);
+      if (!parsedReq.success) return;
+      const req = parsedReq.data;
+
+      if (req.method === "node.register") {
+        try {
+          const p = req.params as { descriptor?: NodeDescriptor };
+          if (!p?.descriptor?.id || !p.descriptor.name) {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              "node.register requires descriptor.id and name",
+            );
+          }
+          remoteExecutor = new RemoteWsNodeExecutor(p.descriptor, ws);
+          this.controlPlane.registerNodeExecutor(remoteExecutor);
+
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: { ok: true, protocolVersion: PROTOCOL_VERSION, nodeId: p.descriptor.id },
+            }),
+          );
+
+          // Automatically reconcile and flush any delayed outbox GC/commands queued while offline
+          const joinedNodeId = p.descriptor.id;
+          void this.controlPlane
+            .reconcileNode(joinedNodeId)
+            .then(() => this.controlPlane.flushOutbox())
+            .catch((err) => {
+              this.controlPlane.logger.warn(
+                { err, nodeId: joinedNodeId },
+                "Post-join node reconcile/outbox flush failed",
+              );
+            });
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: {
+                code: isVaelError(err) ? err.rpcCode : -32603,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }),
+          );
+        }
+      }
+    });
+  }
+
+  private handleClientWebSocket(ws: WebSocket): void {
+    this.wsClients.add(ws);
+
+    ws.on("close", () => {
+      this.wsClients.delete(ws);
+    });
+
+    ws.on("message", async (raw) => {
+      let id: string | number | null = null;
+      try {
+        const parsed = JSON.parse(raw.toString("utf8")) as unknown;
+        const req = JsonRpcRequestSchema.parse(parsed);
+        id = req.id;
+
+        const result = await this.dispatchJsonRpc(req.method, req.params, ws);
+        const resp: JsonRpcSuccessResponse = {
+          jsonrpc: "2.0",
+          id: req.id,
+          result,
+        };
+        ws.send(JSON.stringify(resp));
+      } catch (err) {
+        const rpcErr: JsonRpcErrorResponse = {
+          jsonrpc: "2.0",
+          id,
+          error: isVaelError(err)
+            ? { code: err.rpcCode, message: err.message, data: err.toJSON() }
+            : err instanceof ZodError
+              ? { code: -32602, message: "Invalid params", data: err.issues }
+              : {
+                  code: -32603,
+                  message: err instanceof Error ? err.message : "Internal error",
+                },
+        };
+        ws.send(JSON.stringify(rpcErr));
+      }
+    });
+  }
+
+  private async dispatchJsonRpc(method: string, params: unknown, ws: WebSocket): Promise<unknown> {
+    switch (method) {
+      case "hello": {
+        const p = (params ?? {}) as { lastSeq?: number };
+        const lastSeq = typeof p.lastSeq === "number" ? p.lastSeq : 0;
+        const missed = this.controlPlane.listEvents({ sinceSeq: lastSeq, limit: 500 });
+        for (const ev of missed) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "vael.event",
+              params: ev,
+            }),
+          );
+        }
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          replayedCount: missed.length,
+          latestSeq: missed[missed.length - 1]?.seq ?? lastSeq,
+        };
+      }
+      case "inbox.get":
+        return { inbox: this.controlPlane.getInbox() };
+      case "nodes.list":
+        return { nodes: this.controlPlane.listNodes() };
+      case "agents.list": {
+        const p = (params ?? {}) as { nodeId?: string; refreshRegistry?: boolean };
+        return { agents: await this.controlPlane.listAgents(p) };
+      }
+      case "repos.list": {
+        const p = (params ?? {}) as { q?: string };
+        return { repos: this.controlPlane.listRepos(p.q) };
+      }
+      case "repos.scan": {
+        const input = ScanReposInputSchema.parse(params);
+        return { repos: await this.controlPlane.scanRepos(input) };
+      }
+      case "tasks.list": {
+        const p = (params ?? {}) as { status?: string };
+        const status = p.status ? TaskStatusSchema.parse(p.status) : undefined;
+        return { tasks: this.controlPlane.listTasks(status) };
+      }
+      case "tasks.create": {
+        const input = CreateTaskInputSchema.parse(params);
+        return { task: await this.controlPlane.createTask(input) };
+      }
+      case "tasks.mountRepo": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = MountTaskRepoInputSchema.parse(params);
+        return await this.controlPlane.mountTaskRepoDetailed(p.taskId, input);
+      }
+      case "tasks.startRun": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = StartRunInputSchema.parse(params);
+        return { run: await this.controlPlane.startRun(p.taskId, input) };
+      }
+      case "decisions.respond": {
+        const p = (params ?? {}) as { decisionId?: string };
+        if (!p.decisionId) throw new VaelError("VALIDATION_ERROR", "decisionId is required");
+        const input = RespondDecisionInputSchema.parse(params);
+        return await this.controlPlane.respondDecision(p.decisionId, input);
+      }
+      case "tasks.close": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = CloseTaskInputSchema.parse(params);
+        return { task: await this.controlPlane.closeTask(p.taskId, input) };
+      }
+      default:
+        throw new VaelError("NOT_FOUND", `Unknown JSON-RPC method '${method}'`);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.unsubscribeEvents?.();
+    this.unsubscribeEvents = null;
+
+    for (const client of this.wsClients) {
+      client.close();
+    }
+    this.wsClients.clear();
+
+    for (const nodeWs of this.wsNodes) {
+      nodeWs.close();
+    }
+    this.wsNodes.clear();
+
+    if (this.wss) {
+      await new Promise<void>((resolve) => this.wss?.close(() => resolve()));
+      this.wss = null;
+    }
+
+    if (this.httpServer) {
+      await new Promise<void>((resolve, reject) =>
+        this.httpServer?.close((err) => (err ? reject(err) : resolve())),
+      );
+      this.httpServer = null;
+    }
+
+    this.controlPlane.stop();
+  }
+}

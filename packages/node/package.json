@@ -1,0 +1,21 @@
+{
+  "name": "@vael/node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "@vael/shared": "workspace:*",
+    "pino": "^10.4.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  }
+}

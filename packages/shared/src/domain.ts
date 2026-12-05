@@ -1,0 +1,356 @@
+import { z } from "zod";
+
+export const NodeTransportSchema = z.enum(["in_process", "ws"]);
+export type NodeTransport = z.infer<typeof NodeTransportSchema>;
+
+export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
+export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+
+export const RepoSourceModeSchema = z.enum(["local", "bare_pool"]);
+export type RepoSourceMode = z.infer<typeof RepoSourceModeSchema>;
+
+export const TaskStatusSchema = z.enum([
+  "active",
+  "needs_decision",
+  "ready_for_review",
+  "idle",
+  "failed",
+  "completed",
+  "killed",
+]);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const TaskRepoStatusSchema = z.enum(["mounting", "mounted", "unmounted", "error"]);
+export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
+
+export const RunRoleSchema = z.enum(["lead", "worker", "reviewer", "researcher"]);
+export type RunRole = z.infer<typeof RunRoleSchema>;
+
+export const RunStatusSchema = z.enum([
+  "queued",
+  "starting",
+  "running",
+  "waiting_decision",
+  "waiting_children",
+  "waiting_node",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export const DecisionStatusSchema = z.enum(["pending", "answered", "dismissed"]);
+export type DecisionStatus = z.infer<typeof DecisionStatusSchema>;
+
+export const ArtifactKindSchema = z.enum([
+  "brief",
+  "check",
+  "pr",
+  "diff",
+  "log",
+  "screenshot",
+  "video",
+  "link",
+]);
+export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
+
+export const ArtifactStatusSchema = z.enum(["pass", "fail", "info"]);
+export type ArtifactStatus = z.infer<typeof ArtifactStatusSchema>;
+
+export const OutboxCommandTypeSchema = z.enum([
+  "mount_repo",
+  "unmount_repo",
+  "start_run",
+  "resume_run",
+  "cancel_run",
+  "cleanup_task",
+]);
+export type OutboxCommandType = z.infer<typeof OutboxCommandTypeSchema>;
+
+export const OutboxStatusSchema = z.enum(["pending", "in_flight", "acked", "failed", "dead"]);
+export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
+
+export const DiscoveredSkillSchema = z.object({
+  name: z.string(),
+  repoSlug: z.string(),
+  namespacedName: z.string(),
+  sourceDir: z.string(),
+  skillFilePath: z.string(),
+  projectedPath: z.string().nullable(),
+  description: z.string(),
+});
+export type DiscoveredSkill = z.infer<typeof DiscoveredSkillSchema>;
+
+export const NodeRecordSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  transport: NodeTransportSchema,
+  os: z.string(),
+  arch: z.string(),
+  sshHost: z.string().nullable(),
+  tags: z.array(z.string()),
+  agents: z.array(z.string()),
+  maxConcurrency: z.number().int().positive(),
+  status: NodeStatusSchema,
+  lastHeartbeatAt: z.number().int().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type NodeRecord = z.infer<typeof NodeRecordSchema>;
+
+export const RepoRecordSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  remoteUrl: z.string().nullable(),
+  defaultBranch: z.string(),
+  stack: z.array(z.string()),
+  summary: z.string(),
+  envCopyPatterns: z.array(z.string()),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type RepoRecord = z.infer<typeof RepoRecordSchema>;
+
+export const NodeRepoRecordSchema = z.object({
+  id: z.string(),
+  nodeId: z.string(),
+  repoId: z.string(),
+  sourceMode: RepoSourceModeSchema,
+  localPath: z.string().nullable(),
+  barePath: z.string().nullable(),
+  lastIndexedAt: z.number().int().nullable(),
+});
+export type NodeRepoRecord = z.infer<typeof NodeRepoRecordSchema>;
+
+export const RepoWithLocationsSchema = RepoRecordSchema.extend({
+  locations: z.array(NodeRepoRecordSchema),
+});
+export type RepoWithLocations = z.infer<typeof RepoWithLocationsSchema>;
+
+export const TaskRepoRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  nodeId: z.string(),
+  repoId: z.string(),
+  mountSlug: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+  status: TaskRepoStatusSchema,
+  mountedAt: z.number().int(),
+  unmountedAt: z.number().int().nullable(),
+});
+export type TaskRepoRecord = z.infer<typeof TaskRepoRecordSchema>;
+
+export const PortLeaseSchema = z.object({
+  nodeId: z.string(),
+  slotId: z.number().int().positive(),
+  taskId: z.string(),
+  portBase: z.number().int(),
+  portEnd: z.number().int(),
+  leasedAt: z.number().int(),
+});
+export type PortLease = z.infer<typeof PortLeaseSchema>;
+
+export const RunRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  nodeId: z.string(),
+  parentRunId: z.string().nullable(),
+  alias: z.string(),
+  role: RunRoleSchema,
+  agentId: z.string(),
+  model: z.string(),
+  cwdScope: z.string(),
+  prompt: z.string(),
+  providerSessionId: z.string().nullable(),
+  currentDispatchId: z.string().nullable(),
+  status: RunStatusSchema,
+  summary: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  tokenUsage: z.record(z.string(), z.unknown()).nullable(),
+  createdAt: z.number().int(),
+  startedAt: z.number().int().nullable(),
+  endedAt: z.number().int().nullable(),
+});
+export type RunRecord = z.infer<typeof RunRecordSchema>;
+
+export const ProviderSessionRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  nodeId: z.string(),
+  alias: z.string(),
+  agentId: z.string(),
+  model: z.string(),
+  providerSessionId: z.string(),
+  syncedUntilSeq: z.number().int(),
+  lastActiveAt: z.number().int(),
+});
+export type ProviderSessionRecord = z.infer<typeof ProviderSessionRecordSchema>;
+
+export const DecisionOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  recommended: z.boolean().optional(),
+});
+export type DecisionOption = z.infer<typeof DecisionOptionSchema>;
+
+export const DecisionRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  runId: z.string(),
+  title: z.string(),
+  contextMd: z.string(),
+  options: z.array(DecisionOptionSchema),
+  allowFreeform: z.boolean(),
+  status: DecisionStatusSchema,
+  selectedOption: z.string().nullable(),
+  answerText: z.string().nullable(),
+  createdAt: z.number().int(),
+  answeredAt: z.number().int().nullable(),
+});
+export type DecisionRecord = z.infer<typeof DecisionRecordSchema>;
+
+export const ArtifactRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  runId: z.string().nullable(),
+  nodeId: z.string().nullable(),
+  kind: ArtifactKindSchema,
+  title: z.string(),
+  status: ArtifactStatusSchema.nullable(),
+  pathOrUrl: z.string().nullable(),
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: z.number().int(),
+});
+export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
+
+export const TaskRecordSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  specMd: z.string(),
+  status: TaskStatusSchema,
+  preferredNodeId: z.string().nullable(),
+  defaultAgentId: z.string().nullable(),
+  defaultModel: z.string().nullable(),
+  reviewSummaryMd: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  closedAt: z.number().int().nullable(),
+});
+export type TaskRecord = z.infer<typeof TaskRecordSchema>;
+
+export const TaskDetailSchema = TaskRecordSchema.extend({
+  mounts: z.array(TaskRepoRecordSchema),
+  portLeases: z.array(PortLeaseSchema),
+  runs: z.array(RunRecordSchema).default([]),
+  decisions: z.array(DecisionRecordSchema).default([]),
+  artifacts: z.array(ArtifactRecordSchema).default([]),
+});
+export type TaskDetail = z.infer<typeof TaskDetailSchema>;
+
+export const ProcessGroupRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  nodeId: z.string(),
+  runId: z.string().nullable(),
+  pgid: z.number().int(),
+  label: z.string(),
+  alive: z.boolean(),
+  startedAt: z.number().int(),
+  endedAt: z.number().int().nullable(),
+});
+export type ProcessGroupRecord = z.infer<typeof ProcessGroupRecordSchema>;
+
+export const OutboxCommandRecordSchema = z.object({
+  id: z.string(),
+  nodeId: z.string(),
+  taskId: z.string().nullable(),
+  runId: z.string().nullable(),
+  dispatchId: z.string().nullable(),
+  commandType: OutboxCommandTypeSchema,
+  payload: z.record(z.string(), z.unknown()),
+  status: OutboxStatusSchema,
+  attempts: z.number().int(),
+  nextRetryAt: z.number().int(),
+  lastError: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type OutboxCommandRecord = z.infer<typeof OutboxCommandRecordSchema>;
+
+export const VaelEventSchema = z.object({
+  seq: z.number().int().positive(),
+  taskId: z.string().nullable(),
+  runId: z.string().nullable(),
+  nodeId: z.string().nullable(),
+  type: z.string(),
+  payload: z.record(z.string(), z.unknown()),
+  createdAt: z.number().int(),
+});
+export type VaelEvent = z.infer<typeof VaelEventSchema>;
+
+export const AgentCatalogEntrySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  version: z.string(),
+  description: z.string(),
+  source: z.enum(["builtin", "acp_registry", "custom"]),
+  distributionKinds: z.array(z.string()),
+  icon: z.string().nullable().optional(),
+  installed: z.boolean().default(false),
+  installPath: z.string().nullable().optional(),
+  enabled: z.boolean().default(true),
+  defaultModel: z.string().nullable().optional(),
+  commandOverride: z.string().nullable().optional(),
+  argsOverride: z.array(z.string()).nullable().optional(),
+  envKeys: z.array(z.string()).default([]),
+});
+export type AgentCatalogEntry = z.infer<typeof AgentCatalogEntrySchema>;
+
+export const AgentProbeResultSchema = z.object({
+  agentId: z.string(),
+  status: z.enum(["ready", "auth_required", "not_installed", "error"]),
+  protocolVersion: z.string().nullable(),
+  agentName: z.string().nullable(),
+  agentVersion: z.string().nullable(),
+  authMethods: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      description: z.string().nullable().optional(),
+    }),
+  ),
+  models: z.array(z.string()),
+  error: z.string().nullable(),
+});
+export type AgentProbeResult = z.infer<typeof AgentProbeResultSchema>;
+
+export const AgentInstallResultSchema = z.object({
+  agentId: z.string(),
+  version: z.string(),
+  platform: z.string(),
+  installDir: z.string(),
+  binaryPath: z.string(),
+  sha256Verified: z.boolean(),
+});
+export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
+
+export const GlobalSettingsSchema = z.object({
+  defaultLeadAgentId: z.string().default("mock"),
+  defaultLeadModel: z.string().default("default"),
+  scanRoots: z.array(z.string()).default([]),
+});
+export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+
+export const AgentConfigInputSchema = z.object({
+  nodeId: z.string().optional(),
+  enabled: z.boolean().optional(),
+  defaultModel: z.string().nullable().optional(),
+  commandOverride: z.string().nullable().optional(),
+  argsOverride: z.array(z.string()).nullable().optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
+});
+export type AgentConfigInput = z.infer<typeof AgentConfigInputSchema>;

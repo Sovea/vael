@@ -1,0 +1,233 @@
+import { access, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { type DiscoveredSkill, shortTaskId } from "@vael/shared";
+
+const INSTRUCTION_CANDIDATES = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  "GEMINI.md",
+  ".cursorrules",
+  ".github/copilot-instructions.md",
+];
+
+const SKILL_ROOT_CANDIDATES = [".agents/skills", ".claude/skills"];
+
+async function exists(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseSkillDescription(content: string): string {
+  // Check YAML frontmatter description: ...
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (fmMatch?.[1]) {
+    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+    if (descMatch?.[1]) {
+      return descMatch[1]
+        .trim()
+        .replace(/^["']|["']$/g, "")
+        .slice(0, 200);
+    }
+  }
+  const firstLine = content
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  return (firstLine ?? "").replace(/^#+\s*/, "").slice(0, 200);
+}
+
+export interface RepoContextDiscovery {
+  repoSlug: string;
+  instructionsFiles: string[];
+  skills: DiscoveredSkill[];
+}
+
+export async function discoverRepoInstructionsAndSkills(
+  worktreePath: string,
+  repoSlug: string,
+): Promise<RepoContextDiscovery> {
+  const instructionsFiles: string[] = [];
+  for (const rel of INSTRUCTION_CANDIDATES) {
+    if (await exists(path.join(worktreePath, rel))) {
+      instructionsFiles.push(`repos/${repoSlug}/${rel}`);
+    }
+  }
+
+  const seenSkillNames = new Set<string>();
+  const skills: DiscoveredSkill[] = [];
+
+  for (const relRoot of SKILL_ROOT_CANDIDATES) {
+    const rootDir = path.join(worktreePath, relRoot);
+    if (!(await exists(rootDir))) continue;
+
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(rootDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (seenSkillNames.has(entry.name)) continue;
+
+      const skillDir = path.join(rootDir, entry.name);
+      const skillFile = path.join(skillDir, "SKILL.md");
+      if (!(await exists(skillFile))) continue;
+
+      seenSkillNames.add(entry.name);
+      let description = "";
+      try {
+        const content = await readFile(skillFile, "utf8");
+        description = parseSkillDescription(content);
+      } catch {
+        description = "";
+      }
+
+      skills.push({
+        name: entry.name,
+        repoSlug,
+        namespacedName: `${repoSlug}--${entry.name}`,
+        sourceDir: skillDir,
+        skillFilePath: `repos/${repoSlug}/${relRoot}/${entry.name}/SKILL.md`,
+        projectedPath: null,
+        description,
+      });
+    }
+  }
+
+  return { repoSlug, instructionsFiles, skills };
+}
+
+async function safeRemoveSymlinkOrPath(target: string): Promise<void> {
+  try {
+    await lstat(target);
+    await rm(target, { recursive: true, force: true });
+  } catch {
+    // Not present
+  }
+}
+
+export async function projectWorkspaceContext(input: {
+  taskId: string;
+  workspaceDir: string;
+  specMd: string;
+  portSlot: { slotId: number; portBase: number; portEnd: number };
+}): Promise<{
+  repos: RepoContextDiscovery[];
+}> {
+  const reposDir = path.join(input.workspaceDir, "repos");
+  let mountedSlugs: string[] = [];
+  try {
+    const entries = await readdir(reposDir, { withFileTypes: true });
+    mountedSlugs = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    mountedSlugs = [];
+  }
+
+  const discoveries: RepoContextDiscovery[] = [];
+  for (const slug of mountedSlugs) {
+    const wtPath = path.join(reposDir, slug);
+    discoveries.push(await discoverRepoInstructionsAndSkills(wtPath, slug));
+  }
+
+  // Refresh namespaced skill symlinks in workspace/.agents/skills & workspace/.claude/skills
+  const projectionRoots = [
+    path.join(input.workspaceDir, ".agents", "skills"),
+    path.join(input.workspaceDir, ".claude", "skills"),
+  ];
+
+  const desiredNamespacedNames = new Set<string>();
+  for (const d of discoveries) {
+    for (const s of d.skills) {
+      desiredNamespacedNames.add(s.namespacedName);
+    }
+  }
+
+  for (const projRoot of projectionRoots) {
+    if (desiredNamespacedNames.size > 0) {
+      await mkdir(projRoot, { recursive: true });
+    }
+    if (await exists(projRoot)) {
+      const existing = await readdir(projRoot);
+      for (const name of existing) {
+        if (!desiredNamespacedNames.has(name)) {
+          await safeRemoveSymlinkOrPath(path.join(projRoot, name));
+        }
+      }
+    }
+  }
+
+  for (const d of discoveries) {
+    for (const skill of d.skills) {
+      const primaryLink = path.join(projectionRoots[0] ?? "", skill.namespacedName);
+      for (const projRoot of projectionRoots) {
+        const linkPath = path.join(projRoot, skill.namespacedName);
+        await safeRemoveSymlinkOrPath(linkPath);
+        await symlink(skill.sourceDir, linkPath, "dir");
+      }
+      skill.projectedPath = primaryLink;
+    }
+  }
+
+  // Build root workspace index (written to .vael-context.md, AGENTS.md, CLAUDE.md)
+  const repoLines: string[] = [];
+  if (discoveries.length === 0) {
+    repoLines.push(
+      "_No repositories mounted yet. Use `vael_search_repos` and `vael_mount_repo` to discover and mount repos on demand._",
+    );
+  } else {
+    for (const d of discoveries) {
+      repoLines.push(`- \`repos/${d.repoSlug}/\``);
+      if (d.instructionsFiles.length > 0) {
+        repoLines.push(
+          `  - Instructions: ${d.instructionsFiles.map((f) => `\`${f}\``).join(", ")}`,
+        );
+      }
+      if (d.skills.length > 0) {
+        const skillSummary = d.skills
+          .map((s) => `\`${s.namespacedName}\` (\`${s.skillFilePath}\`)`)
+          .join(", ");
+        repoLines.push(`  - Skills: ${skillSummary}`);
+      }
+    }
+  }
+
+  const contextDoc = [
+    `# Vael Task Workspace: ${input.taskId}`,
+    "",
+    `- **Port Slot**: #${input.portSlot.slotId} (\`${input.portSlot.portBase}-${input.portSlot.portEnd}\`)`,
+    `- **Compose Project**: \`vael_${shortTaskId(input.taskId)}\``,
+    "",
+    "## Multi-Repo Working Guidelines",
+    "",
+    "- Each mounted repository lives under `repos/<slug>/` on its own isolated `vael/*` git branch.",
+    '- For deep repo-specific work (so the repository\'s native `CLAUDE.md`/`AGENTS.md`, skills, `.mcp.json`, and git root apply cleanly), prefer spawning a focused worker via `vael_spawn_run` with `cwdScope: "repos/<slug>"`.',
+    "- When working directly from this workspace root, read the target repository's instruction files listed below before making changes.",
+    "",
+    "## Mounted Repositories & Discovered Context",
+    "",
+    ...repoLines,
+    "",
+    "## Task Specification",
+    "",
+    input.specMd.trim() || "_No specification provided._",
+    "",
+  ].join("\n");
+
+  await Promise.all([
+    writeFile(path.join(input.workspaceDir, ".vael-context.md"), contextDoc, "utf8"),
+    writeFile(path.join(input.workspaceDir, "AGENTS.md"), contextDoc, "utf8"),
+    writeFile(path.join(input.workspaceDir, "CLAUDE.md"), contextDoc, "utf8"),
+  ]);
+
+  return { repos: discoveries };
+}

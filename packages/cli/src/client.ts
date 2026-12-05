@@ -1,0 +1,40 @@
+export interface VaelClientOptions {
+  baseUrl: string;
+  authToken?: string;
+}
+
+export class VaelHttpClient {
+  private readonly baseUrl: string;
+  private readonly authToken?: string;
+
+  constructor(options: VaelClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.authToken = options.authToken;
+  }
+
+  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (this.authToken) {
+      headers.Authorization = `Bearer ${this.authToken}`;
+    }
+
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    const data = (await res.json()) as T & { error?: { code?: string; message?: string } };
+    if (!res.ok) {
+      const errMsg = data?.error?.message ?? `HTTP ${res.status}`;
+      const errCode = data?.error?.code ?? "HTTP_ERROR";
+      throw new Error(`[${errCode}] ${errMsg}`);
+    }
+    return data;
+  }
+}

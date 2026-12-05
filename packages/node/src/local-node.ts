@@ -1,0 +1,151 @@
+import os from "node:os";
+import {
+  type AgentCatalogEntry,
+  type AgentInstallResult,
+  type AgentProbeResult,
+  type DiscoveredRepo,
+  type NodeCleanupTaskRequest,
+  type NodeCleanupTaskResult,
+  type NodeDescriptor,
+  type NodeExecuteRunRequest,
+  type NodeExecutor,
+  type NodeMountRepoRequest,
+  type NodeMountRepoResult,
+  type NodeReconcileRequest,
+  type NodeReconcileResult,
+  type NodeUnmountRepoRequest,
+  type NormalizedRunEvent,
+  VaelError,
+} from "@vael/shared";
+import {
+  AcpAgentAdapter,
+  AcpRegistryManager,
+  type AgentRuntimeAdapter,
+  MockProviderAdapter,
+  resolveSafeCwdScope,
+} from "./providers/index.js";
+import { scanLocalRepos } from "./scanner.js";
+import { WorktreeManager } from "./worktree.js";
+
+export interface LocalNodeOptions {
+  nodeId?: string;
+  name?: string;
+  dataDir: string;
+  sshHost?: string | null;
+  tags?: string[];
+  maxConcurrency?: number;
+  registryUrl?: string;
+  mockAdapter?: MockProviderAdapter;
+}
+
+export class LocalInProcessNode implements NodeExecutor {
+  readonly descriptor: NodeDescriptor;
+  readonly worktreeManager: WorktreeManager;
+  readonly acpRegistry: AcpRegistryManager;
+  readonly acpAdapter: AcpAgentAdapter;
+  readonly mockAdapter: MockProviderAdapter;
+  private readonly adapters: AgentRuntimeAdapter[];
+
+  constructor(options: LocalNodeOptions) {
+    this.descriptor = {
+      id: options.nodeId ?? "node_local",
+      name: options.name ?? os.hostname(),
+      transport: "in_process",
+      os: process.platform,
+      arch: process.arch,
+      sshHost: options.sshHost ?? null,
+      tags: options.tags ?? [process.platform, "local"],
+      agents: ["mock", "acp"],
+      maxConcurrency: options.maxConcurrency ?? 6,
+    };
+    this.worktreeManager = new WorktreeManager(options.dataDir);
+    this.acpRegistry = new AcpRegistryManager(options.dataDir, {
+      registryUrl: options.registryUrl,
+    });
+    this.mockAdapter = options.mockAdapter ?? new MockProviderAdapter();
+    this.acpAdapter = new AcpAgentAdapter(this.acpRegistry);
+    this.adapters = [this.mockAdapter, this.acpAdapter];
+  }
+
+  scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
+    return scanLocalRepos(roots, maxDepth);
+  }
+
+  listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]> {
+    return this.acpRegistry.listCatalog({ refresh: options?.refreshRegistry });
+  }
+
+  installAgent(agentId: string): Promise<AgentInstallResult> {
+    return this.acpRegistry.installBinaryAgent(agentId);
+  }
+
+  async probeAgent(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<AgentProbeResult> {
+    if (agentId === "mock" || agentId.startsWith("mock:")) {
+      return {
+        agentId,
+        status: "ready",
+        protocolVersion: "mock-v2",
+        agentName: "Vael Mock Agent",
+        agentVersion: "0.1.0",
+        authMethods: [],
+        models: ["default", "claude-opus-4-6", "gpt-5.3-codex", "gemini-3-pro"],
+        error: null,
+      };
+    }
+    return this.acpAdapter.probe(agentId, overrides);
+  }
+
+  ensureTaskWorkspace(input: {
+    taskId: string;
+    specMd: string;
+    portSlot: { slotId: number; portBase: number; portEnd: number };
+  }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }> {
+    return this.worktreeManager.ensureTaskWorkspace(input);
+  }
+
+  mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
+    return this.worktreeManager.mountRepo(input);
+  }
+
+  unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+    return this.worktreeManager.unmountRepo(input);
+  }
+
+  async executeRun(
+    input: NodeExecuteRunRequest,
+    onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
+  ): Promise<void> {
+    const adapter = this.adapters.find((a) => a.canHandle(input.agentId));
+    if (!adapter) {
+      throw new VaelError("NOT_FOUND", `No runtime adapter available for agent '${input.agentId}'`);
+    }
+    const workspaceDir = this.worktreeManager.getWorkspaceDir(input.taskId);
+    const resolvedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
+    await adapter.execute({
+      request: input,
+      resolvedCwd,
+      onEvent,
+    });
+  }
+
+  async cancelRun(runId: string): Promise<void> {
+    for (const adapter of this.adapters) {
+      await adapter.cancel(runId);
+    }
+  }
+
+  cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+    return this.worktreeManager.cleanupTask(input);
+  }
+
+  reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
+    return this.worktreeManager.reconcile(input);
+  }
+}

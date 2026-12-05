@@ -1,0 +1,376 @@
+import { z } from "zod";
+import {
+  type AgentCatalogEntry,
+  type AgentInstallResult,
+  type AgentProbeResult,
+  ArtifactKindSchema,
+  ArtifactStatusSchema,
+  DecisionOptionSchema,
+  DiscoveredSkillSchema,
+  RepoSourceModeSchema,
+  RunRoleSchema,
+} from "./domain.js";
+
+export const PROTOCOL_VERSION = 1 as const;
+
+// --- JSON-RPC 2.0 Wire Envelopes ---
+
+export const JsonRpcIdSchema = z.union([z.string(), z.number().int()]);
+export type JsonRpcId = z.infer<typeof JsonRpcIdSchema>;
+
+export const JsonRpcRequestSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: JsonRpcIdSchema,
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+export type JsonRpcRequest = z.infer<typeof JsonRpcRequestSchema>;
+
+export const JsonRpcNotificationSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+export type JsonRpcNotification = z.infer<typeof JsonRpcNotificationSchema>;
+
+export const JsonRpcSuccessResponseSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: JsonRpcIdSchema,
+  result: z.unknown(),
+});
+export type JsonRpcSuccessResponse = z.infer<typeof JsonRpcSuccessResponseSchema>;
+
+export const JsonRpcErrorObjectSchema = z.object({
+  code: z.number().int(),
+  message: z.string(),
+  data: z.unknown().optional(),
+});
+export type JsonRpcErrorObject = z.infer<typeof JsonRpcErrorObjectSchema>;
+
+export const JsonRpcErrorResponseSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: JsonRpcIdSchema.nullable(),
+  error: JsonRpcErrorObjectSchema,
+});
+export type JsonRpcErrorResponse = z.infer<typeof JsonRpcErrorResponseSchema>;
+
+export const JsonRpcMessageSchema = z.union([
+  JsonRpcRequestSchema,
+  JsonRpcNotificationSchema,
+  JsonRpcSuccessResponseSchema,
+  JsonRpcErrorResponseSchema,
+]);
+export type JsonRpcMessage = z.infer<typeof JsonRpcMessageSchema>;
+
+// --- Client & MCP Command Input Schemas ---
+
+export const ScanReposInputSchema = z.object({
+  roots: z.array(z.string().min(1)).min(1),
+  nodeId: z.string().optional(),
+  maxDepth: z.number().int().min(1).max(4).default(2),
+});
+export type ScanReposInput = z.infer<typeof ScanReposInputSchema>;
+
+export const RegisterRepoInputSchema = z.object({
+  name: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  localPath: z.string().min(1).optional(),
+  remoteUrl: z.string().min(1).optional(),
+  defaultBranch: z.string().min(1).optional(),
+  summary: z.string().optional(),
+  envCopyPatterns: z.array(z.string()).optional(),
+  nodeId: z.string().optional(),
+});
+export type RegisterRepoInput = z.infer<typeof RegisterRepoInputSchema>;
+
+export const CreateTaskInputSchema = z.object({
+  title: z.string().min(1),
+  specMd: z.string().default(""),
+  preferredNodeId: z.string().optional(),
+  defaultAgentId: z.string().optional(),
+  defaultModel: z.string().optional(),
+  autoStart: z.boolean().default(false),
+  cwdScope: z.string().default("."),
+  clientRequestId: z.string().min(1).optional(),
+});
+export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+
+export const MountTaskRepoInputSchema = z.object({
+  repoRef: z.string().min(1), // repo id, slug, or remote URL
+  nodeId: z.string().optional(),
+  baseRef: z.string().optional(),
+  mountSlug: z.string().optional(),
+  fetchRemote: z.boolean().default(false),
+  clientRequestId: z.string().min(1).optional(),
+});
+export type MountTaskRepoInput = z.infer<typeof MountTaskRepoInputSchema>;
+
+export const CloseTaskInputSchema = z.object({
+  mode: z.enum(["completed", "killed"]),
+  reason: z.string().optional(),
+  deleteBranches: z.boolean().default(true),
+  clientRequestId: z.string().min(1).optional(),
+});
+export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
+
+export const StartRunInputSchema = z.object({
+  parentRunId: z.string().optional(),
+  nodeId: z.string().optional(),
+  alias: z.string().min(1).optional(),
+  role: RunRoleSchema.default("lead"),
+  agentId: z.string().min(1).default("mock"),
+  model: z.string().min(1).default("default"),
+  cwdScope: z.string().min(1).default("."),
+  prompt: z.string().min(1),
+  reuseSession: z.boolean().default(true),
+});
+export type StartRunInput = z.infer<typeof StartRunInputSchema>;
+
+export const RequestDecisionInputSchema = z.object({
+  title: z.string().min(1),
+  contextMd: z.string().default(""),
+  options: z.array(DecisionOptionSchema).default([]),
+  allowFreeform: z.boolean().default(true),
+});
+export type RequestDecisionInput = z.infer<typeof RequestDecisionInputSchema>;
+
+export const RespondDecisionInputSchema = z.object({
+  selectedOption: z.string().optional(),
+  answerText: z.string().optional(),
+  clientRequestId: z.string().min(1).optional(),
+});
+export type RespondDecisionInput = z.infer<typeof RespondDecisionInputSchema>;
+
+export const PublishArtifactInputSchema = z.object({
+  kind: ArtifactKindSchema,
+  title: z.string().min(1),
+  status: ArtifactStatusSchema.optional(),
+  pathOrUrl: z.string().optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+});
+export type PublishArtifactInput = z.infer<typeof PublishArtifactInputSchema>;
+
+export const MarkTaskReadyInputSchema = z.object({
+  reviewSummaryMd: z.string().min(1),
+});
+export type MarkTaskReadyInput = z.infer<typeof MarkTaskReadyInputSchema>;
+
+// --- Normalized Agent Run Events (Isolates ACP v1/v2 & Mock Wire Formats) ---
+
+export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("started"),
+    providerSessionId: z.string(),
+    acpProtocolVersion: z.string().optional(),
+    pgid: z.number().int().optional(),
+  }),
+  z.object({
+    kind: z.literal("delta"),
+    channel: z.enum(["assistant", "thought"]).default("assistant"),
+    text: z.string(),
+  }),
+  z.object({
+    kind: z.literal("tool_use"),
+    toolCallId: z.string(),
+    name: z.string(),
+    input: z.unknown().optional(),
+  }),
+  z.object({
+    kind: z.literal("tool_result"),
+    toolCallId: z.string(),
+    status: z.enum(["completed", "failed"]),
+    output: z.unknown().optional(),
+  }),
+  z.object({
+    kind: z.literal("usage"),
+    inputTokens: z.number().int().optional(),
+    outputTokens: z.number().int().optional(),
+    cachedInputTokens: z.number().int().optional(),
+  }),
+  z.object({
+    kind: z.literal("finished"),
+    stopReason: z.string(),
+    summary: z.string().optional(),
+    providerSessionId: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("error"),
+    message: z.string(),
+  }),
+]);
+export type NormalizedRunEvent = z.infer<typeof NormalizedRunEventSchema>;
+
+// --- NodeExecutor RPC Schemas ---
+
+export const DiscoveredRepoSchema = z.object({
+  slug: z.string(),
+  name: z.string(),
+  localPath: z.string(),
+  remoteUrl: z.string().nullable(),
+  defaultBranch: z.string(),
+  stack: z.array(z.string()),
+  summary: z.string(),
+});
+export type DiscoveredRepo = z.infer<typeof DiscoveredRepoSchema>;
+
+export const NodeMountRepoRequestSchema = z.object({
+  taskId: z.string(),
+  specMd: z.string(),
+  repoId: z.string(),
+  repoSlug: z.string(),
+  mountSlug: z.string(),
+  sourceMode: RepoSourceModeSchema,
+  localPath: z.string().nullable(),
+  barePath: z.string().nullable(),
+  remoteUrl: z.string().nullable(),
+  defaultBranch: z.string(),
+  baseRef: z.string().optional(),
+  envCopyPatterns: z.array(z.string()).default([]),
+  fetchRemote: z.boolean().default(false),
+  portSlot: z.object({
+    slotId: z.number().int().positive(),
+    portBase: z.number().int(),
+    portEnd: z.number().int(),
+  }),
+});
+export type NodeMountRepoRequest = z.infer<typeof NodeMountRepoRequestSchema>;
+
+export const NodeMountRepoResultSchema = z.object({
+  worktreePath: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+  barePath: z.string().nullable(),
+  workspaceDir: z.string(),
+  envFilePath: z.string(),
+  discoveredInstructions: z.array(z.string()).default([]),
+  discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
+});
+export type NodeMountRepoResult = z.infer<typeof NodeMountRepoResultSchema>;
+
+export const NodeUnmountRepoRequestSchema = z.object({
+  taskId: z.string(),
+  repoId: z.string(),
+  sourceGitDir: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  deleteBranch: z.boolean().default(false),
+});
+export type NodeUnmountRepoRequest = z.infer<typeof NodeUnmountRepoRequestSchema>;
+
+export const NodeCleanupTaskRequestSchema = z.object({
+  taskId: z.string(),
+  mode: z.enum(["completed", "killed"]),
+  deleteBranches: z.boolean().default(true),
+  mounts: z.array(
+    z.object({
+      repoId: z.string(),
+      sourceGitDir: z.string(),
+      worktreePath: z.string(),
+      branchName: z.string(),
+    }),
+  ),
+  pgids: z.array(z.number().int()),
+});
+export type NodeCleanupTaskRequest = z.infer<typeof NodeCleanupTaskRequestSchema>;
+
+export const NodeCleanupTaskResultSchema = z.object({
+  killedPgids: z.array(z.number().int()),
+  removedWorktrees: z.array(z.string()),
+  deletedBranches: z.array(z.string()),
+  removedWorkspace: z.boolean(),
+});
+export type NodeCleanupTaskResult = z.infer<typeof NodeCleanupTaskResultSchema>;
+
+export const NodeReconcileRequestSchema = z.object({
+  activeTaskIds: z.array(z.string()),
+  trackedPgids: z.array(
+    z.object({
+      id: z.string(),
+      taskId: z.string(),
+      pgid: z.number().int(),
+    }),
+  ),
+  knownRepos: z.array(
+    z.object({
+      repoId: z.string(),
+      sourceGitDir: z.string(),
+    }),
+  ),
+});
+export type NodeReconcileRequest = z.infer<typeof NodeReconcileRequestSchema>;
+
+export const NodeReconcileResultSchema = z.object({
+  deadProcessGroupIds: z.array(z.string()),
+  killedOrphanPgids: z.array(z.number().int()),
+  prunedWorktrees: z.array(z.string()),
+  removedOrphanTaskDirs: z.array(z.string()),
+});
+export type NodeReconcileResult = z.infer<typeof NodeReconcileResultSchema>;
+
+export const NodeMcpServerSpecSchema = z.object({
+  name: z.string(),
+  command: z.string(), // Must be absolute path for ACP v2 compliance
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).default({}),
+});
+export type NodeMcpServerSpec = z.infer<typeof NodeMcpServerSpecSchema>;
+
+export const NodeExecuteRunRequestSchema = z.object({
+  taskId: z.string(),
+  runId: z.string(),
+  dispatchId: z.string(),
+  alias: z.string(),
+  agentId: z.string(),
+  model: z.string(),
+  cwdScope: z.string().default("."),
+  prompt: z.string(),
+  resumeProviderSessionId: z.string().nullable().default(null),
+  deltaContextMd: z.string().nullable().default(null),
+  env: z.record(z.string(), z.string()).default({}),
+  hostEnv: z.record(z.string(), z.string()).default({}),
+  commandOverride: z.string().nullable().optional(),
+  argsOverride: z.array(z.string()).nullable().optional(),
+  mcpServers: z.array(NodeMcpServerSpecSchema).default([]),
+});
+export type NodeExecuteRunRequest = z.infer<typeof NodeExecuteRunRequestSchema>;
+
+export interface NodeDescriptor {
+  id: string;
+  name: string;
+  transport: "in_process" | "ws";
+  os: string;
+  arch: string;
+  sshHost: string | null;
+  tags: string[];
+  agents: string[];
+  maxConcurrency: number;
+}
+
+export interface NodeExecutor {
+  readonly descriptor: NodeDescriptor;
+  scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
+  listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
+  installAgent(agentId: string): Promise<AgentInstallResult>;
+  probeAgent(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<AgentProbeResult>;
+  ensureTaskWorkspace(input: {
+    taskId: string;
+    specMd: string;
+    portSlot: { slotId: number; portBase: number; portEnd: number };
+  }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }>;
+  mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult>;
+  unmountRepo(input: NodeUnmountRepoRequest): Promise<void>;
+  executeRun(
+    input: NodeExecuteRunRequest,
+    onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
+  ): Promise<void>;
+  cancelRun(runId: string): Promise<void>;
+  cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult>;
+  reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult>;
+}

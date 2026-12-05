@@ -1,0 +1,2899 @@
+import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { LocalInProcessNode } from "@vael/node";
+import {
+  type AgentCatalogEntry,
+  type AgentConfigInput,
+  type AgentInstallResult,
+  type AgentProbeResult,
+  type ArtifactRecord,
+  type CloseTaskInput,
+  type CreateTaskInput,
+  createPrefixedId,
+  createTaskId,
+  DEFAULT_MAX_PORT_SLOTS,
+  type DecisionOption,
+  type DecisionRecord,
+  type DiscoveredSkill,
+  type GlobalSettings,
+  GlobalSettingsSchema,
+  KeyedAsyncLock,
+  type MarkTaskReadyInput,
+  type MountTaskRepoInput,
+  type NodeCleanupTaskRequest,
+  type NodeExecutor,
+  type NodeMcpServerSpec,
+  type NodeRecord,
+  type NodeRepoRecord,
+  type NormalizedRunEvent,
+  type OutboxCommandRecord,
+  type PortLease,
+  type ProcessGroupRecord,
+  type ProviderSessionRecord,
+  type PublishArtifactInput,
+  portRangeForSlot,
+  type RegisterRepoInput,
+  type RepoRecord,
+  type RepoWithLocations,
+  type RequestDecisionInput,
+  type RespondDecisionInput,
+  type RunRecord,
+  type RunStatus,
+  type ScanReposInput,
+  type StartRunInput,
+  slugify,
+  type TaskDetail,
+  type TaskRecord,
+  type TaskRepoRecord,
+  type TaskStatus,
+  VaelError,
+  type VaelEvent,
+} from "@vael/shared";
+import type Database from "better-sqlite3";
+import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import pino, { type Logger } from "pino";
+import {
+  artifacts,
+  decisions,
+  events,
+  idempotencyKeys,
+  nodeAgentConfigs,
+  nodeRepos,
+  nodes,
+  openVaelDatabase,
+  outboxCommands,
+  portSlots,
+  processGroups,
+  providerSessions,
+  repos,
+  runs,
+  taskRepos,
+  tasks,
+  type VaelDatabaseHandle,
+  type VaelDrizzleDb,
+  vaelSettings,
+} from "./db/index.js";
+
+export type EventListener = (event: VaelEvent) => void;
+
+export interface RunTokenClaims {
+  taskId: string;
+  runId: string;
+  dispatchId: string;
+  nodeId: string;
+}
+
+export interface ControlPlaneOptions {
+  dataDir: string;
+  dbPath?: string;
+  localNode?: NodeExecutor;
+  outboxPollIntervalMs?: number;
+  hubUrl?: string;
+  mcpBinPath?: string;
+  logger?: Logger;
+}
+
+export interface MountTaskRepoDetailedResult {
+  mount: TaskRepoRecord;
+  discoveredInstructions: string[];
+  discoveredSkills: DiscoveredSkill[];
+}
+
+const ACTIVE_TASK_STATUSES: TaskStatus[] = [
+  "active",
+  "needs_decision",
+  "ready_for_review",
+  "idle",
+  "failed",
+];
+
+function normalizeRemoteUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  return url
+    .trim()
+    .replace(/\.git$/i, "")
+    .replace(/\/+$/, "");
+}
+
+function parseJsonArray(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function defaultMcpBinPath(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, "../../mcp/dist/bin.js");
+}
+
+export class VaelControlPlane {
+  private readonly dbHandle: VaelDatabaseHandle;
+  readonly sqlite: Database.Database;
+  readonly db: VaelDrizzleDb;
+  readonly dataDir: string;
+  readonly logger: Logger;
+
+  private readonly taskLock = new KeyedAsyncLock();
+  private readonly outboxLock = new KeyedAsyncLock();
+  private readonly executors = new Map<string, NodeExecutor>();
+  private readonly listeners = new Set<EventListener>();
+  private readonly runTokens = new Map<string, RunTokenClaims>();
+  private readonly activeRunPromises = new Map<string, Promise<void>>();
+  private readonly localNodeId: string;
+  private readonly outboxPollIntervalMs: number;
+  private readonly mcpBinPath: string;
+  private hubUrl: string | null;
+  private outboxTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(options: ControlPlaneOptions) {
+    this.dataDir = options.dataDir;
+    this.dbHandle = openVaelDatabase(options.dbPath ?? `${options.dataDir}/vael.db`);
+    this.sqlite = this.dbHandle.sqlite;
+    this.db = this.dbHandle.db;
+    this.outboxPollIntervalMs = options.outboxPollIntervalMs ?? 2_000;
+    this.hubUrl = options.hubUrl ?? null;
+    this.mcpBinPath = options.mcpBinPath ?? defaultMcpBinPath();
+    this.logger =
+      options.logger ??
+      pino({
+        name: "vaeld",
+        level: process.env.VAEL_LOG_LEVEL ?? "silent",
+      });
+
+    const localExecutor =
+      options.localNode ??
+      new LocalInProcessNode({
+        dataDir: this.dataDir,
+      });
+    this.localNodeId = localExecutor.descriptor.id;
+    this.registerNodeExecutor(localExecutor);
+  }
+
+  setHubUrl(url: string): void {
+    this.hubUrl = url;
+  }
+
+  getHubUrl(): string | null {
+    return this.hubUrl;
+  }
+
+  async start(): Promise<void> {
+    await this.reconcileNode(this.localNodeId);
+    await this.flushOutbox();
+
+    if (!this.outboxTimer) {
+      this.outboxTimer = setInterval(() => {
+        void this.flushOutbox().catch((err) => {
+          this.logger.error({ err }, "Outbox periodic flush failed");
+        });
+      }, this.outboxPollIntervalMs);
+      this.outboxTimer.unref();
+    }
+  }
+
+  stop(): void {
+    if (this.outboxTimer) {
+      clearInterval(this.outboxTimer);
+      this.outboxTimer = null;
+    }
+    this.runTokens.clear();
+    this.dbHandle.close();
+  }
+
+  subscribe(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitEvents(emitted: VaelEvent[]): void {
+    for (const ev of emitted) {
+      for (const listener of this.listeners) {
+        try {
+          listener(ev);
+        } catch (err) {
+          this.logger.error({ err, seq: ev.seq, type: ev.type }, "Event listener failed");
+        }
+      }
+    }
+  }
+
+  private insertEventInTx(input: {
+    taskId?: string | null;
+    runId?: string | null;
+    nodeId?: string | null;
+    type: string;
+    payload: Record<string, unknown>;
+    now?: number;
+  }): VaelEvent {
+    const createdAt = input.now ?? Date.now();
+    const res = this.sqlite
+      .prepare(
+        `INSERT INTO events (task_id, run_id, node_id, type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId ?? null,
+        input.runId ?? null,
+        input.nodeId ?? null,
+        input.type,
+        JSON.stringify(input.payload),
+        createdAt,
+      );
+    return {
+      seq: Number(res.lastInsertRowid),
+      taskId: input.taskId ?? null,
+      runId: input.runId ?? null,
+      nodeId: input.nodeId ?? null,
+      type: input.type,
+      payload: input.payload,
+      createdAt,
+    };
+  }
+
+  private getLatestTaskEventSeq(taskId: string): number {
+    const row = this.sqlite
+      .prepare("SELECT MAX(seq) as maxSeq FROM events WHERE task_id = ?")
+      .get(taskId) as { maxSeq: number | null } | undefined;
+    return row?.maxSeq ?? 0;
+  }
+
+  // --- Ephemeral Run-Scoped MCP Token Security ---
+
+  issueRunToken(claims: RunTokenClaims): string {
+    const token = `vrt_${crypto.randomBytes(24).toString("hex")}`;
+    this.runTokens.set(token, claims);
+    return token;
+  }
+
+  revokeTokensForRun(runId: string): void {
+    for (const [token, claims] of this.runTokens.entries()) {
+      if (claims.runId === runId) {
+        this.runTokens.delete(token);
+      }
+    }
+  }
+
+  authenticateRunToken(token: string): RunTokenClaims {
+    const claims = this.runTokens.get(token);
+    if (!claims) {
+      throw new VaelError("UNAUTHORIZED", "Invalid or expired run token");
+    }
+    this.verifyDispatchFence(claims.runId, claims.dispatchId);
+    return claims;
+  }
+
+  // --- Node & Agent Catalog Management ---
+
+  registerNodeExecutor(executor: NodeExecutor): NodeRecord {
+    const desc = executor.descriptor;
+    const now = Date.now();
+    this.executors.set(desc.id, executor);
+
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      const existing = this.db.select().from(nodes).where(eq(nodes.id, desc.id)).get();
+      if (existing) {
+        this.db
+          .update(nodes)
+          .set({
+            name: desc.name,
+            transport: desc.transport,
+            os: desc.os,
+            arch: desc.arch,
+            sshHost: desc.sshHost,
+            tagsJson: JSON.stringify(desc.tags),
+            agentsJson: JSON.stringify(desc.agents),
+            maxConcurrency: desc.maxConcurrency,
+            status: "online",
+            lastHeartbeatAt: now,
+            updatedAt: now,
+          })
+          .where(eq(nodes.id, desc.id))
+          .run();
+      } else {
+        this.db
+          .insert(nodes)
+          .values({
+            id: desc.id,
+            name: desc.name,
+            transport: desc.transport,
+            os: desc.os,
+            arch: desc.arch,
+            sshHost: desc.sshHost,
+            tagsJson: JSON.stringify(desc.tags),
+            agentsJson: JSON.stringify(desc.agents),
+            maxConcurrency: desc.maxConcurrency,
+            status: "online",
+            lastHeartbeatAt: now,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      const insertSlot = this.sqlite.prepare(
+        `INSERT OR IGNORE INTO port_slots (node_id, slot_id, task_id, leased_at) VALUES (?, ?, NULL, NULL)`,
+      );
+      for (let slot = 1; slot <= DEFAULT_MAX_PORT_SLOTS; slot += 1) {
+        insertSlot.run(desc.id, slot);
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId: desc.id,
+          type: "node.online",
+          payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return this.getNode(desc.id);
+  }
+
+  touchNodeHeartbeat(nodeId: string): void {
+    const now = Date.now();
+    this.db
+      .update(nodes)
+      .set({ lastHeartbeatAt: now, updatedAt: now })
+      .where(eq(nodes.id, nodeId))
+      .run();
+  }
+
+  setNodeOffline(nodeId: string): NodeRecord {
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+      }
+      this.db
+        .update(nodes)
+        .set({ status: "offline", updatedAt: now })
+        .where(eq(nodes.id, nodeId))
+        .run();
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "node.offline",
+          payload: { nodeId },
+          now,
+        }),
+      );
+    })();
+    this.executors.delete(nodeId);
+    this.emitEvents(emitted);
+    return this.getNode(nodeId);
+  }
+
+  getNode(nodeId: string): NodeRecord {
+    const row = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+    }
+    return this.mapNodeRow(row);
+  }
+
+  listNodes(): NodeRecord[] {
+    return this.db
+      .select()
+      .from(nodes)
+      .orderBy(asc(nodes.createdAt))
+      .all()
+      .map((r) => this.mapNodeRow(r));
+  }
+
+  // --- Global & Per-Node Agent Settings ---
+
+  getSettings(): GlobalSettings {
+    const row = this.db.select().from(vaelSettings).where(eq(vaelSettings.key, "global")).get();
+    if (!row) {
+      return GlobalSettingsSchema.parse({});
+    }
+    try {
+      return GlobalSettingsSchema.parse(JSON.parse(row.valueJson));
+    } catch {
+      return GlobalSettingsSchema.parse({});
+    }
+  }
+
+  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
+    const merged = GlobalSettingsSchema.parse({
+      ...this.getSettings(),
+      ...patch,
+    });
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(vaelSettings)
+        .where(eq(vaelSettings.key, "global"))
+        .get();
+      if (existing) {
+        this.db
+          .update(vaelSettings)
+          .set({ valueJson: JSON.stringify(merged), updatedAt: now })
+          .where(eq(vaelSettings.key, "global"))
+          .run();
+      } else {
+        this.db
+          .insert(vaelSettings)
+          .values({ key: "global", valueJson: JSON.stringify(merged), updatedAt: now })
+          .run();
+      }
+      emitted.push(
+        this.insertEventInTx({
+          type: "settings.updated",
+          payload: merged,
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return merged;
+  }
+
+  private getAgentConfigRow(nodeId: string, agentId: string) {
+    return this.db
+      .select()
+      .from(nodeAgentConfigs)
+      .where(and(eq(nodeAgentConfigs.nodeId, nodeId), eq(nodeAgentConfigs.agentId, agentId)))
+      .get();
+  }
+
+  async listAgents(options?: {
+    nodeId?: string;
+    refreshRegistry?: boolean;
+  }): Promise<AgentCatalogEntry[]> {
+    const nodeId = this.resolveTargetNodeId(options?.nodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const baseCatalog = await executor.listAgents({ refreshRegistry: options?.refreshRegistry });
+    const configs = this.db
+      .select()
+      .from(nodeAgentConfigs)
+      .where(eq(nodeAgentConfigs.nodeId, nodeId))
+      .all();
+    const configMap = new Map(configs.map((c) => [c.agentId, c]));
+
+    return baseCatalog.map((entry) => {
+      const cfg = configMap.get(entry.id);
+      if (!cfg) return entry;
+      const envObj = parseJsonRecord(cfg.envJson);
+      const argsOverride = cfg.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
+      return {
+        ...entry,
+        enabled: cfg.enabled === 1,
+        defaultModel: cfg.defaultModel ?? entry.defaultModel,
+        commandOverride: cfg.commandOverride,
+        argsOverride,
+        envKeys: Object.keys(envObj),
+        installed: entry.installed || Boolean(cfg.commandOverride),
+      };
+    });
+  }
+
+  configureAgent(agentId: string, input: AgentConfigInput): { nodeId: string; agentId: string } {
+    const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      const existing = this.getAgentConfigRow(nodeId, agentId);
+      const existingEnv = existing ? parseJsonRecord(existing.envJson) : {};
+      const nextEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(existingEnv)) {
+        if (typeof v === "string") nextEnv[k] = v;
+      }
+      if (input.envVars) {
+        for (const [k, v] of Object.entries(input.envVars)) {
+          if (v === "") {
+            delete nextEnv[k];
+          } else {
+            nextEnv[k] = v;
+          }
+        }
+      }
+
+      const enabled =
+        input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 1);
+      const defaultModel =
+        input.defaultModel !== undefined ? input.defaultModel : (existing?.defaultModel ?? null);
+      const commandOverride =
+        input.commandOverride !== undefined
+          ? input.commandOverride
+          : (existing?.commandOverride ?? null);
+      const argsOverrideJson =
+        input.argsOverride !== undefined
+          ? input.argsOverride
+            ? JSON.stringify(input.argsOverride)
+            : null
+          : (existing?.argsOverrideJson ?? null);
+
+      if (existing) {
+        this.db
+          .update(nodeAgentConfigs)
+          .set({
+            enabled,
+            defaultModel,
+            commandOverride,
+            argsOverrideJson,
+            envJson: JSON.stringify(nextEnv),
+            updatedAt: now,
+          })
+          .where(and(eq(nodeAgentConfigs.nodeId, nodeId), eq(nodeAgentConfigs.agentId, agentId)))
+          .run();
+      } else {
+        this.db
+          .insert(nodeAgentConfigs)
+          .values({
+            nodeId,
+            agentId,
+            enabled,
+            defaultModel,
+            commandOverride,
+            argsOverrideJson,
+            envJson: JSON.stringify(nextEnv),
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "agent.configured",
+          payload: {
+            nodeId,
+            agentId,
+            enabled: enabled === 1,
+            defaultModel,
+            envKeys: Object.keys(nextEnv),
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return { nodeId, agentId };
+  }
+
+  async installAgent(agentId: string, nodeId?: string): Promise<AgentInstallResult> {
+    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
+    const executor = this.getOnlineExecutor(resolvedNodeId);
+    const result = await executor.installAgent(agentId);
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      emitted.push(
+        this.insertEventInTx({
+          nodeId: resolvedNodeId,
+          type: "agent.installed",
+          payload: {
+            nodeId: resolvedNodeId,
+            agentId,
+            version: result.version,
+            binaryPath: result.binaryPath,
+            sha256Verified: result.sha256Verified,
+          },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return result;
+  }
+
+  async probeAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
+    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
+    const executor = this.getOnlineExecutor(resolvedNodeId);
+    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
+    const hostEnv: Record<string, string> = {};
+    if (cfg) {
+      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
+        if (typeof v === "string") hostEnv[k] = v;
+      }
+    }
+    return executor.probeAgent(agentId, {
+      commandOverride: cfg?.commandOverride ?? null,
+      argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
+      hostEnv,
+    });
+  }
+
+  private getOnlineExecutor(nodeId: string): NodeExecutor {
+    const executor = this.executors.get(nodeId);
+    const node = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+    if (!executor || !node || node.status !== "online") {
+      throw new VaelError("NODE_OFFLINE", `Node '${nodeId}' is offline or unavailable`, {
+        nodeId,
+      });
+    }
+    return executor;
+  }
+
+  private resolveTargetNodeId(preferredNodeId?: string | null): string {
+    if (preferredNodeId) {
+      this.getOnlineExecutor(preferredNodeId);
+      return preferredNodeId;
+    }
+    if (this.executors.has(this.localNodeId)) {
+      const local = this.db.select().from(nodes).where(eq(nodes.id, this.localNodeId)).get();
+      if (local && local.status === "online") return this.localNodeId;
+    }
+    const online = this.db.select().from(nodes).where(eq(nodes.status, "online")).get();
+    if (!online || !this.executors.has(online.id)) {
+      throw new VaelError("NODE_OFFLINE", "No online execution node available");
+    }
+    return online.id;
+  }
+
+  // --- Repo Registry ---
+
+  async scanRepos(input: ScanReposInput): Promise<RepoWithLocations[]> {
+    const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const discovered = await executor.scanRepos(input.roots, input.maxDepth);
+
+    const now = Date.now();
+    const touchedIds = new Set<string>();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      for (const item of discovered) {
+        const normRemote = normalizeRemoteUrl(item.remoteUrl);
+        let repoRow =
+          (normRemote
+            ? this.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
+            : undefined) ?? this.db.select().from(repos).where(eq(repos.slug, item.slug)).get();
+
+        if (!repoRow) {
+          const repoId = createPrefixedId("repo");
+          this.db
+            .insert(repos)
+            .values({
+              id: repoId,
+              slug: item.slug,
+              name: item.name,
+              remoteUrl: normRemote,
+              defaultBranch: item.defaultBranch,
+              stackJson: JSON.stringify(item.stack),
+              summary: item.summary,
+              envCopyPatterns: "[]",
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run();
+          repoRow = this.db.select().from(repos).where(eq(repos.id, repoId)).get();
+          if (!repoRow) {
+            throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted repo '${repoId}'`);
+          }
+        } else {
+          this.db
+            .update(repos)
+            .set({
+              remoteUrl: normRemote ?? repoRow.remoteUrl,
+              defaultBranch: item.defaultBranch,
+              stackJson: JSON.stringify(item.stack),
+              summary: item.summary || repoRow.summary,
+              updatedAt: now,
+            })
+            .where(eq(repos.id, repoRow.id))
+            .run();
+        }
+
+        const existingLoc = this.db
+          .select()
+          .from(nodeRepos)
+          .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoRow.id)))
+          .get();
+
+        if (existingLoc) {
+          this.db
+            .update(nodeRepos)
+            .set({
+              sourceMode: "local",
+              localPath: item.localPath,
+              lastIndexedAt: now,
+            })
+            .where(eq(nodeRepos.id, existingLoc.id))
+            .run();
+        } else {
+          this.db
+            .insert(nodeRepos)
+            .values({
+              id: createPrefixedId("nrepo"),
+              nodeId,
+              repoId: repoRow.id,
+              sourceMode: "local",
+              localPath: item.localPath,
+              barePath: null,
+              lastIndexedAt: now,
+            })
+            .run();
+        }
+
+        touchedIds.add(repoRow.id);
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "repo.scanned",
+          payload: { nodeId, roots: input.roots, count: touchedIds.size },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return Array.from(touchedIds).map((id) => this.getRepo(id));
+  }
+
+  registerRepo(input: RegisterRepoInput): RepoWithLocations {
+    if (!input.localPath && !input.remoteUrl) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Either localPath or remoteUrl must be provided to register a repo",
+      );
+    }
+
+    const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const normRemote = normalizeRemoteUrl(input.remoteUrl);
+    const derivedName =
+      input.name ??
+      (input.localPath
+        ? input.localPath.split("/").filter(Boolean).pop()
+        : normRemote?.split("/").filter(Boolean).pop()) ??
+      "repo";
+    const slug = slugify(input.slug ?? derivedName);
+    const now = Date.now();
+
+    let repoId!: string;
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      const existing =
+        (normRemote
+          ? this.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
+          : undefined) ?? this.db.select().from(repos).where(eq(repos.slug, slug)).get();
+
+      if (existing) {
+        repoId = existing.id;
+        this.db
+          .update(repos)
+          .set({
+            name: input.name ?? existing.name,
+            remoteUrl: normRemote ?? existing.remoteUrl,
+            defaultBranch: input.defaultBranch ?? existing.defaultBranch,
+            summary: input.summary ?? existing.summary,
+            envCopyPatterns: input.envCopyPatterns
+              ? JSON.stringify(input.envCopyPatterns)
+              : existing.envCopyPatterns,
+            updatedAt: now,
+          })
+          .where(eq(repos.id, repoId))
+          .run();
+      } else {
+        repoId = createPrefixedId("repo");
+        this.db
+          .insert(repos)
+          .values({
+            id: repoId,
+            slug,
+            name: derivedName,
+            remoteUrl: normRemote,
+            defaultBranch: input.defaultBranch ?? "main",
+            stackJson: "[]",
+            summary: input.summary ?? "",
+            envCopyPatterns: JSON.stringify(input.envCopyPatterns ?? []),
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      const sourceMode = input.localPath ? "local" : "bare_pool";
+      const existingLoc = this.db
+        .select()
+        .from(nodeRepos)
+        .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoId)))
+        .get();
+
+      if (existingLoc) {
+        this.db
+          .update(nodeRepos)
+          .set({
+            sourceMode,
+            localPath: input.localPath ?? existingLoc.localPath,
+            lastIndexedAt: now,
+          })
+          .where(eq(nodeRepos.id, existingLoc.id))
+          .run();
+      } else {
+        this.db
+          .insert(nodeRepos)
+          .values({
+            id: createPrefixedId("nrepo"),
+            nodeId,
+            repoId,
+            sourceMode,
+            localPath: input.localPath ?? null,
+            barePath: null,
+            lastIndexedAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "repo.registered",
+          payload: { repoId, slug, sourceMode },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return this.getRepo(repoId);
+  }
+
+  getRepo(repoIdOrSlug: string): RepoWithLocations {
+    const row =
+      this.db.select().from(repos).where(eq(repos.id, repoIdOrSlug)).get() ??
+      this.db.select().from(repos).where(eq(repos.slug, repoIdOrSlug)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Repo '${repoIdOrSlug}' not found`);
+    }
+    const locs = this.db.select().from(nodeRepos).where(eq(nodeRepos.repoId, row.id)).all();
+    return {
+      ...this.mapRepoRow(row),
+      locations: locs.map((l) => this.mapNodeRepoRow(l)),
+    };
+  }
+
+  listRepos(query?: string): RepoWithLocations[] {
+    const allRepos = this.db.select().from(repos).orderBy(asc(repos.slug)).all();
+    const allLocs = this.db.select().from(nodeRepos).all();
+    const locsByRepo = new Map<string, NodeRepoRecord[]>();
+    for (const loc of allLocs) {
+      const mapped = this.mapNodeRepoRow(loc);
+      const list = locsByRepo.get(loc.repoId) ?? [];
+      list.push(mapped);
+      locsByRepo.set(loc.repoId, list);
+    }
+
+    const q = query?.trim().toLowerCase();
+    return allRepos
+      .map((r) => ({
+        ...this.mapRepoRow(r),
+        locations: locsByRepo.get(r.id) ?? [],
+      }))
+      .filter((r) => {
+        if (!q) return true;
+        return (
+          r.slug.toLowerCase().includes(q) ||
+          r.name.toLowerCase().includes(q) ||
+          r.summary.toLowerCase().includes(q) ||
+          r.stack.some((s) => s.toLowerCase().includes(q))
+        );
+      });
+  }
+
+  // --- Port Lease Helper ---
+
+  private ensurePortLeaseInTx(nodeId: string, taskId: string, now: number): PortLease {
+    const existing = this.db
+      .select()
+      .from(portSlots)
+      .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.taskId, taskId)))
+      .get();
+    if (existing && existing.leasedAt !== null) {
+      const range = portRangeForSlot(existing.slotId);
+      return {
+        nodeId,
+        slotId: existing.slotId,
+        taskId,
+        portBase: range.portBase,
+        portEnd: range.portEnd,
+        leasedAt: existing.leasedAt,
+      };
+    }
+
+    const freeSlot = this.db
+      .select()
+      .from(portSlots)
+      .where(and(eq(portSlots.nodeId, nodeId), isNull(portSlots.taskId)))
+      .orderBy(asc(portSlots.slotId))
+      .get();
+
+    if (!freeSlot) {
+      throw new VaelError("SLOT_EXHAUSTED", `No available port slots on node '${nodeId}'`, {
+        nodeId,
+      });
+    }
+
+    this.db
+      .update(portSlots)
+      .set({ taskId, leasedAt: now })
+      .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.slotId, freeSlot.slotId)))
+      .run();
+
+    const range = portRangeForSlot(freeSlot.slotId);
+    return {
+      nodeId,
+      slotId: freeSlot.slotId,
+      taskId,
+      portBase: range.portBase,
+      portEnd: range.portEnd,
+      leasedAt: now,
+    };
+  }
+
+  // --- Tasks ---
+
+  async createTask(input: CreateTaskInput): Promise<TaskDetail> {
+    if (input.clientRequestId) {
+      const cached = this.db
+        .select()
+        .from(idempotencyKeys)
+        .where(eq(idempotencyKeys.key, `createTask:${input.clientRequestId}`))
+        .get();
+      if (cached) {
+        const parsed = JSON.parse(cached.responseJson) as { taskId: string };
+        return this.getTask(parsed.taskId);
+      }
+    }
+
+    const nodeId = this.resolveTargetNodeId(input.preferredNodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const taskId = createTaskId();
+    const now = Date.now();
+
+    let lease!: PortLease;
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .insert(tasks)
+        .values({
+          id: taskId,
+          title: input.title,
+          specMd: input.specMd,
+          status: "active",
+          preferredNodeId: input.preferredNodeId ?? nodeId,
+          defaultAgentId: input.defaultAgentId ?? null,
+          defaultModel: input.defaultModel ?? null,
+          reviewSummaryMd: null,
+          createdAt: now,
+          updatedAt: now,
+          closedAt: null,
+        })
+        .run();
+
+      lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+
+      if (input.clientRequestId) {
+        this.db
+          .insert(idempotencyKeys)
+          .values({
+            key: `createTask:${input.clientRequestId}`,
+            responseJson: JSON.stringify({ taskId }),
+            createdAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          nodeId,
+          type: "task.created",
+          payload: {
+            taskId,
+            title: input.title,
+            nodeId,
+            portSlot: {
+              slotId: lease.slotId,
+              portBase: lease.portBase,
+              portEnd: lease.portEnd,
+            },
+          },
+          now,
+        }),
+      );
+    })();
+
+    await executor.ensureTaskWorkspace({
+      taskId,
+      specMd: input.specMd,
+      portSlot: {
+        slotId: lease.slotId,
+        portBase: lease.portBase,
+        portEnd: lease.portEnd,
+      },
+    });
+
+    this.emitEvents(emitted);
+
+    if (input.autoStart) {
+      const settings = this.getSettings();
+      await this.startRun(taskId, {
+        role: "lead",
+        alias: "lead",
+        nodeId,
+        agentId: input.defaultAgentId ?? settings.defaultLeadAgentId,
+        model: input.defaultModel ?? settings.defaultLeadModel,
+        cwdScope: input.cwdScope ?? ".",
+        prompt: input.specMd.trim().length > 0 ? `${input.title}\n\n${input.specMd}` : input.title,
+        reuseSession: true,
+      });
+    }
+
+    return this.getTask(taskId);
+  }
+
+  getTask(taskId: string): TaskDetail {
+    const row = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    const mounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(eq(taskRepos.taskId, taskId))
+      .orderBy(asc(taskRepos.mountedAt))
+      .all()
+      .map((m) => this.mapTaskRepoRow(m));
+
+    const leases = this.db
+      .select()
+      .from(portSlots)
+      .where(eq(portSlots.taskId, taskId))
+      .all()
+      .map((l) => {
+        const range = portRangeForSlot(l.slotId);
+        return {
+          nodeId: l.nodeId,
+          slotId: l.slotId,
+          taskId,
+          portBase: range.portBase,
+          portEnd: range.portEnd,
+          leasedAt: l.leasedAt ?? row.createdAt,
+        };
+      });
+
+    const taskRuns = this.listRuns(taskId);
+    const taskDecisions = this.listDecisions(taskId);
+    const taskArtifacts = this.listArtifacts(taskId);
+
+    return {
+      ...this.mapTaskRow(row),
+      mounts,
+      portLeases: leases,
+      runs: taskRuns,
+      decisions: taskDecisions,
+      artifacts: taskArtifacts,
+    };
+  }
+
+  listTasks(status?: TaskStatus): TaskDetail[] {
+    const rows = status
+      ? this.db
+          .select()
+          .from(tasks)
+          .where(eq(tasks.status, status))
+          .orderBy(desc(tasks.updatedAt))
+          .all()
+      : this.db.select().from(tasks).orderBy(desc(tasks.updatedAt)).all();
+
+    return rows.map((r) => this.getTask(r.id));
+  }
+
+  getInbox(): {
+    needsDecision: TaskDetail[];
+    readyForReview: TaskDetail[];
+    failed: TaskDetail[];
+    active: TaskDetail[];
+    idle: TaskDetail[];
+  } {
+    const all = this.listTasks();
+    return {
+      needsDecision: all.filter((t) => t.status === "needs_decision"),
+      readyForReview: all.filter((t) => t.status === "ready_for_review"),
+      failed: all.filter((t) => t.status === "failed"),
+      active: all.filter((t) => t.status === "active"),
+      idle: all.filter((t) => t.status === "idle"),
+    };
+  }
+
+  async mountTaskRepoDetailed(
+    taskId: string,
+    input: MountTaskRepoInput,
+  ): Promise<MountTaskRepoDetailedResult> {
+    return this.taskLock.withLock(taskId, async () => {
+      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+      if (task.status === "completed" || task.status === "killed") {
+        throw new VaelError("CONFLICT", `Cannot mount repo on closed task '${taskId}'`);
+      }
+
+      let repo: RepoWithLocations;
+      const byIdOrSlug =
+        this.db.select().from(repos).where(eq(repos.id, input.repoRef)).get() ??
+        this.db.select().from(repos).where(eq(repos.slug, input.repoRef)).get() ??
+        this.db
+          .select()
+          .from(repos)
+          .where(eq(repos.remoteUrl, normalizeRemoteUrl(input.repoRef) ?? ""))
+          .get();
+
+      if (byIdOrSlug) {
+        repo = this.getRepo(byIdOrSlug.id);
+      } else if (/^(https?:\/\/|git@|ssh:\/\/|file:\/\/|\/)/i.test(input.repoRef)) {
+        repo = this.registerRepo({
+          remoteUrl: input.repoRef,
+          nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
+        });
+      } else {
+        throw new VaelError("NOT_FOUND", `Repo '${input.repoRef}' not found in registry`);
+      }
+
+      const localLoc = repo.locations.find(
+        (l) => l.sourceMode === "local" && l.localPath && this.executors.has(l.nodeId),
+      );
+      const targetNodeId = this.resolveTargetNodeId(
+        input.nodeId ?? localLoc?.nodeId ?? task.preferredNodeId,
+      );
+      const executor = this.getOnlineExecutor(targetNodeId);
+
+      const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
+      const sourceMode =
+        nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
+      const mountSlug = slugify(input.mountSlug ?? repo.slug);
+
+      const now = Date.now();
+      let lease!: PortLease;
+      this.sqlite.transaction(() => {
+        lease = this.ensurePortLeaseInTx(targetNodeId, taskId, now);
+      })();
+
+      const mountResult = await executor.mountRepo({
+        taskId,
+        specMd: task.specMd,
+        repoId: repo.id,
+        repoSlug: repo.slug,
+        mountSlug,
+        sourceMode,
+        localPath: nodeLoc?.localPath ?? null,
+        barePath: nodeLoc?.barePath ?? null,
+        remoteUrl: repo.remoteUrl,
+        defaultBranch: repo.defaultBranch,
+        baseRef: input.baseRef,
+        envCopyPatterns: repo.envCopyPatterns,
+        fetchRemote: input.fetchRemote,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
+      });
+
+      const mountId = createPrefixedId("mnt");
+      const mountedAt = Date.now();
+      const emitted: VaelEvent[] = [];
+
+      this.sqlite.transaction(() => {
+        if (mountResult.barePath) {
+          const existingNodeRepo = this.db
+            .select()
+            .from(nodeRepos)
+            .where(and(eq(nodeRepos.nodeId, targetNodeId), eq(nodeRepos.repoId, repo.id)))
+            .get();
+          if (existingNodeRepo) {
+            this.db
+              .update(nodeRepos)
+              .set({ barePath: mountResult.barePath })
+              .where(eq(nodeRepos.id, existingNodeRepo.id))
+              .run();
+          } else {
+            this.db
+              .insert(nodeRepos)
+              .values({
+                id: createPrefixedId("nrepo"),
+                nodeId: targetNodeId,
+                repoId: repo.id,
+                sourceMode: "bare_pool",
+                localPath: null,
+                barePath: mountResult.barePath,
+                lastIndexedAt: mountedAt,
+              })
+              .run();
+          }
+        }
+
+        this.db
+          .insert(taskRepos)
+          .values({
+            id: mountId,
+            taskId,
+            nodeId: targetNodeId,
+            repoId: repo.id,
+            mountSlug,
+            worktreePath: mountResult.worktreePath,
+            branchName: mountResult.branchName,
+            baseRef: mountResult.baseRef,
+            status: "mounted",
+            mountedAt,
+            unmountedAt: null,
+          })
+          .run();
+
+        this.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId,
+            nodeId: targetNodeId,
+            type: "task.repo.mounted",
+            payload: {
+              mountId,
+              repoId: repo.id,
+              mountSlug,
+              worktreePath: mountResult.worktreePath,
+              branchName: mountResult.branchName,
+              baseRef: mountResult.baseRef,
+              sourceMode,
+              discoveredInstructions: mountResult.discoveredInstructions,
+              discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
+            },
+            now: mountedAt,
+          }),
+        );
+      })();
+
+      this.emitEvents(emitted);
+      const row = this.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
+      if (!row) {
+        throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
+      }
+      return {
+        mount: this.mapTaskRepoRow(row),
+        discoveredInstructions: mountResult.discoveredInstructions,
+        discoveredSkills: mountResult.discoveredSkills,
+      };
+    });
+  }
+
+  async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
+    const detailed = await this.mountTaskRepoDetailed(taskId, input);
+    return detailed.mount;
+  }
+
+  async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
+    return this.taskLock.withLock(taskId, async () => {
+      const mount = this.db
+        .select()
+        .from(taskRepos)
+        .where(
+          and(
+            eq(taskRepos.taskId, taskId),
+            eq(taskRepos.mountSlug, mountSlug),
+            eq(taskRepos.status, "mounted"),
+          ),
+        )
+        .get();
+      if (!mount) {
+        throw new VaelError(
+          "NOT_FOUND",
+          `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
+        );
+      }
+
+      const sourceGitDir = this.resolveSourceGitDir(mount.nodeId, mount.repoId);
+      const executor = this.getOnlineExecutor(mount.nodeId);
+      await executor.unmountRepo({
+        taskId,
+        repoId: mount.repoId,
+        sourceGitDir,
+        worktreePath: mount.worktreePath,
+        branchName: mount.branchName,
+        deleteBranch,
+      });
+
+      const now = Date.now();
+      const emitted: VaelEvent[] = [];
+      this.sqlite.transaction(() => {
+        this.db
+          .update(taskRepos)
+          .set({ status: "unmounted", unmountedAt: now })
+          .where(eq(taskRepos.id, mount.id))
+          .run();
+        this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
+        emitted.push(
+          this.insertEventInTx({
+            taskId,
+            nodeId: mount.nodeId,
+            type: "task.repo.unmounted",
+            payload: { mountId: mount.id, mountSlug, branchName: mount.branchName },
+            now,
+          }),
+        );
+      })();
+      this.emitEvents(emitted);
+    });
+  }
+
+  // --- Runs & Dual-Layer ProviderSession Delta Sync ---
+
+  private buildDeltaContextMd(taskId: string, syncedUntilSeq: number): string | null {
+    const missed = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 }).filter((e) =>
+      [
+        "task.repo.mounted",
+        "task.repo.unmounted",
+        "run.completed",
+        "run.failed",
+        "decision.requested",
+        "decision.answered",
+        "artifact.published",
+        "task.ready_for_review",
+      ].includes(e.type),
+    );
+    if (missed.length === 0) return null;
+
+    const lines = missed.map((ev) => {
+      const p = ev.payload;
+      switch (ev.type) {
+        case "task.repo.mounted":
+          return `- [seq=${ev.seq}] Mounted repo \`${String(p.mountSlug)}\` on branch \`${String(p.branchName)}\``;
+        case "run.completed":
+          return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` (${String(p.agentId)}/${String(p.model)}) completed: ${String(p.summary ?? "done")}`;
+        case "run.failed":
+          return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` failed: ${String(p.error ?? "unknown")}`;
+        case "decision.answered":
+          return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")} text=${String(p.answerText ?? "")}`;
+        case "artifact.published":
+          return `- [seq=${ev.seq}] Artifact published [${String(p.kind)}]: ${String(p.title)}`;
+        default:
+          return `- [seq=${ev.seq}] ${ev.type}: ${JSON.stringify(p)}`;
+      }
+    });
+    return lines.join("\n");
+  }
+
+  listProviderSessions(taskId: string): ProviderSessionRecord[] {
+    return this.db
+      .select()
+      .from(providerSessions)
+      .where(eq(providerSessions.taskId, taskId))
+      .orderBy(asc(providerSessions.lastActiveAt))
+      .all()
+      .map((r) => ({
+        id: r.id,
+        taskId: r.taskId,
+        nodeId: r.nodeId,
+        alias: r.alias,
+        agentId: r.agentId,
+        model: r.model,
+        providerSessionId: r.providerSessionId,
+        syncedUntilSeq: r.syncedUntilSeq,
+        lastActiveAt: r.lastActiveAt,
+      }));
+  }
+
+  async startRun(taskId: string, input: StartRunInput): Promise<RunRecord> {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    if (task.status === "completed" || task.status === "killed") {
+      throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
+    }
+
+    const nodeId = this.resolveTargetNodeId(input.nodeId ?? task.preferredNodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const runId = createPrefixedId("run");
+    const dispatchId = createPrefixedId("dsp");
+    const alias = input.alias ?? input.role;
+    const now = Date.now();
+
+    let lease!: PortLease;
+    let resumeProviderSessionId: string | null = null;
+    let deltaContextMd: string | null = null;
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+
+      // Dual-Layer Thread lookup: reuse existing provider session + compute delta events
+      if (input.reuseSession) {
+        const existingSession = this.db
+          .select()
+          .from(providerSessions)
+          .where(
+            and(
+              eq(providerSessions.taskId, taskId),
+              eq(providerSessions.nodeId, nodeId),
+              eq(providerSessions.alias, alias),
+              eq(providerSessions.agentId, input.agentId),
+              eq(providerSessions.model, input.model),
+            ),
+          )
+          .get();
+
+        if (existingSession) {
+          resumeProviderSessionId = existingSession.providerSessionId;
+          deltaContextMd = this.buildDeltaContextMd(taskId, existingSession.syncedUntilSeq);
+        }
+      }
+
+      this.db
+        .insert(runs)
+        .values({
+          id: runId,
+          taskId,
+          nodeId,
+          parentRunId: input.parentRunId ?? null,
+          alias,
+          role: input.role,
+          agentId: input.agentId,
+          model: input.model,
+          cwdScope: input.cwdScope,
+          prompt: input.prompt,
+          providerSessionId: resumeProviderSessionId,
+          currentDispatchId: dispatchId,
+          status: "starting",
+          summary: null,
+          errorMessage: null,
+          tokenUsageJson: null,
+          createdAt: now,
+          startedAt: now,
+          endedAt: null,
+        })
+        .run();
+
+      this.db
+        .update(tasks)
+        .set({ status: "active", updatedAt: now })
+        .where(eq(tasks.id, taskId))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          runId,
+          nodeId,
+          type: "run.started",
+          payload: {
+            runId,
+            dispatchId,
+            alias,
+            role: input.role,
+            agentId: input.agentId,
+            model: input.model,
+            cwdScope: input.cwdScope,
+            resumedSession: resumeProviderSessionId !== null,
+            hasDeltaContext: deltaContextMd !== null,
+          },
+          now,
+        }),
+      );
+    })();
+
+    await executor.ensureTaskWorkspace({
+      taskId,
+      specMd: task.specMd,
+      portSlot: {
+        slotId: lease.slotId,
+        portBase: lease.portBase,
+        portEnd: lease.portEnd,
+      },
+    });
+
+    this.emitEvents(emitted);
+
+    const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
+    const env: Record<string, string> = {
+      VAEL_TASK_ID: taskId,
+      VAEL_RUN_ID: runId,
+      VAEL_DISPATCH_ID: dispatchId,
+      VAEL_RUN_TOKEN: runToken,
+      VAEL_SLOT_ID: String(lease.slotId),
+      VAEL_PORT_BASE: String(lease.portBase),
+      VAEL_PORT_END: String(lease.portEnd),
+      PORT: String(lease.portBase),
+      API_PORT: String(lease.portBase + 1),
+      ...(this.hubUrl ? { VAEL_HUB_URL: this.hubUrl } : {}),
+    };
+
+    const mcpServers: NodeMcpServerSpec[] = this.hubUrl
+      ? [
+          {
+            name: "vael",
+            command: process.execPath, // Absolute path required by ACP v2
+            args: [this.mcpBinPath, "--hub-url", this.hubUrl, "--run-token", runToken],
+            env: {},
+          },
+        ]
+      : [];
+
+    const agentCfg = this.getAgentConfigRow(nodeId, input.agentId);
+    const hostEnv: Record<string, string> = {};
+    if (agentCfg) {
+      for (const [k, v] of Object.entries(parseJsonRecord(agentCfg.envJson))) {
+        if (typeof v === "string") hostEnv[k] = v;
+      }
+    }
+    const commandOverride = agentCfg?.commandOverride ?? null;
+    const argsOverride = agentCfg?.argsOverrideJson
+      ? parseJsonArray(agentCfg.argsOverrideJson)
+      : null;
+
+    const execPromise = this.driveRunExecution({
+      executor,
+      taskId,
+      runId,
+      dispatchId,
+      nodeId,
+      alias,
+      agentId: input.agentId,
+      model: input.model,
+      cwdScope: input.cwdScope,
+      prompt: input.prompt,
+      resumeProviderSessionId,
+      deltaContextMd,
+      env,
+      hostEnv,
+      commandOverride,
+      argsOverride,
+      mcpServers,
+    });
+    this.activeRunPromises.set(runId, execPromise);
+    void execPromise.finally(() => {
+      this.activeRunPromises.delete(runId);
+    });
+
+    return this.getRun(runId);
+  }
+
+  private async driveRunExecution(params: {
+    executor: NodeExecutor;
+    taskId: string;
+    runId: string;
+    dispatchId: string;
+    nodeId: string;
+    alias: string;
+    agentId: string;
+    model: string;
+    cwdScope: string;
+    prompt: string;
+    resumeProviderSessionId: string | null;
+    deltaContextMd: string | null;
+    env: Record<string, string>;
+    hostEnv: Record<string, string>;
+    commandOverride: string | null;
+    argsOverride: string[] | null;
+    mcpServers: NodeMcpServerSpec[];
+  }): Promise<void> {
+    let lastDeltaChunks: string[] = [];
+
+    const handleEvent = async (ev: NormalizedRunEvent) => {
+      // Dispatch fencing: silently ignore stale/cancelled dispatch events
+      const current = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
+      if (!current || current.currentDispatchId !== params.dispatchId) {
+        return;
+      }
+
+      const now = Date.now();
+      const emitted: VaelEvent[] = [];
+
+      if (ev.kind === "started") {
+        this.sqlite.transaction(() => {
+          this.db
+            .update(runs)
+            .set({
+              providerSessionId: ev.providerSessionId,
+              status: "running",
+            })
+            .where(eq(runs.id, params.runId))
+            .run();
+
+          if (ev.pgid) {
+            this.db
+              .insert(processGroups)
+              .values({
+                id: createPrefixedId("pg"),
+                taskId: params.taskId,
+                nodeId: params.nodeId,
+                runId: params.runId,
+                pgid: ev.pgid,
+                label: `agent:${params.agentId}`,
+                alive: 1,
+                startedAt: now,
+                endedAt: null,
+              })
+              .run();
+          }
+
+          this.upsertProviderSessionInTx({
+            taskId: params.taskId,
+            nodeId: params.nodeId,
+            alias: params.alias,
+            agentId: params.agentId,
+            model: params.model,
+            providerSessionId: ev.providerSessionId,
+            syncedUntilSeq: this.getLatestTaskEventSeq(params.taskId),
+            now,
+          });
+        })();
+      } else if (ev.kind === "delta") {
+        if (ev.channel === "assistant") {
+          lastDeltaChunks.push(ev.text);
+          if (lastDeltaChunks.length > 50) lastDeltaChunks = lastDeltaChunks.slice(-50);
+        }
+        this.sqlite.transaction(() => {
+          emitted.push(
+            this.insertEventInTx({
+              taskId: params.taskId,
+              runId: params.runId,
+              nodeId: params.nodeId,
+              type: "run.delta",
+              payload: { channel: ev.channel, text: ev.text },
+              now,
+            }),
+          );
+        })();
+      } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
+        this.sqlite.transaction(() => {
+          emitted.push(
+            this.insertEventInTx({
+              taskId: params.taskId,
+              runId: params.runId,
+              nodeId: params.nodeId,
+              type: ev.kind === "tool_use" ? "run.tool_use" : "run.tool_result",
+              payload: ev,
+              now,
+            }),
+          );
+        })();
+      } else if (ev.kind === "usage") {
+        this.db
+          .update(runs)
+          .set({ tokenUsageJson: JSON.stringify(ev) })
+          .where(eq(runs.id, params.runId))
+          .run();
+      } else if (ev.kind === "finished") {
+        const summary = ev.summary ?? lastDeltaChunks.join("").trim().slice(0, 1000);
+        this.sqlite.transaction(() => {
+          const fresh = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
+          if (!fresh || fresh.currentDispatchId !== params.dispatchId) return;
+
+          // If the agent requested a decision during this turn, preserve waiting_decision state!
+          const nextStatus: RunStatus =
+            fresh.status === "waiting_decision"
+              ? "waiting_decision"
+              : ev.stopReason === "cancelled"
+                ? "cancelled"
+                : "completed";
+
+          this.db
+            .update(runs)
+            .set({
+              status: nextStatus,
+              summary: summary || fresh.summary,
+              providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
+              endedAt: nextStatus === "waiting_decision" ? null : now,
+            })
+            .where(eq(runs.id, params.runId))
+            .run();
+
+          emitted.push(
+            this.insertEventInTx({
+              taskId: params.taskId,
+              runId: params.runId,
+              nodeId: params.nodeId,
+              type: nextStatus === "waiting_decision" ? "run.suspended" : "run.completed",
+              payload: {
+                runId: params.runId,
+                alias: params.alias,
+                agentId: params.agentId,
+                model: params.model,
+                stopReason: ev.stopReason,
+                summary,
+              },
+              now,
+            }),
+          );
+
+          const finalSessionId = ev.providerSessionId ?? fresh.providerSessionId;
+          if (finalSessionId) {
+            this.upsertProviderSessionInTx({
+              taskId: params.taskId,
+              nodeId: params.nodeId,
+              alias: params.alias,
+              agentId: params.agentId,
+              model: params.model,
+              providerSessionId: finalSessionId,
+              syncedUntilSeq: this.getLatestTaskEventSeq(params.taskId),
+              now,
+            });
+          }
+        })();
+      } else if (ev.kind === "error") {
+        this.sqlite.transaction(() => {
+          this.db
+            .update(runs)
+            .set({ status: "failed", errorMessage: ev.message, endedAt: now })
+            .where(eq(runs.id, params.runId))
+            .run();
+          emitted.push(
+            this.insertEventInTx({
+              taskId: params.taskId,
+              runId: params.runId,
+              nodeId: params.nodeId,
+              type: "run.failed",
+              payload: {
+                runId: params.runId,
+                alias: params.alias,
+                error: ev.message,
+              },
+              now,
+            }),
+          );
+        })();
+      }
+
+      this.emitEvents(emitted);
+    };
+
+    try {
+      await params.executor.executeRun(
+        {
+          taskId: params.taskId,
+          runId: params.runId,
+          dispatchId: params.dispatchId,
+          alias: params.alias,
+          agentId: params.agentId,
+          model: params.model,
+          cwdScope: params.cwdScope,
+          prompt: params.prompt,
+          resumeProviderSessionId: params.resumeProviderSessionId,
+          deltaContextMd: params.deltaContextMd,
+          env: params.env,
+          hostEnv: params.hostEnv,
+          commandOverride: params.commandOverride,
+          argsOverride: params.argsOverride,
+          mcpServers: params.mcpServers,
+        },
+        handleEvent,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const current = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
+      if (
+        current &&
+        current.currentDispatchId === params.dispatchId &&
+        current.status !== "failed"
+      ) {
+        const now = Date.now();
+        const emitted: VaelEvent[] = [];
+        this.sqlite.transaction(() => {
+          this.db
+            .update(runs)
+            .set({ status: "failed", errorMessage: msg, endedAt: now })
+            .where(eq(runs.id, params.runId))
+            .run();
+          if (current.role === "lead") {
+            this.db
+              .update(tasks)
+              .set({ status: "failed", updatedAt: now })
+              .where(eq(tasks.id, params.taskId))
+              .run();
+          }
+          emitted.push(
+            this.insertEventInTx({
+              taskId: params.taskId,
+              runId: params.runId,
+              nodeId: params.nodeId,
+              type: "run.failed",
+              payload: { runId: params.runId, alias: params.alias, error: msg },
+              now,
+            }),
+          );
+        })();
+        this.emitEvents(emitted);
+      }
+    } finally {
+      this.revokeTokensForRun(params.runId);
+    }
+  }
+
+  private upsertProviderSessionInTx(input: {
+    taskId: string;
+    nodeId: string;
+    alias: string;
+    agentId: string;
+    model: string;
+    providerSessionId: string;
+    syncedUntilSeq: number;
+    now: number;
+  }): void {
+    const existing = this.db
+      .select()
+      .from(providerSessions)
+      .where(
+        and(
+          eq(providerSessions.taskId, input.taskId),
+          eq(providerSessions.nodeId, input.nodeId),
+          eq(providerSessions.alias, input.alias),
+          eq(providerSessions.agentId, input.agentId),
+          eq(providerSessions.model, input.model),
+        ),
+      )
+      .get();
+
+    if (existing) {
+      this.db
+        .update(providerSessions)
+        .set({
+          providerSessionId: input.providerSessionId,
+          syncedUntilSeq: input.syncedUntilSeq,
+          lastActiveAt: input.now,
+        })
+        .where(eq(providerSessions.id, existing.id))
+        .run();
+    } else {
+      this.db
+        .insert(providerSessions)
+        .values({
+          id: createPrefixedId("ps"),
+          taskId: input.taskId,
+          nodeId: input.nodeId,
+          alias: input.alias,
+          agentId: input.agentId,
+          model: input.model,
+          providerSessionId: input.providerSessionId,
+          syncedUntilSeq: input.syncedUntilSeq,
+          lastActiveAt: input.now,
+        })
+        .run();
+    }
+  }
+
+  async waitForRun(runId: string): Promise<RunRecord> {
+    const pending = this.activeRunPromises.get(runId);
+    if (pending) {
+      await pending;
+    }
+    return this.getRun(runId);
+  }
+
+  getRun(runId: string): RunRecord {
+    const row = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    return this.mapRunRow(row);
+  }
+
+  listRuns(taskId: string): RunRecord[] {
+    return this.db
+      .select()
+      .from(runs)
+      .where(eq(runs.taskId, taskId))
+      .orderBy(asc(runs.createdAt))
+      .all()
+      .map((r) => this.mapRunRow(r));
+  }
+
+  async cancelRun(runId: string): Promise<RunRecord> {
+    const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    this.revokeTokensForRun(runId);
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      this.db
+        .update(runs)
+        .set({
+          status: "cancelled",
+          currentDispatchId: null,
+          endedAt: now,
+        })
+        .where(eq(runs.id, runId))
+        .run();
+      emitted.push(
+        this.insertEventInTx({
+          taskId: run.taskId,
+          runId,
+          nodeId: run.nodeId,
+          type: "run.cancelled",
+          payload: { runId },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+
+    const executor = this.executors.get(run.nodeId);
+    if (executor) {
+      await executor.cancelRun(runId);
+    }
+    return this.getRun(runId);
+  }
+
+  // --- Async Suspend & Resume Decisions ---
+
+  requestDecision(
+    taskId: string,
+    runId: string,
+    input: RequestDecisionInput,
+  ): { decision: DecisionRecord; status: "pending"; instruction: string } {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run || run.taskId !== taskId) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found in task '${taskId}'`);
+    }
+
+    const decisionId = createPrefixedId("dec");
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .insert(decisions)
+        .values({
+          id: decisionId,
+          taskId,
+          runId,
+          title: input.title,
+          contextMd: input.contextMd,
+          optionsJson: JSON.stringify(input.options),
+          allowFreeform: input.allowFreeform ? 1 : 0,
+          status: "pending",
+          selectedOption: null,
+          answerText: null,
+          createdAt: now,
+          answeredAt: null,
+        })
+        .run();
+
+      this.db.update(runs).set({ status: "waiting_decision" }).where(eq(runs.id, runId)).run();
+
+      this.db
+        .update(tasks)
+        .set({ status: "needs_decision", updatedAt: now })
+        .where(eq(tasks.id, taskId))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          runId,
+          nodeId: run.nodeId,
+          type: "decision.requested",
+          payload: {
+            decisionId,
+            title: input.title,
+            options: input.options,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return {
+      decision: this.getDecision(decisionId),
+      status: "pending",
+      instruction:
+        "Decision card submitted to the human Decision Inbox. End your current turn cleanly; Vael will automatically resume your session with the user's decision.",
+    };
+  }
+
+  getDecision(decisionId: string): DecisionRecord {
+    const row = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!row) throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    return this.mapDecisionRow(row);
+  }
+
+  listDecisions(taskId: string): DecisionRecord[] {
+    return this.db
+      .select()
+      .from(decisions)
+      .where(eq(decisions.taskId, taskId))
+      .orderBy(asc(decisions.createdAt))
+      .all()
+      .map((r) => this.mapDecisionRow(r));
+  }
+
+  async respondDecision(
+    decisionId: string,
+    input: RespondDecisionInput,
+  ): Promise<{ decision: DecisionRecord; resumedRun: RunRecord | null }> {
+    const existing = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+    if (existing.status !== "pending") {
+      throw new VaelError("CONFLICT", `Decision '${decisionId}' is already '${existing.status}'`);
+    }
+    if (!input.selectedOption && !input.answerText) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Either selectedOption or answerText must be provided",
+      );
+    }
+
+    const originalRun = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .update(decisions)
+        .set({
+          status: "answered",
+          selectedOption: input.selectedOption ?? null,
+          answerText: input.answerText ?? null,
+          answeredAt: now,
+        })
+        .where(eq(decisions.id, decisionId))
+        .run();
+
+      const remainingPending = this.db
+        .select()
+        .from(decisions)
+        .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
+        .all();
+
+      if (remainingPending.length === 0) {
+        this.db
+          .update(tasks)
+          .set({ status: "active", updatedAt: now })
+          .where(eq(tasks.id, existing.taskId))
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId: existing.taskId,
+          runId: existing.runId,
+          nodeId: originalRun?.nodeId ?? null,
+          type: "decision.answered",
+          payload: {
+            decisionId,
+            title: existing.title,
+            selectedOption: input.selectedOption ?? null,
+            answerText: input.answerText ?? null,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+
+    // Wait briefly if the suspended turn is still winding down, then automatically resume
+    const pendingPromise = this.activeRunPromises.get(existing.runId);
+    if (pendingPromise) {
+      await pendingPromise;
+    }
+
+    let resumedRun: RunRecord | null = null;
+    if (originalRun) {
+      const answerLines = [
+        `Human decision for "${existing.title}" (${decisionId}):`,
+        input.selectedOption ? `- Selected option: ${input.selectedOption}` : null,
+        input.answerText ? `- Additional guidance: ${input.answerText}` : null,
+        "",
+        "Please continue the task based on this decision.",
+      ].filter((line): line is string => line !== null);
+
+      resumedRun = await this.startRun(existing.taskId, {
+        parentRunId: originalRun.parentRunId ?? undefined,
+        nodeId: originalRun.nodeId,
+        alias: originalRun.alias,
+        role: originalRun.role as StartRunInput["role"],
+        agentId: originalRun.agentId,
+        model: originalRun.model,
+        cwdScope: originalRun.cwdScope,
+        prompt: answerLines.join("\n"),
+        reuseSession: true,
+      });
+    }
+
+    return {
+      decision: this.getDecision(decisionId),
+      resumedRun,
+    };
+  }
+
+  // --- Evidence Artifacts & Ready-for-Review ---
+
+  publishArtifact(
+    taskId: string,
+    input: PublishArtifactInput,
+    refs: { runId?: string | null; nodeId?: string | null } = {},
+  ): ArtifactRecord {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+
+    const id = createPrefixedId("art");
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .insert(artifacts)
+        .values({
+          id,
+          taskId,
+          runId: refs.runId ?? null,
+          nodeId: refs.nodeId ?? null,
+          kind: input.kind,
+          title: input.title,
+          status: input.status ?? null,
+          pathOrUrl: input.pathOrUrl ?? null,
+          metadataJson: JSON.stringify(input.metadata ?? {}),
+          createdAt: now,
+        })
+        .run();
+
+      this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          runId: refs.runId ?? null,
+          nodeId: refs.nodeId ?? null,
+          type: "artifact.published",
+          payload: {
+            artifactId: id,
+            kind: input.kind,
+            title: input.title,
+            status: input.status ?? null,
+            pathOrUrl: input.pathOrUrl ?? null,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    const row = this.db.select().from(artifacts).where(eq(artifacts.id, id)).get();
+    if (!row) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted artifact '${id}'`);
+    }
+    return this.mapArtifactRow(row);
+  }
+
+  listArtifacts(taskId: string): ArtifactRecord[] {
+    return this.db
+      .select()
+      .from(artifacts)
+      .where(eq(artifacts.taskId, taskId))
+      .orderBy(asc(artifacts.createdAt))
+      .all()
+      .map((r) => this.mapArtifactRow(r));
+  }
+
+  markTaskReady(
+    taskId: string,
+    input: MarkTaskReadyInput,
+    refs: { runId?: string | null; nodeId?: string | null } = {},
+  ): TaskDetail {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    if (task.status === "completed" || task.status === "killed") {
+      throw new VaelError("CONFLICT", `Task '${taskId}' is already closed`);
+    }
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .update(tasks)
+        .set({
+          status: "ready_for_review",
+          reviewSummaryMd: input.reviewSummaryMd,
+          updatedAt: now,
+        })
+        .where(eq(tasks.id, taskId))
+        .run();
+
+      this.db
+        .insert(artifacts)
+        .values({
+          id: createPrefixedId("art"),
+          taskId,
+          runId: refs.runId ?? null,
+          nodeId: refs.nodeId ?? null,
+          kind: "brief",
+          title: "Decision Brief",
+          status: "info",
+          pathOrUrl: null,
+          metadataJson: JSON.stringify({ markdown: input.reviewSummaryMd }),
+          createdAt: now,
+        })
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          runId: refs.runId ?? null,
+          nodeId: refs.nodeId ?? null,
+          type: "task.ready_for_review",
+          payload: {
+            taskId,
+            title: task.title,
+            reviewSummaryMd: input.reviewSummaryMd,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return this.getTask(taskId);
+  }
+
+  // --- Close & Burn-After-Use GC ---
+
+  async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
+    return this.taskLock.withLock(taskId, async () => {
+      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+      if (task.status === "completed" || task.status === "killed") {
+        return this.getTask(taskId);
+      }
+
+      // Cancel any in-flight runs first
+      const liveRuns = this.db
+        .select()
+        .from(runs)
+        .where(
+          and(
+            eq(runs.taskId, taskId),
+            inArray(runs.status, ["queued", "starting", "running", "waiting_decision"]),
+          ),
+        )
+        .all();
+      for (const r of liveRuns) {
+        this.revokeTokensForRun(r.id);
+        const exec = this.executors.get(r.nodeId);
+        if (exec) {
+          await exec.cancelRun(r.id);
+        }
+      }
+
+      const now = Date.now();
+      const emitted: VaelEvent[] = [];
+
+      this.sqlite.transaction(() => {
+        this.db
+          .update(tasks)
+          .set({
+            status: input.mode,
+            closedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(tasks.id, taskId))
+          .run();
+
+        if (liveRuns.length > 0) {
+          this.db
+            .update(runs)
+            .set({ status: "cancelled", currentDispatchId: null, endedAt: now })
+            .where(
+              inArray(
+                runs.id,
+                liveRuns.map((r) => r.id),
+              ),
+            )
+            .run();
+        }
+
+        const mounts = this.db
+          .select()
+          .from(taskRepos)
+          .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+          .all();
+        const leases = this.db.select().from(portSlots).where(eq(portSlots.taskId, taskId)).all();
+        const pgs = this.db
+          .select()
+          .from(processGroups)
+          .where(and(eq(processGroups.taskId, taskId), eq(processGroups.alive, 1)))
+          .all();
+
+        const nodeIds = new Set<string>();
+        for (const m of mounts) nodeIds.add(m.nodeId);
+        for (const l of leases) nodeIds.add(l.nodeId);
+        for (const p of pgs) nodeIds.add(p.nodeId);
+
+        for (const nodeId of nodeIds) {
+          const nodeMounts = mounts
+            .filter((m) => m.nodeId === nodeId)
+            .map((m) => ({
+              repoId: m.repoId,
+              sourceGitDir: this.resolveSourceGitDir(nodeId, m.repoId),
+              worktreePath: m.worktreePath,
+              branchName: m.branchName,
+            }));
+          const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
+
+          const payload: NodeCleanupTaskRequest = {
+            taskId,
+            mode: input.mode,
+            deleteBranches: input.deleteBranches,
+            mounts: nodeMounts,
+            pgids: nodePgids,
+          };
+
+          this.db
+            .insert(outboxCommands)
+            .values({
+              id: createPrefixedId("cmd"),
+              nodeId,
+              taskId,
+              runId: null,
+              dispatchId: createPrefixedId("dsp"),
+              commandType: "cleanup_task",
+              payloadJson: JSON.stringify(payload),
+              status: "pending",
+              attempts: 0,
+              nextRetryAt: now,
+              lastError: null,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run();
+        }
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId,
+            type: "task.closed",
+            payload: {
+              taskId,
+              mode: input.mode,
+              reason: input.reason ?? null,
+              cleanupNodes: Array.from(nodeIds),
+            },
+            now,
+          }),
+        );
+      })();
+
+      this.emitEvents(emitted);
+      await this.flushOutbox();
+      return this.getTask(taskId);
+    });
+  }
+
+  // --- Process Groups & Dispatch Fencing ---
+
+  registerProcessGroup(input: {
+    taskId: string;
+    nodeId?: string;
+    runId?: string | null;
+    pgid: number;
+    label: string;
+  }): ProcessGroupRecord {
+    const nodeId = input.nodeId ?? this.localNodeId;
+    const id = createPrefixedId("pg");
+    const now = Date.now();
+    this.db
+      .insert(processGroups)
+      .values({
+        id,
+        taskId: input.taskId,
+        nodeId,
+        runId: input.runId ?? null,
+        pgid: input.pgid,
+        label: input.label,
+        alive: 1,
+        startedAt: now,
+        endedAt: null,
+      })
+      .run();
+    const row = this.db.select().from(processGroups).where(eq(processGroups.id, id)).get();
+    if (!row) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted process group '${id}'`);
+    }
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      nodeId: row.nodeId,
+      runId: row.runId,
+      pgid: row.pgid,
+      label: row.label,
+      alive: row.alive === 1,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+    };
+  }
+
+  verifyDispatchFence(runId: string, dispatchId: string): void {
+    const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    if (run.currentDispatchId !== dispatchId) {
+      throw new VaelError(
+        "STALE_DISPATCH",
+        `Stale dispatch '${dispatchId}' for run '${runId}' (current: '${run.currentDispatchId ?? "none"}')`,
+        { runId, dispatchId, currentDispatchId: run.currentDispatchId },
+      );
+    }
+  }
+
+  // --- Transactional Outbox Dispatcher ---
+
+  listOutboxCommands(status?: string): OutboxCommandRecord[] {
+    const rows = status
+      ? this.db
+          .select()
+          .from(outboxCommands)
+          .where(eq(outboxCommands.status, status))
+          .orderBy(asc(outboxCommands.createdAt))
+          .all()
+      : this.db.select().from(outboxCommands).orderBy(asc(outboxCommands.createdAt)).all();
+    return rows.map((r) => ({
+      id: r.id,
+      nodeId: r.nodeId,
+      taskId: r.taskId,
+      runId: r.runId,
+      dispatchId: r.dispatchId,
+      commandType: r.commandType as OutboxCommandRecord["commandType"],
+      payload: parseJsonRecord(r.payloadJson),
+      status: r.status as OutboxCommandRecord["status"],
+      attempts: r.attempts,
+      nextRetryAt: r.nextRetryAt,
+      lastError: r.lastError,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    }));
+  }
+
+  async flushOutbox(): Promise<number> {
+    return this.outboxLock.withLock("global-outbox", async () => {
+      const now = Date.now();
+      const pending = this.db
+        .select()
+        .from(outboxCommands)
+        .where(
+          and(
+            inArray(outboxCommands.status, ["pending", "failed"]),
+            lte(outboxCommands.nextRetryAt, now),
+          ),
+        )
+        .orderBy(asc(outboxCommands.createdAt))
+        .all();
+
+      let ackedCount = 0;
+
+      for (const cmd of pending) {
+        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, cmd.nodeId)).get();
+        const executor = this.executors.get(cmd.nodeId);
+        if (!executor || !nodeRow || nodeRow.status !== "online") {
+          continue;
+        }
+
+        const attemptAt = Date.now();
+        this.db
+          .update(outboxCommands)
+          .set({
+            status: "in_flight",
+            attempts: cmd.attempts + 1,
+            updatedAt: attemptAt,
+          })
+          .where(eq(outboxCommands.id, cmd.id))
+          .run();
+
+        try {
+          if (cmd.commandType === "cleanup_task") {
+            const payload = JSON.parse(cmd.payloadJson) as NodeCleanupTaskRequest;
+            const cleanupRes = await executor.cleanupTask(payload);
+            const doneAt = Date.now();
+            const emitted: VaelEvent[] = [];
+
+            this.sqlite.transaction(() => {
+              this.db
+                .update(outboxCommands)
+                .set({ status: "acked", lastError: null, updatedAt: doneAt })
+                .where(eq(outboxCommands.id, cmd.id))
+                .run();
+
+              if (cmd.taskId) {
+                this.db
+                  .update(taskRepos)
+                  .set({ status: "unmounted", unmountedAt: doneAt })
+                  .where(
+                    and(
+                      eq(taskRepos.taskId, cmd.taskId),
+                      eq(taskRepos.nodeId, cmd.nodeId),
+                      eq(taskRepos.status, "mounted"),
+                    ),
+                  )
+                  .run();
+
+                this.db
+                  .update(processGroups)
+                  .set({ alive: 0, endedAt: doneAt })
+                  .where(
+                    and(
+                      eq(processGroups.taskId, cmd.taskId),
+                      eq(processGroups.nodeId, cmd.nodeId),
+                      eq(processGroups.alive, 1),
+                    ),
+                  )
+                  .run();
+
+                this.db
+                  .update(portSlots)
+                  .set({ taskId: null, leasedAt: null })
+                  .where(and(eq(portSlots.nodeId, cmd.nodeId), eq(portSlots.taskId, cmd.taskId)))
+                  .run();
+              }
+
+              emitted.push(
+                this.insertEventInTx({
+                  taskId: cmd.taskId,
+                  nodeId: cmd.nodeId,
+                  type: "task.cleaned",
+                  payload: {
+                    outboxCommandId: cmd.id,
+                    dispatchId: cmd.dispatchId,
+                    ...cleanupRes,
+                  },
+                  now: doneAt,
+                }),
+              );
+            })();
+
+            this.emitEvents(emitted);
+            ackedCount += 1;
+          } else {
+            this.db
+              .update(outboxCommands)
+              .set({ status: "acked", updatedAt: Date.now() })
+              .where(eq(outboxCommands.id, cmd.id))
+              .run();
+            ackedCount += 1;
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const nextAttempts = cmd.attempts + 1;
+          const backoffMs = Math.min(60_000, 1_000 * 2 ** Math.min(nextAttempts, 6));
+          this.db
+            .update(outboxCommands)
+            .set({
+              status: nextAttempts >= 10 ? "dead" : "failed",
+              lastError: errMsg,
+              nextRetryAt: Date.now() + backoffMs,
+              updatedAt: Date.now(),
+            })
+            .where(eq(outboxCommands.id, cmd.id))
+            .run();
+          this.logger.warn(
+            { err, commandId: cmd.id, nodeId: cmd.nodeId, attempts: nextAttempts },
+            "Outbox command delivery failed",
+          );
+        }
+      }
+
+      return ackedCount;
+    });
+  }
+
+  // --- Crash Recovery Reconciliation ---
+
+  async reconcileNode(nodeId = this.localNodeId) {
+    const executor = this.getOnlineExecutor(nodeId);
+
+    const activeTasks = this.db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(inArray(tasks.status, ACTIVE_TASK_STATUSES))
+      .all();
+    const activeTaskIds = activeTasks.map((t) => t.id);
+
+    const alivePgs = this.db
+      .select()
+      .from(processGroups)
+      .where(and(eq(processGroups.nodeId, nodeId), eq(processGroups.alive, 1)))
+      .all();
+
+    const knownNodeRepos = this.db
+      .select()
+      .from(nodeRepos)
+      .where(eq(nodeRepos.nodeId, nodeId))
+      .all()
+      .map((nr) => ({
+        repoId: nr.repoId,
+        sourceGitDir: nr.localPath ?? nr.barePath ?? "",
+      }))
+      .filter((r) => r.sourceGitDir.length > 0);
+
+    const result = await executor.reconcile({
+      activeTaskIds,
+      trackedPgids: alivePgs.map((p) => ({
+        id: p.id,
+        taskId: p.taskId,
+        pgid: p.pgid,
+      })),
+      knownRepos: knownNodeRepos,
+    });
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      if (result.deadProcessGroupIds.length > 0) {
+        this.db
+          .update(processGroups)
+          .set({ alive: 0, endedAt: now })
+          .where(inArray(processGroups.id, result.deadProcessGroupIds))
+          .run();
+      }
+
+      const allLeased = this.db
+        .select()
+        .from(portSlots)
+        .where(eq(portSlots.nodeId, nodeId))
+        .all()
+        .filter((s) => s.taskId !== null);
+      const activeSet = new Set(activeTaskIds);
+      for (const slot of allLeased) {
+        if (slot.taskId && !activeSet.has(slot.taskId)) {
+          this.db
+            .update(portSlots)
+            .set({ taskId: null, leasedAt: null })
+            .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.slotId, slot.slotId)))
+            .run();
+        }
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "node.reconciled",
+          payload: result,
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return result;
+  }
+
+  // --- Event Log Query ---
+
+  listEvents(opts: { sinceSeq?: number; taskId?: string; limit?: number } = {}): VaelEvent[] {
+    const sinceSeq = opts.sinceSeq ?? 0;
+    const limit = Math.min(opts.limit ?? 200, 1000);
+    const conditions = [gt(events.seq, sinceSeq)];
+    if (opts.taskId) {
+      conditions.push(eq(events.taskId, opts.taskId));
+    }
+
+    return this.db
+      .select()
+      .from(events)
+      .where(and(...conditions))
+      .orderBy(asc(events.seq))
+      .limit(limit)
+      .all()
+      .map((row) => ({
+        seq: row.seq,
+        taskId: row.taskId,
+        runId: row.runId,
+        nodeId: row.nodeId,
+        type: row.type,
+        payload: parseJsonRecord(row.payloadJson),
+        createdAt: row.createdAt,
+      }));
+  }
+
+  // --- Internal Mappers ---
+
+  private resolveSourceGitDir(nodeId: string, repoId: string): string {
+    const loc = this.db
+      .select()
+      .from(nodeRepos)
+      .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoId)))
+      .get();
+    return loc?.localPath ?? loc?.barePath ?? "";
+  }
+
+  private mapNodeRow(row: typeof nodes.$inferSelect): NodeRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      transport: row.transport as NodeRecord["transport"],
+      os: row.os,
+      arch: row.arch,
+      sshHost: row.sshHost,
+      tags: parseJsonArray(row.tagsJson),
+      agents: parseJsonArray(row.agentsJson),
+      maxConcurrency: row.maxConcurrency,
+      status: row.status as NodeRecord["status"],
+      lastHeartbeatAt: row.lastHeartbeatAt,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private mapRepoRow(row: typeof repos.$inferSelect): RepoRecord {
+    return {
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      remoteUrl: row.remoteUrl,
+      defaultBranch: row.defaultBranch,
+      stack: parseJsonArray(row.stackJson),
+      summary: row.summary,
+      envCopyPatterns: parseJsonArray(row.envCopyPatterns),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private mapNodeRepoRow(row: typeof nodeRepos.$inferSelect): NodeRepoRecord {
+    return {
+      id: row.id,
+      nodeId: row.nodeId,
+      repoId: row.repoId,
+      sourceMode: row.sourceMode as NodeRepoRecord["sourceMode"],
+      localPath: row.localPath,
+      barePath: row.barePath,
+      lastIndexedAt: row.lastIndexedAt,
+    };
+  }
+
+  private mapTaskRow(row: typeof tasks.$inferSelect): TaskRecord {
+    return {
+      id: row.id,
+      title: row.title,
+      specMd: row.specMd,
+      status: row.status as TaskStatus,
+      preferredNodeId: row.preferredNodeId,
+      defaultAgentId: row.defaultAgentId,
+      defaultModel: row.defaultModel,
+      reviewSummaryMd: row.reviewSummaryMd,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      closedAt: row.closedAt,
+    };
+  }
+
+  private mapTaskRepoRow(row: typeof taskRepos.$inferSelect): TaskRepoRecord {
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      nodeId: row.nodeId,
+      repoId: row.repoId,
+      mountSlug: row.mountSlug,
+      worktreePath: row.worktreePath,
+      branchName: row.branchName,
+      baseRef: row.baseRef,
+      status: row.status as TaskRepoRecord["status"],
+      mountedAt: row.mountedAt,
+      unmountedAt: row.unmountedAt,
+    };
+  }
+
+  private mapRunRow(row: typeof runs.$inferSelect): RunRecord {
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      nodeId: row.nodeId,
+      parentRunId: row.parentRunId,
+      alias: row.alias,
+      role: row.role as RunRecord["role"],
+      agentId: row.agentId,
+      model: row.model,
+      cwdScope: row.cwdScope,
+      prompt: row.prompt,
+      providerSessionId: row.providerSessionId,
+      currentDispatchId: row.currentDispatchId,
+      status: row.status as RunStatus,
+      summary: row.summary,
+      errorMessage: row.errorMessage,
+      tokenUsage: row.tokenUsageJson ? parseJsonRecord(row.tokenUsageJson) : null,
+      createdAt: row.createdAt,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+    };
+  }
+
+  private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {
+    let options: DecisionOption[] = [];
+    try {
+      const parsed = JSON.parse(row.optionsJson) as unknown;
+      if (Array.isArray(parsed)) options = parsed as DecisionOption[];
+    } catch {
+      options = [];
+    }
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      runId: row.runId,
+      title: row.title,
+      contextMd: row.contextMd,
+      options,
+      allowFreeform: row.allowFreeform === 1,
+      status: row.status as DecisionRecord["status"],
+      selectedOption: row.selectedOption,
+      answerText: row.answerText,
+      createdAt: row.createdAt,
+      answeredAt: row.answeredAt,
+    };
+  }
+
+  private mapArtifactRow(row: typeof artifacts.$inferSelect): ArtifactRecord {
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      runId: row.runId,
+      nodeId: row.nodeId,
+      kind: row.kind as ArtifactRecord["kind"],
+      title: row.title,
+      status: row.status as ArtifactRecord["status"],
+      pathOrUrl: row.pathOrUrl,
+      metadata: parseJsonRecord(row.metadataJson),
+      createdAt: row.createdAt,
+    };
+  }
+}

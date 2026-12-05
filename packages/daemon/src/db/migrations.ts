@@ -1,0 +1,253 @@
+import type Database from "better-sqlite3";
+
+interface Migration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: "001_initial_schema",
+    sql: `
+CREATE TABLE IF NOT EXISTS nodes (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL UNIQUE,
+  transport         TEXT NOT NULL,
+  os                TEXT NOT NULL,
+  arch              TEXT NOT NULL,
+  ssh_host          TEXT,
+  tags_json         TEXT NOT NULL DEFAULT '[]',
+  agents_json       TEXT NOT NULL DEFAULT '[]',
+  max_concurrency   INTEGER NOT NULL DEFAULT 6,
+  status            TEXT NOT NULL,
+  last_heartbeat_at INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repos (
+  id                TEXT PRIMARY KEY,
+  slug              TEXT NOT NULL UNIQUE,
+  name              TEXT NOT NULL,
+  remote_url        TEXT,
+  default_branch    TEXT NOT NULL DEFAULT 'main',
+  stack_json        TEXT NOT NULL DEFAULT '[]',
+  summary           TEXT NOT NULL DEFAULT '',
+  env_copy_patterns TEXT NOT NULL DEFAULT '[]',
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_repos (
+  id                TEXT PRIMARY KEY,
+  node_id           TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  repo_id           TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  source_mode       TEXT NOT NULL,
+  local_path        TEXT,
+  bare_path         TEXT,
+  last_indexed_at   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS node_repos_node_repo_uidx ON node_repos(node_id, repo_id);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id                TEXT PRIMARY KEY,
+  title             TEXT NOT NULL,
+  spec_md           TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  preferred_node_id TEXT REFERENCES nodes(id),
+  default_agent_id  TEXT,
+  default_model     TEXT,
+  review_summary_md TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  closed_at         INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS task_repos (
+  id                TEXT PRIMARY KEY,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  node_id           TEXT NOT NULL REFERENCES nodes(id),
+  repo_id           TEXT NOT NULL REFERENCES repos(id),
+  mount_slug        TEXT NOT NULL,
+  worktree_path     TEXT NOT NULL,
+  branch_name       TEXT NOT NULL,
+  base_ref          TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  mounted_at        INTEGER NOT NULL,
+  unmounted_at      INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS task_repos_task_node_slug_uidx ON task_repos(task_id, node_id, mount_slug);
+
+CREATE TABLE IF NOT EXISTS provider_sessions (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  node_id             TEXT NOT NULL REFERENCES nodes(id),
+  alias               TEXT NOT NULL,
+  agent_id            TEXT NOT NULL,
+  model               TEXT NOT NULL,
+  provider_session_id TEXT NOT NULL,
+  synced_until_seq    INTEGER NOT NULL DEFAULT 0,
+  last_active_at      INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS provider_sessions_lookup_uidx
+  ON provider_sessions(task_id, node_id, alias, agent_id, model);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  node_id             TEXT NOT NULL REFERENCES nodes(id),
+  parent_run_id       TEXT REFERENCES runs(id),
+  alias               TEXT NOT NULL,
+  role                TEXT NOT NULL,
+  agent_id            TEXT NOT NULL,
+  model               TEXT NOT NULL,
+  cwd_scope           TEXT NOT NULL,
+  prompt              TEXT NOT NULL,
+  provider_session_id TEXT,
+  current_dispatch_id TEXT,
+  status              TEXT NOT NULL,
+  summary             TEXT,
+  error_message       TEXT,
+  token_usage_json    TEXT,
+  created_at          INTEGER NOT NULL,
+  started_at          INTEGER,
+  ended_at            INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS decisions (
+  id                TEXT PRIMARY KEY,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id            TEXT NOT NULL REFERENCES runs(id),
+  title             TEXT NOT NULL,
+  context_md        TEXT NOT NULL,
+  options_json      TEXT NOT NULL,
+  allow_freeform    INTEGER NOT NULL DEFAULT 1,
+  status            TEXT NOT NULL,
+  selected_option   TEXT,
+  answer_text       TEXT,
+  created_at        INTEGER NOT NULL,
+  answered_at       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id                TEXT PRIMARY KEY,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id            TEXT REFERENCES runs(id),
+  node_id           TEXT REFERENCES nodes(id),
+  kind              TEXT NOT NULL,
+  title             TEXT NOT NULL,
+  status            TEXT,
+  path_or_url       TEXT,
+  metadata_json     TEXT NOT NULL DEFAULT '{}',
+  created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS port_slots (
+  node_id           TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  slot_id           INTEGER NOT NULL,
+  task_id           TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  leased_at         INTEGER,
+  PRIMARY KEY (node_id, slot_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS port_slots_node_task_uidx ON port_slots(node_id, task_id);
+
+CREATE TABLE IF NOT EXISTS process_groups (
+  id                TEXT PRIMARY KEY,
+  task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  node_id           TEXT NOT NULL REFERENCES nodes(id),
+  run_id            TEXT REFERENCES runs(id),
+  pgid              INTEGER NOT NULL,
+  label             TEXT NOT NULL,
+  alive             INTEGER NOT NULL DEFAULT 1,
+  started_at        INTEGER NOT NULL,
+  ended_at          INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS outbox_commands (
+  id                TEXT PRIMARY KEY,
+  node_id           TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  task_id           TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id            TEXT REFERENCES runs(id) ON DELETE CASCADE,
+  dispatch_id       TEXT,
+  command_type      TEXT NOT NULL,
+  payload_json      TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  attempts          INTEGER NOT NULL DEFAULT 0,
+  next_retry_at     INTEGER NOT NULL,
+  last_error        TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox_commands(status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id           TEXT,
+  run_id            TEXT,
+  node_id           TEXT,
+  type              TEXT NOT NULL,
+  payload_json      TEXT NOT NULL,
+  created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_task_seq_idx ON events(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key               TEXT PRIMARY KEY,
+  response_json     TEXT NOT NULL,
+  created_at        INTEGER NOT NULL
+);
+`,
+  },
+  {
+    version: 2,
+    name: "002_provider_settings",
+    sql: `
+CREATE TABLE IF NOT EXISTS vael_settings (
+  key               TEXT PRIMARY KEY,
+  value_json        TEXT NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS node_agent_configs (
+  node_id            TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  agent_id           TEXT NOT NULL,
+  enabled            INTEGER NOT NULL DEFAULT 1,
+  default_model      TEXT,
+  command_override   TEXT,
+  args_override_json TEXT,
+  env_json           TEXT NOT NULL DEFAULT '{}',
+  updated_at         INTEGER NOT NULL,
+  PRIMARY KEY (node_id, agent_id)
+);
+`,
+  },
+];
+
+export function runMigrations(sqlite: Database.Database): void {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS _vael_migrations (
+      version    INTEGER PRIMARY KEY,
+      name       TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    );
+  `);
+
+  const applied = new Set<number>(
+    (
+      sqlite.prepare("SELECT version FROM _vael_migrations").all() as Array<{ version: number }>
+    ).map((r) => r.version),
+  );
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) continue;
+    const applyTx = sqlite.transaction(() => {
+      sqlite.exec(migration.sql);
+      sqlite
+        .prepare("INSERT INTO _vael_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+        .run(migration.version, migration.name, Date.now());
+    });
+    applyTx();
+  }
+}

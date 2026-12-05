@@ -1,0 +1,88 @@
+import { createPrefixedId } from "@vael/shared";
+import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "./types.js";
+
+export type MockRunHandler = (ctx: AgentRunExecutionContext) => Promise<void>;
+
+export interface MockSessionTrace {
+  providerSessionId: string;
+  agentId: string;
+  model: string;
+  alias: string;
+  cwd: string;
+  prompt: string;
+  deltaContextMd: string | null;
+  resumed: boolean;
+}
+
+/**
+ * Deterministic zero-token runtime adapter for testing multi-repo, multi-model,
+ * suspend/resume decision flows, and dual-layer delta sync without calling live LLMs.
+ */
+export class MockProviderAdapter implements AgentRuntimeAdapter {
+  readonly id = "mock";
+  readonly traces: MockSessionTrace[] = [];
+  private handler: MockRunHandler | null = null;
+  private readonly cancelled = new Set<string>();
+
+  setHandler(handler: MockRunHandler | null): void {
+    this.handler = handler;
+  }
+
+  canHandle(agentId: string): boolean {
+    return agentId === "mock" || agentId.startsWith("mock:");
+  }
+
+  async execute(ctx: AgentRunExecutionContext): Promise<void> {
+    const providerSessionId = ctx.request.resumeProviderSessionId ?? createPrefixedId("ps");
+    const resumed = ctx.request.resumeProviderSessionId !== null;
+
+    this.traces.push({
+      providerSessionId,
+      agentId: ctx.request.agentId,
+      model: ctx.request.model,
+      alias: ctx.request.alias,
+      cwd: ctx.resolvedCwd,
+      prompt: ctx.request.prompt,
+      deltaContextMd: ctx.request.deltaContextMd,
+      resumed,
+    });
+
+    await ctx.onEvent({
+      kind: "started",
+      providerSessionId,
+      acpProtocolVersion: "mock-v2",
+    });
+
+    if (this.cancelled.has(ctx.request.runId)) {
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "cancelled",
+        providerSessionId,
+      });
+      return;
+    }
+
+    if (this.handler) {
+      await this.handler(ctx);
+      return;
+    }
+
+    // Default echo behavior if no custom handler is attached
+    const summary = `[mock:${ctx.request.model}] Executed in ${ctx.resolvedCwd} (resumed=${resumed})`;
+    await ctx.onEvent({
+      kind: "delta",
+      channel: "assistant",
+      text: summary,
+    });
+    await ctx.onEvent({
+      kind: "finished",
+      stopReason: "end_turn",
+      summary,
+      providerSessionId,
+    });
+  }
+
+  async cancel(runId: string): Promise<void> {
+    this.cancelled.add(runId);
+  }
+}

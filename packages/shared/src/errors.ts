@@ -1,0 +1,66 @@
+export type VaelErrorCode =
+  | "VALIDATION_ERROR"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "UNAUTHORIZED"
+  | "NODE_OFFLINE"
+  | "SLOT_EXHAUSTED"
+  | "STALE_DISPATCH"
+  | "GIT_ERROR"
+  | "INTERNAL_ERROR";
+
+const HTTP_STATUS_MAP: Record<VaelErrorCode, number> = {
+  VALIDATION_ERROR: 400,
+  UNAUTHORIZED: 401,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  STALE_DISPATCH: 409,
+  SLOT_EXHAUSTED: 503,
+  NODE_OFFLINE: 503,
+  GIT_ERROR: 500,
+  INTERNAL_ERROR: 500,
+};
+
+const JSONRPC_CODE_MAP: Record<VaelErrorCode, number> = {
+  VALIDATION_ERROR: -32602,
+  UNAUTHORIZED: -32001,
+  NOT_FOUND: -32004,
+  CONFLICT: -32009,
+  STALE_DISPATCH: -32010,
+  SLOT_EXHAUSTED: -32011,
+  NODE_OFFLINE: -32012,
+  GIT_ERROR: -32020,
+  INTERNAL_ERROR: -32603,
+};
+
+export class VaelError extends Error {
+  readonly code: VaelErrorCode;
+  readonly httpStatus: number;
+  readonly rpcCode: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: VaelErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "VaelError";
+    this.code = code;
+    this.httpStatus = HTTP_STATUS_MAP[code];
+    this.rpcCode = JSONRPC_CODE_MAP[code];
+    this.details = details;
+  }
+
+  toJSON(): {
+    code: VaelErrorCode;
+    message: string;
+    details?: Record<string, unknown>;
+  } {
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.details ? { details: this.details } : {}),
+    };
+  }
+}
+
+export function isVaelError(err: unknown): err is VaelError {
+  return err instanceof VaelError;
+}

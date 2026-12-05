@@ -1,0 +1,265 @@
+import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+export const nodes = sqliteTable("nodes", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull().unique(),
+  transport: text("transport").notNull(),
+  os: text("os").notNull(),
+  arch: text("arch").notNull(),
+  sshHost: text("ssh_host"),
+  tagsJson: text("tags_json").notNull().default("[]"),
+  agentsJson: text("agents_json").notNull().default("[]"),
+  maxConcurrency: integer("max_concurrency").notNull().default(6),
+  status: text("status").notNull(),
+  lastHeartbeatAt: integer("last_heartbeat_at"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const repos = sqliteTable("repos", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  remoteUrl: text("remote_url"),
+  defaultBranch: text("default_branch").notNull().default("main"),
+  stackJson: text("stack_json").notNull().default("[]"),
+  summary: text("summary").notNull().default(""),
+  envCopyPatterns: text("env_copy_patterns").notNull().default("[]"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const nodeRepos = sqliteTable(
+  "node_repos",
+  {
+    id: text("id").primaryKey(),
+    nodeId: text("node_id")
+      .notNull()
+      .references(() => nodes.id, { onDelete: "cascade" }),
+    repoId: text("repo_id")
+      .notNull()
+      .references(() => repos.id, { onDelete: "cascade" }),
+    sourceMode: text("source_mode").notNull(),
+    localPath: text("local_path"),
+    barePath: text("bare_path"),
+    lastIndexedAt: integer("last_indexed_at"),
+  },
+  (table) => [uniqueIndex("node_repos_node_repo_uidx").on(table.nodeId, table.repoId)],
+);
+
+export const tasks = sqliteTable("tasks", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  specMd: text("spec_md").notNull(),
+  status: text("status").notNull(),
+  preferredNodeId: text("preferred_node_id").references(() => nodes.id),
+  defaultAgentId: text("default_agent_id"),
+  defaultModel: text("default_model"),
+  reviewSummaryMd: text("review_summary_md"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+  closedAt: integer("closed_at"),
+});
+
+export const taskRepos = sqliteTable(
+  "task_repos",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "cascade" }),
+    nodeId: text("node_id")
+      .notNull()
+      .references(() => nodes.id),
+    repoId: text("repo_id")
+      .notNull()
+      .references(() => repos.id),
+    mountSlug: text("mount_slug").notNull(),
+    worktreePath: text("worktree_path").notNull(),
+    branchName: text("branch_name").notNull(),
+    baseRef: text("base_ref").notNull(),
+    status: text("status").notNull(),
+    mountedAt: integer("mounted_at").notNull(),
+    unmountedAt: integer("unmounted_at"),
+  },
+  (table) => [
+    uniqueIndex("task_repos_task_node_slug_uidx").on(table.taskId, table.nodeId, table.mountSlug),
+  ],
+);
+
+export const providerSessions = sqliteTable(
+  "provider_sessions",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "cascade" }),
+    nodeId: text("node_id")
+      .notNull()
+      .references(() => nodes.id),
+    alias: text("alias").notNull(),
+    agentId: text("agent_id").notNull(),
+    model: text("model").notNull(),
+    providerSessionId: text("provider_session_id").notNull(),
+    syncedUntilSeq: integer("synced_until_seq").notNull().default(0),
+    lastActiveAt: integer("last_active_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("provider_sessions_lookup_uidx").on(
+      table.taskId,
+      table.nodeId,
+      table.alias,
+      table.agentId,
+      table.model,
+    ),
+  ],
+);
+
+export const runs = sqliteTable("runs", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  nodeId: text("node_id")
+    .notNull()
+    .references(() => nodes.id),
+  parentRunId: text("parent_run_id"),
+  alias: text("alias").notNull(),
+  role: text("role").notNull(),
+  agentId: text("agent_id").notNull(),
+  model: text("model").notNull(),
+  cwdScope: text("cwd_scope").notNull(),
+  prompt: text("prompt").notNull(),
+  providerSessionId: text("provider_session_id"),
+  currentDispatchId: text("current_dispatch_id"),
+  status: text("status").notNull(),
+  summary: text("summary"),
+  errorMessage: text("error_message"),
+  tokenUsageJson: text("token_usage_json"),
+  createdAt: integer("created_at").notNull(),
+  startedAt: integer("started_at"),
+  endedAt: integer("ended_at"),
+});
+
+export const decisions = sqliteTable("decisions", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  runId: text("run_id")
+    .notNull()
+    .references(() => runs.id),
+  title: text("title").notNull(),
+  contextMd: text("context_md").notNull(),
+  optionsJson: text("options_json").notNull(),
+  allowFreeform: integer("allow_freeform").notNull().default(1),
+  status: text("status").notNull(),
+  selectedOption: text("selected_option"),
+  answerText: text("answer_text"),
+  createdAt: integer("created_at").notNull(),
+  answeredAt: integer("answered_at"),
+});
+
+export const artifacts = sqliteTable("artifacts", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  runId: text("run_id").references(() => runs.id),
+  nodeId: text("node_id").references(() => nodes.id),
+  kind: text("kind").notNull(),
+  title: text("title").notNull(),
+  status: text("status"),
+  pathOrUrl: text("path_or_url"),
+  metadataJson: text("metadata_json").notNull().default("{}"),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const portSlots = sqliteTable(
+  "port_slots",
+  {
+    nodeId: text("node_id")
+      .notNull()
+      .references(() => nodes.id, { onDelete: "cascade" }),
+    slotId: integer("slot_id").notNull(),
+    taskId: text("task_id").references(() => tasks.id, { onDelete: "set null" }),
+    leasedAt: integer("leased_at"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.nodeId, table.slotId] }),
+    uniqueIndex("port_slots_node_task_uidx").on(table.nodeId, table.taskId),
+  ],
+);
+
+export const processGroups = sqliteTable("process_groups", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  nodeId: text("node_id")
+    .notNull()
+    .references(() => nodes.id),
+  runId: text("run_id").references(() => runs.id),
+  pgid: integer("pgid").notNull(),
+  label: text("label").notNull(),
+  alive: integer("alive").notNull().default(1),
+  startedAt: integer("started_at").notNull(),
+  endedAt: integer("ended_at"),
+});
+
+export const outboxCommands = sqliteTable("outbox_commands", {
+  id: text("id").primaryKey(),
+  nodeId: text("node_id")
+    .notNull()
+    .references(() => nodes.id, { onDelete: "cascade" }),
+  taskId: text("task_id").references(() => tasks.id, { onDelete: "cascade" }),
+  runId: text("run_id").references(() => runs.id, { onDelete: "cascade" }),
+  dispatchId: text("dispatch_id"),
+  commandType: text("command_type").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  status: text("status").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  nextRetryAt: integer("next_retry_at").notNull(),
+  lastError: text("last_error"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const events = sqliteTable("events", {
+  seq: integer("seq").primaryKey({ autoIncrement: true }),
+  taskId: text("task_id"),
+  runId: text("run_id"),
+  nodeId: text("node_id"),
+  type: text("type").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const idempotencyKeys = sqliteTable("idempotency_keys", {
+  key: text("key").primaryKey(),
+  responseJson: text("response_json").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const vaelSettings = sqliteTable("vael_settings", {
+  key: text("key").primaryKey(),
+  valueJson: text("value_json").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const nodeAgentConfigs = sqliteTable(
+  "node_agent_configs",
+  {
+    nodeId: text("node_id")
+      .notNull()
+      .references(() => nodes.id, { onDelete: "cascade" }),
+    agentId: text("agent_id").notNull(),
+    enabled: integer("enabled").notNull().default(1),
+    defaultModel: text("default_model"),
+    commandOverride: text("command_override"),
+    argsOverrideJson: text("args_override_json"),
+    envJson: text("env_json").notNull().default("{}"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.nodeId, table.agentId] })],
+);

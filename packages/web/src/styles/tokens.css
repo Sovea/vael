@@ -1,0 +1,100 @@
+/*
+ * Vael Brand Palette:
+ * - Parchment White:       #F3EFE6
+ * - Forged Iron Charcoal:  #1C1E21
+ * - Deep Moss Green:       #233D32
+ * - Amber Gold:            #D49A3A
+ */
+
+:root,
+[data-theme="dark"] {
+  --vael-parchment: #f3efe6;
+  --vael-iron: #1c1e21;
+  --vael-moss: #233d32;
+  --vael-amber: #d49a3a;
+
+  --bg-canvas: #16181a;
+  --bg-rail: #1c1e21;
+  --bg-surface: #212428;
+  --bg-surface-hover: #282c31;
+  --bg-surface-raised: #2b3036;
+  --bg-input: #17191c;
+
+  --border-subtle: #2e3338;
+  --border-strong: #3f464d;
+
+  --text-primary: #f3efe6;
+  --text-secondary: #bdb7aa;
+  --text-muted: #868278;
+
+  /* Primary interactive accent: Deep Moss surface with Parchment ink, Amber highlight */
+  --accent: #2d5142;
+  --accent-hover: #376350;
+  --accent-soft: rgba(45, 81, 66, 0.28);
+  --accent-fg: #f3efe6;
+  --brand-gold: #d49a3a;
+
+  /* Semantic statuses tuned to the Parchment / Iron / Moss / Amber family */
+  --status-decision: #d49a3a;
+  --status-decision-bg: rgba(212, 154, 58, 0.15);
+  --status-review: #6bb895;
+  --status-review-bg: rgba(35, 61, 50, 0.65);
+  --status-active: #9ec5b3;
+  --status-active-bg: rgba(45, 81, 66, 0.35);
+  --status-failed: #df7261;
+  --status-failed-bg: rgba(201, 93, 78, 0.16);
+  --status-closed: #8e8a80;
+  --status-closed-bg: rgba(142, 138, 128, 0.14);
+
+  --shadow-popup: 0 22px 54px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-subtle);
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 13px;
+  --radius-pill: 999px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme="light"] {
+  --vael-parchment: #f3efe6;
+  --vael-iron: #1c1e21;
+  --vael-moss: #233d32;
+  --vael-amber: #d49a3a;
+
+  --bg-canvas: #f3efe6;
+  --bg-rail: #ebe5d8;
+  --bg-surface: #faf7f0;
+  --bg-surface-hover: #efe9dc;
+  --bg-surface-raised: #e6dfd0;
+  --bg-input: #f7f3ea;
+
+  --border-subtle: #dcd4c4;
+  --border-strong: #c4baa6;
+
+  --text-primary: #1c1e21;
+  --text-secondary: #4c4b47;
+  --text-muted: #767268;
+
+  --accent: #233d32;
+  --accent-hover: #2e4f41;
+  --accent-soft: rgba(35, 61, 50, 0.11);
+  --accent-fg: #f3efe6;
+  --brand-gold: #b57d20;
+
+  --status-decision: #9a6816;
+  --status-decision-bg: rgba(212, 154, 58, 0.2);
+  --status-review: #233d32;
+  --status-review-bg: rgba(35, 61, 50, 0.13);
+  --status-active: #2e5948;
+  --status-active-bg: rgba(46, 89, 72, 0.12);
+  --status-failed: #a94438;
+  --status-failed-bg: rgba(169, 68, 56, 0.12);
+  --status-closed: #6f6c64;
+  --status-closed-bg: rgba(111, 108, 100, 0.12);
+
+  --shadow-popup: 0 20px 50px rgba(28, 30, 33, 0.18), 0 0 0 1px var(--border-subtle);
+}

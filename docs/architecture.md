@@ -1,0 +1,235 @@
+# Vael v1 Architecture Blueprint
+
+> **Vael** is a **Task-Centric**, local and multi-device AI engineering orchestrator.  
+> It combines **Task-First Workspaces**, Anthropic's [Scaling Managed Agents](https://www.anthropic.com/engineering/managed-agents) decoupling (Control Plane / Brain / Hand), **ACP v2/v1 + Official ACP Registry** (zero-adapter integration for 46+ coding agents), and production fault-tolerance patterns from **T3 Code / Orca** (Transactional Outbox, Dispatch ID Fencing, and Dual-Layer Session Delta Sync).
+
+---
+
+## 1. Product Positioning, Design Philosophy & v1 Scope
+
+### Core Principles
+
+1. **Task-Centric, Not Repo-Centric**: Tasks start without requiring a repository (just intent and acceptance criteria). The Lead Agent searches the cross-device repository registry and mounts 1–N repositories on demand, eliminating upfront provisioning TTFT latency.
+2. **Don't Adopt a Pet (Control Plane / Brain / Hand Decoupling)**:
+   - **Control Plane (`vaeld`)**: Owns durable state and the append-only `events(seq)` ledger. **The Task Log is not a single agent's context window**—agent crashes, model switches, or device sleep never lose task state or decision history.
+   - **Brain (`Run`)**: Underlying coding agents (Claude, Codex, Gemini, OpenCode, Antigravity, etc.) are interchangeable cattle. A single task can mix multiple agents/models while preserving each session's prompt cache via Dual-Layer Delta Sync.
+   - **Hand (`vael-node`)**: Every execution machine (always-on VPS, MacBook, GPU workstation) is a pluggable execution node. A single task can span multiple devices simultaneously.
+3. **Orchestrator, Not Harness**: Vael does not implement custom LLM loops or code-editing harnesses. It drives external agents via **ACP-First + ACP Registry** and equips them with a minimal 9-tool `vael-mcp` orchestration bridge.
+4. **Autonomous Planning in v1**: The engine exposes deterministic infrastructure primitives while leaving planning and coordination to the Lead Agent—avoiding premature static workflow/gate DSLs.
+5. **Delegate-and-Forget UX**: A thin desktop shell provides ambient tray badges, high-signal click-to-focus native notifications, and a global quick-delegate shortcut—interrupting humans only for decisions, review readiness, or failures.
+
+### Explicit v1 Non-Goals
+
+- No custom coding-agent harness or model-specific prompt loop.
+- No built-in test runner, E2E framework, or heavyweight code-review engine (only a lightweight `artifacts` evidence slot).
+- No static multi-stage YAML workflow editor or rigid gate DSL.
+- No vector database or embedding index (SQLite metadata + keyword search is instant and transparent for tens to hundreds of repositories).
+- No full Actor P2P Mailbox routing engine in v1 (start with a clean RPC spawn tree while reserving `runs.alias` for purely additive v2 mailbox evolution).
+
+---
+
+## 2. System Topology & Layered Wire Protocol
+
+```text
++---------------------------------------------------------------------------------+
+|                                   Clients                                       |
+|  +------------------------+   +----------------------+   +-------------------+  |
+|  |  Vael Desktop (Primary)|   |  Web / Mobile SPA    |   |     vael CLI      |  |
+|  |  Electron + React UI   |   |  Same-origin React   |   | new/inbox/nodes   |  |
+|  |  @base-ui/react + CSS  |   |  Tailscale approval  |   | scripting & ops   |  |
+|  |  Tray / Native Notify  |   +----------+-----------+   +---------+---------+  |
+|  |  Global Hotkey (⌘⇧V)   |              |                         |            |
+|  +------------+-----------+              |                         |            |
++---------------|--------------------------|-------------------------|------------+
+                | HTTP (Hono: Static/Artifacts) + WS (/ws/client: JSON-RPC 2.0 + seq)
+                | + WS (/ws/pty/:id: Binary PTY escape hatch — planned M3)
+                v                          v                         v
++---------------------------------------------------------------------------------+
+|                 vaeld — Control Plane / Hub (VPS or Primary Host)               |
+|  Node.js 24 + TS · SQLite (WAL) + Drizzle · Event Log · Transactional Outbox    |
+|                                                                                 |
+|  +-----------------+  +--------------------+  +------------------------------+  |
+|  | Task & Run Mgr  |  | Node Registry &    |  | Security Vault &             |  |
+|  | Outbox + Fencing|  | Affinity Scheduler |  | Run-Scoped MCP Token Issuer  |  |
+|  +--------+--------+  +---------+----------+  +--------------+---------------+  |
+|           +---------------------+----------------------------+                  |
+|                                 | NodeExecutor (In-Process / Outbound WSS RPC)  |
++---------------------------------|-----------------------------------------------+
+                                  |
+          +-----------------------+-----------------------+
+          | (Built-in local node) | (Outbound WS to /ws/node — NAT-friendly)
+          v                       v                       v
++--------------------+  +--------------------+  +--------------------+
+| vael-node: vps-01  |  | vael-node: macbook |  | vael-node: gpu-box |
+| [linux, always-on, |  | [darwin, macos-gui,|  | [linux, gpu, cuda] |
+| docker, bare-pool] |  |  xcode, ios-sim]   |  |                    |
+|                    |  |                    |  |                    |
+| · Local Repo Index |  | · Local Repo Index |  | · Local Repo Index |
+| · Worktree + Mutex |  | · Worktree + Mutex |  | · Worktree + Mutex |
+| · Port Slots/PGID  |  | · Port Slots/PGID  |  | · Port Slots/PGID  |
+| · ACP Registry Mgr |  | · ACP Registry Mgr |  | · ACP Registry Mgr |
+| · ACP v2/v1 Runner |  | · ACP v2/v1 Runner |  | · ACP v2/v1 Runner |
+| · vael-mcp Bridge  |  | · vael-mcp Bridge  |  | · vael-mcp Bridge  |
++--------------------+  +--------------------+  +--------------------+
+  [46+ ACP Agents: claude-acp / codex-acp / antigravity-acp / gemini / opencode...]
+```
+
+### Protocol Separation (Signaling / State Sync / Binary Bypass)
+
+1. **Control Signaling (Client ↔ Hub & Node ↔ Hub)**: Bidirectional **JSON-RPC 2.0 over WebSocket** with `protocolVersion` handshake, heartbeats, single-socket multiplexing, and idempotency keys (`clientRequestId`). All contracts live in `packages/shared` as Zod schemas (exportable to JSON Schema for future Rust/Go/Swift polyglot nodes or native clients).
+2. **State Sync (Monotonic Event Log)**: Every state write commits atomically with an `events(seq)` row in SQLite; clients reconnect with `hello({ lastSeq })` to replay missed events seamlessly.
+3. **Binary & Large Payload Bypass**: Artifacts and static web assets travel over **HTTP (Hono)**; interactive PTY terminals use a dedicated raw binary WebSocket channel (`/ws/pty/:id`, M3) so high-throughput streams never block control RPCs.
+
+### Security Boundary (Credentials Never Enter the Sandbox)
+
+- Global Hub auth tokens, node pairing tokens, webhook secrets, and per-node agent API keys (`node_agent_configs.env_json`) remain strictly on the Control Plane / Node host and are **never written into `.env.task`** or returned in API responses (catalog endpoints expose `envKeys` only).
+- Each dispatched Run receives an ephemeral, run-scoped `VAEL_RUN_TOKEN` bound to `(taskId, runId, dispatchId)` and revoked immediately on completion or cancellation.
+
+---
+
+## 3. Core Domain Model & SQLite Schema
+
+The domain cleanly separates **Node (Hand)**, **Task (Human Ledger)**, **ProviderSession (Cross-Model Cursor)**, **Run (Brain Execution)**, and **OutboxCommand (Reliable Dispatch Queue)**.
+
+### 3.1 Decoupled State Machines
+
+#### Task Status (Human Attention Model)
+
+```text
+active  <──>  needs_decision     (Pending decision card -> active notification)
+  │  ▲
+  │  └──────  idle               (No active run, not yet submitted for review)
+  │
+  ├────────>  ready_for_review   (Decision Brief & evidence ready -> active notification)
+  │               │
+  ├────────>  failed             (Lead run failed or unrecoverable error -> active notification)
+  │               │
+  v               v
+completed  /   killed            (Terminal: Transactional Outbox triggers burn-after-use GC)
+```
+
+#### Run Status (Per-Agent Execution)
+
+```text
+queued -> starting -> running -> waiting_decision   (Cleanly suspended, process released)
+                        │     -> waiting_children   (Waiting on spawned child runs)
+                        │     -> waiting_node       (Target node offline)
+                        ├──────> completed
+                        ├──────> failed
+                        └──────> cancelled
+```
+
+### 3.2 Production Fault-Tolerance Mechanisms
+
+1. **Transactional Outbox (`outbox_commands`)**: Node commands (`cleanup_task`, etc.) commit inside the same SQLite transaction as task state transitions. A background dispatcher delivers and retries them; if a target device is offline, commands remain queued and auto-execute the moment the node reconnects—unifying reliable dispatch and offline delayed GC.
+2. **Dispatch ID Fencing (`runs.current_dispatch_id`)**: Every dispatch mints a fresh `dispatch_id` bound to its `run_token`. Any stale event or MCP request carrying a superseded `dispatch_id` is rejected (`STALE_DISPATCH`).
+3. **Dual-Layer Session Delta Sync (`provider_sessions`)**: Tracks `(task_id, node_id, alias, agent_id, model) → (provider_session_id, synced_until_seq)`. Switching Claude → Codex → back to Claude reuses the original Claude ACP session and injects only delta events (`seq > synced_until_seq`), preserving prompt caches and file-read context.
+4. **Async Suspend & Resume Decisions**: `vael_request_decision` returns immediately (`status: "pending"`) so the agent ends its turn and releases its process cleanly. Hours later, answering the Decision Card automatically resumes that ACP session with the human's decision.
+
+### 3.3 Core Tables (SQLite WAL + Drizzle ORM, Control Plane Only)
+
+Migrations live in `packages/daemon/src/db/migrations.ts`:
+
+- **Migration 001**: `nodes`, `repos`, `node_repos`, `tasks`, `task_repos`, `provider_sessions`, `runs`, `decisions`, `artifacts`, `port_slots`, `process_groups`, `outbox_commands`, `events`, `idempotency_keys`.
+- **Migration 002**: `vael_settings` (global orchestrator defaults) and `node_agent_configs` (per-node enabled flag, default model, command/args overrides, host-only env secrets).
+
+---
+
+## 4. Workspace Layout, Local-First Repo Engine & Multi-Repo Skills
+
+### 4.1 Node Disk Layout
+
+```text
+~/.vael/                         # Shared root in single-machine mode (~/.vael-node on remote nodes)
+├── vael.db                      # SQLite WAL (Control Plane only)
+├── agents/                      # Cached ACP Registry, custom.json overrides, SHA-256 verified binaries
+│   ├── registry.json
+│   ├── custom.json
+│   └── bin/<agent-id>/<ver>/
+├── repo-pool/                   # Bare clones used only when a local clone is absent
+│   └── <slug>.git/
+└── tasks/
+    └── tsk_20261205_a1b2/
+        ├── spec.md              # Original delegation intent (preserved after GC)
+        ├── .env.task            # Isolated ports & namespace (VAEL_SLOT_ID/PORT/API_PORT/TMPDIR/COMPOSE_PROJECT_NAME)
+        ├── tmp/                 # Per-task TMPDIR (deleted on GC)
+        ├── artifacts/           # Evidence & Decision Brief archive (preserved after GC)
+        └── workspace/           # Default Lead Agent cwd (deleted on GC)
+            ├── .vael-context.md # Projected task context + mounted repo/skill index
+            ├── AGENTS.md        # Projected index for Codex / generic agents
+            ├── CLAUDE.md        # Projected index for Claude agents
+            ├── .agents/skills/  # Namespaced skill symlinks (<repo>--<skill>)
+            ├── .claude/skills/  # Namespaced skill symlinks (<repo>--<skill>)
+            └── repos/           # Dynamically mounted Git worktrees
+                ├── web-app/     # branch: vael/<short-id>/web-app
+                └── shared-sdk/  # branch: vael/<short-id>/shared-sdk
+```
+
+### 4.2 Local-First Mounting, Per-Repo Mutex & Isolation
+
+- **Per-Repo Async Mutex (`KeyedAsyncLock`)**: Serializes `git fetch`, `worktree add`, and `worktree remove` per `repo_id` on each node, preventing `.git/packed-refs.lock` races under high concurrency.
+- **Local-First + Bare Pool Fallback**: Mounts directly from existing local clones without touching the user's working tree or active branch, copying configured untracked `envCopyPatterns` (such as `.env.local`). Falls back to `git clone --bare` in `repo-pool/` when only a remote URL is available.
+- **Port Slots & PGID Tracking**: Each active task leases a dedicated 100-port block (`10000 + slot_id * 100`) per node. Agent processes spawn in detached process groups (`PGID`) for clean `SIGTERM → SIGKILL` teardown.
+- **Burn-After-Use GC & Crash Reconciliation**: Closing a task (`completed` or `killed`) kills tracked PGIDs, removes worktrees (and temporary `vael/*` branches on `killed`), releases port slots, and removes `workspace/` & `tmp/` while keeping `spec.md` and `artifacts/`. Startup and reconnect reconciliation automatically prunes orphan processes, worktrees, and leaked slots.
+
+### 4.3 Multi-Repo `cwd`, Instructions & Skills Discovery Strategy
+
+Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/skills/`, `.mcp.json`, and Git roots relative to their startup `cwd`—and do not rescan newly mounted directories mid-session. Vael solves this with a three-layer model:
+
+1. **Coordinate at `workspace/`, Execute Inside `repos/<slug>/`**:
+   - The **Lead Agent** launches repo-less at `cwd = workspace/` to plan, align cross-repo contracts, mount repos, and review outputs.
+   - For deep repo-specific work, the Lead spawns focused **Worker Runs** via `vael_spawn_run(cwdScope: "repos/<slug>")`. Each worker starts with `cwd = workspace/repos/<slug>`, inheriting 100% of that repository's native instructions, skills, `.mcp.json`, and `.git` root in isolation.
+2. **Mount-Time Discovery & Root Projection**:
+   - `mountRepo()` scans the mounted worktree for instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`) and skills (`.agents/skills/*/SKILL.md`, `.claude/skills/*/SKILL.md`).
+   - Discovered paths are returned directly in the `vael_mount_repo` MCP response, indexed in `workspace/AGENTS.md` and `workspace/CLAUDE.md` (without concatenating conflicting full files), and symlinked under collision-free namespaced folders (`<repoSlug>--<skillName>`).
+3. **Single-Repo Fast Path**:
+   - Tasks scoped to a single known repository can start directly with `cwdScope: "repos/<slug>"`.
+
+---
+
+## 5. ACP-First Agent Engine & `vael-mcp` Primitives
+
+### 5.1 ACP-First + Official Registry
+
+- `AcpRegistryManager` fetches and caches `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` (46+ agents including `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, `cursor`) alongside local `~/.vael/agents/custom.json` overrides.
+- Supports `npx`, `uvx`, custom command overrides, and **SHA-256 verified binary archive installation** (`installAgent`), plus live ACP `initialize` probing (`probeAgent`).
+- `AcpAgentAdapter` negotiates ACP v2 Preview with v1 fallback via `@agentclientprotocol/sdk`, injects `vael-mcp` via standard `session/new` `mcpServers` (using an absolute `process.execPath` command per ACP v2 rules), and normalizes all stream updates into Vael's `NormalizedRunEvent` union.
+- Built-in `MockProviderAdapter` powers zero-token end-to-end integration tests.
+
+### 5.2 The 9 `vael-mcp` Primitives
+
+| Tool                    | Purpose                                                                          |
+| :---------------------- | :------------------------------------------------------------------------------- |
+| `vael_list_nodes`       | Discover registered execution nodes across devices (OS, tags, online status)     |
+| `vael_search_repos`     | Search cross-device repository metadata for repo-less planning                   |
+| `vael_mount_repo`       | Mount a repo worktree on demand; returns path, branch, instructions & skills     |
+| `vael_spawn_run`        | Spawn a child run with any `agentId`, `model`, `nodeId`, `alias`, and `cwdScope` |
+| `vael_get_run`          | Read status and summary of a run within the same task                            |
+| `vael_get_task_events`  | Slice the durable task event log by `seq` for cross-brain context recovery       |
+| `vael_request_decision` | Post a structured Decision Card and asynchronously suspend the current run       |
+| `vael_publish_artifact` | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot        |
+| `vael_mark_ready`       | Publish the final Decision Brief and transition the task to `ready_for_review`   |
+
+---
+
+## 6. Client Experience & Visual Identity
+
+- **Visual System**: React 19 + `@base-ui/react` headless primitives + CSS Modules + semantic design tokens (`packages/web/src/styles/tokens.css`).
+  - **Forged Iron (Default Dark)** & **Parchment (Light)** dual themes built on **Parchment White (`#F3EFE6`)**, **Forged Iron Charcoal (`#1C1E21`)**, **Deep Moss Green (`#233D32`)**, and **Amber Gold (`#D49A3A`)**.
+- **Three-Layer Reach (Desktop + Web/Mobile)**:
+  1. **Ambient Tray Badge** (`packages/desktop`): Displays live counts (`!decisions ✓reviews active`) without stealing focus.
+  2. **High-Signal Native Notifications**: Fires only on `decision.requested`, `task.ready_for_review`, and `run.failed`; clicking focuses the exact task.
+  3. **Global Quick-Delegate Hotkey (`CommandOrControl+Shift+V`)**: Opens the repo-less delegation modal from anywhere on the desktop.
+  4. **Smart Open in IDE**: Opens local worktrees directly or remote node worktrees via `cursor://vscode-remote/ssh-remote+<sshHost><path>`.
+
+---
+
+## 7. Implementation Roadmap
+
+| Milestone | Scope                                                                                                                                                                                                                             | Status    |
+| :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
+| **M0**    | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                   | Completed |
+| **M1**    | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync           | Completed |
+| **M2a**   | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting | Completed |
+| **M2b**   | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                            | Completed |
+| **M3**    | Away-from-desk notification webhooks (Telegram / Feishu / ntfy), cross-repo Git diff viewer, interactive `/ws/pty` terminal escape hatch, cross-repo PR relation tracking                                                         | Planned   |

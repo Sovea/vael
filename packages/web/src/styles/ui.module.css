@@ -1,0 +1,361 @@
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition:
+    background 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+  white-space: nowrap;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.btnPrimary {
+  background: var(--accent);
+  border-color: rgba(212, 154, 58, 0.32);
+  color: var(--accent-fg);
+}
+
+.btnPrimary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: rgba(212, 154, 58, 0.55);
+}
+
+.btnDanger {
+  color: var(--status-failed);
+  border-color: oklch(from var(--status-failed) l c h / 0.35);
+  background: var(--status-failed-bg);
+}
+
+.btnDanger:hover:not(:disabled) {
+  background: oklch(from var(--status-failed) l c h / 0.22);
+}
+
+.btnSuccess {
+  color: var(--status-review);
+  border-color: oklch(from var(--status-review) l c h / 0.35);
+  background: var(--status-review-bg);
+}
+
+.btnSuccess:hover:not(:disabled) {
+  background: oklch(from var(--status-review) l c h / 0.22);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.badge[data-tone="decision"] {
+  background: var(--status-decision-bg);
+  color: var(--status-decision);
+}
+
+.badge[data-tone="review"] {
+  background: var(--status-review-bg);
+  color: var(--status-review);
+}
+
+.badge[data-tone="active"] {
+  background: var(--status-active-bg);
+  color: var(--status-active);
+}
+
+.badge[data-tone="failed"] {
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+}
+
+.badge[data-tone="closed"] {
+  background: var(--status-closed-bg);
+  color: var(--status-closed);
+}
+
+.countPill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+}
+
+.countPill[data-alert="true"] {
+  background: var(--status-decision-bg);
+  color: var(--status-decision);
+}
+
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.decisionCard {
+  background: var(--bg-surface);
+  border: 1px solid rgba(212, 154, 58, 0.58);
+  box-shadow: 0 0 0 1px rgba(212, 154, 58, 0.18);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.optionBtn {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition:
+    border-color 120ms var(--ease-out),
+    background 120ms var(--ease-out);
+}
+
+.optionBtn:hover {
+  border-color: var(--border-strong);
+}
+
+.optionBtn[data-selected="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.input,
+.textarea,
+.select {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 120ms var(--ease-out);
+}
+
+.textarea {
+  min-height: 92px;
+  resize: vertical;
+}
+
+.input:focus,
+.textarea:focus,
+.select:focus {
+  border-color: var(--brand-gold);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.fieldLabel {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+/* Base UI Dialog styling */
+.dialogBackdrop {
+  position: fixed;
+  inset: 0;
+  background: oklch(0% 0 0 / 0.6);
+  backdrop-filter: blur(4px);
+  z-index: 40;
+}
+
+.dialogPopup {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(560px, calc(100vw - 28px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  background: var(--bg-surface);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popup);
+  padding: 20px 22px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dialogTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.dialogDesc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.dialogActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* Base UI Tabs styling */
+.tabsList {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 0;
+}
+
+.tabTrigger {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 550;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  transition:
+    color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.tabTrigger:hover {
+  color: var(--text-primary);
+}
+
+.tabTrigger[data-active] {
+  color: var(--text-primary);
+  border-bottom-color: var(--brand-gold);
+}
+
+.tabPanel {
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Base UI Switch styling */
+.switchRoot {
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  transition:
+    background 140ms var(--ease-out),
+    border-color 140ms var(--ease-out);
+}
+
+.switchRoot[data-checked] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switchThumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--text-primary);
+  transition: transform 140ms var(--ease-out);
+}
+
+.switchRoot[data-checked] .switchThumb {
+  transform: translateX(15px);
+  background: var(--accent-fg);
+}
+
+.emptyState {
+  padding: 36px 20px;
+  text-align: center;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.monoChip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rowBetween {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.preBox {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow-x: auto;
+}
