@@ -6,6 +6,7 @@ import {
   type NodeCleanupTaskRequest,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
+  type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeReconcileRequest,
   type NodeUnmountRepoRequest,
@@ -262,6 +263,8 @@ export class VaelNodeWsClient {
       case "node.unmountRepo":
         await this.localNode.unmountRepo(params as NodeUnmountRepoRequest);
         return { ok: true };
+      case "node.getRepoDiff":
+        return await this.localNode.getRepoDiff(params as NodeGetRepoDiffRequest);
       case "node.executeRun": {
         const input = params as NodeExecuteRunRequest;
         await this.localNode.executeRun(input, (event) => {

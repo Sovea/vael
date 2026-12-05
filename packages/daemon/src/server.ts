@@ -211,6 +211,11 @@ export class VaelServer {
       return c.json({ task });
     });
 
+    app.get("/api/tasks/:id/diff", async (c) => {
+      const diffs = await this.controlPlane.getTaskDiff(c.req.param("id"));
+      return c.json({ diffs });
+    });
+
     app.post("/api/tasks/:id/mounts", async (c) => {
       const body = MountTaskRepoInputSchema.parse(await c.req.json());
       const detailed = await this.controlPlane.mountTaskRepoDetailed(c.req.param("id"), body);
@@ -658,6 +663,11 @@ export class VaelServer {
         if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
         const input = MountTaskRepoInputSchema.parse(params);
         return await this.controlPlane.mountTaskRepoDetailed(p.taskId, input);
+      }
+      case "tasks.getDiff": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        return { diffs: await this.controlPlane.getTaskDiff(p.taskId) };
       }
       case "tasks.startRun": {
         const p = (params ?? {}) as { taskId?: string };

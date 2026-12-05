@@ -8,12 +8,14 @@ import {
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
+  type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
 import type { WebSocket } from "ws";
@@ -143,6 +145,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
     await this.call("node.unmountRepo", input);
+  }
+
+  getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff> {
+    return this.call<TaskRepoDiff>("node.getRepoDiff", input, 60_000);
   }
 
   async executeRun(

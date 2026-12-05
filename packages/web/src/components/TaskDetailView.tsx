@@ -4,18 +4,21 @@ import type { DecisionRecord, TaskDetail } from "@vael/shared";
 import {
   CheckCircle2,
   ExternalLink,
+  FileDiff,
   FolderGit2,
   GitBranch,
   Play,
   Plus,
   Skull,
   Sparkles,
+  Terminal,
 } from "lucide-react";
 import { useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 import { useVaelStore } from "../store/vael-store.js";
 import ui from "../styles/ui.module.css";
+import { MarkdownView } from "./MarkdownView.js";
 
 function toneForStatus(status: TaskDetail["status"]): string {
   switch (status) {
@@ -65,7 +68,7 @@ function DecisionCard({ decision }: { decision: DecisionRecord }) {
         <span className={ui.monoChip}>{decision.id}</span>
       </div>
 
-      {decision.contextMd && <pre className={ui.preBox}>{decision.contextMd}</pre>}
+      {decision.contextMd && <MarkdownView content={decision.contextMd} />}
 
       {decision.options.length > 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -118,7 +121,15 @@ function DecisionCard({ decision }: { decision: DecisionRecord }) {
   );
 }
 
-export function TaskDetailView({ task }: { task: TaskDetail }) {
+export function TaskDetailView({
+  task,
+  diffInspectorOpen,
+  onToggleDiffInspector,
+}: {
+  task: TaskDetail;
+  diffInspectorOpen: boolean;
+  onToggleDiffInspector: () => void;
+}) {
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
@@ -215,32 +226,41 @@ export function TaskDetailView({ task }: { task: TaskDetail }) {
           </h2>
         </div>
 
-        {!isClosed && (
-          <div className={ui.row}>
-            <button type="button" className={ui.btn} onClick={() => setMountOpen(true)}>
-              <FolderGit2 size={14} /> Mount Repo
-            </button>
-            <button type="button" className={ui.btn} onClick={() => setRunOpen(true)}>
-              <Play size={14} /> Spawn Run
-            </button>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnSuccess}`}
-              disabled={closing}
-              onClick={() => void handleClose("completed")}
-            >
-              <CheckCircle2 size={14} /> Approve & GC
-            </button>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnDanger}`}
-              disabled={closing}
-              onClick={() => void handleClose("killed")}
-            >
-              <Skull size={14} /> Kill & GC
-            </button>
-          </div>
-        )}
+        <div className={ui.row}>
+          <button
+            type="button"
+            className={`${ui.btn} ${diffInspectorOpen ? ui.btnPrimary : ""}`}
+            onClick={onToggleDiffInspector}
+          >
+            <FileDiff size={14} /> Diff ({activeMounts.length})
+          </button>
+          {!isClosed && (
+            <>
+              <button type="button" className={ui.btn} onClick={() => setMountOpen(true)}>
+                <FolderGit2 size={14} /> Mount Repo
+              </button>
+              <button type="button" className={ui.btn} onClick={() => setRunOpen(true)}>
+                <Play size={14} /> Spawn Run
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnSuccess}`}
+                disabled={closing}
+                onClick={() => void handleClose("completed")}
+              >
+                <CheckCircle2 size={14} /> Approve & GC
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnDanger}`}
+                disabled={closing}
+                onClick={() => void handleClose("killed")}
+              >
+                <Skull size={14} /> Kill & GC
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Pending Decision Cards pinned at top */}
@@ -284,13 +304,19 @@ export function TaskDetailView({ task }: { task: TaskDetail }) {
                 <Sparkles size={14} color="var(--status-review)" />
                 <strong>Decision Brief</strong>
               </div>
-              <pre className={ui.preBox}>{task.reviewSummaryMd}</pre>
+              <MarkdownView content={task.reviewSummaryMd} />
             </div>
           )}
 
           <div className={ui.card}>
             <strong>Task Specification</strong>
-            <pre className={ui.preBox}>{task.specMd || "No specification text."}</pre>
+            {task.specMd ? (
+              <MarkdownView content={task.specMd} />
+            ) : (
+              <span style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
+                No specification text.
+              </span>
+            )}
           </div>
 
           <div className={ui.card}>
@@ -325,20 +351,35 @@ export function TaskDetailView({ task }: { task: TaskDetail }) {
                       {m.worktreePath}
                     </span>
                     {desktop && m.status === "mounted" && (
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        onClick={() => {
-                          const node = nodes.find((n) => n.id === m.nodeId);
-                          void desktop.openIde({
-                            worktreePath: m.worktreePath,
-                            sshHost: node?.sshHost ?? null,
-                            editor: "cursor",
-                          });
-                        }}
-                      >
-                        <ExternalLink size={12} /> Open IDE
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          onClick={() => {
+                            const node = nodes.find((n) => n.id === m.nodeId);
+                            void desktop.openIde({
+                              worktreePath: m.worktreePath,
+                              sshHost: node?.sshHost ?? null,
+                              editor: "cursor",
+                            });
+                          }}
+                        >
+                          <ExternalLink size={12} /> Open IDE
+                        </button>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          onClick={() => {
+                            const node = nodes.find((n) => n.id === m.nodeId);
+                            void desktop.openTerminal({
+                              worktreePath: m.worktreePath,
+                              sshHost: node?.sshHost ?? null,
+                            });
+                          }}
+                        >
+                          <Terminal size={12} /> Terminal
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>

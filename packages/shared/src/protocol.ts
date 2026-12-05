@@ -9,6 +9,7 @@ import {
   DiscoveredSkillSchema,
   RepoSourceModeSchema,
   RunRoleSchema,
+  type TaskRepoDiff,
 } from "./domain.js";
 
 export const PROTOCOL_VERSION = 1 as const;
@@ -334,6 +335,16 @@ export const NodeExecuteRunRequestSchema = z.object({
 });
 export type NodeExecuteRunRequest = z.infer<typeof NodeExecuteRunRequestSchema>;
 
+export const NodeGetRepoDiffRequestSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+});
+export type NodeGetRepoDiffRequest = z.infer<typeof NodeGetRepoDiffRequestSchema>;
+
 export interface NodeDescriptor {
   id: string;
   name: string;
@@ -366,6 +377,7 @@ export interface NodeExecutor {
   }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }>;
   mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult>;
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void>;
+  getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff>;
   executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,

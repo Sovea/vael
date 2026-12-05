@@ -11,6 +11,10 @@ export interface VaelDesktopBridge {
     sshHost?: string | null;
     editor?: "cursor" | "vscode";
   }): Promise<{ ok: boolean; error?: string }>;
+  openTerminal(payload: {
+    worktreePath: string;
+    sshHost?: string | null;
+  }): Promise<{ ok: boolean; error?: string }>;
   onQuickDelegate(callback: () => void): () => void;
   onFocusTask(callback: (taskId: string) => void): () => void;
 }

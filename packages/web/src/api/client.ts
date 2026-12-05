@@ -8,6 +8,7 @@ import type {
   RepoWithLocations,
   RunRecord,
   TaskDetail,
+  TaskRepoDiff,
   VaelEvent,
 } from "@vael/shared";
 
@@ -103,6 +104,8 @@ export const vaelApi = {
   }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos", input),
 
   listTasks: () => apiFetch<{ tasks: TaskDetail[] }>("GET", "/api/tasks"),
+  getTaskDiff: (taskId: string) =>
+    apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
   createTask: (input: {
     title: string;
     specMd: string;

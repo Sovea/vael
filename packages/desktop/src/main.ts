@@ -12,7 +12,12 @@ import {
   shell,
   Tray,
 } from "electron";
-import type { DesktopNotifyPayload, OpenIdePayload, TrayBadgePayload } from "./preload.js";
+import type {
+  DesktopNotifyPayload,
+  OpenIdePayload,
+  OpenTerminalPayload,
+  TrayBadgePayload,
+} from "./preload.js";
 
 const HUB_URL = process.env.VAEL_HUB_URL ?? "http://127.0.0.1:7420";
 const QUICK_DELEGATE_SHORTCUT = process.env.VAEL_QUICK_SHORTCUT ?? "CommandOrControl+Shift+V";
@@ -165,6 +170,41 @@ function registerIpcHandlers(): void {
         const cmd = editor === "vscode" ? "code" : "cursor";
         await new Promise<void>((resolve, reject) => {
           execFile(cmd, [payload.worktreePath], (err) => (err ? reject(err) : resolve()));
+        });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+  ipcMain.handle(
+    "vael:openTerminal",
+    async (_event, payload: OpenTerminalPayload): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        if (process.platform === "darwin") {
+          const script = payload.sshHost
+            ? `tell application "Terminal" to do script "ssh -t ${payload.sshHost} 'cd ${payload.worktreePath} && exec $SHELL -l'"`
+            : `tell application "Terminal" to do script "cd '${payload.worktreePath.replace(/'/g, "'\\''")}'"`;
+          await new Promise<void>((resolve, reject) => {
+            execFile("osascript", ["-e", script], (err) => (err ? reject(err) : resolve()));
+          });
+          return { ok: true };
+        }
+        if (process.platform === "win32") {
+          const args = payload.sshHost
+            ? ["ssh", "-t", payload.sshHost, `cd ${payload.worktreePath} && exec $SHELL -l`]
+            : ["-d", payload.worktreePath];
+          await new Promise<void>((resolve, reject) => {
+            execFile("wt.exe", args, (err) => (err ? reject(err) : resolve()));
+          });
+          return { ok: true };
+        }
+        // Linux desktop fallback
+        const args = payload.sshHost
+          ? ["-e", "ssh", "-t", payload.sshHost, `cd ${payload.worktreePath} && exec $SHELL -l`]
+          : ["--working-directory", payload.worktreePath];
+        await new Promise<void>((resolve, reject) => {
+          execFile("x-terminal-emulator", args, (err) => (err ? reject(err) : resolve()));
         });
         return { ok: true };
       } catch (err) {

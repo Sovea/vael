@@ -56,12 +56,14 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 ---
 
-## ADR-006: Frontend UI & Thin Desktop Shell
+## ADR-006: Frontend UI, Rich Rendering & Thin Desktop Shell
 
 - **Decision**:
   - **Core Web UI (`packages/web`)**: **React 19 + Vite 8 + `@base-ui/react` + semantic `tokens.css` + CSS Modules**, styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette.
+  - **Diff & Streaming Markdown (Zero Tailwind)**: **`@pierre/diffs`** for the collapsible multi-repo Git Diff Inspector (virtualized, Unified/Split, Shiki highlighting) and **`@pierre/words`** (WASM incremental parser with native CJK support, isolated behind `<MarkdownView>`), sharing `@pierre/highlights`.
   - **State Management**: **Zustand** store consuming `/ws/client` monotonic event streams with fine-grained subscriptions.
-  - **Desktop Client (`packages/desktop`)**: Ultra-thin **Electron** shell with zero business logic; preload bridges only tray badges, native click-to-focus notifications, global quick-delegate hotkey, and local/SSH-Remote IDE launching.
+  - **Desktop Client (`packages/desktop`)**: Ultra-thin **Electron** shell with zero business logic; preload bridges only tray badges, native click-to-focus notifications, global quick-delegate hotkey, and local/SSH-Remote IDE & external terminal launching.
+  - **Notifications & Extensibility**: Core notifications stay strictly client-native (desktop + browser). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
   - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers, mobile devices over Tailscale, and the Electron shell share one exact UI codebase.
 
 ---

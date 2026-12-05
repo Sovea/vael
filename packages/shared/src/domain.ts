@@ -354,3 +354,37 @@ export const AgentConfigInputSchema = z.object({
   envVars: z.record(z.string(), z.string()).optional(),
 });
 export type AgentConfigInput = z.infer<typeof AgentConfigInputSchema>;
+
+export const TaskDiffFileStatusSchema = z.enum([
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+  "untracked",
+]);
+export type TaskDiffFileStatus = z.infer<typeof TaskDiffFileStatusSchema>;
+
+export const TaskDiffFileSchema = z.object({
+  path: z.string(),
+  status: TaskDiffFileStatusSchema,
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  isBinary: z.boolean().default(false),
+  truncated: z.boolean().default(false),
+  patch: z.string(),
+});
+export type TaskDiffFile = z.infer<typeof TaskDiffFileSchema>;
+
+export const TaskRepoDiffSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+  worktreePath: z.string(),
+  totalAdditions: z.number().int().nonnegative(),
+  totalDeletions: z.number().int().nonnegative(),
+  files: z.array(TaskDiffFileSchema),
+  error: z.string().nullable().default(null),
+});
+export type TaskRepoDiff = z.infer<typeof TaskRepoDiffSchema>;

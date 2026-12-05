@@ -14,10 +14,11 @@ import {
   Sun,
   Zap,
 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { getDesktopBridge } from "./bridge/desktop.js";
 import { AgentsView } from "./components/AgentsView.js";
 import { DelegateDialog } from "./components/DelegateDialog.js";
+import { DiffInspectorDrawer } from "./components/DiffInspectorDrawer.js";
 import { NodesView } from "./components/NodesView.js";
 import { ReposView } from "./components/ReposView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
@@ -59,6 +60,7 @@ export function App() {
   const clearError = useVaelStore((s) => s.clearError);
   const bootstrap = useVaelStore((s) => s.bootstrap);
   const connectWebSocket = useVaelStore((s) => s.connectWebSocket);
+  const [diffInspectorOpen, setDiffInspectorOpen] = useState(false);
 
   useEffect(() => {
     void bootstrap().then(() => {
@@ -289,7 +291,10 @@ export function App() {
         )}
 
         {isTaskSection ? (
-          <div className={layout.splitPane}>
+          <div
+            className={layout.splitPane}
+            data-inspector-open={Boolean(selectedTask && diffInspectorOpen)}
+          >
             <section className={layout.listCol}>
               <div className={layout.listHeader}>
                 <span className={layout.listTitle}>
@@ -337,7 +342,11 @@ export function App() {
 
             <section className={layout.detailCol}>
               {selectedTask ? (
-                <TaskDetailView task={selectedTask} />
+                <TaskDetailView
+                  task={selectedTask}
+                  diffInspectorOpen={diffInspectorOpen}
+                  onToggleDiffInspector={() => setDiffInspectorOpen((v) => !v)}
+                />
               ) : (
                 <div className={ui.emptyState} style={{ marginTop: 60 }}>
                   <Zap size={26} />
@@ -348,6 +357,14 @@ export function App() {
                 </div>
               )}
             </section>
+
+            {selectedTask && diffInspectorOpen && (
+              <DiffInspectorDrawer
+                taskId={selectedTask.id}
+                refreshKey={selectedTask.updatedAt}
+                onClose={() => setDiffInspectorOpen(false)}
+              />
+            )}
           </div>
         ) : nav === "agents" ? (
           <AgentsView />

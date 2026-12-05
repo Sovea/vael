@@ -45,6 +45,7 @@ import {
   slugify,
   type TaskDetail,
   type TaskRecord,
+  type TaskRepoDiff,
   type TaskRepoRecord,
   type TaskStatus,
   VaelError,
@@ -1311,6 +1312,65 @@ export class VaelControlPlane {
   async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
     const detailed = await this.mountTaskRepoDetailed(taskId, input);
     return detailed.mount;
+  }
+
+  async getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
+    const activeMounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .orderBy(asc(taskRepos.mountedAt))
+      .all();
+
+    return Promise.all(
+      activeMounts.map(async (mount) => {
+        const executor = this.executors.get(mount.nodeId);
+        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
+        if (!executor || !nodeRow || nodeRow.status !== "online") {
+          return {
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            nodeId: mount.nodeId,
+            branchName: mount.branchName,
+            baseRef: mount.baseRef,
+            worktreePath: mount.worktreePath,
+            totalAdditions: 0,
+            totalDeletions: 0,
+            files: [],
+            error: `Execution node '${mount.nodeId}' is offline`,
+          };
+        }
+
+        try {
+          return await executor.getRepoDiff({
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            nodeId: mount.nodeId,
+            worktreePath: mount.worktreePath,
+            branchName: mount.branchName,
+            baseRef: mount.baseRef,
+          });
+        } catch (err) {
+          return {
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            nodeId: mount.nodeId,
+            branchName: mount.branchName,
+            baseRef: mount.baseRef,
+            worktreePath: mount.worktreePath,
+            totalAdditions: 0,
+            totalDeletions: 0,
+            files: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }),
+    );
   }
 
   async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {

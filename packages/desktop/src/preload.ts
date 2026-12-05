@@ -18,6 +18,11 @@ export interface OpenIdePayload {
   editor?: "cursor" | "vscode";
 }
 
+export interface OpenTerminalPayload {
+  worktreePath: string;
+  sshHost?: string | null;
+}
+
 contextBridge.exposeInMainWorld("vaelDesktop", {
   isElectron: true,
   setTrayBadge: (payload: TrayBadgePayload) => {
@@ -28,6 +33,9 @@ contextBridge.exposeInMainWorld("vaelDesktop", {
   },
   openIde: (payload: OpenIdePayload): Promise<{ ok: boolean; error?: string }> => {
     return ipcRenderer.invoke("vael:openIde", payload);
+  },
+  openTerminal: (payload: OpenTerminalPayload): Promise<{ ok: boolean; error?: string }> => {
+    return ipcRenderer.invoke("vael:openTerminal", payload);
   },
   onQuickDelegate: (callback: () => void): (() => void) => {
     const handler = () => callback();

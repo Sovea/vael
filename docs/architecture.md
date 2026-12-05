@@ -24,6 +24,8 @@
 - No built-in test runner, E2E framework, or heavyweight code-review engine (only a lightweight `artifacts` evidence slot).
 - No static multi-stage YAML workflow editor or rigid gate DSL.
 - No vector database or embedding index (SQLite metadata + keyword search is instant and transparent for tens to hundreds of repositories).
+- No built-in IM integrations (Telegram, Slack, Feishu, etc.) inside `vaeld` core; non-core integrations belong in future out-of-process Event/RPC plugins subscribing to `/ws/client`.
+- No full IDE file-tree editor or full-featured multi-pane terminal multiplexer (Vael provides a cross-repo Diff Inspector and clean escape hatches to external terminals and IDEs).
 - No full Actor P2P Mailbox routing engine in v1 (start with a clean RPC spawn tree while reserving `runs.alias` for purely additive v2 mailbox evolution).
 
 ---
@@ -212,24 +214,28 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
 
 ---
 
-## 6. Client Experience & Visual Identity
+## 6. Client Experience, Diff Inspector & Visual Identity
 
 - **Visual System**: React 19 + `@base-ui/react` headless primitives + CSS Modules + semantic design tokens (`packages/web/src/styles/tokens.css`).
   - **Forged Iron (Default Dark)** & **Parchment (Light)** dual themes built on **Parchment White (`#F3EFE6`)**, **Forged Iron Charcoal (`#1C1E21`)**, **Deep Moss Green (`#233D32`)**, and **Amber Gold (`#D49A3A`)**.
-- **Three-Layer Reach (Desktop + Web/Mobile)**:
+- **Rich Rendering Stack (Zero Tailwind)**:
+  - **Cross-Repo Diff Inspector**: Collapsible right-hand inspector powered by `@pierre/diffs`, aggregating live diffs across every mounted worktree (local or remote node) with Unified/Split switching and Shiki syntax highlighting.
+  - **Streaming Markdown**: Isolated `<MarkdownView>` wrapper over `@pierre/words` (WASM incremental parser + built-in CJK support + shared `@pierre/highlights`).
+- **Client-First Notifications & Escape Hatches**:
   1. **Ambient Tray Badge** (`packages/desktop`): Displays live counts (`!decisions ✓reviews active`) without stealing focus.
-  2. **High-Signal Native Notifications**: Fires only on `decision.requested`, `task.ready_for_review`, and `run.failed`; clicking focuses the exact task.
+  2. **High-Signal Client Notifications**: Fires only on `decision.requested`, `task.ready_for_review`, and `run.failed`; clicking focuses the exact task. External IM notifications stay outside core for future out-of-process plugins.
   3. **Global Quick-Delegate Hotkey (`CommandOrControl+Shift+V`)**: Opens the repo-less delegation modal from anywhere on the desktop.
-  4. **Smart Open in IDE**: Opens local worktrees directly or remote node worktrees via `cursor://vscode-remote/ssh-remote+<sshHost><path>`.
+  4. **Restrained Escape Hatches (IDE & External Terminal)**: Opens local worktrees in Cursor/VSCode or the OS terminal, and remote node worktrees via SSH Remote URI (`cursor://vscode-remote/ssh-remote+<sshHost><path>`).
 
 ---
 
 ## 7. Implementation Roadmap
 
-| Milestone | Scope                                                                                                                                                                                                                             | Status    |
-| :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
-| **M0**    | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                   | Completed |
-| **M1**    | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync           | Completed |
-| **M2a**   | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting | Completed |
-| **M2b**   | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                            | Completed |
-| **M3**    | Away-from-desk notification webhooks (Telegram / Feishu / ntfy), cross-repo Git diff viewer, interactive `/ws/pty` terminal escape hatch, cross-repo PR relation tracking                                                         | Planned   |
+| Milestone  | Scope                                                                                                                                                                                                                             | Status    |
+| :--------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
+| **M0**     | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                   | Completed |
+| **M1**     | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync           | Completed |
+| **M2a**    | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting | Completed |
+| **M2b**    | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                            | Completed |
+| **M3**     | Collapsible Cross-Repo Git Diff Inspector (`@pierre/diffs`, multi-device), WASM Markdown rendering (`@pierre/words`), and desktop external terminal escape hatch                                                                  | Completed |
+| **Future** | Out-of-process Event/RPC plugin system (IM notifications, custom verifiers, cross-repo PR orchestration) and optional on-demand single-session PTY drawer                                                                         | Planned   |

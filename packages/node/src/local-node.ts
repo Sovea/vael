@@ -9,14 +9,17 @@ import {
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
+  type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
+import { collectWorktreeDiff } from "./diff.js";
 import {
   AcpAgentAdapter,
   AcpRegistryManager,
@@ -116,6 +119,10 @@ export class LocalInProcessNode implements NodeExecutor {
 
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
     return this.worktreeManager.unmountRepo(input);
+  }
+
+  getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff> {
+    return collectWorktreeDiff(input);
   }
 
   async executeRun(
