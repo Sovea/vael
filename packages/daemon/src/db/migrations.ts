@@ -255,6 +255,32 @@ ALTER TABLE node_agent_configs ADD COLUMN auth_methods_json TEXT NOT NULL DEFAUL
 ALTER TABLE node_agent_configs ADD COLUMN supports_logout INTEGER NOT NULL DEFAULT 0;
 `,
   },
+  {
+    version: 6,
+    name: "006_agent_profiles_and_orchestration",
+    sql: `
+CREATE TABLE IF NOT EXISTS agent_profiles (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  description           TEXT NOT NULL DEFAULT '',
+  role                  TEXT NOT NULL DEFAULT 'worker',
+  agent_id              TEXT NOT NULL,
+  model                 TEXT NOT NULL DEFAULT 'default',
+  provider_options_json TEXT NOT NULL DEFAULT '{}',
+  permission_mode       TEXT NOT NULL DEFAULT 'auto_edits',
+  read_only             INTEGER NOT NULL DEFAULT 0,
+  node_tags_json        TEXT NOT NULL DEFAULT '[]',
+  instructions          TEXT NOT NULL DEFAULT '',
+  enabled               INTEGER NOT NULL DEFAULT 1,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+ALTER TABLE runs ADD COLUMN profile_id TEXT;
+ALTER TABLE runs ADD COLUMN waiting_for_run_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE runs ADD COLUMN resume_note TEXT;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

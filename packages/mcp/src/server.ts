@@ -4,6 +4,7 @@ import {
   ArtifactKindSchema,
   ArtifactStatusSchema,
   DecisionOptionSchema,
+  PermissionModeSchema,
   RunRoleSchema,
 } from "@vael/shared";
 import { z } from "zod";
@@ -75,6 +76,21 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
+  // 1b. vael_list_profiles
+  server.registerTool(
+    "vael_list_profiles",
+    {
+      title: "List Agent Profiles & Ready Models",
+      description:
+        "Discover configured specialist Agent Profiles (id, role, description, readOnly, nodeTags, bound agent/model) and ready providers across online nodes before delegating work.",
+      inputSchema: {},
+    },
+    async () => {
+      const data = await callHubMcpEndpoint(options, "GET", "/api/mcp/profiles");
+      return asTextResult(data);
+    },
+  );
+
   // 2. vael_search_repos
   server.registerTool(
     "vael_search_repos",
@@ -126,22 +142,28 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     {
       title: "Spawn Child Agent Run",
       description:
-        "Spawn a child agent run inside this task (can use a different ACP agent, model, node, or repo-scoped cwdScope like 'repos/web-app' to inherit that repo's native CLAUDE.md/AGENTS.md & skills).",
+        "Delegate a subtask to a specialist Agent Profile (profileId) or explicit ACP agent/model/node. Use cwdScope='repos/<slug>' to inherit a single repository's native CLAUDE.md/AGENTS.md & skills. Combine with vael_wait_runs to suspend cleanly until parallel children finish.",
       inputSchema: {
-        prompt: z.string().min(1).describe("Clear task prompt for the child run"),
+        prompt: z.string().min(1).describe("Clear task brief for the child run"),
+        profileId: z
+          .string()
+          .optional()
+          .describe(
+            "Agent Profile ID from vael_list_profiles (automatically resolves agent, model, permissions, nodeTags, and instructions)",
+          ),
         agentId: z
           .string()
           .optional()
-          .describe("ACP agent ID (e.g. claude-acp, codex-acp, gemini, mock)"),
-        model: z.string().optional().describe("Target model name"),
+          .describe("Optional explicit ACP agent ID override (e.g. claude-acp, codex-acp, gemini)"),
+        model: z.string().optional().describe("Optional explicit model override"),
         nodeId: z
           .string()
           .optional()
-          .describe("Optional target node ID for cross-device execution"),
+          .describe("Optional explicit target node ID override for cross-device execution"),
         alias: z
           .string()
           .optional()
-          .describe("Logical role handle inside this task (e.g. web-worker, reviewer)"),
+          .describe("Logical handle inside this task (defaults to profileId or role)"),
         role: RunRoleSchema.optional().describe("Role: worker | reviewer | researcher | lead"),
         cwdScope: z
           .string()
@@ -149,6 +171,13 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
           .describe(
             "Working directory scope: '.' (task workspace root) or 'repos/<slug>' (single-repo native context)",
           ),
+        permissionMode: PermissionModeSchema.optional().describe(
+          "Optional permission override: ask | auto_edits | full_auto",
+        ),
+        providerOptions: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe("Optional ACP provider config option overrides"),
         reuseSession: z
           .boolean()
           .optional()
@@ -157,6 +186,30 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
     async (args) => {
       const data = await callHubMcpEndpoint(options, "POST", "/api/mcp/spawn-run", args);
+      return asTextResult(data);
+    },
+  );
+
+  // 4b. vael_wait_runs
+  server.registerTool(
+    "vael_wait_runs",
+    {
+      title: "Suspend Until Child Runs Settle",
+      description:
+        "Register a set of spawned child run IDs and suspend this run cleanly (releasing your process without polling). Once all waited runs finish, Vael automatically resumes your session with their summaries via Delta Sync.",
+      inputSchema: {
+        runIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe("Child run IDs returned by vael_spawn_run"),
+        note: z
+          .string()
+          .optional()
+          .describe("Optional reminder note echoed back to you when your session resumes"),
+      },
+    },
+    async (args) => {
+      const data = await callHubMcpEndpoint(options, "POST", "/api/mcp/wait-runs", args);
       return asTextResult(data);
     },
   );

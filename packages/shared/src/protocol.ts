@@ -94,6 +94,7 @@ export const CreateTaskInputSchema = z
     prompt: z.string().optional(),
     specMd: z.string().default(""),
     preferredNodeId: z.string().optional(),
+    profileId: z.string().optional(),
     defaultAgentId: z.string().optional(),
     defaultModel: z.string().optional(),
     permissionMode: PermissionModeSchema.optional(),
@@ -136,11 +137,12 @@ export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
 
 export const StartRunInputSchema = z.object({
   parentRunId: z.string().optional(),
+  profileId: z.string().min(1).optional(),
   nodeId: z.string().optional(),
   alias: z.string().min(1).optional(),
-  role: RunRoleSchema.default("lead"),
-  agentId: z.string().min(1).default("mock"),
-  model: z.string().min(1).default("default"),
+  role: RunRoleSchema.optional(),
+  agentId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
   cwdScope: z.string().min(1).default("."),
   prompt: z.string().min(1),
   permissionMode: PermissionModeSchema.optional(),
@@ -148,6 +150,12 @@ export const StartRunInputSchema = z.object({
   reuseSession: z.boolean().default(true),
 });
 export type StartRunInput = z.infer<typeof StartRunInputSchema>;
+
+export const WaitRunsInputSchema = z.object({
+  runIds: z.array(z.string().min(1)).min(1),
+  note: z.string().max(1000).optional(),
+});
+export type WaitRunsInput = z.infer<typeof WaitRunsInputSchema>;
 
 export const RequestDecisionInputSchema = z.object({
   title: z.string().min(1),

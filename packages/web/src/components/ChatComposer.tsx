@@ -1,5 +1,11 @@
 import { Popover } from "@base-ui/react/popover";
-import type { AgentCatalogEntry, PermissionMode, RunRole, TaskRepoRecord } from "@vael/shared";
+import type {
+  AgentCatalogEntry,
+  AgentProfile,
+  PermissionMode,
+  RunRole,
+  TaskRepoRecord,
+} from "@vael/shared";
 import {
   AlertCircle,
   ArrowUp,
@@ -7,6 +13,7 @@ import {
   Check,
   ChevronDown,
   FolderGit2,
+  Layers,
   Server,
   Shield,
   Square,
@@ -53,6 +60,7 @@ function saveStickySelection(sel: StickySelection): void {
 
 export interface ChatComposerSubmitPayload {
   prompt: string;
+  profileId?: string;
   agentId: string;
   model: string;
   permissionMode: PermissionMode;
@@ -89,16 +97,23 @@ export function ChatComposer({
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
   const agents = useVaelStore((s) => s.agents);
+  const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const settings = useVaelStore((s) => s.settings);
   const openSettings = useVaelStore((s) => s.openSettings);
 
-  // Strictly show ONLY configured & enabled providers in the composer
+  // Strictly show ONLY configured & enabled providers and enabled profiles in the composer
   const enabledProviders = useMemo(() => agents.filter((a) => a.configured && a.enabled), [agents]);
+  const enabledProfiles = useMemo(
+    () =>
+      profiles.filter((p) => p.enabled && enabledProviders.some((prov) => prov.id === p.agentId)),
+    [profiles, enabledProviders],
+  );
   const onlineNodes = useMemo(() => nodes.filter((n) => n.status === "online"), [nodes]);
 
   const [prompt, setPrompt] = useState("");
+  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("default");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
@@ -196,6 +211,7 @@ export function ChatComposer({
   }, [prompt]);
 
   const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
+  const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
 
   const nonModelConfigOptions = useMemo(() => {
@@ -205,7 +221,26 @@ export function ChatComposer({
     );
   }, [activeProvider]);
 
+  function handleSelectProfile(profile: AgentProfile) {
+    const prov = enabledProviders.find((a) => a.id === profile.agentId);
+    if (!prov) return;
+    setSelectedProfileId(profile.id);
+    setSelectedAgentId(prov.id);
+    setSelectedModel(profile.model || prov.defaultModel || "default");
+    setPermissionMode(profile.readOnly ? "ask" : profile.permissionMode);
+    setRole(profile.role);
+    const nextOpts: Record<string, string> = {};
+    for (const opt of prov.configOptions) {
+      if (opt.category === "model" || opt.id === "model") continue;
+      nextOpts[opt.id] =
+        profile.providerOptions[opt.id] ?? prov.defaultOptions[opt.id] ?? opt.currentValue;
+    }
+    setOptionValues(nextOpts);
+    setPickerOpen(false);
+  }
+
   function handleSelectProviderModel(agent: AgentCatalogEntry, model: string) {
+    setSelectedProfileId(null);
     setSelectedAgentId(agent.id);
     setSelectedModel(model);
     const nextPerm = agent.id === selectedAgentId ? permissionMode : agent.permissionMode;
@@ -267,6 +302,7 @@ export function ChatComposer({
     try {
       await onSubmit({
         prompt: trimmed,
+        profileId: activeProfile?.id,
         agentId: activeProvider.id,
         model: selectedModel || "default",
         permissionMode,
@@ -356,7 +392,7 @@ export function ChatComposer({
                 className={styles.statusDot}
                 data-status={activeProvider?.lastProbeStatus ?? "unknown"}
               />
-              <Bot size={13} />
+              {activeProfile ? <Layers size={13} color="var(--brand-gold)" /> : <Bot size={13} />}
               <span
                 style={{
                   overflow: "hidden",
@@ -364,11 +400,13 @@ export function ChatComposer({
                   whiteSpace: "nowrap",
                 }}
               >
-                {activeProvider
-                  ? `${activeProvider.name}${selectedModel && selectedModel !== "default" ? ` · ${selectedModel}` : ""}`
-                  : isProviderLocked
-                    ? `${selectedAgentId} (disabled)`
-                    : "Select Provider"}
+                {activeProfile
+                  ? `${activeProfile.name}${selectedModel && selectedModel !== "default" ? ` · ${selectedModel}` : ""}`
+                  : activeProvider
+                    ? `${activeProvider.name}${selectedModel && selectedModel !== "default" ? ` · ${selectedModel}` : ""}`
+                    : isProviderLocked
+                      ? `${selectedAgentId} (disabled)`
+                      : "Select Provider"}
               </span>
               <ChevronDown size={12} style={{ opacity: 0.7, flexShrink: 0 }} />
             </Popover.Trigger>
@@ -376,6 +414,55 @@ export function ChatComposer({
             <Popover.Portal>
               <Popover.Positioner sideOffset={6} align="start">
                 <Popover.Popup className={styles.popoverPopup}>
+                  {enabledProfiles.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        paddingBottom: 6,
+                        marginBottom: 6,
+                        borderBottom: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div className={styles.popoverSectionLabel}>
+                        <span className={ui.row} style={{ gap: 6 }}>
+                          <Layers size={11} color="var(--brand-gold)" />
+                          Agent Profiles
+                        </span>
+                      </div>
+                      {enabledProfiles.map((p) => {
+                        const isSelected = selectedProfileId === p.id;
+                        return (
+                          <button
+                            key={`profile:${p.id}`}
+                            type="button"
+                            className={styles.popoverItem}
+                            data-selected={isSelected}
+                            onClick={() => handleSelectProfile(p)}
+                          >
+                            <span
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                textAlign: "left",
+                              }}
+                            >
+                              <span style={{ fontSize: 12.5, fontWeight: 540 }}>{p.name}</span>
+                              <span
+                                className="mono"
+                                style={{ fontSize: 10.5, color: "var(--text-muted)" }}
+                              >
+                                {p.agentId}/{p.model}
+                                {p.readOnly ? " · read-only" : ""}
+                              </span>
+                            </span>
+                            {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {enabledProviders.map((agent) => {
                     const models =
                       agent.models.length > 0 ? agent.models : [agent.defaultModel || "default"];
@@ -391,7 +478,10 @@ export function ChatComposer({
                           </span>
                         </div>
                         {models.map((m) => {
-                          const isSelected = selectedAgentId === agent.id && selectedModel === m;
+                          const isSelected =
+                            !selectedProfileId &&
+                            selectedAgentId === agent.id &&
+                            selectedModel === m;
                           return (
                             <button
                               key={`${agent.id}:${m}`}

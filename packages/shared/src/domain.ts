@@ -163,6 +163,7 @@ export const RunRecordSchema = z.object({
   taskId: z.string(),
   nodeId: z.string(),
   parentRunId: z.string().nullable(),
+  profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
   agentId: z.string(),
@@ -174,6 +175,7 @@ export const RunRecordSchema = z.object({
   providerSessionId: z.string().nullable(),
   currentDispatchId: z.string().nullable(),
   status: RunStatusSchema,
+  waitingForRunIds: z.array(z.string()).default([]),
   summary: z.string().nullable(),
   errorMessage: z.string().nullable(),
   tokenUsage: z.record(z.string(), z.unknown()).nullable(),
@@ -454,6 +456,40 @@ export const GlobalSettingsSchema = z.object({
   scanRoots: z.array(z.string()).default([]),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+
+export const AgentProfileSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().default(""),
+  role: RunRoleSchema.default("worker"),
+  agentId: z.string(),
+  model: z.string().default("default"),
+  providerOptions: z.record(z.string(), z.string()).default({}),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
+  readOnly: z.boolean().default(false),
+  nodeTags: z.array(z.string()).default([]),
+  instructions: z.string().default(""),
+  enabled: z.boolean().default(true),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type AgentProfile = z.infer<typeof AgentProfileSchema>;
+
+export const UpsertAgentProfileInputSchema = z.object({
+  id: z.string().min(1).max(64).optional(),
+  name: z.string().min(1).max(80),
+  description: z.string().max(400).default(""),
+  role: RunRoleSchema.default("worker"),
+  agentId: z.string().min(1),
+  model: z.string().min(1).default("default"),
+  providerOptions: z.record(z.string(), z.string()).default({}),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
+  readOnly: z.boolean().default(false),
+  nodeTags: z.array(z.string()).default([]),
+  instructions: z.string().max(4000).default(""),
+  enabled: z.boolean().default(true),
+});
+export type UpsertAgentProfileInput = z.infer<typeof UpsertAgentProfileInputSchema>;
 
 export const AgentConfigInputSchema = z.object({
   nodeId: z.string().optional(),

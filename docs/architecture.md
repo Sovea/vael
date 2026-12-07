@@ -135,6 +135,7 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 - **Migration 001**: `nodes`, `repos`, `node_repos`, `tasks`, `task_repos`, `provider_sessions`, `runs`, `decisions`, `artifacts`, `port_slots`, `process_groups`, `outbox_commands`, `events`, `idempotency_keys`.
 - **Migration 002**: `vael_settings` (global orchestrator defaults) and `node_agent_configs` (per-node enabled flag, default model, command/args overrides, host-only env secrets).
 - **Migration 003–005**: Configured-provider isolation (`configured`, `discovered_config_options_json`, `discovered_auth_methods_json`, `supports_logout`), per-provider/task `permission_mode` (`ask` / `auto_edits` / `full_auto`) and `provider_options_json`, and persisted `discovered_instructions_json` / `discovered_skills_json` on `task_repos`.
+- **Migration 006**: Universal Models Orchestrator (`agent_profiles` capability profiles with `node_tags_json`, `read_only`, `instructions`, and `runs.profile_id` / `waiting_for_run_ids_json` / `resume_note` for race-free reactive parent wakeup).
 
 ---
 
@@ -199,19 +200,21 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
 - `AcpAgentAdapter` negotiates ACP v2 Preview with v1 fallback via `@agentclientprotocol/sdk`, injects `vael-mcp` via standard `session/new` `mcpServers` (using an absolute `process.execPath` command per ACP v2 rules), and normalizes all stream updates into Vael's `NormalizedRunEvent` union.
 - Built-in `MockProviderAdapter` powers zero-token end-to-end integration tests.
 
-### 5.2 The 9 `vael-mcp` Primitives
+### 5.2 The 11 `vael-mcp` Primitives
 
-| Tool                    | Purpose                                                                          |
-| :---------------------- | :------------------------------------------------------------------------------- |
-| `vael_list_nodes`       | Discover registered execution nodes across devices (OS, tags, online status)     |
-| `vael_search_repos`     | Search cross-device repository metadata for repo-less planning                   |
-| `vael_mount_repo`       | Mount a repo worktree on demand; returns path, branch, instructions & skills     |
-| `vael_spawn_run`        | Spawn a child run with any `agentId`, `model`, `nodeId`, `alias`, and `cwdScope` |
-| `vael_get_run`          | Read status and summary of a run within the same task                            |
-| `vael_get_task_events`  | Slice the durable task event log by `seq` for cross-brain context recovery       |
-| `vael_request_decision` | Post a structured Decision Card and asynchronously suspend the current run       |
-| `vael_publish_artifact` | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot        |
-| `vael_mark_ready`       | Publish the final Decision Brief and transition the task to `ready_for_review`   |
+| Tool                    | Purpose                                                                                           |
+| :---------------------- | :------------------------------------------------------------------------------------------------ |
+| `vael_list_nodes`       | Discover registered execution nodes across devices (OS, tags, online status)                      |
+| `vael_list_profiles`    | Discover user-defined Agent Profiles (`id`, `description`, `readOnly`, `nodeTags`) & ready models |
+| `vael_search_repos`     | Search cross-device repository metadata for repo-less planning                                    |
+| `vael_mount_repo`       | Mount a repo worktree on demand; returns path, branch, instructions & skills                      |
+| `vael_spawn_run`        | Delegate a child run by `profileId` or explicit `agentId`/`model`/`nodeId`/`alias`/`cwdScope`     |
+| `vael_wait_runs`        | Suspend the parent run cleanly (`waiting_children`); Control Plane auto-resumes via Delta Sync    |
+| `vael_get_run`          | Read status and summary of a run within the same task                                             |
+| `vael_get_task_events`  | Slice the durable task event log by `seq` for cross-brain context recovery                        |
+| `vael_request_decision` | Post a structured Decision Card and asynchronously suspend the current run                        |
+| `vael_publish_artifact` | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot                         |
+| `vael_mark_ready`       | Publish the final Decision Brief and transition the task to `ready_for_review`                    |
 
 ---
 
@@ -234,12 +237,13 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
 
 ## 7. Implementation Roadmap
 
-| Milestone  | Scope                                                                                                                                                                                                                                                                                                                                      | Status    |
-| :--------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
-| **M0**     | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                                                                                                                            | Completed |
-| **M1**     | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync                                                                                                                    | Completed |
-| **M2a**    | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting                                                                                                          | Completed |
-| **M2b**    | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                                                                                                                                     | Completed |
-| **M3**     | Collapsible Cross-Repo Git Diff Inspector (`@pierre/diffs`, multi-device), WASM Markdown rendering (`@pierre/words`), and desktop external terminal escape hatch                                                                                                                                                                           | Completed |
-| **M4**     | Conversational Draft Composer & editorial Chat Timeline, strict Configured-Provider isolation, streaming binary setup progress, dynamic ACP Auth & `elicitation/create` flows, ACP `configOptions` & permission policies, unified Settings, `⌘K` Command Palette, keyboard Decision Triage, and Forged Obsidian / Archival Paper UI polish | Completed |
-| **Future** | Out-of-process Event/RPC plugin system (IM notifications, custom verifiers, cross-repo PR orchestration) and optional on-demand single-session PTY drawer                                                                                                                                                                                  | Planned   |
+| Milestone  | Scope                                                                                                                                                                                                                                                                                                                                                                   | Status    |
+| :--------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
+| **M0**     | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                                                                                                                                                         | Completed |
+| **M1**     | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync                                                                                                                                                 | Completed |
+| **M2a**    | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting                                                                                                                                       | Completed |
+| **M2b**    | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                                                                                                                                                                  | Completed |
+| **M3**     | Collapsible Cross-Repo Git Diff Inspector (`@pierre/diffs`, multi-device), WASM Markdown rendering (`@pierre/words`), and desktop external terminal escape hatch                                                                                                                                                                                                        | Completed |
+| **M4**     | Conversational Draft Composer & editorial Chat Timeline, strict Configured-Provider isolation, streaming binary setup progress, dynamic ACP Auth & `elicitation/create` flows, remote OAuth loopback relay, ACP `configOptions` & permission policies, unified Settings, `⌘K` Command Palette, keyboard Decision Triage, and Forged Obsidian / Archival Paper UI polish | Completed |
+| **M5**     | Universal Models Orchestrator: extensible `AgentProfile` capability profiles (with `readOnly`, `nodeTags` affinity, custom instructions), `vael_list_profiles` & `vael_wait_runs` MCP primitives, race-free reactive `waiting_children` parent wakeup via Delta Sync, Settings Profiles UI, Composer Profile handoff, and collapsible Timeline Delegation Cards         | Completed |
+| **Future** | Out-of-process Event/RPC plugin system (IM notifications, custom verifiers, cross-repo PR orchestration) and optional on-demand single-session PTY drawer                                                                                                                                                                                                               | Planned   |

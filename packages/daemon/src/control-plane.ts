@@ -10,6 +10,7 @@ import {
   type AgentInstallResult,
   type AgentProbeResult,
   type AgentProbeStatus,
+  type AgentProfile,
   type AgentSetupProgress,
   type ArtifactRecord,
   type AuthSessionState,
@@ -48,6 +49,7 @@ import {
   type RespondAuthElicitationInput,
   type RespondDecisionInput,
   type RunRecord,
+  type RunRole,
   type RunStatus,
   type ScanReposInput,
   type StartAgentAuthInput,
@@ -59,13 +61,16 @@ import {
   type TaskRepoRecord,
   type TaskStatus,
   type UpdateTaskInput,
+  type UpsertAgentProfileInput,
   VaelError,
   type VaelEvent,
+  type WaitRunsInput,
 } from "@vael/shared";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import pino, { type Logger } from "pino";
 import {
+  agentProfiles,
   artifacts,
   decisions,
   events,
@@ -1461,7 +1466,12 @@ export class VaelControlPlane {
         ? `${resolvedTitle}\n\n${resolvedSpecMd}`
         : resolvedTitle);
 
-    const nodeId = this.resolveTargetNodeId(input.preferredNodeId);
+    const initialProfile = input.profileId ? this.getProfile(input.profileId) : null;
+    const nodeId = input.preferredNodeId
+      ? this.resolveTargetNodeId(input.preferredNodeId)
+      : initialProfile && initialProfile.nodeTags.length > 0
+        ? this.resolveNodeForProfile(undefined, initialProfile.nodeTags)
+        : this.resolveTargetNodeId(undefined);
     const executor = this.getOnlineExecutor(nodeId);
     const taskId = createTaskId();
     const now = Date.now();
@@ -1478,8 +1488,8 @@ export class VaelControlPlane {
           specMd: resolvedSpecMd,
           status: "active",
           preferredNodeId: input.preferredNodeId ?? nodeId,
-          defaultAgentId: input.defaultAgentId ?? null,
-          defaultModel: input.defaultModel ?? null,
+          defaultAgentId: input.defaultAgentId ?? initialProfile?.agentId ?? null,
+          defaultModel: input.defaultModel ?? initialProfile?.model ?? null,
           reviewSummaryMd: null,
           createdAt: now,
           updatedAt: now,
@@ -1540,11 +1550,12 @@ export class VaelControlPlane {
     if (input.autoStart) {
       const settings = this.getSettings();
       await this.startRun(taskId, {
+        profileId: initialProfile?.id,
         role: "lead",
-        alias: "lead",
+        alias: initialProfile?.id ?? "lead",
         nodeId,
-        agentId: input.defaultAgentId ?? settings.defaultLeadAgentId,
-        model: input.defaultModel ?? settings.defaultLeadModel,
+        agentId: input.defaultAgentId ?? initialProfile?.agentId ?? settings.defaultLeadAgentId,
+        model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
         cwdScope: input.cwdScope ?? ".",
         prompt: launchPrompt,
         permissionMode: input.permissionMode,
@@ -1952,6 +1963,207 @@ export class VaelControlPlane {
     });
   }
 
+  // --- Agent Profiles & Universal Models Orchestrator ---
+
+  private mapProfileRow(row: typeof agentProfiles.$inferSelect): AgentProfile {
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      role: (row.role as RunRole) || "worker",
+      agentId: row.agentId,
+      model: row.model,
+      providerOptions: parseStringRecord(row.providerOptionsJson),
+      permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
+      readOnly: row.readOnly === 1,
+      nodeTags: parseJsonArray(row.nodeTagsJson),
+      instructions: row.instructions,
+      enabled: row.enabled === 1,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  listProfiles(options?: { enabledOnly?: boolean }): AgentProfile[] {
+    const rows = this.db
+      .select()
+      .from(agentProfiles)
+      .orderBy(asc(agentProfiles.name))
+      .all()
+      .map((r) => this.mapProfileRow(r));
+    return options?.enabledOnly ? rows.filter((p) => p.enabled) : rows;
+  }
+
+  getProfile(profileId: string): AgentProfile {
+    const row = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, profileId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Agent profile '${profileId}' not found`);
+    }
+    return this.mapProfileRow(row);
+  }
+
+  upsertProfile(input: UpsertAgentProfileInput): AgentProfile {
+    const id = slugify(input.id?.trim() || input.name);
+    const now = Date.now();
+    const existing = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, id)).get();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      if (existing) {
+        this.db
+          .update(agentProfiles)
+          .set({
+            name: input.name.trim(),
+            description: input.description.trim(),
+            role: input.role,
+            agentId: input.agentId,
+            model: input.model,
+            providerOptionsJson: JSON.stringify(input.providerOptions ?? {}),
+            permissionMode: input.permissionMode,
+            readOnly: input.readOnly ? 1 : 0,
+            nodeTagsJson: JSON.stringify(
+              (input.nodeTags ?? []).map((t) => t.trim()).filter(Boolean),
+            ),
+            instructions: input.instructions.trim(),
+            enabled: input.enabled ? 1 : 0,
+            updatedAt: now,
+          })
+          .where(eq(agentProfiles.id, id))
+          .run();
+      } else {
+        this.db
+          .insert(agentProfiles)
+          .values({
+            id,
+            name: input.name.trim(),
+            description: input.description.trim(),
+            role: input.role,
+            agentId: input.agentId,
+            model: input.model,
+            providerOptionsJson: JSON.stringify(input.providerOptions ?? {}),
+            permissionMode: input.permissionMode,
+            readOnly: input.readOnly ? 1 : 0,
+            nodeTagsJson: JSON.stringify(
+              (input.nodeTags ?? []).map((t) => t.trim()).filter(Boolean),
+            ),
+            instructions: input.instructions.trim(),
+            enabled: input.enabled ? 1 : 0,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          type: "profile.upserted",
+          payload: { id, name: input.name.trim(), role: input.role, agentId: input.agentId },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return this.getProfile(id);
+  }
+
+  deleteProfile(profileId: string): { deleted: boolean; id: string } {
+    const existing = this.db
+      .select()
+      .from(agentProfiles)
+      .where(eq(agentProfiles.id, profileId))
+      .get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Agent profile '${profileId}' not found`);
+    }
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      this.db.delete(agentProfiles).where(eq(agentProfiles.id, profileId)).run();
+      emitted.push(
+        this.insertEventInTx({
+          type: "profile.deleted",
+          payload: { id: profileId },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return { deleted: true, id: profileId };
+  }
+
+  private resolveNodeForProfile(preferredNodeId: string | undefined, nodeTags: string[]): string {
+    if (preferredNodeId) {
+      return this.resolveTargetNodeId(preferredNodeId);
+    }
+    if (nodeTags.length > 0) {
+      const required = nodeTags.map((t) => t.toLowerCase());
+      for (const [id, executor] of this.executors.entries()) {
+        const have = new Set(executor.descriptor.tags.map((t) => t.toLowerCase()));
+        if (required.every((tag) => have.has(tag))) {
+          return id;
+        }
+      }
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `No online execution node matches required profile tags: ${nodeTags.join(", ")}`,
+      );
+    }
+    return this.resolveTargetNodeId(undefined);
+  }
+
+  async listOrchestrationCapabilities(): Promise<{
+    profiles: AgentProfile[];
+    readyAgents: Array<{
+      nodeId: string;
+      nodeName: string;
+      nodeTags: string[];
+      agentId: string;
+      name: string;
+      defaultModel: string | null;
+      models: string[];
+      permissionMode: PermissionMode;
+      status: AgentProbeStatus | null;
+    }>;
+  }> {
+    const profiles = this.listProfiles({ enabledOnly: true });
+    const readyAgents: Array<{
+      nodeId: string;
+      nodeName: string;
+      nodeTags: string[];
+      agentId: string;
+      name: string;
+      defaultModel: string | null;
+      models: string[];
+      permissionMode: PermissionMode;
+      status: AgentProbeStatus | null;
+    }> = [];
+
+    for (const [nodeId, executor] of this.executors.entries()) {
+      try {
+        const catalog = await this.listAgents({ nodeId });
+        for (const a of catalog) {
+          if (!a.configured || !a.enabled) continue;
+          readyAgents.push({
+            nodeId,
+            nodeName: executor.descriptor.name,
+            nodeTags: executor.descriptor.tags,
+            agentId: a.id,
+            name: a.name,
+            defaultModel: a.defaultModel ?? null,
+            models: [...new Set([...a.models, ...a.customModels])],
+            permissionMode: a.permissionMode,
+            status: a.lastProbeStatus ?? null,
+          });
+        }
+      } catch {
+        // Skip unreachable node during capability aggregation
+      }
+    }
+
+    return { profiles, readyAgents };
+  }
+
   // --- Runs & Dual-Layer ProviderSession Delta Sync ---
 
   private buildDeltaContextMd(taskId: string, syncedUntilSeq: number): string | null {
@@ -1961,6 +2173,7 @@ export class VaelControlPlane {
         "task.repo.unmounted",
         "run.completed",
         "run.failed",
+        "run.cancelled",
         "decision.requested",
         "decision.answered",
         "artifact.published",
@@ -1978,6 +2191,8 @@ export class VaelControlPlane {
           return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` (${String(p.agentId)}/${String(p.model)}) completed: ${String(p.summary ?? "done")}`;
         case "run.failed":
           return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` failed: ${String(p.error ?? "unknown")}`;
+        case "run.cancelled":
+          return `- [seq=${ev.seq}] Run \`${String(p.runId ?? ev.runId)}\` was cancelled`;
         case "decision.answered":
           return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")} text=${String(p.answerText ?? "")}`;
         case "artifact.published":
@@ -2018,18 +2233,30 @@ export class VaelControlPlane {
       throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
     }
 
-    const nodeId = this.resolveTargetNodeId(input.nodeId ?? task.preferredNodeId);
+    const profile = input.profileId ? this.getProfile(input.profileId) : null;
+    const effectiveRole: RunRole = input.role ?? profile?.role ?? "lead";
+    const effectiveAgentId = input.agentId ?? profile?.agentId ?? task.defaultAgentId ?? "mock";
+    const effectiveModel = input.model ?? profile?.model ?? task.defaultModel ?? "default";
+    const nodeId = input.nodeId
+      ? this.resolveTargetNodeId(input.nodeId)
+      : profile && profile.nodeTags.length > 0
+        ? this.resolveNodeForProfile(undefined, profile.nodeTags)
+        : this.resolveTargetNodeId(task.preferredNodeId);
     const executor = this.getOnlineExecutor(nodeId);
     const runId = createPrefixedId("run");
     const dispatchId = createPrefixedId("dsp");
-    const alias = input.alias ?? input.role;
+    const alias = input.alias ?? profile?.id ?? effectiveRole;
     const now = Date.now();
 
-    const agentCfg = this.getAgentConfigRow(nodeId, input.agentId);
+    const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
     const effectivePermissionMode: PermissionMode =
-      input.permissionMode ?? (agentCfg?.permissionMode as PermissionMode) ?? "auto_edits";
+      input.permissionMode ??
+      (profile?.readOnly ? "ask" : profile?.permissionMode) ??
+      (agentCfg?.permissionMode as PermissionMode) ??
+      "auto_edits";
     const effectiveProviderOptions: Record<string, string> = {
       ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
+      ...(profile?.providerOptions ?? {}),
       ...(input.providerOptions ?? {}),
     };
 
@@ -2051,8 +2278,8 @@ export class VaelControlPlane {
               eq(providerSessions.taskId, taskId),
               eq(providerSessions.nodeId, nodeId),
               eq(providerSessions.alias, alias),
-              eq(providerSessions.agentId, input.agentId),
-              eq(providerSessions.model, input.model),
+              eq(providerSessions.agentId, effectiveAgentId),
+              eq(providerSessions.model, effectiveModel),
             ),
           )
           .get();
@@ -2070,10 +2297,11 @@ export class VaelControlPlane {
           taskId,
           nodeId,
           parentRunId: input.parentRunId ?? null,
+          profileId: profile?.id ?? null,
           alias,
-          role: input.role,
-          agentId: input.agentId,
-          model: input.model,
+          role: effectiveRole,
+          agentId: effectiveAgentId,
+          model: effectiveModel,
           cwdScope: input.cwdScope,
           prompt: input.prompt,
           permissionMode: effectivePermissionMode,
@@ -2081,6 +2309,8 @@ export class VaelControlPlane {
           providerSessionId: resumeProviderSessionId,
           currentDispatchId: dispatchId,
           status: "starting",
+          waitingForRunIdsJson: "[]",
+          resumeNote: null,
           summary: null,
           errorMessage: null,
           tokenUsageJson: null,
@@ -2094,8 +2324,8 @@ export class VaelControlPlane {
         .update(tasks)
         .set({
           status: "active",
-          ...(input.role === "lead"
-            ? { defaultAgentId: input.agentId, defaultModel: input.model }
+          ...(effectiveRole === "lead"
+            ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
             : {}),
           updatedAt: now,
         })
@@ -2111,10 +2341,12 @@ export class VaelControlPlane {
           payload: {
             runId,
             dispatchId,
+            parentRunId: input.parentRunId ?? null,
+            profileId: profile?.id ?? null,
             alias,
-            role: input.role,
-            agentId: input.agentId,
-            model: input.model,
+            role: effectiveRole,
+            agentId: effectiveAgentId,
+            model: effectiveModel,
             cwdScope: input.cwdScope,
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
@@ -2173,6 +2405,49 @@ export class VaelControlPlane {
       ? parseJsonArray(agentCfg.argsOverrideJson)
       : null;
 
+    // Compose profile guardrails & orchestration roster on fresh sessions without bloating resumed cache
+    let effectivePrompt = input.prompt;
+    if (!resumeProviderSessionId) {
+      const prefixBlocks: string[] = [];
+      if (profile && (profile.readOnly || profile.instructions.trim().length > 0)) {
+        const lines = [`[Vael Profile: ${profile.name} (${profile.id})]`];
+        if (profile.readOnly) {
+          lines.push(
+            "Constraint: You are running in READ-ONLY consultation/review mode. Inspect, analyze, and report findings — do not edit files, run mutating commands, or commit changes.",
+          );
+        }
+        if (profile.instructions.trim().length > 0) {
+          lines.push(profile.instructions.trim());
+        }
+        prefixBlocks.push(lines.join("\n"));
+      }
+      if (effectiveRole === "lead") {
+        const enabledProfiles = this.listProfiles({ enabledOnly: true });
+        if (enabledProfiles.length > 0) {
+          const rosterLines = enabledProfiles.map((p) => {
+            const flags = [
+              p.role,
+              p.readOnly ? "read-only" : null,
+              p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
+            ]
+              .filter(Boolean)
+              .join(", ");
+            return `- \`${p.id}\` (${p.name}; ${flags}; ${p.agentId}/${p.model}): ${p.description || "Specialized agent profile"}`;
+          });
+          prefixBlocks.push(
+            [
+              "[Vael Models Orchestrator — Available Agent Profiles]",
+              ...rosterLines,
+              'Orchestration guidance: Handle simple linear edits yourself. For heavy isolated implementation, cross-repo work (`cwdScope: "repos/<slug>"`), cross-device builds, or read-only expert review, delegate via `vael_spawn_run({ profileId, prompt, ... })` and suspend cleanly with `vael_wait_runs({ runIds })` — Vael will automatically resume your session once all delegated runs finish.',
+            ].join("\n"),
+          );
+        }
+      }
+      if (prefixBlocks.length > 0) {
+        effectivePrompt = `${prefixBlocks.join("\n\n")}\n\n---\n\n${input.prompt}`;
+      }
+    }
+
     const execPromise = this.driveRunExecution({
       executor,
       taskId,
@@ -2180,10 +2455,10 @@ export class VaelControlPlane {
       dispatchId,
       nodeId,
       alias,
-      agentId: input.agentId,
-      model: input.model,
+      agentId: effectiveAgentId,
+      model: effectiveModel,
       cwdScope: input.cwdScope,
-      prompt: input.prompt,
+      prompt: effectivePrompt,
       permissionMode: effectivePermissionMode,
       providerOptions: effectiveProviderOptions,
       resumeProviderSessionId,
@@ -2197,6 +2472,7 @@ export class VaelControlPlane {
     this.activeRunPromises.set(runId, execPromise);
     void execPromise.finally(() => {
       this.activeRunPromises.delete(runId);
+      void this.maybeWakeWaitingParents(taskId);
     });
 
     return this.getRun(runId);
@@ -2351,13 +2627,15 @@ export class VaelControlPlane {
           const fresh = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
           if (!fresh || fresh.currentDispatchId !== params.dispatchId) return;
 
-          // If the agent requested a decision during this turn, preserve waiting_decision state!
+          // Preserve waiting_decision or waiting_children if the agent cleanly suspended this turn
           const nextStatus: RunStatus =
             fresh.status === "waiting_decision"
               ? "waiting_decision"
-              : ev.stopReason === "cancelled"
-                ? "cancelled"
-                : "completed";
+              : fresh.status === "waiting_children"
+                ? "waiting_children"
+                : ev.stopReason === "cancelled"
+                  ? "cancelled"
+                  : "completed";
 
           this.db
             .update(runs)
@@ -2365,7 +2643,8 @@ export class VaelControlPlane {
               status: nextStatus,
               summary: summary || fresh.summary,
               providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
-              endedAt: nextStatus === "waiting_decision" ? null : now,
+              endedAt:
+                nextStatus === "waiting_decision" || nextStatus === "waiting_children" ? null : now,
             })
             .where(eq(runs.id, params.runId))
             .run();
@@ -2375,13 +2654,22 @@ export class VaelControlPlane {
               taskId: params.taskId,
               runId: params.runId,
               nodeId: params.nodeId,
-              type: nextStatus === "waiting_decision" ? "run.suspended" : "run.completed",
+              type:
+                nextStatus === "waiting_decision" || nextStatus === "waiting_children"
+                  ? "run.suspended"
+                  : "run.completed",
               payload: {
                 runId: params.runId,
                 alias: params.alias,
                 agentId: params.agentId,
                 model: params.model,
                 stopReason: ev.stopReason,
+                waitingReason:
+                  nextStatus === "waiting_decision"
+                    ? "decision"
+                    : nextStatus === "waiting_children"
+                      ? "children"
+                      : null,
                 summary,
               },
               now,
@@ -2606,7 +2894,222 @@ export class VaelControlPlane {
     if (executor) {
       await executor.cancelRun(runId);
     }
+    void this.maybeWakeWaitingParents(run.taskId);
     return this.getRun(runId);
+  }
+
+  // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
+
+  waitForRuns(
+    taskId: string,
+    parentRunId: string,
+    input: WaitRunsInput,
+  ): {
+    status: "waiting" | "already_settled";
+    runIds: string[];
+    runs: Array<{
+      id: string;
+      alias: string;
+      profileId: string | null;
+      status: RunStatus;
+      summary: string | null;
+      errorMessage: string | null;
+    }>;
+    instruction: string;
+  } {
+    const uniqueRunIds = [...new Set(input.runIds)];
+    if (uniqueRunIds.includes(parentRunId)) {
+      throw new VaelError("VALIDATION_ERROR", "A run cannot wait on itself");
+    }
+
+    const parent = this.db.select().from(runs).where(eq(runs.id, parentRunId)).get();
+    if (!parent || parent.taskId !== taskId) {
+      throw new VaelError("NOT_FOUND", `Parent run '${parentRunId}' not found in task '${taskId}'`);
+    }
+
+    const targets = this.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.taskId, taskId), inArray(runs.id, uniqueRunIds)))
+      .all();
+
+    if (targets.length !== uniqueRunIds.length) {
+      const found = new Set(targets.map((r) => r.id));
+      const missing = uniqueRunIds.filter((id) => !found.has(id));
+      throw new VaelError(
+        "NOT_FOUND",
+        `Unknown run ID(s) in task '${taskId}': ${missing.join(", ")}`,
+      );
+    }
+
+    const terminal = new Set<string>(["completed", "failed", "cancelled"]);
+    const summaries = targets.map((r) => ({
+      id: r.id,
+      alias: r.alias,
+      profileId: r.profileId ?? null,
+      status: r.status as RunStatus,
+      summary: r.summary,
+      errorMessage: r.errorMessage,
+    }));
+
+    if (targets.every((r) => terminal.has(r.status))) {
+      return {
+        status: "already_settled",
+        runIds: uniqueRunIds,
+        runs: summaries,
+        instruction: "All requested child runs have already settled. You may continue immediately.",
+      };
+    }
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      this.db
+        .update(runs)
+        .set({
+          status: "waiting_children",
+          waitingForRunIdsJson: JSON.stringify(uniqueRunIds),
+          resumeNote: input.note?.trim() || null,
+        })
+        .where(eq(runs.id, parentRunId))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          runId: parentRunId,
+          nodeId: parent.nodeId,
+          type: "run.waiting_children",
+          payload: {
+            runId: parentRunId,
+            waitingForRunIds: uniqueRunIds,
+            note: input.note?.trim() || null,
+          },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+
+    return {
+      status: "waiting",
+      runIds: uniqueRunIds,
+      runs: summaries,
+      instruction:
+        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once all delegated runs finish.",
+    };
+  }
+
+  private async maybeWakeWaitingParents(taskId: string): Promise<void> {
+    await this.taskLock.withLock(`wake:${taskId}`, async () => {
+      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task || task.status === "completed" || task.status === "killed") return;
+
+      const waitingParents = this.db
+        .select()
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), eq(runs.status, "waiting_children")))
+        .all();
+
+      const terminal = new Set<string>(["completed", "failed", "cancelled"]);
+
+      for (const parent of waitingParents) {
+        // Wait until the parent's own ACP turn has completely unwound
+        if (this.activeRunPromises.has(parent.id)) continue;
+
+        const waitIds = parseJsonArray(parent.waitingForRunIdsJson);
+        if (waitIds.length === 0) continue;
+
+        const children = this.db
+          .select()
+          .from(runs)
+          .where(and(eq(runs.taskId, taskId), inArray(runs.id, waitIds)))
+          .all();
+        if (children.length < waitIds.length) continue;
+        if (!children.every((c) => terminal.has(c.status))) continue;
+
+        const now = Date.now();
+        const emitted: VaelEvent[] = [];
+        let claimed = false;
+
+        this.sqlite.transaction(() => {
+          const fresh = this.db.select().from(runs).where(eq(runs.id, parent.id)).get();
+          if (
+            fresh?.status !== "waiting_children" ||
+            parseJsonArray(fresh.waitingForRunIdsJson).length === 0
+          ) {
+            return;
+          }
+          claimed = true;
+          this.db
+            .update(runs)
+            .set({
+              status: "completed",
+              waitingForRunIdsJson: "[]",
+              endedAt: fresh.endedAt ?? now,
+            })
+            .where(eq(runs.id, parent.id))
+            .run();
+
+          emitted.push(
+            this.insertEventInTx({
+              taskId,
+              runId: parent.id,
+              nodeId: parent.nodeId,
+              type: "run.children_settled",
+              payload: {
+                parentRunId: parent.id,
+                settledRunIds: waitIds,
+              },
+              now,
+            }),
+          );
+        })();
+
+        if (!claimed) continue;
+        this.emitEvents(emitted);
+
+        const resultLines = children.map((c) => {
+          const label = c.profileId ? `${c.alias} [profile:${c.profileId}]` : c.alias;
+          const detail =
+            c.status === "failed"
+              ? `ERROR: ${c.errorMessage ?? "unknown error"}`
+              : (c.summary ?? "completed");
+          return `- **${label}** (\`${c.id}\`, ${c.agentId}/${c.model}, cwd=\`${c.cwdScope}\`) → **${c.status}**:\n  ${detail}`;
+        });
+
+        const resumePrompt = [
+          "All delegated child runs you were waiting on have settled:",
+          "",
+          ...resultLines,
+          ...(parent.resumeNote ? ["", `Your continuation note: ${parent.resumeNote}`] : []),
+          "",
+          "Please synthesize these results and continue the task.",
+        ].join("\n");
+
+        try {
+          await this.startRun(taskId, {
+            parentRunId: parent.parentRunId ?? undefined,
+            profileId: parent.profileId ?? undefined,
+            nodeId: parent.nodeId,
+            alias: parent.alias,
+            role: parent.role as RunRole,
+            agentId: parent.agentId,
+            model: parent.model,
+            cwdScope: parent.cwdScope,
+            prompt: resumePrompt,
+            permissionMode: (parent.permissionMode as PermissionMode) || "auto_edits",
+            providerOptions: parseStringRecord(parent.providerOptionsJson),
+            reuseSession: true,
+          });
+        } catch (err) {
+          this.logger.warn(
+            { err, taskId, parentRunId: parent.id },
+            "Failed to automatically resume parent run after children settled",
+          );
+        }
+      }
+    });
   }
 
   // --- Async Suspend & Resume Decisions ---
@@ -3493,6 +3996,7 @@ export class VaelControlPlane {
       taskId: row.taskId,
       nodeId: row.nodeId,
       parentRunId: row.parentRunId,
+      profileId: row.profileId ?? null,
       alias: row.alias,
       role: row.role as RunRecord["role"],
       agentId: row.agentId,
@@ -3504,6 +4008,7 @@ export class VaelControlPlane {
       providerSessionId: row.providerSessionId,
       currentDispatchId: row.currentDispatchId,
       status: row.status as RunStatus,
+      waitingForRunIds: parseJsonArray(row.waitingForRunIdsJson),
       summary: row.summary,
       errorMessage: row.errorMessage,
       tokenUsage: row.tokenUsageJson ? parseJsonRecord(row.tokenUsageJson) : null,

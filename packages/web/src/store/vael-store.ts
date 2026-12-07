@@ -1,6 +1,7 @@
 import type {
   AgentCatalogEntry,
   AgentProbeResult,
+  AgentProfile,
   AgentSetupProgress,
   AuthSessionState,
   GlobalSettings,
@@ -10,14 +11,15 @@ import type {
   RespondAuthElicitationInput,
   StartAgentAuthInput,
   TaskDetail,
+  UpsertAgentProfileInput,
   VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 
-export type SettingsTab = "providers" | "repos" | "nodes";
-export type NavSection = "tasks" | "settings" | "providers" | "repos" | "nodes";
+export type SettingsTab = "providers" | "profiles" | "repos" | "nodes";
+export type NavSection = "tasks" | "settings" | "providers" | "profiles" | "repos" | "nodes";
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
 
@@ -34,6 +36,7 @@ interface VaelStoreState {
   settings: GlobalSettings;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
+  profiles: AgentProfile[];
   probeResults: Record<string, AgentProbeResult>;
   agentProgress: Record<string, AgentSetupProgress>;
   authSessions: Record<string, AuthSessionState>;
@@ -55,6 +58,9 @@ interface VaelStoreState {
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
+  refreshProfiles: () => Promise<void>;
+  upsertProfile: (input: UpsertAgentProfileInput) => Promise<AgentProfile>;
+  deleteProfile: (profileId: string) => Promise<void>;
   probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   setupAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   installAgent: (agentId: string, nodeId?: string) => Promise<void>;
@@ -129,6 +135,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
   nodes: [],
   agents: [],
+  profiles: [],
   probeResults: {},
   agentProgress: {},
   authSessions: {},
@@ -143,7 +150,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   setNav(nav) {
-    if (nav === "providers" || nav === "repos" || nav === "nodes") {
+    if (nav === "providers" || nav === "profiles" || nav === "repos" || nav === "nodes") {
       set({ nav: "settings", settingsTab: nav });
     } else {
       set({ nav });
@@ -177,14 +184,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async bootstrap() {
     try {
-      const [settingsRes, nodesRes, reposRes, tasksRes, agentsRes, eventsRes] = await Promise.all([
-        vaelApi.getSettings(),
-        vaelApi.listNodes(),
-        vaelApi.listRepos(),
-        vaelApi.listTasks(),
-        vaelApi.listAgents(false),
-        vaelApi.listEvents(0),
-      ]);
+      const [settingsRes, nodesRes, reposRes, tasksRes, agentsRes, profilesRes, eventsRes] =
+        await Promise.all([
+          vaelApi.getSettings(),
+          vaelApi.listNodes(),
+          vaelApi.listRepos(),
+          vaelApi.listTasks(),
+          vaelApi.listAgents(false),
+          vaelApi.listProfiles(false),
+          vaelApi.listEvents(0),
+        ]);
 
       const maxSeq = eventsRes.events[eventsRes.events.length - 1]?.seq ?? 0;
       const tasks = tasksRes.tasks;
@@ -205,6 +214,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         repos: reposRes.repos,
         tasks,
         agents: agentsRes.agents,
+        profiles: profilesRes.profiles,
         events: eventsRes.events,
         lastSeq: maxSeq,
         selectedTaskId: nextSelected,
@@ -237,6 +247,22 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
     const { agents } = await vaelApi.listAgents(forceRegistryRefresh, targetNode);
     set({ agents });
+  },
+
+  async refreshProfiles() {
+    const { profiles } = await vaelApi.listProfiles(false);
+    set({ profiles });
+  },
+
+  async upsertProfile(input) {
+    const { profile } = await vaelApi.upsertProfile(input);
+    await get().refreshProfiles();
+    return profile;
+  },
+
+  async deleteProfile(profileId) {
+    await vaelApi.deleteProfile(profileId);
+    await get().refreshProfiles();
   },
 
   async probeAgent(agentId, nodeId) {
@@ -413,6 +439,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               void get().refreshNodes();
             } else if (ev.type.startsWith("agent.")) {
               void get().refreshAgents(false);
+            } else if (ev.type.startsWith("profile.")) {
+              void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {
               void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
             } else if (ev.type !== "run.delta") {

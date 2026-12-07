@@ -32,7 +32,9 @@ import {
   StartRunInputSchema,
   TaskStatusSchema,
   UpdateTaskInputSchema,
+  UpsertAgentProfileInputSchema,
   VaelError,
+  WaitRunsInputSchema,
 } from "@vael/shared";
 import { Hono } from "hono";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -228,6 +230,32 @@ export class VaelServer {
       return c.json({ result });
     });
 
+    // --- Agent Profiles (Universal Models Orchestrator) ---
+    app.get("/api/profiles", (c) => {
+      const enabledOnly = c.req.query("enabledOnly") === "true";
+      return c.json({ profiles: this.controlPlane.listProfiles({ enabledOnly }) });
+    });
+
+    app.post("/api/profiles", async (c) => {
+      const body = UpsertAgentProfileInputSchema.parse(await c.req.json());
+      const profile = this.controlPlane.upsertProfile(body);
+      return c.json({ profile }, 201);
+    });
+
+    app.put("/api/profiles/:id", async (c) => {
+      const body = UpsertAgentProfileInputSchema.parse({
+        ...(await c.req.json()),
+        id: c.req.param("id"),
+      });
+      const profile = this.controlPlane.upsertProfile(body);
+      return c.json({ profile });
+    });
+
+    app.delete("/api/profiles/:id", (c) => {
+      const result = this.controlPlane.deleteProfile(c.req.param("id"));
+      return c.json(result);
+    });
+
     // --- Inbox ---
     app.get("/api/inbox", (c) => c.json({ inbox: this.controlPlane.getInbox() }));
 
@@ -336,6 +364,12 @@ export class VaelServer {
       return c.json({ nodes: this.controlPlane.listNodes() });
     });
 
+    app.get("/api/mcp/profiles", async (c) => {
+      this.authenticateMcpHeader(c.req.header("authorization"));
+      const caps = await this.controlPlane.listOrchestrationCapabilities();
+      return c.json(caps);
+    });
+
     app.get("/api/mcp/repos", (c) => {
       this.authenticateMcpHeader(c.req.header("authorization"));
       return c.json({ repos: this.controlPlane.listRepos(c.req.query("q")) });
@@ -356,6 +390,13 @@ export class VaelServer {
       });
       const run = await this.controlPlane.startRun(claims.taskId, body);
       return c.json({ run }, 201);
+    });
+
+    app.post("/api/mcp/wait-runs", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = WaitRunsInputSchema.parse(await c.req.json());
+      const result = this.controlPlane.waitForRuns(claims.taskId, claims.runId, body);
+      return c.json(result);
     });
 
     app.get("/api/mcp/runs/:runId", (c) => {

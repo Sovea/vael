@@ -126,6 +126,7 @@ export const runs = sqliteTable("runs", {
     .notNull()
     .references(() => nodes.id),
   parentRunId: text("parent_run_id"),
+  profileId: text("profile_id"),
   alias: text("alias").notNull(),
   role: text("role").notNull(),
   agentId: text("agent_id").notNull(),
@@ -137,6 +138,8 @@ export const runs = sqliteTable("runs", {
   providerSessionId: text("provider_session_id"),
   currentDispatchId: text("current_dispatch_id"),
   status: text("status").notNull(),
+  waitingForRunIdsJson: text("waiting_for_run_ids_json").notNull().default("[]"),
+  resumeNote: text("resume_note"),
   summary: text("summary"),
   errorMessage: text("error_message"),
   tokenUsageJson: text("token_usage_json"),
@@ -248,6 +251,23 @@ export const idempotencyKeys = sqliteTable("idempotency_keys", {
 export const vaelSettings = sqliteTable("vael_settings", {
   key: text("key").primaryKey(),
   valueJson: text("value_json").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const agentProfiles = sqliteTable("agent_profiles", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  role: text("role").notNull().default("worker"),
+  agentId: text("agent_id").notNull(),
+  model: text("model").notNull().default("default"),
+  providerOptionsJson: text("provider_options_json").notNull().default("{}"),
+  permissionMode: text("permission_mode").notNull().default("auto_edits"),
+  readOnly: integer("read_only").notNull().default(0),
+  nodeTagsJson: text("node_tags_json").notNull().default("[]"),
+  instructions: text("instructions").notNull().default(""),
+  enabled: integer("enabled").notNull().default(1),
+  createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
 

@@ -3,6 +3,7 @@ import type {
   AgentConfigInput,
   AgentInstallResult,
   AgentProbeResult,
+  AgentProfile,
   AuthSessionState,
   GlobalSettings,
   NodeRecord,
@@ -13,6 +14,7 @@ import type {
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
+  UpsertAgentProfileInput,
   VaelEvent,
 } from "@vael/shared";
 
@@ -138,6 +140,19 @@ export const vaelApi = {
       `/api/agents/${encodeURIComponent(agentId)}/config${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
 
+  listProfiles: (enabledOnly = false) =>
+    apiFetch<{ profiles: AgentProfile[] }>(
+      "GET",
+      `/api/profiles${enabledOnly ? "?enabledOnly=true" : ""}`,
+    ),
+  upsertProfile: (input: UpsertAgentProfileInput) =>
+    apiFetch<{ profile: AgentProfile }>("POST", "/api/profiles", input),
+  deleteProfile: (profileId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/api/profiles/${encodeURIComponent(profileId)}`,
+    ),
+
   listRepos: (q?: string) =>
     apiFetch<{ repos: RepoWithLocations[] }>(
       "GET",
@@ -161,6 +176,7 @@ export const vaelApi = {
     prompt?: string;
     specMd?: string;
     preferredNodeId?: string;
+    profileId?: string;
     defaultAgentId?: string;
     defaultModel?: string;
     permissionMode?: "ask" | "auto_edits" | "full_auto";
@@ -186,8 +202,9 @@ export const vaelApi = {
     taskId: string,
     input: {
       prompt: string;
-      agentId: string;
-      model: string;
+      profileId?: string;
+      agentId?: string;
+      model?: string;
       alias?: string;
       role?: "lead" | "worker" | "reviewer" | "researcher";
       cwdScope?: string;

@@ -1,7 +1,8 @@
-import { ArrowLeft, Bot, FolderGit2, Server } from "lucide-react";
+import { ArrowLeft, Bot, FolderGit2, Layers, Server } from "lucide-react";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import ui from "../styles/ui.module.css";
 import { NodesView } from "./NodesView.js";
+import { ProfilesView } from "./ProfilesView.js";
 import { ProvidersView } from "./ProvidersView.js";
 import { ReposView } from "./ReposView.js";
 
@@ -10,10 +11,12 @@ export function SettingsView() {
   const openSettings = useVaelStore((s) => s.openSettings);
   const setNav = useVaelStore((s) => s.setNav);
   const agents = useVaelStore((s) => s.agents);
+  const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
 
   const configuredProviders = agents.filter((a) => a.configured && a.enabled).length;
+  const enabledProfiles = profiles.filter((p) => p.enabled).length;
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
 
   const tabs: Array<{ id: SettingsTab; label: string; count: string; icon: React.ReactNode }> = [
@@ -22,6 +25,12 @@ export function SettingsView() {
       label: "Providers",
       count: String(configuredProviders),
       icon: <Bot size={14} />,
+    },
+    {
+      id: "profiles",
+      label: "Profiles",
+      count: String(enabledProfiles),
+      icon: <Layers size={14} />,
     },
     {
       id: "repos",
@@ -95,6 +104,8 @@ export function SettingsView() {
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
         {settingsTab === "providers" ? (
           <ProvidersView />
+        ) : settingsTab === "profiles" ? (
+          <ProfilesView />
         ) : settingsTab === "repos" ? (
           <ReposView />
         ) : (

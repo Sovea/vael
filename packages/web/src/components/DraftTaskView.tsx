@@ -18,6 +18,7 @@ export function DraftTaskView() {
   async function handleStartTask(payload: ChatComposerSubmitPayload) {
     const { task } = await vaelApi.createTask({
       prompt: payload.prompt,
+      profileId: payload.profileId,
       preferredNodeId: payload.nodeId,
       defaultAgentId: payload.agentId,
       defaultModel: payload.model,

@@ -399,6 +399,67 @@
   font-size: 12px;
 }
 
+/* Delegated Child Run Card (collapsed lineage view) */
+.delegationCard {
+  border: 1px solid var(--border-hairline);
+  border-left: 2.5px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.delegationCard[data-status="running"],
+.delegationCard[data-status="starting"] {
+  border-left-color: var(--status-active);
+}
+
+.delegationCard[data-status="failed"] {
+  border-left-color: var(--status-failed);
+}
+
+.delegationCard[data-status="waiting_decision"],
+.delegationCard[data-status="waiting_children"] {
+  border-left-color: var(--brand-gold);
+}
+
+.delegationSummary {
+  cursor: pointer;
+  list-style: none;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  user-select: none;
+}
+
+.delegationSummary::-webkit-details-marker {
+  display: none;
+}
+
+.delegationSummary:hover {
+  background: var(--bg-surface-hover);
+}
+
+.delegationBody {
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.delegationBrief {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
 .composerDock {
   padding: 10px 28px 18px;
   background: var(--bg-canvas);

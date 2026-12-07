@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { Bot, FolderGit2, Moon, Plus, Search, Server, Sun } from "lucide-react";
+import { Bot, FolderGit2, Layers, Moon, Plus, Search, Server, Sun } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
@@ -57,6 +57,14 @@ export function CommandPalette({
         hint: "Agents & auth",
         icon: <Bot size={14} />,
         run: () => openSettings("providers"),
+      },
+      {
+        id: "act:profiles",
+        group: "Actions",
+        title: "Settings: Agent Profiles",
+        hint: "Models orchestrator",
+        icon: <Layers size={14} />,
+        run: () => openSettings("profiles"),
       },
       {
         id: "act:repos",

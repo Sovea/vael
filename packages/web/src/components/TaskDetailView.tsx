@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   FolderGit2,
   GitBranch,
+  Layers,
   MoreHorizontal,
   PanelLeft,
   PanelRight,
@@ -190,6 +191,27 @@ interface ToolActivityItem {
   status: "running" | "completed" | "failed";
 }
 
+function formatRunDuration(run: RunRecord): string | null {
+  if (!run.startedAt || !run.endedAt || run.endedAt < run.startedAt) return null;
+  const ms = run.endedAt - run.startedAt;
+  if (ms < 1000) return `${ms}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatRunTokens(tokenUsage: Record<string, unknown> | null): string | null {
+  if (!tokenUsage) return null;
+  const inp = typeof tokenUsage.inputTokens === "number" ? tokenUsage.inputTokens : 0;
+  const out = typeof tokenUsage.outputTokens === "number" ? tokenUsage.outputTokens : 0;
+  const total = inp + out;
+  if (total <= 0) return null;
+  if (total >= 1000) return `${(total / 1000).toFixed(1)}k tok`;
+  return `${total} tok`;
+}
+
 function RunTurn({
   run,
   prevRun,
@@ -197,6 +219,7 @@ function RunTurn({
   decisions,
   primaryPendingDecisionId,
   agentDisplayName,
+  profileDisplayName,
 }: {
   run: RunRecord;
   prevRun: RunRecord | null;
@@ -204,6 +227,7 @@ function RunTurn({
   decisions: DecisionRecord[];
   primaryPendingDecisionId: string | null;
   agentDisplayName: string;
+  profileDisplayName: string | null;
 }) {
   const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
     const assistantParts: string[] = [];
@@ -250,10 +274,142 @@ function RunTurn({
   }, [runEvents, run.summary]);
 
   const isStreaming = run.status === "running" || run.status === "starting";
+  const isDelegatedChild = Boolean(run.parentRunId);
+  const durationLabel = formatRunDuration(run);
+  const tokenLabel = formatRunTokens(run.tokenUsage);
   const optionEntries = Object.entries(run.providerOptions ?? {});
   const brainChanged =
-    prevRun !== null && (prevRun.agentId !== run.agentId || prevRun.model !== run.model);
-  const showHandoffDivider = brainChanged || hasDeltaContext;
+    !isDelegatedChild &&
+    prevRun !== null &&
+    (prevRun.agentId !== run.agentId || prevRun.model !== run.model);
+  const showHandoffDivider = !isDelegatedChild && (brainChanged || hasDeltaContext);
+
+  if (isDelegatedChild) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <details
+          className={styles.delegationCard}
+          data-status={run.status}
+          open={isStreaming || run.status === "failed" || decisions.length > 0}
+        >
+          <summary className={styles.delegationSummary}>
+            <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
+              <Layers size={13} color="var(--brand-gold)" />
+              <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
+                {profileDisplayName ?? run.alias}
+              </strong>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                {agentDisplayName}
+                {run.model !== "default" ? ` · ${run.model}` : ""}
+              </span>
+              {run.cwdScope !== "." && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  {run.cwdScope}
+                </span>
+              )}
+            </div>
+            <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
+              {tokenLabel && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {tokenLabel}
+                </span>
+              )}
+              {durationLabel && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {durationLabel}
+                </span>
+              )}
+              <span
+                className={ui.badge}
+                data-tone={
+                  run.status === "completed"
+                    ? "review"
+                    : run.status === "failed"
+                      ? "failed"
+                      : run.status === "waiting_decision" || run.status === "waiting_children"
+                        ? "decision"
+                        : "active"
+                }
+              >
+                {isStreaming ? "Working" : run.status.replace(/_/g, " ")}
+              </span>
+            </div>
+          </summary>
+
+          <div className={styles.delegationBody}>
+            <div className={styles.delegationBrief}>{run.prompt}</div>
+
+            {thoughtText.trim().length > 0 && (
+              <details className={styles.activityDetails}>
+                <summary className={styles.activitySummary}>
+                  <Brain size={13} /> Reasoning
+                </summary>
+                <div style={{ marginTop: 8, color: "var(--text-secondary)", fontSize: 13 }}>
+                  <MarkdownView content={thoughtText} />
+                </div>
+              </details>
+            )}
+
+            {tools.length > 0 && (
+              <details className={styles.activityDetails}>
+                <summary className={styles.activitySummary}>
+                  <Wrench size={13} /> {tools.length} tool call{tools.length > 1 ? "s" : ""}
+                </summary>
+                <div style={{ marginTop: 6 }}>
+                  {tools.map((t) => (
+                    <div key={t.id} className={styles.toolRow}>
+                      <span className="mono">{t.name}</span>
+                      <span
+                        className={ui.badge}
+                        data-tone={
+                          t.status === "completed"
+                            ? "review"
+                            : t.status === "failed"
+                              ? "failed"
+                              : "active"
+                        }
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+
+            {assistantText.trim().length > 0 ? (
+              <MarkdownView content={assistantText} />
+            ) : isStreaming ? (
+              <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Working...</span>
+            ) : null}
+
+            {run.errorMessage && (
+              <div
+                style={{
+                  padding: "10px 14px",
+                  borderLeft: "2px solid var(--status-failed)",
+                  background: "var(--status-failed-bg)",
+                  borderRadius: "var(--radius-sm)",
+                  color: "var(--status-failed)",
+                  fontSize: 12.5,
+                }}
+              >
+                {run.errorMessage}
+              </div>
+            )}
+          </div>
+        </details>
+
+        {decisions.map((d) => (
+          <DecisionCard
+            key={d.id}
+            decision={d}
+            isPrimaryPending={d.id === primaryPendingDecisionId}
+          />
+        ))}
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -261,7 +417,8 @@ function RunTurn({
         <div className={styles.handoffDivider}>
           <span className={styles.handoffBadge}>
             <ArrowRightLeft size={11} color="var(--brand-gold)" />
-            {hasDeltaContext ? "Context synced to" : "Switched to"} {agentDisplayName}
+            {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
+            {profileDisplayName ? `${profileDisplayName} · ${agentDisplayName}` : agentDisplayName}
             {run.model !== "default" ? ` (${run.model})` : ""}
           </span>
         </div>
@@ -271,6 +428,18 @@ function RunTurn({
       <div className={styles.userTurn}>
         <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.58 }}>{run.prompt}</div>
         <div className={styles.userTurnMeta}>
+          {profileDisplayName && (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
+                color: "var(--text-secondary)",
+              }}
+            >
+              <Layers size={10} color="var(--brand-gold)" /> {profileDisplayName}
+            </span>
+          )}
           <span>{agentDisplayName}</span>
           {run.model !== "default" && <span className="mono">{run.model}</span>}
           {run.role !== "lead" && <span>{run.role}</span>}
@@ -291,8 +460,11 @@ function RunTurn({
         <div className={styles.agentTurnHeader}>
           <div className={ui.row} style={{ gap: 8 }}>
             <strong style={{ color: "var(--text-primary)", fontSize: 13 }}>
-              {agentDisplayName}
+              {profileDisplayName ?? agentDisplayName}
             </strong>
+            {profileDisplayName && (
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{agentDisplayName}</span>
+            )}
             {run.model !== "default" && (
               <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                 {run.model}
@@ -302,20 +474,39 @@ function RunTurn({
               <span
                 className={ui.badge}
                 data-tone={
-                  run.status === "waiting_decision"
+                  run.status === "waiting_decision" || run.status === "waiting_children"
                     ? "decision"
                     : run.status === "failed"
                       ? "failed"
                       : "active"
                 }
               >
-                {isStreaming ? "Working" : run.status.replace(/_/g, " ")}
+                {isStreaming
+                  ? "Working"
+                  : run.status === "waiting_children" && run.waitingForRunIds.length > 0
+                    ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
+                    : run.status.replace(/_/g, " ")}
               </span>
             )}
           </div>
-          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-            {new Date(run.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-          </span>
+          <div className={ui.row} style={{ gap: 8 }}>
+            {tokenLabel && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {tokenLabel}
+              </span>
+            )}
+            {durationLabel && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {durationLabel}
+              </span>
+            )}
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {new Date(run.createdAt).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              })}
+            </span>
+          </div>
         </div>
 
         {thoughtText.trim().length > 0 && (
@@ -420,6 +611,7 @@ export function TaskDetailView({
 }) {
   const repos = useVaelStore((s) => s.repos);
   const agents = useVaelStore((s) => s.agents);
+  const profiles = useVaelStore((s) => s.profiles);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
 
@@ -459,6 +651,14 @@ export function TaskDetailView({
     }
     return map;
   }, [agents]);
+
+  const profileNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of profiles) {
+      map.set(p.id, p.name);
+    }
+    return map;
+  }, [profiles]);
 
   const squadMembers = useMemo<SquadMember[]>(() => {
     const map = new Map<string, SquadMember>();
@@ -529,9 +729,10 @@ export function TaskDetailView({
   async function handleSendMessage(payload: ChatComposerSubmitPayload) {
     await vaelApi.startRun(task.id, {
       prompt: payload.prompt,
+      profileId: payload.profileId,
       agentId: payload.agentId,
       model: payload.model,
-      alias: payload.role === "lead" ? "lead" : payload.role,
+      alias: payload.profileId ?? (payload.role === "lead" ? "lead" : payload.role),
       role: payload.role,
       cwdScope: payload.cwdScope,
       nodeId: payload.nodeId,
@@ -767,6 +968,9 @@ export function TaskDetailView({
                 decisions={task.decisions.filter((d) => d.runId === run.id)}
                 primaryPendingDecisionId={primaryPendingDecisionId}
                 agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
+                profileDisplayName={
+                  run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
+                }
               />
             ))
           )}
