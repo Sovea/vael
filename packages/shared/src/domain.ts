@@ -20,6 +20,9 @@ export const TaskStatusSchema = z.enum([
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
+export const PermissionModeSchema = z.enum(["ask", "auto_edits", "full_auto"]);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
 export const TaskRepoStatusSchema = z.enum(["mounting", "mounted", "unmounted", "error"]);
 export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
 
@@ -138,6 +141,8 @@ export const TaskRepoRecordSchema = z.object({
   branchName: z.string(),
   baseRef: z.string(),
   status: TaskRepoStatusSchema,
+  discoveredInstructions: z.array(z.string()).default([]),
+  discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
   mountedAt: z.number().int(),
   unmountedAt: z.number().int().nullable(),
 });
@@ -164,6 +169,8 @@ export const RunRecordSchema = z.object({
   model: z.string(),
   cwdScope: z.string(),
   prompt: z.string(),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
+  providerOptions: z.record(z.string(), z.string()).default({}),
   providerSessionId: z.string().nullable(),
   currentDispatchId: z.string().nullable(),
   status: RunStatusSchema,
@@ -292,6 +299,102 @@ export const VaelEventSchema = z.object({
 });
 export type VaelEvent = z.infer<typeof VaelEventSchema>;
 
+export const AgentConfigOptionChoiceSchema = z.object({
+  value: z.string(),
+  name: z.string(),
+  description: z.string().nullable().optional(),
+  group: z.string().nullable().optional(),
+});
+export type AgentConfigOptionChoice = z.infer<typeof AgentConfigOptionChoiceSchema>;
+
+export const AgentConfigOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  category: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  currentValue: z.string(),
+  options: z.array(AgentConfigOptionChoiceSchema).default([]),
+});
+export type AgentConfigOption = z.infer<typeof AgentConfigOptionSchema>;
+
+export const AgentProbeStatusSchema = z.enum(["ready", "auth_required", "not_installed", "error"]);
+export type AgentProbeStatus = z.infer<typeof AgentProbeStatusSchema>;
+
+export const AgentAuthEnvVarSchema = z.object({
+  name: z.string(),
+  label: z.string().nullable().optional(),
+  secret: z.boolean().default(true),
+  optional: z.boolean().default(false),
+});
+export type AgentAuthEnvVar = z.infer<typeof AgentAuthEnvVarSchema>;
+
+export const AgentAuthMethodSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable().optional(),
+  type: z.string().default("agent"), // "agent" | "terminal" | "env_var" | custom
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  vars: z.array(AgentAuthEnvVarSchema).optional(),
+  link: z.string().nullable().optional(),
+});
+export type AgentAuthMethod = z.infer<typeof AgentAuthMethodSchema>;
+
+export const AgentSetupProgressSchema = z.object({
+  agentId: z.string(),
+  nodeId: z.string().optional(),
+  stage: z.enum(["downloading", "verifying", "extracting", "probing", "completed", "error"]),
+  message: z.string(),
+  downloadedBytes: z.number().int().nonnegative().optional(),
+  totalBytes: z.number().int().positive().nullable().optional(),
+  percent: z.number().min(0).max(100).nullable().optional(),
+});
+export type AgentSetupProgress = z.infer<typeof AgentSetupProgressSchema>;
+
+export const AuthElicitationFieldSchema = z.object({
+  name: z.string(),
+  title: z.string(),
+  description: z.string().nullable().optional(),
+  type: z.enum(["string", "number", "boolean", "enum"]).default("string"),
+  secret: z.boolean().default(false),
+  required: z.boolean().default(false),
+  options: z.array(z.string()).optional(),
+  defaultValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+});
+export type AuthElicitationField = z.infer<typeof AuthElicitationFieldSchema>;
+
+export const AuthLoopbackTargetSchema = z.object({
+  origin: z.string(),
+  host: z.string(),
+  port: z.number().int().positive(),
+  pathname: z.string(),
+});
+export type AuthLoopbackTarget = z.infer<typeof AuthLoopbackTargetSchema>;
+
+export const AuthSessionStateSchema = z.object({
+  sessionId: z.string(),
+  agentId: z.string(),
+  nodeId: z.string(),
+  methodId: z.string(),
+  methodName: z.string(),
+  status: z.enum(["starting", "awaiting_input", "completed", "cancelled", "error"]),
+  message: z.string().nullable().optional(),
+  elicitation: z
+    .object({
+      requestId: z.string(),
+      mode: z.enum(["url", "form"]),
+      message: z.string(),
+      url: z.string().nullable().optional(),
+      fields: z.array(AuthElicitationFieldSchema).default([]),
+    })
+    .nullable()
+    .optional(),
+  detectedUrl: z.string().nullable().optional(),
+  loopbackTarget: AuthLoopbackTargetSchema.nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type AuthSessionState = z.infer<typeof AuthSessionStateSchema>;
+
 export const AgentCatalogEntrySchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -302,8 +405,19 @@ export const AgentCatalogEntrySchema = z.object({
   icon: z.string().nullable().optional(),
   installed: z.boolean().default(false),
   installPath: z.string().nullable().optional(),
-  enabled: z.boolean().default(true),
+  configured: z.boolean().default(false),
+  enabled: z.boolean().default(false),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
   defaultModel: z.string().nullable().optional(),
+  models: z.array(z.string()).default([]),
+  customModels: z.array(z.string()).default([]),
+  configOptions: z.array(AgentConfigOptionSchema).default([]),
+  defaultOptions: z.record(z.string(), z.string()).default({}),
+  authMethods: z.array(AgentAuthMethodSchema).default([]),
+  supportsLogout: z.boolean().default(false),
+  lastProbeStatus: AgentProbeStatusSchema.nullable().optional(),
+  lastProbeError: z.string().nullable().optional(),
+  lastProbedAt: z.number().int().nullable().optional(),
   commandOverride: z.string().nullable().optional(),
   argsOverride: z.array(z.string()).nullable().optional(),
   envKeys: z.array(z.string()).default([]),
@@ -312,18 +426,14 @@ export type AgentCatalogEntry = z.infer<typeof AgentCatalogEntrySchema>;
 
 export const AgentProbeResultSchema = z.object({
   agentId: z.string(),
-  status: z.enum(["ready", "auth_required", "not_installed", "error"]),
+  status: AgentProbeStatusSchema,
   protocolVersion: z.string().nullable(),
   agentName: z.string().nullable(),
   agentVersion: z.string().nullable(),
-  authMethods: z.array(
-    z.object({
-      id: z.string(),
-      name: z.string(),
-      description: z.string().nullable().optional(),
-    }),
-  ),
+  authMethods: z.array(AgentAuthMethodSchema),
+  supportsLogout: z.boolean().default(false),
   models: z.array(z.string()),
+  configOptions: z.array(AgentConfigOptionSchema).default([]),
   error: z.string().nullable(),
 });
 export type AgentProbeResult = z.infer<typeof AgentProbeResultSchema>;
@@ -348,7 +458,10 @@ export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export const AgentConfigInputSchema = z.object({
   nodeId: z.string().optional(),
   enabled: z.boolean().optional(),
+  permissionMode: PermissionModeSchema.optional(),
   defaultModel: z.string().nullable().optional(),
+  customModels: z.array(z.string()).optional(),
+  defaultOptions: z.record(z.string(), z.string()).optional(),
   commandOverride: z.string().nullable().optional(),
   argsOverride: z.array(z.string()).nullable().optional(),
   envVars: z.record(z.string(), z.string()).optional(),

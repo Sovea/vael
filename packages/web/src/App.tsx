@@ -1,46 +1,61 @@
-import { Switch } from "@base-ui/react/switch";
 import type { TaskDetail } from "@vael/shared";
 import {
-  AlertTriangle,
-  Archive,
-  Bell,
-  Bot,
-  CheckCircle2,
-  FolderGit2,
-  Inbox,
+  ChevronDown,
+  ChevronRight,
   Moon,
+  PanelLeft,
   Plus,
-  Server,
+  Search,
+  Settings,
   Sun,
-  Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getDesktopBridge } from "./bridge/desktop.js";
-import { AgentsView } from "./components/AgentsView.js";
-import { DelegateDialog } from "./components/DelegateDialog.js";
-import { DiffInspectorDrawer } from "./components/DiffInspectorDrawer.js";
-import { NodesView } from "./components/NodesView.js";
-import { ReposView } from "./components/ReposView.js";
+import { CommandPalette } from "./components/CommandPalette.js";
+import { DraftTaskView } from "./components/DraftTaskView.js";
+import { SettingsView } from "./components/SettingsView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
-import { type NavSection, useVaelStore } from "./store/vael-store.js";
+import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
+import { useVaelStore } from "./store/vael-store.js";
 import layout from "./styles/layout.module.css";
 import ui from "./styles/ui.module.css";
 
-function filterTasksByNav(tasks: TaskDetail[], nav: NavSection): TaskDetail[] {
-  switch (nav) {
-    case "needs_decision":
-      return tasks.filter((t) => t.status === "needs_decision");
-    case "ready_for_review":
-      return tasks.filter((t) => t.status === "ready_for_review");
-    case "active":
-      return tasks.filter((t) => t.status === "active" || t.status === "idle");
-    case "failed":
-      return tasks.filter((t) => t.status === "failed");
-    case "archive":
-      return tasks.filter((t) => t.status === "completed" || t.status === "killed");
-    default:
-      return [];
-  }
+function SidebarTaskRow({
+  task,
+  selected,
+  tone,
+  onSelect,
+}: {
+  task: TaskDetail;
+  selected: boolean;
+  tone: "decision" | "review" | "active" | "failed" | "closed";
+  onSelect: () => void;
+}) {
+  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const isWorking = task.runs.some((r) => r.status === "running" || r.status === "starting");
+
+  return (
+    <button
+      type="button"
+      className={layout.taskRow}
+      data-selected={selected}
+      data-decision={tone === "decision"}
+      onClick={onSelect}
+    >
+      <div className={layout.taskRowTop}>
+        <span className={layout.taskDot} data-tone={tone} />
+        <span className={layout.taskRowTitle}>{task.title}</span>
+      </div>
+      {(isWorking || activeMounts.length > 0) && (
+        <div className={layout.taskRowMeta}>
+          {isWorking && <span>Working</span>}
+          {activeMounts.length > 0 && (
+            <span className="mono">{activeMounts.map((m) => m.mountSlug).join(", ")}</span>
+          )}
+        </div>
+      )}
+    </button>
+  );
 }
 
 export function App() {
@@ -48,54 +63,53 @@ export function App() {
   const theme = useVaelStore((s) => s.theme);
   const setTheme = useVaelStore((s) => s.setTheme);
   const nav = useVaelStore((s) => s.nav);
-  const setNav = useVaelStore((s) => s.setNav);
+  const openSettings = useVaelStore((s) => s.openSettings);
   const tasks = useVaelStore((s) => s.tasks);
   const nodes = useVaelStore((s) => s.nodes);
-  const repos = useVaelStore((s) => s.repos);
   const agents = useVaelStore((s) => s.agents);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
+  const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
-  const setDelegateDialogOpen = useVaelStore((s) => s.setDelegateDialogOpen);
+  const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const errorBanner = useVaelStore((s) => s.errorBanner);
   const clearError = useVaelStore((s) => s.clearError);
   const bootstrap = useVaelStore((s) => s.bootstrap);
   const connectWebSocket = useVaelStore((s) => s.connectWebSocket);
-  const [diffInspectorOpen, setDiffInspectorOpen] = useState(false);
+
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mountOpen, setMountOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
-    void bootstrap().then(() => {
-      // Connect WS after initial snapshot so lastSeq is accurate
-    });
+    void bootstrap();
     const disconnect = connectWebSocket();
     return disconnect;
   }, [bootstrap, connectWebSocket]);
 
-  // Global quick-delegate shortcut (in-browser + Electron global shortcut + notification click-to-focus)
+  // Global keyboard shortcuts: Cmd/Ctrl+K -> Command Palette, Cmd/Ctrl+N -> New task
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (
         (e.metaKey || e.ctrlKey) &&
-        (e.key.toLowerCase() === "k" || (e.shiftKey && e.key.toLowerCase() === "v"))
+        (e.key.toLowerCase() === "n" || (e.shiftKey && e.key.toLowerCase() === "v"))
       ) {
         e.preventDefault();
-        setDelegateDialogOpen(true);
+        openNewTaskDraft();
       }
     };
     window.addEventListener("keydown", onKeyDown);
 
     const desktop = getDesktopBridge();
     const unsubQuick = desktop?.onQuickDelegate(() => {
-      setDelegateDialogOpen(true);
+      openNewTaskDraft();
     });
     const unsubFocus = desktop?.onFocusTask((taskId) => {
       selectTask(taskId);
-      const found = useVaelStore.getState().tasks.find((t) => t.id === taskId);
-      if (found) {
-        if (found.status === "needs_decision") setNav("needs_decision");
-        else if (found.status === "ready_for_review") setNav("ready_for_review");
-        else if (found.status === "failed") setNav("failed");
-        else setNav("active");
-      }
     });
 
     return () => {
@@ -103,183 +117,231 @@ export function App() {
       unsubQuick?.();
       unsubFocus?.();
     };
-  }, [selectTask, setDelegateDialogOpen, setNav]);
+  }, [openNewTaskDraft, selectTask]);
 
-  const counts = {
-    needs_decision: tasks.filter((t) => t.status === "needs_decision").length,
-    ready_for_review: tasks.filter((t) => t.status === "ready_for_review").length,
-    active: tasks.filter((t) => t.status === "active" || t.status === "idle").length,
-    failed: tasks.filter((t) => t.status === "failed").length,
-    archive: tasks.filter((t) => t.status === "completed" || t.status === "killed").length,
-  };
+  const needsDecisionTasks = tasks.filter((t) => t.status === "needs_decision");
+  const readyReviewTasks = tasks.filter((t) => t.status === "ready_for_review");
+  const activeTasks = tasks.filter((t) => t.status === "active" || t.status === "idle");
+  const failedTasks = tasks.filter((t) => t.status === "failed");
+  const archivedTasks = tasks.filter((t) => t.status === "completed" || t.status === "killed");
 
-  const isTaskSection =
-    nav === "needs_decision" ||
-    nav === "ready_for_review" ||
-    nav === "active" ||
-    nav === "failed" ||
-    nav === "archive";
+  const configuredProviderCount = agents.filter((a) => a.configured && a.enabled).length;
+  const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
 
-  const visibleTasks = isTaskSection ? filterTasksByNav(tasks, nav) : [];
-  const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? visibleTasks[0] ?? null;
+  const isSettingsView =
+    nav === "settings" || nav === "providers" || nav === "repos" || nav === "nodes";
+  const selectedTask =
+    isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
 
-  function selectSection(next: NavSection) {
-    setNav(next);
-    const list = filterTasksByNav(tasks, next);
-    if (list.length > 0 && (!selectedTaskId || !list.some((t) => t.id === selectedTaskId))) {
-      selectTask(list[0]?.id ?? null);
-    }
+  function toggleInspector() {
+    setInspectorOpen((prev) => {
+      const next = !prev;
+      // Auto-collapse sidebar when opening Diff Inspector for spacious side-by-side review
+      setSidebarCollapsed(next);
+      return next;
+    });
   }
 
+  function closeInspector() {
+    setInspectorOpen(false);
+    setSidebarCollapsed(false);
+  }
+
+  const nextAttentionTask =
+    needsDecisionTasks.find((t) => t.id !== selectedTask?.id) ?? needsDecisionTasks[0] ?? null;
+  const showAttentionBar =
+    needsDecisionTasks.length > 0 &&
+    (needsDecisionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
+
   return (
-    <div className={layout.shell}>
+    <div className={layout.shell} data-sidebar-collapsed={sidebarCollapsed}>
+      {/* Clean Single Left Rail */}
       <aside className={layout.rail}>
         <div className={layout.brandRow}>
           <div className={layout.brand}>
             <span className={layout.brandMark}>V</span>
             <span>Vael</span>
           </div>
-          <span className={layout.connPill}>
+          <button
+            type="button"
+            className={layout.meshPill}
+            title="Connected machines"
+            onClick={() => openSettings("nodes")}
+          >
             <span className={layout.connDot} data-state={connection} />
-            {connection}
-          </span>
+            <span>{onlineNodeCount} online</span>
+          </button>
         </div>
 
         <button
           type="button"
           className={`${ui.btn} ${ui.btnPrimary}`}
-          style={{ width: "100%", justifyContent: "space-between" }}
-          onClick={() => setDelegateDialogOpen(true)}
+          style={{ width: "100%", justifyContent: "space-between", flexShrink: 0 }}
+          onClick={openNewTaskDraft}
         >
           <span className={ui.row} style={{ gap: 6 }}>
-            <Plus size={14} /> Delegate Task
+            <Plus size={14} /> New task
           </span>
-          <span className="mono" style={{ fontSize: 10.5, opacity: 0.8 }}>
-            ⌘K
+          <span className="mono" style={{ fontSize: 10.5, opacity: 0.72 }}>
+            ⌘N
           </span>
         </button>
 
-        <div className={layout.navGroup}>
-          <div className={layout.navLabel}>Attention Inbox</div>
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "needs_decision"}
-            onClick={() => selectSection("needs_decision")}
-          >
-            <span className={layout.navLeft}>
-              <Bell size={14} color="var(--status-decision)" /> Needs Decision
-            </span>
-            <span className={ui.countPill} data-alert={counts.needs_decision > 0}>
-              {counts.needs_decision}
-            </span>
-          </button>
+        {/* Attention-Sorted Task List */}
+        <div className={layout.sidebarScroll}>
+          {needsDecisionTasks.length > 0 && (
+            <div className={layout.groupSection}>
+              <div className={layout.groupHeader}>
+                <span style={{ color: "var(--status-decision)" }}>Needs decision</span>
+                <span className={ui.countPill} data-alert="true">
+                  {needsDecisionTasks.length}
+                </span>
+              </div>
+              {needsDecisionTasks.map((t) => (
+                <SidebarTaskRow
+                  key={t.id}
+                  task={t}
+                  tone="decision"
+                  selected={!isSettingsView && selectedTask?.id === t.id}
+                  onSelect={() => selectTask(t.id)}
+                />
+              ))}
+            </div>
+          )}
 
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "ready_for_review"}
-            onClick={() => selectSection("ready_for_review")}
-          >
-            <span className={layout.navLeft}>
-              <CheckCircle2 size={14} color="var(--status-review)" /> Ready Review
-            </span>
-            <span className={ui.countPill}>{counts.ready_for_review}</span>
-          </button>
+          {readyReviewTasks.length > 0 && (
+            <div className={layout.groupSection}>
+              <div className={layout.groupHeader}>
+                <span>Ready to review</span>
+                <span className={ui.countPill}>{readyReviewTasks.length}</span>
+              </div>
+              {readyReviewTasks.map((t) => (
+                <SidebarTaskRow
+                  key={t.id}
+                  task={t}
+                  tone="review"
+                  selected={!isSettingsView && selectedTask?.id === t.id}
+                  onSelect={() => selectTask(t.id)}
+                />
+              ))}
+            </div>
+          )}
 
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "active"}
-            onClick={() => selectSection("active")}
-          >
-            <span className={layout.navLeft}>
-              <Zap size={14} color="var(--status-active)" /> Active
-            </span>
-            <span className={ui.countPill}>{counts.active}</span>
-          </button>
+          <div className={layout.groupSection}>
+            <div className={layout.groupHeader}>
+              <span>Running</span>
+              <span className={ui.countPill}>{activeTasks.length}</span>
+            </div>
+            {activeTasks.length === 0 ? (
+              <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
+                No active tasks
+              </div>
+            ) : (
+              activeTasks.map((t) => (
+                <SidebarTaskRow
+                  key={t.id}
+                  task={t}
+                  tone="active"
+                  selected={!isSettingsView && selectedTask?.id === t.id}
+                  onSelect={() => selectTask(t.id)}
+                />
+              ))
+            )}
+          </div>
 
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "failed"}
-            onClick={() => selectSection("failed")}
-          >
-            <span className={layout.navLeft}>
-              <AlertTriangle size={14} color="var(--status-failed)" /> Failed
-            </span>
-            <span className={ui.countPill}>{counts.failed}</span>
-          </button>
+          {failedTasks.length > 0 && (
+            <div className={layout.groupSection}>
+              <div className={layout.groupHeader}>
+                <span style={{ color: "var(--status-failed)" }}>Failed</span>
+                <span className={ui.countPill}>{failedTasks.length}</span>
+              </div>
+              {failedTasks.map((t) => (
+                <SidebarTaskRow
+                  key={t.id}
+                  task={t}
+                  tone="failed"
+                  selected={!isSettingsView && selectedTask?.id === t.id}
+                  onSelect={() => selectTask(t.id)}
+                />
+              ))}
+            </div>
+          )}
 
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "archive"}
-            onClick={() => selectSection("archive")}
-          >
-            <span className={layout.navLeft}>
-              <Archive size={14} /> Archive
-            </span>
-            <span className={ui.countPill}>{counts.archive}</span>
-          </button>
+          {archivedTasks.length > 0 && (
+            <div className={layout.groupSection}>
+              <button
+                type="button"
+                className={layout.groupHeaderBtn}
+                onClick={() => setArchiveOpen((v) => !v)}
+              >
+                <span className={ui.row} style={{ gap: 4 }}>
+                  {archiveOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  Archive
+                </span>
+                <span className={ui.countPill}>{archivedTasks.length}</span>
+              </button>
+              {archiveOpen &&
+                archivedTasks.map((t) => (
+                  <SidebarTaskRow
+                    key={t.id}
+                    task={t}
+                    tone="closed"
+                    selected={!isSettingsView && selectedTask?.id === t.id}
+                    onSelect={() => selectTask(t.id)}
+                  />
+                ))}
+            </div>
+          )}
         </div>
 
-        <div className={layout.navGroup}>
-          <div className={layout.navLabel}>Orchestrator</div>
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "agents"}
-            onClick={() => setNav("agents")}
-          >
-            <span className={layout.navLeft}>
-              <Bot size={14} /> ACP Agents
-            </span>
-            <span className={ui.countPill}>{agents.length}</span>
-          </button>
-
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "repos"}
-            onClick={() => setNav("repos")}
-          >
-            <span className={layout.navLeft}>
-              <FolderGit2 size={14} /> Repositories
-            </span>
-            <span className={ui.countPill}>{repos.length}</span>
-          </button>
-
-          <button
-            type="button"
-            className={layout.navItem}
-            data-active={nav === "nodes"}
-            onClick={() => setNav("nodes")}
-          >
-            <span className={layout.navLeft}>
-              <Server size={14} /> Nodes
-            </span>
-            <span className={ui.countPill}>
-              {nodes.filter((n) => n.status === "online").length}/{nodes.length}
-            </span>
-          </button>
-        </div>
-
+        {/* Minimal Footer: Command Palette + Unified Settings + Theme */}
         <div className={layout.railFooter}>
-          <span className={ui.row} style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            {theme === "dark" ? <Moon size={13} /> : <Sun size={13} />}
-            {theme === "dark" ? "Forged Iron" : "Parchment"}
-          </span>
-          <Switch.Root
-            className={ui.switchRoot}
-            checked={theme === "light"}
-            onCheckedChange={(checked) => setTheme(checked ? "light" : "dark")}
+          <button
+            type="button"
+            className={layout.footerBtn}
+            title="Command palette (⌘K)"
+            onClick={() => setPaletteOpen(true)}
           >
-            <Switch.Thumb className={ui.switchThumb} />
-          </Switch.Root>
+            <Search size={13} />
+            <span>⌘K</span>
+          </button>
+
+          <button
+            type="button"
+            className={layout.footerBtn}
+            data-active={isSettingsView}
+            onClick={() => openSettings("providers")}
+          >
+            <Settings size={13} />
+            <span>Settings</span>
+            {configuredProviderCount === 0 && (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--brand-gold)",
+                }}
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={layout.footerBtn}
+            title={
+              theme === "dark"
+                ? "Switch to Archival Paper (light)"
+                : "Switch to Forged Obsidian (dark)"
+            }
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          >
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
         </div>
       </aside>
 
+      {/* Main Stage */}
       <main className={layout.main}>
         {errorBanner && (
           <div className={layout.errorBanner}>
@@ -290,92 +352,84 @@ export function App() {
           </div>
         )}
 
-        {isTaskSection ? (
-          <div
-            className={layout.splitPane}
-            data-inspector-open={Boolean(selectedTask && diffInspectorOpen)}
-          >
-            <section className={layout.listCol}>
-              <div className={layout.listHeader}>
-                <span className={layout.listTitle}>
-                  {nav.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} (
-                  {visibleTasks.length})
-                </span>
-              </div>
-              <div className={layout.listScroll}>
-                {visibleTasks.length === 0 ? (
-                  <div className={ui.emptyState}>
-                    <Inbox size={22} />
-                    <span>All clear in this queue.</span>
-                  </div>
-                ) : (
-                  visibleTasks.map((t) => {
-                    const activeMounts = t.mounts.filter((m) => m.status === "mounted");
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className={layout.taskCard}
-                        data-selected={selectedTask?.id === t.id}
-                        onClick={() => selectTask(t.id)}
-                      >
-                        <div className={layout.taskCardTitle}>{t.title}</div>
-                        <div className={layout.taskCardMeta}>
-                          <span className="mono">{t.id.slice(-8)}</span>
-                          <span>·</span>
-                          <span>{t.runs.length} runs</span>
-                          {activeMounts.length > 0 && (
-                            <>
-                              <span>·</span>
-                              <span className="mono">
-                                {activeMounts.map((m) => m.mountSlug).join(", ")}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </section>
+        {showAttentionBar && nextAttentionTask && (
+          <div className={layout.attentionBar}>
+            <span className={ui.row} style={{ gap: 8 }}>
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  background: "var(--brand-gold)",
+                }}
+              />
+              <strong>
+                {needsDecisionTasks.length} decision{needsDecisionTasks.length > 1 ? "s" : ""}{" "}
+                pending
+              </strong>
+              <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
+            </span>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => selectTask(nextAttentionTask.id)}
+            >
+              Review decision
+            </button>
+          </div>
+        )}
 
+        {isSettingsView ? (
+          <SettingsView />
+        ) : (
+          <div
+            className={layout.stageGrid}
+            data-inspector-open={Boolean(selectedTask && inspectorOpen)}
+          >
             <section className={layout.detailCol}>
               {selectedTask ? (
                 <TaskDetailView
                   task={selectedTask}
-                  diffInspectorOpen={diffInspectorOpen}
-                  onToggleDiffInspector={() => setDiffInspectorOpen((v) => !v)}
+                  sidebarCollapsed={sidebarCollapsed}
+                  onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+                  inspectorOpen={inspectorOpen}
+                  onToggleInspector={toggleInspector}
+                  mountOpen={mountOpen}
+                  setMountOpen={setMountOpen}
                 />
               ) : (
-                <div className={ui.emptyState} style={{ marginTop: 60 }}>
-                  <Zap size={26} />
-                  <strong>Delegate a task to get started</strong>
-                  <span>
-                    Press ⌘K or click Delegate Task to spin up a repo-less Task container.
-                  </span>
+                <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+                  {sidebarCollapsed && (
+                    <div style={{ padding: "12px 18px 0" }}>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        style={{ padding: 6 }}
+                        title="Show sidebar"
+                        onClick={() => setSidebarCollapsed(false)}
+                      >
+                        <PanelLeft size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <DraftTaskView />
                 </div>
               )}
             </section>
 
-            {selectedTask && diffInspectorOpen && (
-              <DiffInspectorDrawer
-                taskId={selectedTask.id}
-                refreshKey={selectedTask.updatedAt}
-                onClose={() => setDiffInspectorOpen(false)}
+            {selectedTask && inspectorOpen && (
+              <TaskInspectorDrawer
+                task={selectedTask}
+                onClose={closeInspector}
+                onOpenMountDialog={() => setMountOpen(true)}
               />
             )}
           </div>
-        ) : nav === "agents" ? (
-          <AgentsView />
-        ) : nav === "repos" ? (
-          <ReposView />
-        ) : (
-          <NodesView />
         )}
       </main>
 
-      <DelegateDialog />
+      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
     </div>
   );
 }

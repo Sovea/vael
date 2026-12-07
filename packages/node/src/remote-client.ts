@@ -11,6 +11,7 @@ import {
   type NodeReconcileRequest,
   type NodeUnmountRepoRequest,
   PROTOCOL_VERSION,
+  type RespondAuthElicitationInput,
 } from "@vael/shared";
 import WebSocket from "ws";
 import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
@@ -237,7 +238,12 @@ export class VaelNodeWsClient {
       }
       case "node.installAgent": {
         const p = params as { agentId: string };
-        return await this.localNode.installAgent(p.agentId);
+        return await this.localNode.installAgent(p.agentId, (progress) => {
+          this.sendNotification("node.agentProgress", {
+            nodeId: this.descriptor.id,
+            progress,
+          });
+        });
       }
       case "node.probeAgent": {
         const p = params as {
@@ -249,6 +255,49 @@ export class VaelNodeWsClient {
           };
         };
         return await this.localNode.probeAgent(p.agentId, p.overrides);
+      }
+      case "node.startAgentAuth": {
+        const p = params as {
+          sessionId: string;
+          agentId: string;
+          methodId: string;
+          methodName: string;
+          commandOverride?: string | null;
+          argsOverride?: string[] | null;
+          hostEnv?: Record<string, string>;
+        };
+        return await this.localNode.startAgentAuth(p, (state) => {
+          this.sendNotification("node.agentAuth", {
+            sessionId: p.sessionId,
+            state,
+          });
+        });
+      }
+      case "node.respondAgentAuth": {
+        const p = params as { sessionId: string; response: RespondAuthElicitationInput };
+        await this.localNode.respondAgentAuth(p.sessionId, p.response);
+        return { ok: true };
+      }
+      case "node.cancelAgentAuth": {
+        const p = params as { sessionId: string };
+        await this.localNode.cancelAgentAuth(p.sessionId);
+        return { ok: true };
+      }
+      case "node.relayAgentAuthCallback": {
+        const p = params as { sessionId: string; callbackUrl: string };
+        return await this.localNode.relayAgentAuthCallback(p.sessionId, p.callbackUrl);
+      }
+      case "node.logoutAgent": {
+        const p = params as {
+          agentId: string;
+          overrides?: {
+            commandOverride?: string | null;
+            argsOverride?: string[] | null;
+            hostEnv?: Record<string, string>;
+          };
+        };
+        await this.localNode.logoutAgent(p.agentId, p.overrides);
+        return { ok: true };
       }
       case "node.ensureTaskWorkspace": {
         const p = params as {

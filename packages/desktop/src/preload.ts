@@ -23,6 +23,14 @@ export interface OpenTerminalPayload {
   sshHost?: string | null;
 }
 
+export interface AuthLoopbackBridgePayload {
+  sessionId: string;
+  port: number;
+  pathname: string;
+  relayEndpointUrl: string;
+  authToken?: string | null;
+}
+
 contextBridge.exposeInMainWorld("vaelDesktop", {
   isElectron: true,
   setTrayBadge: (payload: TrayBadgePayload) => {
@@ -36,6 +44,14 @@ contextBridge.exposeInMainWorld("vaelDesktop", {
   },
   openTerminal: (payload: OpenTerminalPayload): Promise<{ ok: boolean; error?: string }> => {
     return ipcRenderer.invoke("vael:openTerminal", payload);
+  },
+  startAuthLoopbackBridge: (
+    payload: AuthLoopbackBridgePayload,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    return ipcRenderer.invoke("vael:startAuthLoopbackBridge", payload);
+  },
+  stopAuthLoopbackBridge: (sessionId: string): Promise<void> => {
+    return ipcRenderer.invoke("vael:stopAuthLoopbackBridge", sessionId);
   },
   onQuickDelegate: (callback: () => void): (() => void) => {
     const handler = () => callback();

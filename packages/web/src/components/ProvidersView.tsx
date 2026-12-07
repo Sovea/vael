@@ -1,0 +1,1837 @@
+import { Dialog } from "@base-ui/react/dialog";
+import { Switch } from "@base-ui/react/switch";
+import type {
+  AgentAuthMethod,
+  AgentCatalogEntry,
+  AgentSetupProgress,
+  AuthSessionState,
+  PermissionMode,
+} from "@vael/shared";
+import {
+  ArrowRight,
+  Bot,
+  Check,
+  ChevronRight,
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Plus,
+  Radar,
+  RefreshCw,
+  Search,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { getSavedAuthToken, setSavedAuthToken, vaelApi } from "../api/client.js";
+import { getDesktopBridge } from "../bridge/desktop.js";
+import { useVaelStore } from "../store/vael-store.js";
+import styles from "../styles/providers.module.css";
+import ui from "../styles/ui.module.css";
+import {
+  PERMISSION_MODE_META,
+  PermissionModeSegmented,
+  SegmentedControl,
+  VaelSelect,
+} from "./Primitives.js";
+
+function SetupProgressCard({ progress }: { progress: AgentSetupProgress }) {
+  const hasPercent = typeof progress.percent === "number" && progress.stage === "downloading";
+  return (
+    <div className={styles.progressCard}>
+      <div className={styles.progressHeader}>
+        <span className={ui.row} style={{ gap: 7 }}>
+          <Download size={13} color="var(--brand-gold)" />
+          <span>{progress.message}</span>
+        </span>
+        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+          {hasPercent ? `${progress.percent}%` : progress.stage}
+        </span>
+      </div>
+      <div className={styles.progressTrack}>
+        {hasPercent ? (
+          <div className={styles.progressFill} style={{ width: `${progress.percent}%` }} />
+        ) : progress.stage === "completed" ? (
+          <div className={styles.progressFill} style={{ width: "100%" }} />
+        ) : (
+          <div className={styles.progressIndeterminate} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function isBrowserOnLoopback(): boolean {
+  if (typeof window === "undefined") return true;
+  const h = window.location.hostname.toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+function ActiveAuthSessionBox({
+  session,
+  onRespond,
+  onRelayCallback,
+  onCancel,
+  onDismiss,
+}: {
+  session: AuthSessionState;
+  onRespond: (
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ) => Promise<void>;
+  onRelayCallback: (callbackUrl: string) => Promise<{ relayed: boolean; message?: string | null }>;
+  onCancel: () => Promise<void>;
+  onDismiss: () => void;
+}) {
+  const nodes = useVaelStore((s) => s.nodes);
+  const [formValues, setFormValues] = useState<Record<string, unknown>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [copiedSsh, setCopiedSsh] = useState(false);
+  const [callbackInput, setCallbackInput] = useState("");
+  const [relaying, setRelaying] = useState(false);
+  const [relayFeedback, setRelayFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [desktopBridgeState, setDesktopBridgeState] = useState<"idle" | "active" | "failed">(
+    "idle",
+  );
+
+  const elicitation = session.elicitation ?? null;
+  const activeUrl = elicitation?.url ?? session.detectedUrl ?? null;
+  const loopback = session.loopbackTarget ?? null;
+  const targetNode = nodes.find((n) => n.id === session.nodeId) ?? null;
+  const isRemoteSignIn =
+    !isBrowserOnLoopback() || (targetNode !== null && targetNode.transport === "ws");
+  const isAwaiting = session.status === "starting" || session.status === "awaiting_input";
+
+  const sshHost =
+    targetNode?.sshHost ||
+    (typeof window !== "undefined" && !isBrowserOnLoopback()
+      ? window.location.hostname
+      : "<server-host>");
+  const sshForwardCmd = loopback
+    ? `ssh -N -L ${loopback.port}:127.0.0.1:${loopback.port} ${sshHost}`
+    : null;
+
+  // Desktop Electron zero-click loopback bridge when signing into a remote node
+  useEffect(() => {
+    if (!loopback || !isRemoteSignIn || !isAwaiting) {
+      setDesktopBridgeState("idle");
+      return;
+    }
+    const desktop = getDesktopBridge();
+    if (!desktop?.startAuthLoopbackBridge) {
+      setDesktopBridgeState("idle");
+      return;
+    }
+
+    let cancelled = false;
+    const relayEndpointUrl = `${window.location.origin}/api/agents/auth/${encodeURIComponent(session.sessionId)}/relay-callback`;
+    void desktop
+      .startAuthLoopbackBridge({
+        sessionId: session.sessionId,
+        port: loopback.port,
+        pathname: loopback.pathname,
+        relayEndpointUrl,
+        authToken: getSavedAuthToken() || null,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setDesktopBridgeState(res.ok ? "active" : "failed");
+      })
+      .catch(() => {
+        if (!cancelled) setDesktopBridgeState("failed");
+      });
+
+    return () => {
+      cancelled = true;
+      void desktop.stopAuthLoopbackBridge?.(session.sessionId);
+    };
+  }, [session.sessionId, loopback, isRemoteSignIn, isAwaiting]);
+
+  async function handleRelaySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = callbackInput.trim();
+    if (!trimmed) return;
+    setRelaying(true);
+    setRelayFeedback(null);
+    try {
+      const res = await onRelayCallback(trimmed);
+      setCallbackInput("");
+      setRelayFeedback({
+        kind: res.relayed ? "ok" : "error",
+        text: res.relayed
+          ? "Callback forwarded to the server node — finishing sign-in..."
+          : (res.message ?? "Server rejected the callback URL."),
+      });
+    } catch (err) {
+      setRelayFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRelaying(false);
+    }
+  }
+
+  async function copySshCommand() {
+    if (!sshForwardCmd) return;
+    try {
+      await navigator.clipboard.writeText(sshForwardCmd);
+      setCopiedSsh(true);
+      setTimeout(() => setCopiedSsh(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  useEffect(() => {
+    if (elicitation?.mode !== "form") return;
+    const defaults: Record<string, unknown> = {};
+    for (const f of elicitation.fields) {
+      if (f.defaultValue !== undefined) defaults[f.name] = f.defaultValue;
+      else if (f.type === "boolean") defaults[f.name] = false;
+      else defaults[f.name] = "";
+    }
+    setFormValues(defaults);
+  }, [elicitation]);
+
+  async function copyUrl(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  async function handleFormSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      await onRespond("accept", formValues);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className={styles.elicitationBox}>
+      <div className={ui.rowBetween}>
+        <div className={ui.row}>
+          <LogIn size={14} color="var(--brand-gold)" />
+          <strong style={{ fontSize: 13 }}>{session.methodName}</strong>
+          <span
+            className={ui.badge}
+            data-tone={
+              session.status === "completed"
+                ? "review"
+                : session.status === "error"
+                  ? "failed"
+                  : session.status === "cancelled"
+                    ? "closed"
+                    : "decision"
+            }
+          >
+            {session.status.replace(/_/g, " ")}
+          </span>
+        </div>
+
+        {session.status === "starting" || session.status === "awaiting_input" ? (
+          <button type="button" className={ui.btn} onClick={() => void onCancel()}>
+            Cancel
+          </button>
+        ) : (
+          <button type="button" className={ui.btn} onClick={onDismiss}>
+            Dismiss
+          </button>
+        )}
+      </div>
+
+      {session.message && (
+        <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{session.message}</span>
+      )}
+
+      {/* URL-based Sign-In (ACP elicitation mode="url" OR detected OAuth URL) */}
+      {activeUrl && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className={styles.urlBox}>{activeUrl}</div>
+          <div className={ui.row}>
+            <a
+              href={activeUrl}
+              target="_blank"
+              rel="noreferrer"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ textDecoration: "none" }}
+            >
+              <ExternalLink size={13} /> Open Sign-In Page
+            </a>
+            <button type="button" className={ui.btn} onClick={() => void copyUrl(activeUrl)}>
+              <Copy size={13} /> {copied ? "Copied!" : "Copy URL"}
+            </button>
+            {elicitation?.mode === "url" && (
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnSuccess}`}
+                disabled={submitting}
+                onClick={async () => {
+                  setSubmitting(true);
+                  try {
+                    await onRespond("accept");
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+              >
+                <Check size={13} /> I&apos;ve Completed Sign-In
+              </button>
+            )}
+          </div>
+
+          {/* Loopback OAuth Relay — automatic in Desktop app, 2-step paste on remote Web */}
+          {loopback && isAwaiting && (
+            <div className={styles.relaySection}>
+              {desktopBridgeState === "active" && (
+                <div className={styles.relayBridgeBanner}>
+                  <Check size={13} color="var(--status-active)" />
+                  <span>
+                    Local callback bridge active on port{" "}
+                    <span className="mono">{loopback.port}</span> — sign-in will complete
+                    automatically after browser approval.
+                  </span>
+                </div>
+              )}
+
+              {isRemoteSignIn && desktopBridgeState !== "active" ? (
+                <>
+                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    <strong style={{ color: "var(--text-primary)" }}>
+                      Step 2 — Complete remote sign-in:
+                    </strong>{" "}
+                    After approving in your browser, it will redirect to{" "}
+                    <span className="mono">
+                      http://{loopback.host}:{loopback.port}
+                    </span>{" "}
+                    and show an unreachable page. Copy that full URL from your browser&apos;s
+                    address bar and paste it here:
+                  </span>
+                  <form
+                    onSubmit={(e) => void handleRelaySubmit(e)}
+                    className={ui.row}
+                    style={{ flexWrap: "nowrap" }}
+                  >
+                    <input
+                      className={ui.input}
+                      style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                      placeholder={`http://${loopback.host}:${loopback.port}${loopback.pathname}?code=...`}
+                      value={callbackInput}
+                      onChange={(e) => setCallbackInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      disabled={!callbackInput.trim() || relaying}
+                    >
+                      <Check size={13} /> {relaying ? "Relaying..." : "Complete Sign-In"}
+                    </button>
+                  </form>
+                  {sshForwardCmd && (
+                    <details className={styles.relayDisclosure}>
+                      <summary>Or forward port {loopback.port} over SSH</summary>
+                      <div className={styles.sshHintRow}>
+                        <code className={styles.sshCode}>{sshForwardCmd}</code>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          onClick={() => void copySshCommand()}
+                        >
+                          <Copy size={12} /> {copiedSsh ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                    </details>
+                  )}
+                </>
+              ) : (
+                <details className={styles.relayDisclosure}>
+                  <summary>Browser didn&apos;t redirect? Paste callback URL manually</summary>
+                  <form
+                    onSubmit={(e) => void handleRelaySubmit(e)}
+                    className={ui.row}
+                    style={{ flexWrap: "nowrap", marginTop: 8 }}
+                  >
+                    <input
+                      className={ui.input}
+                      style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                      placeholder={`http://${loopback.host}:${loopback.port}${loopback.pathname}?code=...`}
+                      value={callbackInput}
+                      onChange={(e) => setCallbackInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className={ui.btn}
+                      disabled={!callbackInput.trim() || relaying}
+                    >
+                      <Check size={13} /> {relaying ? "Relaying..." : "Submit"}
+                    </button>
+                  </form>
+                </details>
+              )}
+
+              {relayFeedback && (
+                <span
+                  style={{
+                    fontSize: 12,
+                    color:
+                      relayFeedback.kind === "ok" ? "var(--status-active)" : "var(--status-failed)",
+                  }}
+                >
+                  {relayFeedback.text}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Form-based Elicitation (ACP elicitation mode="form" dynamic JSON Schema) */}
+      {elicitation?.mode === "form" && (
+        <form
+          onSubmit={handleFormSubmit}
+          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        >
+          {elicitation.fields.map((field) => {
+            const rawVal = formValues[field.name];
+            return (
+              <div key={field.name} className={ui.field}>
+                <span className={ui.fieldLabel}>
+                  {field.title}
+                  {field.required ? " *" : ""}
+                </span>
+                {field.type === "enum" && field.options ? (
+                  <VaelSelect
+                    value={String(rawVal ?? "")}
+                    onChange={(v) => setFormValues((prev) => ({ ...prev, [field.name]: v }))}
+                    options={field.options.map((o) => ({ value: o, label: o }))}
+                  />
+                ) : field.type === "boolean" ? (
+                  <Switch.Root
+                    className={ui.switchRoot}
+                    checked={Boolean(rawVal)}
+                    onCheckedChange={(checked) =>
+                      setFormValues((prev) => ({ ...prev, [field.name]: checked }))
+                    }
+                  >
+                    <Switch.Thumb className={ui.switchThumb} />
+                  </Switch.Root>
+                ) : (
+                  <input
+                    className={ui.input}
+                    type={field.secret ? "password" : field.type === "number" ? "number" : "text"}
+                    required={field.required}
+                    value={String(rawVal ?? "")}
+                    onChange={(e) =>
+                      setFormValues((prev) => ({
+                        ...prev,
+                        [field.name]:
+                          field.type === "number" ? Number(e.target.value) : e.target.value,
+                      }))
+                    }
+                  />
+                )}
+                {field.description && (
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {field.description}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+          <div className={ui.row}>
+            <button type="submit" className={`${ui.btn} ${ui.btnPrimary}`} disabled={submitting}>
+              <Check size={13} /> {submitting ? "Submitting..." : "Submit Credentials"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {session.error && (
+        <div style={{ fontSize: 12, color: "var(--status-failed)" }}>{session.error}</div>
+      )}
+    </div>
+  );
+}
+
+function detectRequiredEnvVar(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const match =
+    text.match(/\b([A-Z][A-Z0-9_]{2,})\s+environment variable/i) ??
+    text.match(/\bSet\s+([A-Z][A-Z0-9_]{2,})\b/);
+  return match?.[1] ?? null;
+}
+
+function DynamicAuthPanel({
+  agent,
+  authMethods,
+  probeError,
+  nodeId,
+  busy,
+  onRetryProbe,
+}: {
+  agent: AgentCatalogEntry;
+  authMethods: AgentAuthMethod[];
+  probeError: string | null;
+  nodeId?: string;
+  busy: boolean;
+  onRetryProbe: () => Promise<void>;
+}) {
+  const authSession = useVaelStore((s) => s.authSessions[agent.id] ?? null);
+  const startAgentAuth = useVaelStore((s) => s.startAgentAuth);
+  const respondAgentAuth = useVaelStore((s) => s.respondAgentAuth);
+  const relayAgentAuthCallback = useVaelStore((s) => s.relayAgentAuthCallback);
+  const cancelAgentAuth = useVaelStore((s) => s.cancelAgentAuth);
+  const clearAuthSession = useVaelStore((s) => s.clearAuthSession);
+
+  const [selectedEnvMethod, setSelectedEnvMethod] = useState<AgentAuthMethod | null>(null);
+  const [envInputs, setEnvInputs] = useState<Record<string, string>>({});
+  const [selectedTerminalMethod, setSelectedTerminalMethod] = useState<AgentAuthMethod | null>(
+    null,
+  );
+  const [startingId, setStartingId] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [detectedEnvVal, setDetectedEnvVal] = useState("");
+
+  const requiredEnvVar = detectRequiredEnvVar(
+    authSession?.message ?? authSession?.error ?? probeError,
+  );
+
+  async function handleSaveDetectedEnv(e: React.FormEvent) {
+    e.preventDefault();
+    if (!requiredEnvVar || !detectedEnvVal.trim()) return;
+    setStartingId(`env:${requiredEnvVar}`);
+    setLocalError(null);
+    try {
+      await startAgentAuth(agent.id, {
+        nodeId,
+        methodId: authSession?.methodId ?? "env_var",
+        methodName: authSession?.methodName ?? requiredEnvVar,
+        envVars: { [requiredEnvVar]: detectedEnvVal.trim() },
+      });
+      setDetectedEnvVal("");
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingId(null);
+    }
+  }
+
+  async function handleMethodClick(method: AgentAuthMethod) {
+    setLocalError(null);
+    setSelectedEnvMethod(null);
+    setSelectedTerminalMethod(null);
+
+    if (method.type === "env_var" || (method.vars && method.vars.length > 0)) {
+      const init: Record<string, string> = {};
+      for (const v of method.vars ?? []) {
+        init[v.name] = "";
+      }
+      setEnvInputs(init);
+      setSelectedEnvMethod(method);
+      return;
+    }
+
+    if (method.type === "terminal") {
+      setSelectedTerminalMethod(method);
+      return;
+    }
+
+    setStartingId(method.id);
+    try {
+      await startAgentAuth(agent.id, {
+        nodeId,
+        methodId: method.id,
+        methodName: method.name,
+      });
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingId(null);
+    }
+  }
+
+  async function handleSaveEnvAuth(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedEnvMethod) return;
+    setStartingId(selectedEnvMethod.id);
+    setLocalError(null);
+    try {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(envInputs)) {
+        if (v.trim()) cleaned[k] = v.trim();
+      }
+      await startAgentAuth(agent.id, {
+        nodeId,
+        methodId: selectedEnvMethod.id,
+        methodName: selectedEnvMethod.name,
+        envVars: cleaned,
+      });
+      setSelectedEnvMethod(null);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingId(null);
+    }
+  }
+
+  return (
+    <div className={styles.authPanel}>
+      <div className={ui.rowBetween}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <strong style={{ fontSize: 13.5 }}>Sign in to {agent.name}</strong>
+          <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+            {authMethods.length > 0
+              ? "Choose how to sign in:"
+              : probeError || "Sign in on this machine or add an API key under Advanced."}
+          </span>
+        </div>
+        <button
+          type="button"
+          className={ui.btn}
+          disabled={busy}
+          onClick={() => void onRetryProbe()}
+        >
+          <RefreshCw size={13} /> Verify
+        </button>
+      </div>
+
+      {/* Live interactive ACP Auth Session (URL / Form elicitation or progress) */}
+      {authSession && (
+        <ActiveAuthSessionBox
+          session={authSession}
+          onRespond={async (action, content) => {
+            await respondAgentAuth(authSession.sessionId, { action, content });
+          }}
+          onRelayCallback={async (callbackUrl) => {
+            const { result } = await relayAgentAuthCallback(authSession.sessionId, callbackUrl);
+            return result;
+          }}
+          onCancel={async () => {
+            await cancelAgentAuth(authSession.sessionId);
+          }}
+          onDismiss={() => clearAuthSession(agent.id)}
+        />
+      )}
+
+      {/* Auto-detected missing environment variable (e.g. GEMINI_API_KEY / ANTHROPIC_API_KEY) */}
+      {requiredEnvVar && !selectedEnvMethod && (
+        <form onSubmit={handleSaveDetectedEnv} className={styles.elicitationBox}>
+          <div className={ui.row}>
+            <KeyRound size={14} color="var(--brand-gold)" />
+            <strong style={{ fontSize: 13 }}>Enter {requiredEnvVar}</strong>
+          </div>
+          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            Saved on this machine only and never exposed to task workspaces.
+          </span>
+          <div className={ui.row} style={{ flexWrap: "nowrap" }}>
+            <input
+              className={ui.input}
+              type="password"
+              required
+              placeholder={`Paste ${requiredEnvVar}...`}
+              value={detectedEnvVal}
+              onChange={(e) => setDetectedEnvVal(e.target.value)}
+            />
+            <button
+              type="submit"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              disabled={!detectedEnvVal.trim() || startingId !== null}
+            >
+              <Check size={13} /> Save & Verify
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Dynamic env_var form when the selected ACP method declares required env vars */}
+      {selectedEnvMethod && (
+        <form onSubmit={handleSaveEnvAuth} className={styles.elicitationBox}>
+          <div className={ui.rowBetween}>
+            <strong style={{ fontSize: 13 }}>{selectedEnvMethod.name}</strong>
+            {selectedEnvMethod.link && (
+              <a
+                href={selectedEnvMethod.link}
+                target="_blank"
+                rel="noreferrer"
+                className={ui.btn}
+                style={{ textDecoration: "none", fontSize: 11.5 }}
+              >
+                <ExternalLink size={12} /> Get Key
+              </a>
+            )}
+          </div>
+          {(selectedEnvMethod.vars ?? []).map((v) => (
+            <label key={v.name} className={ui.field}>
+              <span className={ui.fieldLabel}>
+                {v.label || v.name}
+                {!v.optional ? " *" : " (optional)"}
+              </span>
+              <input
+                className={ui.input}
+                type={v.secret ? "password" : "text"}
+                required={!v.optional}
+                placeholder={v.name}
+                value={envInputs[v.name] ?? ""}
+                onChange={(e) => setEnvInputs((prev) => ({ ...prev, [v.name]: e.target.value }))}
+              />
+            </label>
+          ))}
+          <div className={ui.row}>
+            <button
+              type="submit"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              disabled={startingId !== null}
+            >
+              <KeyRound size={13} /> Save & Verify
+            </button>
+            <button type="button" className={ui.btn} onClick={() => setSelectedEnvMethod(null)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Terminal auth method instructions */}
+      {selectedTerminalMethod && (
+        <div className={styles.elicitationBox}>
+          <div className={ui.row}>
+            <Terminal size={14} color="var(--brand-gold)" />
+            <strong style={{ fontSize: 13 }}>{selectedTerminalMethod.name}</strong>
+          </div>
+          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            Run this interactive login command on the host node, then click Verify:
+          </span>
+          <div className={styles.urlBox}>
+            {[agent.installPath || agent.id, ...(selectedTerminalMethod.args ?? [])].join(" ")}
+          </div>
+          <div className={ui.row}>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              onClick={() => void onRetryProbe()}
+            >
+              <RefreshCw size={13} /> Verify Sign-In
+            </button>
+            <button
+              type="button"
+              className={ui.btn}
+              onClick={() => setSelectedTerminalMethod(null)}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Clickable Auth Method Cards directly driven by ACP adapter's authMethods */}
+      {authMethods.length > 0 && (
+        <div className={styles.authMethodGrid}>
+          {authMethods.map((method) => {
+            const isKey =
+              method.type === "env_var" ||
+              Boolean(method.vars?.length) ||
+              /api[_ -]?key/i.test(`${method.id} ${method.name}`);
+            const isTerm = method.type === "terminal";
+            return (
+              <button
+                key={method.id}
+                type="button"
+                className={styles.authMethodCard}
+                disabled={
+                  busy ||
+                  startingId !== null ||
+                  authSession?.status === "starting" ||
+                  authSession?.status === "awaiting_input"
+                }
+                onClick={() => void handleMethodClick(method)}
+              >
+                <div className={styles.authMethodBody}>
+                  <span className={ui.row} style={{ gap: 6 }}>
+                    {isKey ? (
+                      <KeyRound size={13} color="var(--brand-gold)" />
+                    ) : isTerm ? (
+                      <Terminal size={13} color="var(--brand-gold)" />
+                    ) : (
+                      <LogIn size={13} color="var(--brand-gold)" />
+                    )}
+                    <span className={styles.authMethodTitle}>{method.name}</span>
+                  </span>
+                  {method.description && (
+                    <span className={styles.authMethodDesc}>{method.description}</span>
+                  )}
+                </div>
+                <ArrowRight size={14} style={{ flexShrink: 0, marginTop: 2, opacity: 0.7 }} />
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {localError && (
+        <div style={{ fontSize: 12, color: "var(--status-failed)" }}>{localError}</div>
+      )}
+    </div>
+  );
+}
+
+function RegistryCatalogDialog({
+  open,
+  onOpenChange,
+  agents,
+  nodeId,
+  onAddAndSetup,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  agents: AgentCatalogEntry[];
+  nodeId?: string;
+  onAddAndSetup: (agent: AgentCatalogEntry) => Promise<void>;
+}) {
+  const refreshAgents = useVaelStore((s) => s.refreshAgents);
+  const agentProgress = useVaelStore((s) => s.agentProgress);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<"all" | "ready" | "binary">("all");
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const catalogAgents = agents.filter((a) => {
+    if (filter === "ready" && !a.installed) return false;
+    if (filter === "binary" && !a.distributionKinds.includes("binary")) return false;
+    if (!query.trim()) return true;
+    const q = query.toLowerCase();
+    return (
+      a.id.toLowerCase().includes(q) ||
+      a.name.toLowerCase().includes(q) ||
+      a.description.toLowerCase().includes(q)
+    );
+  });
+
+  const activeProgress = busyId ? (agentProgress[busyId] ?? null) : null;
+
+  async function handleRefresh() {
+    setRefreshing(true);
+    setError(null);
+    try {
+      await refreshAgents(true, nodeId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function handleAdd(agent: AgentCatalogEntry) {
+    setBusyId(agent.id);
+    setError(null);
+    try {
+      await onAddAndSetup(agent);
+      onOpenChange(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className={ui.dialogBackdrop} />
+        <Dialog.Popup
+          className={ui.dialogPopup}
+          style={{ width: "min(720px, calc(100vw - 28px))" }}
+        >
+          <div className={ui.rowBetween}>
+            <div>
+              <Dialog.Title className={ui.dialogTitle}>Add Provider from ACP Registry</Dialog.Title>
+              <Dialog.Description className={ui.dialogDesc}>
+                Adding a provider downloads its verified binary (when shipped) and discovers models,
+                auth methods, and options via ACP.
+              </Dialog.Description>
+            </div>
+            <button
+              type="button"
+              className={ui.btn}
+              disabled={refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshCw size={13} /> {refreshing ? "Syncing..." : "Sync Registry"}
+            </button>
+          </div>
+
+          {activeProgress && <SetupProgressCard progress={activeProgress} />}
+
+          <div className={ui.rowBetween}>
+            <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
+              <Search
+                size={13}
+                style={{
+                  position: "absolute",
+                  left: 10,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  color: "var(--text-muted)",
+                }}
+              />
+              <input
+                className={ui.input}
+                style={{ paddingLeft: 30 }}
+                placeholder="Search Claude, Codex, Antigravity, Gemini, OpenCode, Cursor..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <SegmentedControl
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: "All" },
+                { value: "ready", label: "Ready" },
+                { value: "binary", label: "Binary" },
+              ]}
+            />
+          </div>
+
+          {error && <div style={{ color: "var(--status-failed)", fontSize: 12 }}>{error}</div>}
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              maxHeight: "52vh",
+              overflowY: "auto",
+            }}
+          >
+            {catalogAgents.map((agent) => {
+              const needsDownload = agent.distributionKinds.includes("binary") && !agent.installed;
+              const isBusy = busyId === agent.id;
+              return (
+                <div
+                  key={agent.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: "11px 13px",
+                    borderRadius: "var(--radius-md)",
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-input)",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                    <div className={ui.row}>
+                      <strong style={{ fontSize: 13.5 }}>{agent.name}</strong>
+                      <span className={ui.monoChip}>{agent.id}</span>
+                      <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
+                      {agent.configured && (
+                        <span className={ui.badge} data-tone="review">
+                          Added
+                        </span>
+                      )}
+                    </div>
+                    {agent.description && (
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        {agent.description}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
+                    disabled={busyId !== null}
+                    onClick={() => void handleAdd(agent)}
+                  >
+                    {isBusy ? (
+                      needsDownload ? (
+                        "Installing..."
+                      ) : (
+                        "Probing ACP..."
+                      )
+                    ) : agent.configured ? (
+                      "Open"
+                    ) : needsDownload ? (
+                      <>
+                        <Download size={13} /> Install & Add
+                      </>
+                    ) : (
+                      <>
+                        <Plus size={13} /> Add & Discover
+                      </>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function ProviderDetailPane({
+  agent,
+  nodeId,
+  onRemoved,
+}: {
+  agent: AgentCatalogEntry;
+  nodeId?: string;
+  onRemoved: () => void;
+}) {
+  const probeResults = useVaelStore((s) => s.probeResults);
+  const progress = useVaelStore((s) => s.agentProgress[agent.id] ?? null);
+  const refreshAgents = useVaelStore((s) => s.refreshAgents);
+  const setupAgent = useVaelStore((s) => s.setupAgent);
+  const probeAgent = useVaelStore((s) => s.probeAgent);
+  const logoutAgent = useVaelStore((s) => s.logoutAgent);
+  const unconfigureAgent = useVaelStore((s) => s.unconfigureAgent);
+
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  // Advanced override states
+  const [newCustomModel, setNewCustomModel] = useState("");
+  const [commandOverride, setCommandOverride] = useState(agent.commandOverride ?? "");
+  const [argsText, setArgsText] = useState(agent.argsOverride?.join(" ") ?? "");
+  const [envKey, setEnvKey] = useState("");
+  const [envVal, setEnvVal] = useState("");
+
+  useEffect(() => {
+    setCommandOverride(agent.commandOverride ?? "");
+    setArgsText(agent.argsOverride?.join(" ") ?? "");
+    setEnvKey("");
+    setEnvVal("");
+    setNewCustomModel("");
+    setStatusMessage(null);
+  }, [agent.commandOverride, agent.argsOverride]);
+
+  const liveProbe = probeResults[agent.id];
+  const probeStatus = liveProbe?.status ?? agent.lastProbeStatus ?? null;
+  const probeError = liveProbe?.error ?? agent.lastProbeError ?? null;
+  const authMethods =
+    liveProbe && liveProbe.authMethods.length > 0 ? liveProbe.authMethods : agent.authMethods;
+  const supportsLogout = liveProbe?.supportsLogout ?? agent.supportsLogout;
+  const needsBinaryInstall = agent.distributionKinds.includes("binary") && !agent.installed;
+
+  const modelConfigOpt = agent.configOptions.find(
+    (o) => o.category === "model" || o.id === "model",
+  );
+  const nonModelOptions = agent.configOptions.filter(
+    (o) => o.category !== "model" && o.id !== "model" && o.options.length > 0,
+  );
+
+  const modelSelectOptions = (() => {
+    const items: Array<{
+      value: string;
+      label: string;
+      description?: string | null;
+      badge?: string;
+    }> = [];
+    const seen = new Set<string>();
+    if (modelConfigOpt) {
+      for (const ch of modelConfigOpt.options) {
+        if (seen.has(ch.value)) continue;
+        seen.add(ch.value);
+        items.push({
+          value: ch.value,
+          label: ch.name || ch.value,
+          description: ch.description,
+          badge: ch.group ?? undefined,
+        });
+      }
+    }
+    for (const m of agent.models) {
+      if (seen.has(m)) continue;
+      seen.add(m);
+      items.push({
+        value: m,
+        label: m,
+        badge: agent.customModels.includes(m) ? "custom" : undefined,
+      });
+    }
+    return items;
+  })();
+
+  async function patchConfig(patch: Parameters<typeof vaelApi.configureAgent>[1], note?: string) {
+    setBusyAction("saving");
+    setStatusMessage(null);
+    try {
+      await vaelApi.configureAgent(agent.id, { nodeId, ...patch });
+      await refreshAgents(false, nodeId);
+      if (note) setStatusMessage(note);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDiscoverOrInstall() {
+    setBusyAction("probe");
+    setStatusMessage(null);
+    try {
+      const res = needsBinaryInstall
+        ? await setupAgent(agent.id, nodeId)
+        : await probeAgent(agent.id, nodeId);
+      if (res.status === "ready") {
+        setStatusMessage(
+          `Connected (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"}, ${res.configOptions.length} option group${res.configOptions.length === 1 ? "" : "s"} discovered.`,
+        );
+      } else if (res.status !== "auth_required") {
+        setStatusMessage(res.error ?? `Status: ${res.status}`);
+      }
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleLogout() {
+    setBusyAction("logout");
+    setStatusMessage(null);
+    try {
+      await logoutAgent(agent.id, nodeId);
+      setStatusMessage(`Signed out of ${agent.name}.`);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleAddCustomModel(e: React.FormEvent) {
+    e.preventDefault();
+    const slug = newCustomModel.trim();
+    if (!slug) return;
+    const next = Array.from(new Set([...agent.customModels, slug]));
+    await patchConfig({ customModels: next, defaultModel: agent.defaultModel || slug });
+    setNewCustomModel("");
+  }
+
+  async function handleRemoveCustomModel(slug: string) {
+    const next = agent.customModels.filter((m) => m !== slug);
+    await patchConfig({ customModels: next });
+  }
+
+  async function handleAddSecret(e: React.FormEvent) {
+    e.preventDefault();
+    if (!envKey.trim()) return;
+    await patchConfig({ envVars: { [envKey.trim()]: envVal } }, `Updated secret ${envKey.trim()}.`);
+    setEnvKey("");
+    setEnvVal("");
+  }
+
+  async function handleRemoveSecret(key: string) {
+    await patchConfig({ envVars: { [key]: "" } }, `Removed secret ${key}.`);
+  }
+
+  async function handleSaveOverrides(e: React.FormEvent) {
+    e.preventDefault();
+    await patchConfig(
+      {
+        commandOverride: commandOverride.trim() || null,
+        argsOverride: argsText.trim() ? argsText.trim().split(/\s+/) : null,
+      },
+      "Saved command overrides.",
+    );
+  }
+
+  async function handleRemoveProvider() {
+    setBusyAction("remove");
+    try {
+      await unconfigureAgent(agent.id, nodeId);
+      onRemoved();
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  return (
+    <div className={styles.detailInner}>
+      {/* Provider Header */}
+      <div className={ui.rowBetween}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div className={ui.row}>
+            <span className={styles.statusDot} data-status={probeStatus ?? "unknown"} />
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 650, letterSpacing: "-0.02em" }}>
+              {agent.name}
+            </h2>
+            {probeStatus && (
+              <span
+                className={ui.badge}
+                data-tone={
+                  probeStatus === "ready"
+                    ? "review"
+                    : probeStatus === "auth_required"
+                      ? "decision"
+                      : "failed"
+                }
+              >
+                {probeStatus === "ready" ? "Connected" : probeStatus.replace(/_/g, " ")}
+              </span>
+            )}
+          </div>
+          {agent.description && (
+            <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              {agent.description}
+            </span>
+          )}
+        </div>
+
+        <div className={ui.row}>
+          <div className={ui.row} style={{ gap: 6, marginRight: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              {agent.enabled ? "Enabled" : "Disabled"}
+            </span>
+            <Switch.Root
+              className={ui.switchRoot}
+              checked={agent.enabled}
+              disabled={busyAction !== null}
+              onCheckedChange={(checked) => void patchConfig({ enabled: checked })}
+            >
+              <Switch.Thumb className={ui.switchThumb} />
+            </Switch.Root>
+          </div>
+          {probeStatus === "ready" && supportsLogout && (
+            <button
+              type="button"
+              className={ui.btn}
+              disabled={busyAction !== null}
+              onClick={() => void handleLogout()}
+            >
+              <LogOut size={13} /> Sign Out
+            </button>
+          )}
+          <button
+            type="button"
+            className={ui.btn}
+            disabled={busyAction !== null}
+            onClick={() => void handleDiscoverOrInstall()}
+          >
+            <Radar size={13} />
+            {busyAction === "probe"
+              ? needsBinaryInstall
+                ? "Installing..."
+                : "Checking..."
+              : needsBinaryInstall
+                ? "Install & check"
+                : "Refresh"}
+          </button>
+          <button
+            type="button"
+            className={ui.btn}
+            title="Remove provider"
+            disabled={busyAction !== null}
+            onClick={() => void handleRemoveProvider()}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </div>
+
+      {/* Live Streaming Download / Verification / Extraction / Probe Progress */}
+      {progress && <SetupProgressCard progress={progress} />}
+
+      {/* Guided Onboarding / Interactive ACP Authentication / Health Banner */}
+      {needsBinaryInstall ? (
+        <div className={styles.banner} data-tone="warning">
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <strong style={{ fontSize: 13 }}>Agent binary is not installed on this node yet</strong>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              Install the SHA-256 verified binary archive and probe ACP to automatically populate
+              available models, auth methods, and session options.
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnPrimary}`}
+            disabled={busyAction !== null}
+            onClick={() => void handleDiscoverOrInstall()}
+          >
+            <Download size={13} />
+            {busyAction === "probe" ? "Installing..." : "Install & Discover"}
+          </button>
+        </div>
+      ) : probeStatus === "auth_required" ? (
+        <DynamicAuthPanel
+          agent={agent}
+          authMethods={authMethods}
+          probeError={probeError}
+          nodeId={nodeId}
+          busy={busyAction !== null}
+          onRetryProbe={handleDiscoverOrInstall}
+        />
+      ) : probeStatus === "error" && probeError ? (
+        <div className={styles.banner} data-tone="error">
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <strong style={{ fontSize: 13 }}>Capability probe failed</strong>
+            <span style={{ fontSize: 12 }}>{probeError}</span>
+          </div>
+          <button
+            type="button"
+            className={ui.btn}
+            disabled={busyAction !== null}
+            onClick={() => void handleDiscoverOrInstall()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : probeStatus === null ? (
+        <div className={styles.banner}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <strong style={{ fontSize: 13 }}>Discover live capabilities</strong>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              Handshake with {agent.name} over ACP to fetch selectable models, authentication
+              methods, and supported session options.
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnPrimary}`}
+            disabled={busyAction !== null}
+            onClick={() => void handleDiscoverOrInstall()}
+          >
+            <Sparkles size={13} />
+            {busyAction === "probe" ? "Probing..." : "Discover"}
+          </button>
+        </div>
+      ) : null}
+
+      {statusMessage && (
+        <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{statusMessage}</div>
+      )}
+
+      {/* Primary Capability-Driven Controls */}
+      <div className={styles.sectionCard}>
+        <div className={styles.settingRow}>
+          <div className={styles.settingHeader}>
+            <span className={styles.settingTitle}>Default model</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {modelSelectOptions.length > 0
+                ? `${modelSelectOptions.length} available`
+                : "Available after sign-in"}
+            </span>
+          </div>
+          <VaelSelect
+            value={agent.defaultModel ?? ""}
+            onChange={(val) => void patchConfig({ defaultModel: val || null })}
+            placeholder="Provider default"
+            disabled={busyAction !== null}
+            options={[
+              {
+                value: "",
+                label: "Provider default",
+                description: "Use the agent's own active default model",
+              },
+              ...modelSelectOptions,
+            ]}
+          />
+        </div>
+
+        <div className={styles.settingRow}>
+          <div className={styles.settingHeader}>
+            <span className={styles.settingTitle}>Permissions</span>
+          </div>
+          <PermissionModeSegmented
+            value={agent.permissionMode}
+            disabled={busyAction !== null}
+            onChange={(mode: PermissionMode) => void patchConfig({ permissionMode: mode })}
+          />
+          <span className={styles.settingHint}>
+            {PERMISSION_MODE_META[agent.permissionMode].description}
+          </span>
+        </div>
+
+        {nonModelOptions.map((opt) => {
+          const currentVal = agent.defaultOptions[opt.id] ?? opt.currentValue;
+          return (
+            <div key={opt.id} className={styles.settingRow}>
+              <div className={styles.settingHeader}>
+                <span className={styles.settingTitle}>{opt.name}</span>
+                {opt.category && (
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    ACP · {opt.category}
+                  </span>
+                )}
+              </div>
+              {opt.options.length <= 4 ? (
+                <SegmentedControl
+                  value={currentVal}
+                  disabled={busyAction !== null}
+                  onChange={(nextVal) =>
+                    void patchConfig({
+                      defaultOptions: { ...agent.defaultOptions, [opt.id]: nextVal },
+                    })
+                  }
+                  options={opt.options.map((ch) => ({
+                    value: ch.value,
+                    label: ch.name || ch.value,
+                    title: ch.description ?? undefined,
+                  }))}
+                />
+              ) : (
+                <VaelSelect
+                  value={currentVal}
+                  disabled={busyAction !== null}
+                  onChange={(nextVal) =>
+                    void patchConfig({
+                      defaultOptions: { ...agent.defaultOptions, [opt.id]: nextVal },
+                    })
+                  }
+                  options={opt.options.map((ch) => ({
+                    value: ch.value,
+                    label: ch.name || ch.value,
+                    description: ch.description,
+                  }))}
+                />
+              )}
+              {opt.description && <span className={styles.settingHint}>{opt.description}</span>}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Collapsed Advanced Section */}
+      <details className={styles.advancedDetails}>
+        <summary className={styles.advancedSummary}>
+          <span className={ui.row} style={{ gap: 7 }}>
+            <SlidersHorizontal size={14} />
+            Advanced
+          </span>
+          <ChevronRight size={14} />
+        </summary>
+
+        <div className={styles.advancedBody}>
+          <div className={styles.settingRow}>
+            <span className={styles.settingTitle}>Custom models</span>
+            <span className={styles.settingHint}>
+              Add unlisted or gateway model IDs to show in the model picker.
+            </span>
+            {agent.customModels.length > 0 && (
+              <div className={styles.chipRow}>
+                {agent.customModels.map((m) => (
+                  <span key={m} className={styles.removableChip}>
+                    {m}
+                    <button
+                      type="button"
+                      className={styles.chipRemoveBtn}
+                      onClick={() => void handleRemoveCustomModel(m)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <form onSubmit={handleAddCustomModel} className={ui.row}>
+              <input
+                className={ui.input}
+                style={{ flex: 1 }}
+                value={newCustomModel}
+                onChange={(e) => setNewCustomModel(e.target.value)}
+                placeholder="Add model slug (e.g. openrouter/anthropic/claude-opus-4)"
+              />
+              <button
+                type="submit"
+                className={ui.btn}
+                disabled={!newCustomModel.trim() || busyAction !== null}
+              >
+                <Plus size={13} /> Add
+              </button>
+            </form>
+          </div>
+
+          <div className={styles.settingRow}>
+            <span className={ui.row} style={{ gap: 6 }}>
+              <KeyRound size={13} />
+              <span className={styles.settingTitle}>Environment keys</span>
+            </span>
+            <span className={styles.settingHint}>
+              Passed only to the agent process on this machine; never written to workspace files.
+            </span>
+            {agent.envKeys.length > 0 && (
+              <div className={styles.chipRow}>
+                {agent.envKeys.map((k) => (
+                  <span key={k} className={styles.removableChip}>
+                    {k}
+                    <button
+                      type="button"
+                      className={styles.chipRemoveBtn}
+                      title={`Delete ${k}`}
+                      onClick={() => void handleRemoveSecret(k)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <form onSubmit={handleAddSecret} className={ui.grid2}>
+              <input
+                className={ui.input}
+                placeholder="KEY (e.g. ANTHROPIC_API_KEY)"
+                value={envKey}
+                onChange={(e) => setEnvKey(e.target.value)}
+              />
+              <div className={ui.row} style={{ flexWrap: "nowrap" }}>
+                <input
+                  className={ui.input}
+                  type="password"
+                  placeholder="Secret value"
+                  value={envVal}
+                  onChange={(e) => setEnvVal(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className={ui.btn}
+                  disabled={!envKey.trim() || busyAction !== null}
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <form onSubmit={handleSaveOverrides} className={styles.settingRow}>
+            <span className={styles.settingTitle}>Launch Command Override</span>
+            <div className={ui.grid2}>
+              <input
+                className={ui.input}
+                value={commandOverride}
+                onChange={(e) => setCommandOverride(e.target.value)}
+                placeholder="Default from ACP Registry"
+              />
+              <input
+                className={ui.input}
+                value={argsText}
+                onChange={(e) => setArgsText(e.target.value)}
+                placeholder="Args (space-separated)"
+              />
+            </div>
+            <div>
+              <button type="submit" className={ui.btn} disabled={busyAction !== null}>
+                Save Launch Overrides
+              </button>
+            </div>
+          </form>
+        </div>
+      </details>
+    </div>
+  );
+}
+
+export function ProvidersView() {
+  const settings = useVaelStore((s) => s.settings);
+  const nodes = useVaelStore((s) => s.nodes);
+  const agents = useVaelStore((s) => s.agents);
+  const selectedProviderNodeId = useVaelStore((s) => s.selectedProviderNodeId);
+  const setSelectedProviderNodeId = useVaelStore((s) => s.setSelectedProviderNodeId);
+  const setupAgent = useVaelStore((s) => s.setupAgent);
+  const bootstrap = useVaelStore((s) => s.bootstrap);
+
+  const configuredAgents = agents.filter((a) => a.configured);
+  const enabledConfiguredAgents = configuredAgents.filter((a) => a.enabled);
+  const onlineNodes = nodes.filter((n) => n.status === "online");
+  const activeNodeId = selectedProviderNodeId ?? undefined;
+
+  const [selectedId, setSelectedId] = useState<string | "defaults">(
+    configuredAgents[0]?.id ?? "defaults",
+  );
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [leadAgent, setLeadAgent] = useState(settings.defaultLeadAgentId);
+  const [leadModel, setLeadModel] = useState(settings.defaultLeadModel);
+  const [authToken, setAuthToken] = useState(getSavedAuthToken());
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const [defaultsNotice, setDefaultsNotice] = useState<string | null>(null);
+  const [enablingMock, setEnablingMock] = useState(false);
+
+  useEffect(() => {
+    setLeadAgent(settings.defaultLeadAgentId);
+    setLeadModel(settings.defaultLeadModel);
+  }, [settings.defaultLeadAgentId, settings.defaultLeadModel]);
+
+  useEffect(() => {
+    if (selectedId !== "defaults" && !configuredAgents.some((a) => a.id === selectedId)) {
+      setSelectedId(configuredAgents[0]?.id ?? "defaults");
+    }
+  }, [configuredAgents, selectedId]);
+
+  const selectedAgent =
+    selectedId !== "defaults" ? (configuredAgents.find((a) => a.id === selectedId) ?? null) : null;
+
+  async function handleAddAndSetup(agent: AgentCatalogEntry) {
+    if (agent.configured) {
+      setSelectedId(agent.id);
+      return;
+    }
+    await setupAgent(agent.id, activeNodeId);
+    setSelectedId(agent.id);
+  }
+
+  async function handleQuickEnableMock() {
+    setEnablingMock(true);
+    try {
+      await setupAgent("mock", activeNodeId);
+      await vaelApi.updateSettings({ defaultLeadAgentId: "mock", defaultLeadModel: "default" });
+      setSelectedId("mock");
+    } finally {
+      setEnablingMock(false);
+    }
+  }
+
+  async function saveDefaults(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingDefaults(true);
+    setDefaultsNotice(null);
+    try {
+      setSavedAuthToken(authToken);
+      await vaelApi.updateSettings({
+        defaultLeadAgentId: leadAgent,
+        defaultLeadModel: leadModel.trim() || "default",
+      });
+      await bootstrap();
+      setDefaultsNotice("Saved default preferences.");
+    } catch (err) {
+      setDefaultsNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingDefaults(false);
+    }
+  }
+
+  const selectedLeadEntry = enabledConfiguredAgents.find((a) => a.id === leadAgent);
+
+  return (
+    <div className={styles.shell}>
+      <aside className={styles.listCol}>
+        <div className={styles.listHeader}>
+          <div className={ui.rowBetween}>
+            <strong style={{ fontSize: 14 }}>Providers</strong>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "5px 10px", fontSize: 12 }}
+              onClick={() => setCatalogOpen(true)}
+            >
+              <Plus size={13} /> Add
+            </button>
+          </div>
+          {onlineNodes.length > 1 && (
+            <VaelSelect
+              variant="pill"
+              prefix={<Server size={12} />}
+              value={selectedProviderNodeId ?? ""}
+              onChange={(val) => void setSelectedProviderNodeId(val || null)}
+              options={[
+                { value: "", label: "Local Node (Default)" },
+                ...onlineNodes.map((n) => ({
+                  value: n.id,
+                  label: `${n.name} (${n.os})`,
+                })),
+              ]}
+            />
+          )}
+        </div>
+
+        <div className={styles.listScroll}>
+          {configuredAgents.length === 0 ? (
+            <div
+              style={{
+                padding: "24px 12px",
+                textAlign: "center",
+                fontSize: 12,
+                color: "var(--text-muted)",
+              }}
+            >
+              No providers added yet.
+            </div>
+          ) : (
+            configuredAgents.map((agent) => (
+              <button
+                key={agent.id}
+                type="button"
+                className={styles.providerRow}
+                data-selected={selectedId === agent.id}
+                onClick={() => setSelectedId(agent.id)}
+              >
+                <div className={styles.providerRowLeft}>
+                  <span
+                    className={styles.statusDot}
+                    data-status={agent.lastProbeStatus ?? "unknown"}
+                  />
+                  <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                    <span className={styles.providerName}>{agent.name}</span>
+                    <span className={styles.providerSub}>
+                      {agent.enabled ? agent.defaultModel || "Provider default" : "Disabled"}
+                    </span>
+                  </div>
+                </div>
+                {!agent.enabled && (
+                  <span className={ui.badge} data-tone="closed">
+                    Off
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+
+        <div className={styles.listFooter}>
+          <button
+            type="button"
+            className={styles.providerRow}
+            data-selected={selectedId === "defaults"}
+            onClick={() => setSelectedId("defaults")}
+          >
+            <div className={styles.providerRowLeft}>
+              <SlidersHorizontal size={14} color="var(--text-secondary)" />
+              <span className={styles.providerName}>Defaults & Hub Auth</span>
+            </div>
+          </button>
+        </div>
+      </aside>
+
+      <section className={styles.detailCol}>
+        {selectedAgent ? (
+          <ProviderDetailPane
+            key={selectedAgent.id}
+            agent={selectedAgent}
+            nodeId={activeNodeId}
+            onRemoved={() => setSelectedId("defaults")}
+          />
+        ) : configuredAgents.length === 0 ? (
+          <div className={styles.detailInner}>
+            <div
+              className={styles.sectionCard}
+              style={{ padding: 32, alignItems: "center", textAlign: "center" }}
+            >
+              <Bot size={30} color="var(--brand-gold)" />
+              <strong style={{ fontSize: 16 }}>Add your first coding agent provider</strong>
+              <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 460 }}>
+                Connect Claude Code, Codex, Google Antigravity, Gemini CLI, OpenCode, or Cursor from
+                the official ACP Registry. Vael discovers each agent&apos;s authentication methods,
+                models, and session options automatically.
+              </span>
+              <div className={ui.row} style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  onClick={() => setCatalogOpen(true)}
+                >
+                  <Plus size={14} /> Browse ACP Registry
+                </button>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  disabled={enablingMock}
+                  onClick={() => void handleQuickEnableMock()}
+                >
+                  {enablingMock ? "Enabling..." : "Enable Mock Agent (Offline)"}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <form className={styles.detailInner} onSubmit={saveDefaults}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>Defaults & Hub Auth</h2>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Fallback lead provider for new tasks and browser token for authenticated remote
+                hubs.
+              </span>
+            </div>
+
+            <div className={styles.sectionCard}>
+              <div className={styles.settingRow}>
+                <span className={styles.settingTitle}>Default Lead Provider</span>
+                <VaelSelect
+                  value={leadAgent}
+                  disabled={enabledConfiguredAgents.length === 0}
+                  onChange={(nextId) => {
+                    setLeadAgent(nextId);
+                    const entry = enabledConfiguredAgents.find((a) => a.id === nextId);
+                    setLeadModel(entry?.defaultModel ?? entry?.models[0] ?? "default");
+                  }}
+                  options={enabledConfiguredAgents.map((a) => ({
+                    value: a.id,
+                    label: a.name,
+                    badge: a.defaultModel ?? undefined,
+                  }))}
+                />
+              </div>
+
+              <div className={styles.settingRow}>
+                <span className={styles.settingTitle}>Default Lead Model</span>
+                <VaelSelect
+                  value={leadModel}
+                  disabled={!selectedLeadEntry}
+                  onChange={setLeadModel}
+                  options={[
+                    { value: "default", label: "Provider Default" },
+                    ...(selectedLeadEntry?.models ?? [])
+                      .filter((m) => m !== "default")
+                      .map((m) => ({ value: m, label: m })),
+                  ]}
+                />
+              </div>
+
+              <div className={styles.settingRow}>
+                <span className={styles.settingTitle}>Hub Bearer Token (optional)</span>
+                <input
+                  className={ui.input}
+                  type="password"
+                  value={authToken}
+                  onChange={(e) => setAuthToken(e.target.value)}
+                  placeholder="Stored locally in this browser"
+                />
+              </div>
+
+              <div className={ui.rowBetween}>
+                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {defaultsNotice ?? ""}
+                </span>
+                <button
+                  type="submit"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={savingDefaults || enabledConfiguredAgents.length === 0}
+                >
+                  <Check size={14} /> {savingDefaults ? "Saving..." : "Save Defaults"}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+      </section>
+
+      <RegistryCatalogDialog
+        open={catalogOpen}
+        onOpenChange={setCatalogOpen}
+        agents={agents}
+        nodeId={activeNodeId}
+        onAddAndSetup={handleAddAndSetup}
+      />
+    </div>
+  );
+}

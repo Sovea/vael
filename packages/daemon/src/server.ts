@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import {
   AgentConfigInputSchema,
+  type AgentSetupProgress,
+  type AuthSessionState,
   CloseTaskInputSchema,
   CreateTaskInputSchema,
   GlobalSettingsSchema,
@@ -21,11 +23,15 @@ import {
   PROTOCOL_VERSION,
   PublishArtifactInputSchema,
   RegisterRepoInputSchema,
+  RelayAuthCallbackInputSchema,
   RequestDecisionInputSchema,
+  RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
   ScanReposInputSchema,
+  StartAgentAuthInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
+  UpdateTaskInputSchema,
   VaelError,
 } from "@vael/shared";
 import { Hono } from "hono";
@@ -67,6 +73,7 @@ export class VaelServer {
   private httpServer: Server | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
+  private unsubscribeTransient: (() => void) | null = null;
   private readonly wsClients = new Set<WebSocket>();
   private readonly wsNodes = new Set<WebSocket>();
 
@@ -166,9 +173,58 @@ export class VaelServer {
       return c.json({ result });
     });
 
+    app.post("/api/agents/:id/setup", async (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = await this.controlPlane.setupAgent(c.req.param("id"), nodeId);
+      return c.json({ result });
+    });
+
+    app.post("/api/agents/:id/auth/start", async (c) => {
+      const body = StartAgentAuthInputSchema.parse(await c.req.json());
+      const session = await this.controlPlane.startAgentAuth(c.req.param("id"), body);
+      return c.json({ session });
+    });
+
+    app.get("/api/agents/auth/:sessionId", (c) => {
+      const session = this.controlPlane.getAuthSession(c.req.param("sessionId"));
+      return c.json({ session });
+    });
+
+    app.post("/api/agents/auth/:sessionId/respond", async (c) => {
+      const body = RespondAuthElicitationInputSchema.parse(await c.req.json());
+      const session = await this.controlPlane.respondAgentAuth(c.req.param("sessionId"), body);
+      return c.json({ session });
+    });
+
+    app.post("/api/agents/auth/:sessionId/relay-callback", async (c) => {
+      const body = RelayAuthCallbackInputSchema.parse(await c.req.json());
+      const relayed = await this.controlPlane.relayAgentAuthCallback(
+        c.req.param("sessionId"),
+        body,
+      );
+      return c.json(relayed);
+    });
+
+    app.post("/api/agents/auth/:sessionId/cancel", async (c) => {
+      const session = await this.controlPlane.cancelAgentAuth(c.req.param("sessionId"));
+      return c.json({ session });
+    });
+
+    app.post("/api/agents/:id/auth/logout", async (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = await this.controlPlane.logoutAgent(c.req.param("id"), nodeId);
+      return c.json({ result });
+    });
+
     app.put("/api/agents/:id/config", async (c) => {
       const body = AgentConfigInputSchema.parse(await c.req.json());
       const result = this.controlPlane.configureAgent(c.req.param("id"), body);
+      return c.json({ result });
+    });
+
+    app.delete("/api/agents/:id/config", (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = this.controlPlane.unconfigureAgent(c.req.param("id"), nodeId);
       return c.json({ result });
     });
 
@@ -208,6 +264,12 @@ export class VaelServer {
 
     app.get("/api/tasks/:id", (c) => {
       const task = this.controlPlane.getTask(c.req.param("id"));
+      return c.json({ task });
+    });
+
+    app.patch("/api/tasks/:id", async (c) => {
+      const body = UpdateTaskInputSchema.parse(await c.req.json());
+      const task = this.controlPlane.updateTask(c.req.param("id"), body);
       return c.json({ task });
     });
 
@@ -459,6 +521,19 @@ export class VaelServer {
       }
     });
 
+    this.unsubscribeTransient = this.controlPlane.subscribeTransient((payload) => {
+      const msg = JSON.stringify({
+        jsonrpc: "2.0",
+        method: payload.method,
+        params: payload.params,
+      });
+      for (const client of this.wsClients) {
+        if (client.readyState === client.OPEN) {
+          client.send(msg);
+        }
+      }
+    });
+
     const addr = server.address() as AddressInfo;
     const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
     const url = `http://${boundHost}:${addr.port}`;
@@ -516,6 +591,16 @@ export class VaelServer {
           const params = msg.params as { runId?: string; event?: NormalizedRunEvent } | undefined;
           if (params?.runId && params.event) {
             await remoteExecutor.handleRunEventNotification(params.runId, params.event);
+          }
+        } else if (msg.method === "node.agentProgress" && remoteExecutor) {
+          const params = msg.params as { progress?: AgentSetupProgress } | undefined;
+          if (params?.progress) {
+            remoteExecutor.handleAgentProgressNotification(params.progress);
+          }
+        } else if (msg.method === "node.agentAuth" && remoteExecutor) {
+          const params = msg.params as { sessionId?: string; state?: AuthSessionState } | undefined;
+          if (params?.sessionId && params.state) {
+            remoteExecutor.handleAgentAuthNotification(params.sessionId, params.state);
           }
         }
         return;
@@ -641,6 +726,11 @@ export class VaelServer {
         const p = (params ?? {}) as { nodeId?: string; refreshRegistry?: boolean };
         return { agents: await this.controlPlane.listAgents(p) };
       }
+      case "agents.unconfigure": {
+        const p = (params ?? {}) as { agentId?: string; nodeId?: string };
+        if (!p.agentId) throw new VaelError("VALIDATION_ERROR", "agentId is required");
+        return { result: this.controlPlane.unconfigureAgent(p.agentId, p.nodeId) };
+      }
       case "repos.list": {
         const p = (params ?? {}) as { q?: string };
         return { repos: this.controlPlane.listRepos(p.q) };
@@ -657,6 +747,12 @@ export class VaelServer {
       case "tasks.create": {
         const input = CreateTaskInputSchema.parse(params);
         return { task: await this.controlPlane.createTask(input) };
+      }
+      case "tasks.update": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = UpdateTaskInputSchema.parse(params);
+        return { task: this.controlPlane.updateTask(p.taskId, input) };
       }
       case "tasks.mountRepo": {
         const p = (params ?? {}) as { taskId?: string };
@@ -695,6 +791,8 @@ export class VaelServer {
   async stop(): Promise<void> {
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
+    this.unsubscribeTransient?.();
+    this.unsubscribeTransient = null;
 
     for (const client of this.wsClients) {
       client.close();

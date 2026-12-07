@@ -3,7 +3,12 @@ import crypto from "node:crypto";
 import { access, chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { type AgentCatalogEntry, type AgentInstallResult, VaelError } from "@vael/shared";
+import {
+  type AgentCatalogEntry,
+  type AgentInstallResult,
+  type AgentSetupProgress,
+  VaelError,
+} from "@vael/shared";
 
 const execFileAsync = promisify(execFile);
 
@@ -175,8 +180,19 @@ export class AcpRegistryManager {
       icon: null,
       installed: true,
       installPath: null,
-      enabled: true,
+      configured: false,
+      enabled: false,
+      permissionMode: "auto_edits",
       defaultModel: "default",
+      models: ["default", "claude-opus-4-6", "gpt-5.3-codex", "gemini-3-pro"],
+      customModels: [],
+      configOptions: [],
+      defaultOptions: {},
+      authMethods: [],
+      supportsLogout: false,
+      lastProbeStatus: null,
+      lastProbeError: null,
+      lastProbedAt: null,
       commandOverride: null,
       argsOverride: null,
       envKeys: [],
@@ -207,8 +223,19 @@ export class AcpRegistryManager {
         icon: agent.icon ?? null,
         installed,
         installPath,
-        enabled: true,
+        configured: false,
+        enabled: false,
+        permissionMode: "auto_edits",
         defaultModel: null,
+        models: [],
+        customModels: [],
+        configOptions: [],
+        defaultOptions: {},
+        authMethods: [],
+        supportsLogout: false,
+        lastProbeStatus: null,
+        lastProbeError: null,
+        lastProbedAt: null,
         commandOverride: null,
         argsOverride: null,
         envKeys: [],
@@ -225,7 +252,10 @@ export class AcpRegistryManager {
     return Array.from(entries.values());
   }
 
-  async installBinaryAgent(agentId: string): Promise<AgentInstallResult> {
+  async installBinaryAgent(
+    agentId: string,
+    onProgress?: (progress: AgentSetupProgress) => void,
+  ): Promise<AgentInstallResult> {
     const [reg, custom] = await Promise.all([this.getRegistry(), this.loadCustomAgents()]);
     const record = custom.find((a) => a.id === agentId) ?? reg.agents.find((a) => a.id === agentId);
     if (!record) {
@@ -247,14 +277,77 @@ export class AcpRegistryManager {
       binEntry.cmd,
     );
 
-    const res = await fetch(binEntry.archive, { signal: AbortSignal.timeout(120_000) });
+    const fmtMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
+    onProgress?.({
+      agentId,
+      stage: "downloading",
+      message: `Downloading ${record.name} v${record.version}...`,
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+    });
+
+    const res = await fetch(binEntry.archive, { signal: AbortSignal.timeout(180_000) });
     if (!res.ok) {
       throw new VaelError(
         "INTERNAL_ERROR",
         `Failed to download archive for '${agentId}': HTTP ${res.status}`,
       );
     }
-    const archiveBytes = Buffer.from(await res.arrayBuffer());
+
+    const contentLengthHeader = res.headers.get("content-length");
+    const totalBytes =
+      contentLengthHeader && Number.isFinite(Number(contentLengthHeader))
+        ? Number(contentLengthHeader)
+        : null;
+
+    let archiveBytes: Buffer;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let downloadedBytes = 0;
+      let lastReportAt = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          downloadedBytes += value.byteLength;
+          const now = Date.now();
+          if (now - lastReportAt >= 150) {
+            lastReportAt = now;
+            const percent =
+              totalBytes && totalBytes > 0
+                ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+                : null;
+            onProgress?.({
+              agentId,
+              stage: "downloading",
+              message: totalBytes
+                ? `Downloading ${record.name} (${fmtMb(downloadedBytes)} / ${fmtMb(totalBytes)})`
+                : `Downloading ${record.name} (${fmtMb(downloadedBytes)})`,
+              downloadedBytes,
+              totalBytes,
+              percent,
+            });
+          }
+        }
+      }
+      archiveBytes = Buffer.concat(chunks);
+    } else {
+      archiveBytes = Buffer.from(await res.arrayBuffer());
+    }
+
+    onProgress?.({
+      agentId,
+      stage: "verifying",
+      message: `Verifying SHA-256 checksum (${fmtMb(archiveBytes.byteLength)})...`,
+      downloadedBytes: archiveBytes.byteLength,
+      totalBytes: totalBytes ?? archiveBytes.byteLength,
+      percent: 100,
+    });
 
     // Verify SHA-256 checksum when provided by registry
     let sha256Verified = false;
@@ -269,6 +362,15 @@ export class AcpRegistryManager {
       }
       sha256Verified = true;
     }
+
+    onProgress?.({
+      agentId,
+      stage: "extracting",
+      message: `Extracting ${record.name} v${record.version}...`,
+      downloadedBytes: archiveBytes.byteLength,
+      totalBytes: totalBytes ?? archiveBytes.byteLength,
+      percent: 100,
+    });
 
     await rm(installDir, { recursive: true, force: true });
     await mkdir(installDir, { recursive: true });

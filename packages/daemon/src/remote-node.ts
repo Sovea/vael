@@ -2,6 +2,8 @@ import {
   type AgentCatalogEntry,
   type AgentInstallResult,
   type AgentProbeResult,
+  type AgentSetupProgress,
+  type AuthSessionState,
   type DiscoveredRepo,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -15,6 +17,8 @@ import {
   type NodeReconcileResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type RelayAuthCallbackResult,
+  type RespondAuthElicitationInput,
   type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
@@ -40,6 +44,11 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     string,
     (event: NormalizedRunEvent) => void | Promise<void>
   >();
+  private readonly installProgressListeners = new Map<
+    string,
+    (progress: AgentSetupProgress) => void
+  >();
+  private readonly authStateListeners = new Map<string, (state: AuthSessionState) => void>();
 
   constructor(descriptor: NodeDescriptor, ws: WebSocket) {
     this.descriptor = { ...descriptor, transport: "ws" };
@@ -65,6 +74,20 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
   }
 
+  handleAgentProgressNotification(progress: AgentSetupProgress): void {
+    const listener = this.installProgressListeners.get(progress.agentId);
+    if (listener) {
+      listener(progress);
+    }
+  }
+
+  handleAgentAuthNotification(sessionId: string, state: AuthSessionState): void {
+    const listener = this.authStateListeners.get(sessionId);
+    if (listener) {
+      listener(state);
+    }
+  }
+
   rejectAllPending(): void {
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
@@ -76,6 +99,8 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
       this.pending.delete(id);
     }
     this.runEventListeners.clear();
+    this.installProgressListeners.clear();
+    this.authStateListeners.clear();
   }
 
   private call<T>(method: string, params: unknown, timeoutMs = 120_000): Promise<T> {
@@ -116,8 +141,20 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.call<AgentCatalogEntry[]>("node.listAgents", options ?? {});
   }
 
-  installAgent(agentId: string): Promise<AgentInstallResult> {
-    return this.call<AgentInstallResult>("node.installAgent", { agentId }, 180_000);
+  async installAgent(
+    agentId: string,
+    onProgress?: (progress: AgentSetupProgress) => void,
+  ): Promise<AgentInstallResult> {
+    if (onProgress) {
+      this.installProgressListeners.set(agentId, onProgress);
+    }
+    try {
+      return await this.call<AgentInstallResult>("node.installAgent", { agentId }, 180_000);
+    } finally {
+      if (onProgress) {
+        this.installProgressListeners.delete(agentId);
+      }
+    }
   }
 
   probeAgent(
@@ -129,6 +166,53 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     },
   ): Promise<AgentProbeResult> {
     return this.call<AgentProbeResult>("node.probeAgent", { agentId, overrides }, 30_000);
+  }
+
+  async startAgentAuth(
+    input: {
+      sessionId: string;
+      agentId: string;
+      methodId: string;
+      methodName: string;
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+    onUpdate: (state: AuthSessionState) => void,
+  ): Promise<AuthSessionState> {
+    this.authStateListeners.set(input.sessionId, onUpdate);
+    try {
+      return await this.call<AuthSessionState>("node.startAgentAuth", input, 600_000);
+    } finally {
+      this.authStateListeners.delete(input.sessionId);
+    }
+  }
+
+  async respondAgentAuth(sessionId: string, response: RespondAuthElicitationInput): Promise<void> {
+    await this.call("node.respondAgentAuth", { sessionId, response }, 30_000);
+  }
+
+  async cancelAgentAuth(sessionId: string): Promise<void> {
+    await this.call("node.cancelAgentAuth", { sessionId }, 30_000);
+  }
+
+  relayAgentAuthCallback(sessionId: string, callbackUrl: string): Promise<RelayAuthCallbackResult> {
+    return this.call<RelayAuthCallbackResult>(
+      "node.relayAgentAuthCallback",
+      { sessionId, callbackUrl },
+      30_000,
+    );
+  }
+
+  async logoutAgent(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<void> {
+    await this.call("node.logoutAgent", { agentId, overrides }, 30_000);
   }
 
   ensureTaskWorkspace(input: {

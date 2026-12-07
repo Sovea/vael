@@ -1,12 +1,16 @@
 import { z } from "zod";
 import {
   type AgentCatalogEntry,
+  AgentConfigOptionSchema,
   type AgentInstallResult,
   type AgentProbeResult,
+  type AgentSetupProgress,
   ArtifactKindSchema,
   ArtifactStatusSchema,
+  type AuthSessionState,
   DecisionOptionSchema,
   DiscoveredSkillSchema,
+  PermissionModeSchema,
   RepoSourceModeSchema,
   RunRoleSchema,
   type TaskRepoDiff,
@@ -84,17 +88,33 @@ export const RegisterRepoInputSchema = z.object({
 });
 export type RegisterRepoInput = z.infer<typeof RegisterRepoInputSchema>;
 
-export const CreateTaskInputSchema = z.object({
-  title: z.string().min(1),
-  specMd: z.string().default(""),
-  preferredNodeId: z.string().optional(),
-  defaultAgentId: z.string().optional(),
-  defaultModel: z.string().optional(),
-  autoStart: z.boolean().default(false),
-  cwdScope: z.string().default("."),
-  clientRequestId: z.string().min(1).optional(),
-});
+export const CreateTaskInputSchema = z
+  .object({
+    title: z.string().optional(),
+    prompt: z.string().optional(),
+    specMd: z.string().default(""),
+    preferredNodeId: z.string().optional(),
+    defaultAgentId: z.string().optional(),
+    defaultModel: z.string().optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    providerOptions: z.record(z.string(), z.string()).default({}),
+    initialRepos: z.array(z.string().min(1)).default([]),
+    autoStart: z.boolean().default(false),
+    cwdScope: z.string().default("."),
+    clientRequestId: z.string().min(1).optional(),
+  })
+  .refine(
+    (v) => Boolean(v.title?.trim() || v.prompt?.trim()),
+    "Either title or prompt must be provided",
+  );
 export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+
+export const UpdateTaskInputSchema = z.object({
+  title: z.string().min(1).optional(),
+  defaultAgentId: z.string().min(1).optional(),
+  defaultModel: z.string().min(1).optional(),
+});
+export type UpdateTaskInput = z.infer<typeof UpdateTaskInputSchema>;
 
 export const MountTaskRepoInputSchema = z.object({
   repoRef: z.string().min(1), // repo id, slug, or remote URL
@@ -123,6 +143,8 @@ export const StartRunInputSchema = z.object({
   model: z.string().min(1).default("default"),
   cwdScope: z.string().min(1).default("."),
   prompt: z.string().min(1),
+  permissionMode: PermissionModeSchema.optional(),
+  providerOptions: z.record(z.string(), z.string()).default({}),
   reuseSession: z.boolean().default(true),
 });
 export type StartRunInput = z.infer<typeof StartRunInputSchema>;
@@ -164,6 +186,7 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
     providerSessionId: z.string(),
     acpProtocolVersion: z.string().optional(),
     pgid: z.number().int().optional(),
+    configOptions: z.array(AgentConfigOptionSchema).optional(),
   }),
   z.object({
     kind: z.literal("delta"),
@@ -325,6 +348,8 @@ export const NodeExecuteRunRequestSchema = z.object({
   model: z.string(),
   cwdScope: z.string().default("."),
   prompt: z.string(),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
+  providerOptions: z.record(z.string(), z.string()).default({}),
   resumeProviderSessionId: z.string().nullable().default(null),
   deltaContextMd: z.string().nullable().default(null),
   env: z.record(z.string(), z.string()).default({}),
@@ -357,11 +382,40 @@ export interface NodeDescriptor {
   maxConcurrency: number;
 }
 
+export const StartAgentAuthInputSchema = z.object({
+  nodeId: z.string().optional(),
+  methodId: z.string().min(1),
+  methodName: z.string().optional(),
+  envVars: z.record(z.string(), z.string()).optional(),
+});
+export type StartAgentAuthInput = z.infer<typeof StartAgentAuthInputSchema>;
+
+export const RespondAuthElicitationInputSchema = z.object({
+  action: z.enum(["accept", "decline", "cancel"]),
+  content: z.record(z.string(), z.unknown()).optional(),
+});
+export type RespondAuthElicitationInput = z.infer<typeof RespondAuthElicitationInputSchema>;
+
+export const RelayAuthCallbackInputSchema = z.object({
+  callbackUrl: z.string().min(1),
+});
+export type RelayAuthCallbackInput = z.infer<typeof RelayAuthCallbackInputSchema>;
+
+export const RelayAuthCallbackResultSchema = z.object({
+  relayed: z.boolean(),
+  status: z.number().int(),
+  message: z.string().nullable().optional(),
+});
+export type RelayAuthCallbackResult = z.infer<typeof RelayAuthCallbackResultSchema>;
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
-  installAgent(agentId: string): Promise<AgentInstallResult>;
+  installAgent(
+    agentId: string,
+    onProgress?: (progress: AgentSetupProgress) => void,
+  ): Promise<AgentInstallResult>;
   probeAgent(
     agentId: string,
     overrides?: {
@@ -370,6 +424,29 @@ export interface NodeExecutor {
       hostEnv?: Record<string, string>;
     },
   ): Promise<AgentProbeResult>;
+  startAgentAuth?(
+    input: {
+      sessionId: string;
+      agentId: string;
+      methodId: string;
+      methodName: string;
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+    onUpdate: (state: AuthSessionState) => void,
+  ): Promise<AuthSessionState>;
+  respondAgentAuth?(sessionId: string, response: RespondAuthElicitationInput): Promise<void>;
+  cancelAgentAuth?(sessionId: string): Promise<void>;
+  relayAgentAuthCallback?(sessionId: string, callbackUrl: string): Promise<RelayAuthCallbackResult>;
+  logoutAgent?(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<void>;
   ensureTaskWorkspace(input: {
     taskId: string;
     specMd: string;

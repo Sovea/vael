@@ -3,11 +3,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
 import {
+  type AgentAuthMethod,
   type AgentCatalogEntry,
   type AgentConfigInput,
+  type AgentConfigOption,
   type AgentInstallResult,
   type AgentProbeResult,
+  type AgentProbeStatus,
+  type AgentSetupProgress,
   type ArtifactRecord,
+  type AuthSessionState,
   type CloseTaskInput,
   type CreateTaskInput,
   createPrefixedId,
@@ -28,19 +33,24 @@ import {
   type NodeRepoRecord,
   type NormalizedRunEvent,
   type OutboxCommandRecord,
+  type PermissionMode,
   type PortLease,
   type ProcessGroupRecord,
   type ProviderSessionRecord,
   type PublishArtifactInput,
   portRangeForSlot,
   type RegisterRepoInput,
+  type RelayAuthCallbackInput,
+  type RelayAuthCallbackResult,
   type RepoRecord,
   type RepoWithLocations,
   type RequestDecisionInput,
+  type RespondAuthElicitationInput,
   type RespondDecisionInput,
   type RunRecord,
   type RunStatus,
   type ScanReposInput,
+  type StartAgentAuthInput,
   type StartRunInput,
   slugify,
   type TaskDetail,
@@ -48,6 +58,7 @@ import {
   type TaskRepoDiff,
   type TaskRepoRecord,
   type TaskStatus,
+  type UpdateTaskInput,
   VaelError,
   type VaelEvent,
 } from "@vael/shared";
@@ -77,6 +88,7 @@ import {
 } from "./db/index.js";
 
 export type EventListener = (event: VaelEvent) => void;
+export type TransientListener = (msg: { method: string; params: unknown }) => void;
 
 export interface RunTokenClaims {
   taskId: string;
@@ -137,6 +149,42 @@ function parseJsonRecord(raw: string): Record<string, unknown> {
   }
 }
 
+function parseStringRecord(raw: string): Record<string, string> {
+  const rec = parseJsonRecord(raw);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function parseConfigOptions(raw: string): AgentConfigOption[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AgentConfigOption[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseAuthMethods(raw: string): AgentAuthMethod[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AgentAuthMethod[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function deriveTaskTitleFromPrompt(prompt: string): string {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, "").trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return "";
+  return firstLine.length > 72 ? `${firstLine.slice(0, 69).trimEnd()}...` : firstLine;
+}
+
 function defaultMcpBinPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, "../../mcp/dist/bin.js");
@@ -153,6 +201,8 @@ export class VaelControlPlane {
   private readonly outboxLock = new KeyedAsyncLock();
   private readonly executors = new Map<string, NodeExecutor>();
   private readonly listeners = new Set<EventListener>();
+  private readonly transientListeners = new Set<TransientListener>();
+  private readonly authSessions = new Map<string, AuthSessionState>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly localNodeId: string;
@@ -221,6 +271,23 @@ export class VaelControlPlane {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  subscribeTransient(listener: TransientListener): () => void {
+    this.transientListeners.add(listener);
+    return () => {
+      this.transientListeners.delete(listener);
+    };
+  }
+
+  private emitTransient(method: string, params: unknown): void {
+    for (const listener of this.transientListeners) {
+      try {
+        listener({ method, params });
+      } catch (err) {
+        this.logger.error({ err, method }, "Transient listener failed");
+      }
+    }
   }
 
   private emitEvents(emitted: VaelEvent[]): void {
@@ -498,13 +565,41 @@ export class VaelControlPlane {
 
     return baseCatalog.map((entry) => {
       const cfg = configMap.get(entry.id);
-      if (!cfg) return entry;
+      if (!cfg) {
+        return {
+          ...entry,
+          configured: false,
+          enabled: false,
+        };
+      }
       const envObj = parseJsonRecord(cfg.envJson);
       const argsOverride = cfg.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
+      const customModels = parseJsonArray(cfg.customModelsJson);
+      const discoveredModels = parseJsonArray(cfg.discoveredModelsJson);
+      const defaultOptions = parseStringRecord(cfg.defaultOptionsJson);
+      const configOptions = parseConfigOptions(cfg.discoveredOptionsJson);
+      const mergedModels: string[] = [];
+      for (const m of [...discoveredModels, ...customModels, ...entry.models]) {
+        if (m && !mergedModels.includes(m)) mergedModels.push(m);
+      }
+      if (cfg.defaultModel && !mergedModels.includes(cfg.defaultModel)) {
+        mergedModels.unshift(cfg.defaultModel);
+      }
       return {
         ...entry,
+        configured: true,
         enabled: cfg.enabled === 1,
+        permissionMode: (cfg.permissionMode as PermissionMode) || "auto_edits",
         defaultModel: cfg.defaultModel ?? entry.defaultModel,
+        models: mergedModels,
+        customModels,
+        configOptions,
+        defaultOptions,
+        authMethods: parseAuthMethods(cfg.authMethodsJson),
+        supportsLogout: cfg.supportsLogout === 1,
+        lastProbeStatus: (cfg.lastProbeStatus as AgentProbeStatus | null) ?? null,
+        lastProbeError: cfg.lastProbeError ?? null,
+        lastProbedAt: cfg.lastProbedAt ?? null,
         commandOverride: cfg.commandOverride,
         argsOverride,
         envKeys: Object.keys(envObj),
@@ -537,8 +632,22 @@ export class VaelControlPlane {
 
       const enabled =
         input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 1);
+      const permissionMode =
+        input.permissionMode !== undefined
+          ? input.permissionMode
+          : (existing?.permissionMode ?? "auto_edits");
       const defaultModel =
         input.defaultModel !== undefined ? input.defaultModel : (existing?.defaultModel ?? null);
+      const customModelsJson =
+        input.customModels !== undefined
+          ? JSON.stringify(
+              Array.from(new Set(input.customModels.map((m) => m.trim()).filter(Boolean))),
+            )
+          : (existing?.customModelsJson ?? "[]");
+      const defaultOptionsJson =
+        input.defaultOptions !== undefined
+          ? JSON.stringify(input.defaultOptions)
+          : (existing?.defaultOptionsJson ?? "{}");
       const commandOverride =
         input.commandOverride !== undefined
           ? input.commandOverride
@@ -555,7 +664,10 @@ export class VaelControlPlane {
           .update(nodeAgentConfigs)
           .set({
             enabled,
+            permissionMode,
             defaultModel,
+            customModelsJson,
+            defaultOptionsJson,
             commandOverride,
             argsOverrideJson,
             envJson: JSON.stringify(nextEnv),
@@ -570,7 +682,17 @@ export class VaelControlPlane {
             nodeId,
             agentId,
             enabled,
+            permissionMode,
             defaultModel,
+            customModelsJson,
+            defaultOptionsJson,
+            discoveredModelsJson: "[]",
+            discoveredOptionsJson: "[]",
+            authMethodsJson: "[]",
+            supportsLogout: 0,
+            lastProbeStatus: null,
+            lastProbeError: null,
+            lastProbedAt: null,
             commandOverride,
             argsOverrideJson,
             envJson: JSON.stringify(nextEnv),
@@ -599,10 +721,50 @@ export class VaelControlPlane {
     return { nodeId, agentId };
   }
 
+  unconfigureAgent(agentId: string, nodeId?: string): { nodeId: string; agentId: string } {
+    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .delete(nodeAgentConfigs)
+        .where(
+          and(eq(nodeAgentConfigs.nodeId, resolvedNodeId), eq(nodeAgentConfigs.agentId, agentId)),
+        )
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          nodeId: resolvedNodeId,
+          type: "agent.unconfigured",
+          payload: { nodeId: resolvedNodeId, agentId },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return { nodeId: resolvedNodeId, agentId };
+  }
+
   async installAgent(agentId: string, nodeId?: string): Promise<AgentInstallResult> {
     const resolvedNodeId = this.resolveTargetNodeId(nodeId);
     const executor = this.getOnlineExecutor(resolvedNodeId);
-    const result = await executor.installAgent(agentId);
+    const emitProgress = (progress: AgentSetupProgress) => {
+      this.emitTransient("vael.agentProgress", { ...progress, nodeId: resolvedNodeId });
+    };
+    let result: AgentInstallResult;
+    try {
+      result = await executor.installAgent(agentId, emitProgress);
+    } catch (err) {
+      emitProgress({
+        agentId,
+        stage: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
     const now = Date.now();
     const emitted: VaelEvent[] = [];
     this.sqlite.transaction(() => {
@@ -635,11 +797,313 @@ export class VaelControlPlane {
         if (typeof v === "string") hostEnv[k] = v;
       }
     }
-    return executor.probeAgent(agentId, {
+    this.emitTransient("vael.agentProgress", {
+      agentId,
+      nodeId: resolvedNodeId,
+      stage: "probing",
+      message: `Connecting to ${agentId} via ACP and discovering capabilities...`,
+    });
+    const result = await executor.probeAgent(agentId, {
       commandOverride: cfg?.commandOverride ?? null,
       argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
       hostEnv,
     });
+
+    if (cfg) {
+      const now = Date.now();
+      const emitted: VaelEvent[] = [];
+      this.sqlite.transaction(() => {
+        this.db
+          .update(nodeAgentConfigs)
+          .set({
+            discoveredModelsJson:
+              result.models.length > 0 ? JSON.stringify(result.models) : cfg.discoveredModelsJson,
+            discoveredOptionsJson:
+              result.configOptions && result.configOptions.length > 0
+                ? JSON.stringify(result.configOptions)
+                : cfg.discoveredOptionsJson,
+            authMethodsJson: JSON.stringify(result.authMethods ?? []),
+            supportsLogout: result.supportsLogout ? 1 : 0,
+            lastProbeStatus: result.status,
+            lastProbeError: result.error,
+            lastProbedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(eq(nodeAgentConfigs.nodeId, resolvedNodeId), eq(nodeAgentConfigs.agentId, agentId)),
+          )
+          .run();
+
+        emitted.push(
+          this.insertEventInTx({
+            nodeId: resolvedNodeId,
+            type: "agent.probed",
+            payload: {
+              nodeId: resolvedNodeId,
+              agentId,
+              status: result.status,
+              modelsCount: result.models.length,
+            },
+            now,
+          }),
+        );
+      })();
+      this.emitEvents(emitted);
+    }
+
+    this.emitTransient("vael.agentProgress", {
+      agentId,
+      nodeId: resolvedNodeId,
+      stage: result.status === "error" ? "error" : "completed",
+      message:
+        result.status === "ready"
+          ? `Connected (${result.models.length} models discovered)`
+          : result.status === "auth_required"
+            ? "Authentication required"
+            : (result.error ?? result.status),
+      percent: 100,
+    });
+
+    return result;
+  }
+
+  /**
+   * One-step guided provider onboarding:
+   * 1) Auto-install binary archive if the agent ships one and isn't installed yet
+   * 2) Mark configured & enabled in node_agent_configs
+   * 3) Live ACP probe to discover real models, configOptions & authMethods
+   */
+  async setupAgent(
+    agentId: string,
+    nodeId?: string,
+  ): Promise<{
+    installed: AgentInstallResult | null;
+    probe: AgentProbeResult;
+    agent: AgentCatalogEntry | null;
+  }> {
+    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
+    const catalog = await this.listAgents({ nodeId: resolvedNodeId });
+    const entry = catalog.find((a) => a.id === agentId);
+
+    let installedResult: AgentInstallResult | null = null;
+    if (entry?.distributionKinds.includes("binary") && !entry.installed) {
+      installedResult = await this.installAgent(agentId, resolvedNodeId);
+    }
+
+    this.configureAgent(agentId, {
+      nodeId: resolvedNodeId,
+      enabled: true,
+    });
+
+    const probe = await this.probeAgent(agentId, resolvedNodeId);
+
+    // Auto-select first discovered model as defaultModel if none configured yet
+    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
+    if (cfg && !cfg.defaultModel && probe.models.length > 0) {
+      const modelOpt = probe.configOptions.find((o) => o.category === "model" || o.id === "model");
+      const picked = modelOpt?.currentValue || probe.models[0] || null;
+      if (picked) {
+        this.configureAgent(agentId, { nodeId: resolvedNodeId, defaultModel: picked });
+      }
+    }
+
+    const refreshed = await this.listAgents({ nodeId: resolvedNodeId });
+    return {
+      installed: installedResult,
+      probe,
+      agent: refreshed.find((a) => a.id === agentId) ?? null,
+    };
+  }
+
+  async startAgentAuth(agentId: string, input: StartAgentAuthInput): Promise<AuthSessionState> {
+    const resolvedNodeId = this.resolveTargetNodeId(input.nodeId);
+    const executor = this.getOnlineExecutor(resolvedNodeId);
+
+    // If caller supplied envVars (e.g. for an env_var auth method), store host-only & re-probe immediately
+    if (input.envVars && Object.keys(input.envVars).length > 0) {
+      this.configureAgent(agentId, {
+        nodeId: resolvedNodeId,
+        enabled: true,
+        envVars: input.envVars,
+      });
+      const probe = await this.probeAgent(agentId, resolvedNodeId);
+      const sessionId = createPrefixedId("auth");
+      const doneState: AuthSessionState = {
+        sessionId,
+        agentId,
+        nodeId: resolvedNodeId,
+        methodId: input.methodId,
+        methodName: input.methodName ?? input.methodId,
+        status: probe.status === "ready" ? "completed" : "error",
+        message:
+          probe.status === "ready"
+            ? "Credentials saved and verified."
+            : (probe.error ?? "Credentials saved, but probe still requires authentication."),
+        elicitation: null,
+        detectedUrl: null,
+        error: probe.status === "ready" ? null : probe.error,
+      };
+      this.authSessions.set(sessionId, doneState);
+      this.emitTransient("vael.agentAuth", doneState);
+      return doneState;
+    }
+
+    if (!executor.startAgentAuth) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${resolvedNodeId}' does not support interactive ACP authentication yet`,
+      );
+    }
+
+    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
+    const hostEnv: Record<string, string> = {};
+    if (cfg) {
+      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
+        if (typeof v === "string") hostEnv[k] = v;
+      }
+    }
+
+    const sessionId = createPrefixedId("auth");
+    const methodName = input.methodName ?? input.methodId;
+    const initialState: AuthSessionState = {
+      sessionId,
+      agentId,
+      nodeId: resolvedNodeId,
+      methodId: input.methodId,
+      methodName,
+      status: "starting",
+      message: `Launching ${methodName}...`,
+      elicitation: null,
+      detectedUrl: null,
+      error: null,
+    };
+    this.authSessions.set(sessionId, initialState);
+    this.emitTransient("vael.agentAuth", initialState);
+
+    void executor
+      .startAgentAuth(
+        {
+          sessionId,
+          agentId,
+          methodId: input.methodId,
+          methodName,
+          commandOverride: cfg?.commandOverride ?? null,
+          argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
+          hostEnv,
+        },
+        (nextState) => {
+          this.authSessions.set(sessionId, nextState);
+          this.emitTransient("vael.agentAuth", nextState);
+        },
+      )
+      .then(async (finalState) => {
+        if (finalState.status === "completed") {
+          const probe = await this.probeAgent(agentId, resolvedNodeId);
+          if (probe.status !== "ready") {
+            const followUp: AuthSessionState = {
+              ...finalState,
+              status: probe.status === "auth_required" ? "awaiting_input" : "error",
+              message:
+                probe.error ??
+                "Authentication step finished, but the agent still requires credentials.",
+              error: probe.status === "auth_required" ? null : probe.error,
+            };
+            this.authSessions.set(sessionId, followUp);
+            this.emitTransient("vael.agentAuth", followUp);
+            return;
+          }
+        }
+        this.authSessions.set(sessionId, finalState);
+        this.emitTransient("vael.agentAuth", finalState);
+      })
+      .catch((err) => {
+        const errState: AuthSessionState = {
+          ...(this.authSessions.get(sessionId) ?? initialState),
+          status: "error",
+          elicitation: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        this.authSessions.set(sessionId, errState);
+        this.emitTransient("vael.agentAuth", errState);
+      });
+
+    return initialState;
+  }
+
+  getAuthSession(sessionId: string): AuthSessionState {
+    const state = this.authSessions.get(sessionId);
+    if (!state) {
+      throw new VaelError("NOT_FOUND", `Auth session '${sessionId}' not found`);
+    }
+    return state;
+  }
+
+  async respondAgentAuth(
+    sessionId: string,
+    input: RespondAuthElicitationInput,
+  ): Promise<AuthSessionState> {
+    const state = this.getAuthSession(sessionId);
+    const executor = this.getOnlineExecutor(state.nodeId);
+    if (!executor.respondAgentAuth) {
+      throw new VaelError("VALIDATION_ERROR", `Node '${state.nodeId}' cannot respond to auth`);
+    }
+    await executor.respondAgentAuth(sessionId, input);
+    return this.authSessions.get(sessionId) ?? state;
+  }
+
+  async relayAgentAuthCallback(
+    sessionId: string,
+    input: RelayAuthCallbackInput,
+  ): Promise<{ result: RelayAuthCallbackResult; session: AuthSessionState }> {
+    const state = this.getAuthSession(sessionId);
+    const executor = this.getOnlineExecutor(state.nodeId);
+    if (!executor.relayAgentAuthCallback) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${state.nodeId}' does not support OAuth loopback callback relay`,
+      );
+    }
+    const result = await executor.relayAgentAuthCallback(sessionId, input.callbackUrl);
+    return {
+      result,
+      session: this.authSessions.get(sessionId) ?? state,
+    };
+  }
+
+  async cancelAgentAuth(sessionId: string): Promise<AuthSessionState> {
+    const state = this.getAuthSession(sessionId);
+    const executor = this.getOnlineExecutor(state.nodeId);
+    if (executor.cancelAgentAuth) {
+      await executor.cancelAgentAuth(sessionId);
+    }
+    const cancelled: AuthSessionState = {
+      ...state,
+      status: "cancelled",
+      elicitation: null,
+    };
+    this.authSessions.set(sessionId, cancelled);
+    this.emitTransient("vael.agentAuth", cancelled);
+    return cancelled;
+  }
+
+  async logoutAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
+    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
+    const executor = this.getOnlineExecutor(resolvedNodeId);
+    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
+    const hostEnv: Record<string, string> = {};
+    if (cfg) {
+      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
+        if (typeof v === "string") hostEnv[k] = v;
+      }
+    }
+    if (executor.logoutAgent) {
+      await executor.logoutAgent(agentId, {
+        commandOverride: cfg?.commandOverride ?? null,
+        argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
+        hostEnv,
+      });
+    }
+    return this.probeAgent(agentId, resolvedNodeId);
   }
 
   private getOnlineExecutor(nodeId: string): NodeExecutor {
@@ -987,6 +1451,16 @@ export class VaelControlPlane {
       }
     }
 
+    const rawPrompt = input.prompt?.trim() ?? "";
+    const resolvedTitle =
+      input.title?.trim() || deriveTaskTitleFromPrompt(rawPrompt) || "Untitled Task";
+    const resolvedSpecMd = input.specMd?.trim() ? input.specMd : rawPrompt;
+    const launchPrompt =
+      rawPrompt ||
+      (resolvedSpecMd.trim().length > 0 && resolvedSpecMd.trim() !== resolvedTitle
+        ? `${resolvedTitle}\n\n${resolvedSpecMd}`
+        : resolvedTitle);
+
     const nodeId = this.resolveTargetNodeId(input.preferredNodeId);
     const executor = this.getOnlineExecutor(nodeId);
     const taskId = createTaskId();
@@ -1000,8 +1474,8 @@ export class VaelControlPlane {
         .insert(tasks)
         .values({
           id: taskId,
-          title: input.title,
-          specMd: input.specMd,
+          title: resolvedTitle,
+          specMd: resolvedSpecMd,
           status: "active",
           preferredNodeId: input.preferredNodeId ?? nodeId,
           defaultAgentId: input.defaultAgentId ?? null,
@@ -1033,7 +1507,7 @@ export class VaelControlPlane {
           type: "task.created",
           payload: {
             taskId,
-            title: input.title,
+            title: resolvedTitle,
             nodeId,
             portSlot: {
               slotId: lease.slotId,
@@ -1048,7 +1522,7 @@ export class VaelControlPlane {
 
     await executor.ensureTaskWorkspace({
       taskId,
-      specMd: input.specMd,
+      specMd: resolvedSpecMd,
       portSlot: {
         slotId: lease.slotId,
         portBase: lease.portBase,
@@ -1057,6 +1531,11 @@ export class VaelControlPlane {
     });
 
     this.emitEvents(emitted);
+
+    // Mount any optional initial repositories chosen in the draft composer
+    for (const repoRef of input.initialRepos ?? []) {
+      await this.mountTaskRepo(taskId, { repoRef, nodeId, fetchRemote: false });
+    }
 
     if (input.autoStart) {
       const settings = this.getSettings();
@@ -1067,11 +1546,55 @@ export class VaelControlPlane {
         agentId: input.defaultAgentId ?? settings.defaultLeadAgentId,
         model: input.defaultModel ?? settings.defaultLeadModel,
         cwdScope: input.cwdScope ?? ".",
-        prompt: input.specMd.trim().length > 0 ? `${input.title}\n\n${input.specMd}` : input.title,
+        prompt: launchPrompt,
+        permissionMode: input.permissionMode,
+        providerOptions: input.providerOptions ?? {},
         reuseSession: true,
       });
     }
 
+    return this.getTask(taskId);
+  }
+
+  updateTask(taskId: string, input: UpdateTaskInput): TaskDetail {
+    const existing = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    const now = Date.now();
+    const nextTitle = input.title?.trim() || existing.title;
+    const nextAgentId = input.defaultAgentId ?? existing.defaultAgentId;
+    const nextModel = input.defaultModel ?? existing.defaultModel;
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .update(tasks)
+        .set({
+          title: nextTitle,
+          defaultAgentId: nextAgentId,
+          defaultModel: nextModel,
+          updatedAt: now,
+        })
+        .where(eq(tasks.id, taskId))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          type: "task.updated",
+          payload: {
+            taskId,
+            title: nextTitle,
+            defaultAgentId: nextAgentId,
+            defaultModel: nextModel,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
     return this.getTask(taskId);
   }
 
@@ -1268,6 +1791,8 @@ export class VaelControlPlane {
             branchName: mountResult.branchName,
             baseRef: mountResult.baseRef,
             status: "mounted",
+            discoveredInstructionsJson: JSON.stringify(mountResult.discoveredInstructions ?? []),
+            discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
             mountedAt,
             unmountedAt: null,
           })
@@ -1500,6 +2025,14 @@ export class VaelControlPlane {
     const alias = input.alias ?? input.role;
     const now = Date.now();
 
+    const agentCfg = this.getAgentConfigRow(nodeId, input.agentId);
+    const effectivePermissionMode: PermissionMode =
+      input.permissionMode ?? (agentCfg?.permissionMode as PermissionMode) ?? "auto_edits";
+    const effectiveProviderOptions: Record<string, string> = {
+      ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
+      ...(input.providerOptions ?? {}),
+    };
+
     let lease!: PortLease;
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
@@ -1543,6 +2076,8 @@ export class VaelControlPlane {
           model: input.model,
           cwdScope: input.cwdScope,
           prompt: input.prompt,
+          permissionMode: effectivePermissionMode,
+          providerOptionsJson: JSON.stringify(effectiveProviderOptions),
           providerSessionId: resumeProviderSessionId,
           currentDispatchId: dispatchId,
           status: "starting",
@@ -1557,7 +2092,13 @@ export class VaelControlPlane {
 
       this.db
         .update(tasks)
-        .set({ status: "active", updatedAt: now })
+        .set({
+          status: "active",
+          ...(input.role === "lead"
+            ? { defaultAgentId: input.agentId, defaultModel: input.model }
+            : {}),
+          updatedAt: now,
+        })
         .where(eq(tasks.id, taskId))
         .run();
 
@@ -1575,6 +2116,7 @@ export class VaelControlPlane {
             agentId: input.agentId,
             model: input.model,
             cwdScope: input.cwdScope,
+            providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
             hasDeltaContext: deltaContextMd !== null,
           },
@@ -1620,7 +2162,6 @@ export class VaelControlPlane {
         ]
       : [];
 
-    const agentCfg = this.getAgentConfigRow(nodeId, input.agentId);
     const hostEnv: Record<string, string> = {};
     if (agentCfg) {
       for (const [k, v] of Object.entries(parseJsonRecord(agentCfg.envJson))) {
@@ -1643,6 +2184,8 @@ export class VaelControlPlane {
       model: input.model,
       cwdScope: input.cwdScope,
       prompt: input.prompt,
+      permissionMode: effectivePermissionMode,
+      providerOptions: effectiveProviderOptions,
       resumeProviderSessionId,
       deltaContextMd,
       env,
@@ -1670,6 +2213,8 @@ export class VaelControlPlane {
     model: string;
     cwdScope: string;
     prompt: string;
+    permissionMode: PermissionMode;
+    providerOptions: Record<string, string>;
     resumeProviderSessionId: string | null;
     deltaContextMd: string | null;
     env: Record<string, string>;
@@ -1728,6 +2273,41 @@ export class VaelControlPlane {
             syncedUntilSeq: this.getLatestTaskEventSeq(params.taskId),
             now,
           });
+
+          // Cache live ACP configOptions/models on configured providers
+          if (ev.configOptions && ev.configOptions.length > 0) {
+            const cfgRow = this.getAgentConfigRow(params.nodeId, params.agentId);
+            if (cfgRow) {
+              const discoveredModels: string[] = [];
+              for (const opt of ev.configOptions) {
+                if (opt.category === "model" || opt.id === "model") {
+                  for (const ch of opt.options) {
+                    if (!discoveredModels.includes(ch.value)) discoveredModels.push(ch.value);
+                  }
+                }
+              }
+              this.db
+                .update(nodeAgentConfigs)
+                .set({
+                  discoveredOptionsJson: JSON.stringify(ev.configOptions),
+                  discoveredModelsJson:
+                    discoveredModels.length > 0
+                      ? JSON.stringify(discoveredModels)
+                      : cfgRow.discoveredModelsJson,
+                  lastProbeStatus: "ready",
+                  lastProbeError: null,
+                  lastProbedAt: now,
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(nodeAgentConfigs.nodeId, params.nodeId),
+                    eq(nodeAgentConfigs.agentId, params.agentId),
+                  ),
+                )
+                .run();
+            }
+          }
         })();
       } else if (ev.kind === "delta") {
         if (ev.channel === "assistant") {
@@ -1860,6 +2440,8 @@ export class VaelControlPlane {
           model: params.model,
           cwdScope: params.cwdScope,
           prompt: params.prompt,
+          permissionMode: params.permissionMode,
+          providerOptions: params.providerOptions,
           resumeProviderSessionId: params.resumeProviderSessionId,
           deltaContextMd: params.deltaContextMd,
           env: params.env,
@@ -2205,6 +2787,8 @@ export class VaelControlPlane {
         model: originalRun.model,
         cwdScope: originalRun.cwdScope,
         prompt: answerLines.join("\n"),
+        permissionMode: (originalRun.permissionMode as PermissionMode) || "auto_edits",
+        providerOptions: parseStringRecord(originalRun.providerOptionsJson),
         reuseSession: true,
       });
     }
@@ -2879,6 +3463,13 @@ export class VaelControlPlane {
   }
 
   private mapTaskRepoRow(row: typeof taskRepos.$inferSelect): TaskRepoRecord {
+    let discoveredSkills: DiscoveredSkill[] = [];
+    try {
+      const parsed = JSON.parse(row.discoveredSkillsJson) as unknown;
+      if (Array.isArray(parsed)) discoveredSkills = parsed as DiscoveredSkill[];
+    } catch {
+      discoveredSkills = [];
+    }
     return {
       id: row.id,
       taskId: row.taskId,
@@ -2889,6 +3480,8 @@ export class VaelControlPlane {
       branchName: row.branchName,
       baseRef: row.baseRef,
       status: row.status as TaskRepoRecord["status"],
+      discoveredInstructions: parseJsonArray(row.discoveredInstructionsJson),
+      discoveredSkills,
       mountedAt: row.mountedAt,
       unmountedAt: row.unmountedAt,
     };
@@ -2906,6 +3499,8 @@ export class VaelControlPlane {
       model: row.model,
       cwdScope: row.cwdScope,
       prompt: row.prompt,
+      permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
+      providerOptions: parseStringRecord(row.providerOptionsJson),
       providerSessionId: row.providerSessionId,
       currentDispatchId: row.currentDispatchId,
       status: row.status as RunStatus,

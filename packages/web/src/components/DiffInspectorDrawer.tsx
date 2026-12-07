@@ -87,10 +87,12 @@ export function DiffInspectorDrawer({
   taskId,
   refreshKey,
   onClose,
+  embedded = false,
 }: {
   taskId: string;
   refreshKey: number;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }) {
   const theme = useVaelStore((s) => s.theme);
   const [diffs, setDiffs] = useState<TaskRepoDiff[]>([]);
@@ -122,7 +124,10 @@ export function DiffInspectorDrawer({
   const totalDel = diffs.reduce((acc, r) => acc + r.totalDeletions, 0);
 
   return (
-    <aside className={styles.drawer}>
+    <aside
+      className={styles.drawer}
+      style={embedded ? { borderLeft: 0, flex: 1, minHeight: 0 } : undefined}
+    >
       <div className={styles.header}>
         <div className={styles.titleGroup}>
           <FileDiff size={15} color="var(--brand-gold)" />
@@ -154,9 +159,11 @@ export function DiffInspectorDrawer({
           >
             <RefreshCw size={13} />
           </button>
-          <button type="button" className={ui.btn} title="Close inspector" onClick={onClose}>
-            <X size={13} />
-          </button>
+          {!embedded && onClose && (
+            <button type="button" className={ui.btn} title="Close inspector" onClick={onClose}>
+              <X size={13} />
+            </button>
+          )}
         </div>
       </div>
 

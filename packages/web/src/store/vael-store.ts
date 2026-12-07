@@ -1,9 +1,14 @@
 import type {
   AgentCatalogEntry,
   AgentProbeResult,
+  AgentSetupProgress,
+  AuthSessionState,
   GlobalSettings,
   NodeRecord,
+  RelayAuthCallbackResult,
   RepoWithLocations,
+  RespondAuthElicitationInput,
+  StartAgentAuthInput,
   TaskDetail,
   VaelEvent,
 } from "@vael/shared";
@@ -11,15 +16,8 @@ import { create } from "zustand";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 
-export type NavSection =
-  | "needs_decision"
-  | "ready_for_review"
-  | "active"
-  | "failed"
-  | "archive"
-  | "agents"
-  | "repos"
-  | "nodes";
+export type SettingsTab = "providers" | "repos" | "nodes";
+export type NavSection = "tasks" | "settings" | "providers" | "repos" | "nodes";
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
 
@@ -28,13 +26,17 @@ interface VaelStoreState {
   lastSeq: number;
   theme: "dark" | "light";
   nav: NavSection;
+  settingsTab: SettingsTab;
   selectedTaskId: string | null;
-  delegateDialogOpen: boolean;
+  draftMode: boolean;
+  selectedProviderNodeId: string | null;
 
   settings: GlobalSettings;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
   probeResults: Record<string, AgentProbeResult>;
+  agentProgress: Record<string, AgentSetupProgress>;
+  authSessions: Record<string, AuthSessionState>;
   repos: RepoWithLocations[];
   tasks: TaskDetail[];
   events: VaelEvent[];
@@ -42,17 +44,33 @@ interface VaelStoreState {
 
   setTheme: (theme: "dark" | "light") => void;
   setNav: (nav: NavSection) => void;
+  openSettings: (tab?: SettingsTab) => void;
   selectTask: (taskId: string | null) => void;
-  setDelegateDialogOpen: (open: boolean) => void;
+  openNewTaskDraft: () => void;
+  setSelectedProviderNodeId: (nodeId: string | null) => Promise<void>;
   clearError: () => void;
 
   bootstrap: () => Promise<void>;
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
-  refreshAgents: (forceRegistryRefresh?: boolean) => Promise<void>;
-  probeAgent: (agentId: string) => Promise<AgentProbeResult>;
-  installAgent: (agentId: string) => Promise<void>;
+  refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
+  probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
+  setupAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
+  installAgent: (agentId: string, nodeId?: string) => Promise<void>;
+  unconfigureAgent: (agentId: string, nodeId?: string) => Promise<void>;
+  startAgentAuth: (agentId: string, input: StartAgentAuthInput) => Promise<AuthSessionState>;
+  respondAgentAuth: (
+    sessionId: string,
+    input: RespondAuthElicitationInput,
+  ) => Promise<AuthSessionState>;
+  relayAgentAuthCallback: (
+    sessionId: string,
+    callbackUrl: string,
+  ) => Promise<{ result: RelayAuthCallbackResult; session: AuthSessionState }>;
+  cancelAgentAuth: (sessionId: string) => Promise<AuthSessionState>;
+  logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
+  clearAuthSession: (agentId: string) => void;
   connectWebSocket: () => () => void;
 }
 
@@ -72,7 +90,6 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
   if (!title) return;
 
-  // Prefer native Electron click-to-focus notification when running inside Vael Desktop
   const desktop = getDesktopBridge();
   if (desktop) {
     desktop.notify({ title, body, taskId: ev.taskId ?? undefined });
@@ -99,9 +116,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
   lastSeq: 0,
   theme: "dark",
-  nav: "needs_decision",
+  nav: "tasks",
+  settingsTab: "providers",
   selectedTaskId: null,
-  delegateDialogOpen: false,
+  draftMode: true,
+  selectedProviderNodeId: null,
 
   settings: {
     defaultLeadAgentId: "mock",
@@ -111,6 +130,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   nodes: [],
   agents: [],
   probeResults: {},
+  agentProgress: {},
+  authSessions: {},
   repos: [],
   tasks: [],
   events: [],
@@ -122,15 +143,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   setNav(nav) {
-    set({ nav });
+    if (nav === "providers" || nav === "repos" || nav === "nodes") {
+      set({ nav: "settings", settingsTab: nav });
+    } else {
+      set({ nav });
+    }
+  },
+
+  openSettings(tab = "providers") {
+    set({ nav: "settings", settingsTab: tab });
   },
 
   selectTask(taskId) {
-    set({ selectedTaskId: taskId });
+    set({ nav: "tasks", selectedTaskId: taskId, draftMode: taskId === null });
   },
 
-  setDelegateDialogOpen(open) {
-    set({ delegateDialogOpen: open });
+  openNewTaskDraft() {
+    set({
+      nav: "tasks",
+      selectedTaskId: null,
+      draftMode: true,
+    });
+  },
+
+  async setSelectedProviderNodeId(nodeId) {
+    set({ selectedProviderNodeId: nodeId });
+    await get().refreshAgents(false, nodeId ?? undefined);
   },
 
   clearError() {
@@ -151,7 +189,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const maxSeq = eventsRes.events[eventsRes.events.length - 1]?.seq ?? 0;
       const tasks = tasksRes.tasks;
 
-      // Pick highest-attention task automatically on initial load
       const priorityTask =
         tasks.find((t) => t.status === "needs_decision") ??
         tasks.find((t) => t.status === "ready_for_review") ??
@@ -159,11 +196,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         tasks[0] ??
         null;
 
-      const initialNav: NavSection = tasks.some((t) => t.status === "needs_decision")
-        ? "needs_decision"
-        : tasks.some((t) => t.status === "ready_for_review")
-          ? "ready_for_review"
-          : "active";
+      const existingSelected = get().selectedTaskId;
+      const nextSelected = existingSelected ?? priorityTask?.id ?? null;
 
       set({
         settings: settingsRes.settings,
@@ -173,8 +207,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         agents: agentsRes.agents,
         events: eventsRes.events,
         lastSeq: maxSeq,
-        selectedTaskId: get().selectedTaskId ?? priorityTask?.id ?? null,
-        nav: get().selectedTaskId ? get().nav : initialNav,
+        selectedTaskId: nextSelected,
+        draftMode: nextSelected === null,
         errorBanner: null,
       });
       syncTrayBadge(tasks);
@@ -199,22 +233,96 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ nodes });
   },
 
-  async refreshAgents(forceRegistryRefresh = false) {
-    const { agents } = await vaelApi.listAgents(forceRegistryRefresh);
+  async refreshAgents(forceRegistryRefresh = false, nodeId?: string) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const { agents } = await vaelApi.listAgents(forceRegistryRefresh, targetNode);
     set({ agents });
   },
 
-  async probeAgent(agentId) {
-    const { result } = await vaelApi.probeAgent(agentId);
+  async probeAgent(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const { result } = await vaelApi.probeAgent(agentId, targetNode);
     set((s) => ({
       probeResults: { ...s.probeResults, [agentId]: result },
     }));
+    await get().refreshAgents(false, targetNode);
     return result;
   },
 
-  async installAgent(agentId) {
-    await vaelApi.installAgent(agentId);
-    await get().refreshAgents(false);
+  async setupAgent(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const { result } = await vaelApi.setupAgent(agentId, targetNode);
+    set((s) => ({
+      probeResults: { ...s.probeResults, [agentId]: result.probe },
+    }));
+    await get().refreshAgents(false, targetNode);
+    return result.probe;
+  },
+
+  async installAgent(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    await vaelApi.installAgent(agentId, targetNode);
+    await get().refreshAgents(false, targetNode);
+  },
+
+  async unconfigureAgent(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    await vaelApi.unconfigureAgent(agentId, targetNode);
+    await get().refreshAgents(false, targetNode);
+  },
+
+  async startAgentAuth(agentId, input) {
+    const targetNode = input.nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const { session } = await vaelApi.startAgentAuth(agentId, { ...input, nodeId: targetNode });
+    set((s) => ({
+      authSessions: { ...s.authSessions, [agentId]: session },
+    }));
+    if (session.status === "completed") {
+      await get().refreshAgents(false, targetNode);
+    }
+    return session;
+  },
+
+  async respondAgentAuth(sessionId, input) {
+    const { session } = await vaelApi.respondAgentAuth(sessionId, input);
+    set((s) => ({
+      authSessions: { ...s.authSessions, [session.agentId]: session },
+    }));
+    return session;
+  },
+
+  async relayAgentAuthCallback(sessionId, callbackUrl) {
+    const res = await vaelApi.relayAgentAuthCallback(sessionId, callbackUrl);
+    set((s) => ({
+      authSessions: { ...s.authSessions, [res.session.agentId]: res.session },
+    }));
+    return res;
+  },
+
+  async cancelAgentAuth(sessionId) {
+    const { session } = await vaelApi.cancelAgentAuth(sessionId);
+    set((s) => ({
+      authSessions: { ...s.authSessions, [session.agentId]: session },
+    }));
+    return session;
+  },
+
+  async logoutAgent(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const { result } = await vaelApi.logoutAgent(agentId, targetNode);
+    set((s) => ({
+      probeResults: { ...s.probeResults, [agentId]: result },
+    }));
+    await get().refreshAgents(false, targetNode);
+    return result;
+  },
+
+  clearAuthSession(agentId) {
+    set((s) => {
+      const next = { ...s.authSessions };
+      delete next[agentId];
+      return { authSessions: next };
+    });
   },
 
   connectWebSocket() {
@@ -257,16 +365,44 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             method?: string;
-            params?: VaelEvent;
+            params?: unknown;
           };
+          if (parsed.method === "vael.agentProgress" && parsed.params) {
+            const prog = parsed.params as AgentSetupProgress;
+            set((s) => ({
+              agentProgress: { ...s.agentProgress, [prog.agentId]: prog },
+            }));
+            if (prog.stage === "completed") {
+              setTimeout(() => {
+                set((s) => {
+                  const cur = s.agentProgress[prog.agentId];
+                  if (cur?.stage !== "completed") return s;
+                  const next = { ...s.agentProgress };
+                  delete next[prog.agentId];
+                  return { agentProgress: next };
+                });
+              }, 2_200);
+            }
+            return;
+          }
+          if (parsed.method === "vael.agentAuth" && parsed.params) {
+            const authState = parsed.params as AuthSessionState;
+            set((s) => ({
+              authSessions: { ...s.authSessions, [authState.agentId]: authState },
+            }));
+            if (authState.status === "completed") {
+              void get().refreshAgents(false);
+            }
+            return;
+          }
           if (parsed.method === "vael.event" && parsed.params) {
-            const ev = parsed.params;
+            const ev = parsed.params as VaelEvent;
             const prevSeq = get().lastSeq;
             if (ev.seq <= prevSeq) return;
 
             set((s) => ({
               lastSeq: ev.seq,
-              events: [...s.events.slice(-499), ev],
+              events: [...s.events.slice(-1499), ev],
             }));
 
             maybeNotifyUser(ev);
@@ -279,7 +415,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               void get().refreshAgents(false);
             } else if (ev.type === "settings.updated") {
               void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
-            } else {
+            } else if (ev.type !== "run.delta") {
               scheduleRefresh();
             }
           }

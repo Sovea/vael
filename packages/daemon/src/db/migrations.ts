@@ -223,6 +223,38 @@ CREATE TABLE IF NOT EXISTS node_agent_configs (
 );
 `,
   },
+  {
+    version: 3,
+    name: "003_provider_options_and_chat",
+    sql: `
+ALTER TABLE node_agent_configs ADD COLUMN custom_models_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE node_agent_configs ADD COLUMN default_options_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE node_agent_configs ADD COLUMN discovered_models_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE node_agent_configs ADD COLUMN discovered_options_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE node_agent_configs ADD COLUMN last_probe_status TEXT;
+ALTER TABLE node_agent_configs ADD COLUMN last_probe_error TEXT;
+ALTER TABLE node_agent_configs ADD COLUMN last_probed_at INTEGER;
+ALTER TABLE runs ADD COLUMN provider_options_json TEXT NOT NULL DEFAULT '{}';
+`,
+  },
+  {
+    version: 4,
+    name: "004_permission_and_mount_context",
+    sql: `
+ALTER TABLE node_agent_configs ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto_edits';
+ALTER TABLE runs ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto_edits';
+ALTER TABLE task_repos ADD COLUMN discovered_instructions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE task_repos ADD COLUMN discovered_skills_json TEXT NOT NULL DEFAULT '[]';
+`,
+  },
+  {
+    version: 5,
+    name: "005_agent_auth_methods",
+    sql: `
+ALTER TABLE node_agent_configs ADD COLUMN auth_methods_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE node_agent_configs ADD COLUMN supports_logout INTEGER NOT NULL DEFAULT 0;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

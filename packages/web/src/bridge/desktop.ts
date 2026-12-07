@@ -1,3 +1,11 @@
+export interface AuthLoopbackBridgePayload {
+  sessionId: string;
+  port: number;
+  pathname: string;
+  relayEndpointUrl: string;
+  authToken?: string | null;
+}
+
 export interface VaelDesktopBridge {
   readonly isElectron: boolean;
   setTrayBadge(payload: {
@@ -15,6 +23,10 @@ export interface VaelDesktopBridge {
     worktreePath: string;
     sshHost?: string | null;
   }): Promise<{ ok: boolean; error?: string }>;
+  startAuthLoopbackBridge?(
+    payload: AuthLoopbackBridgePayload,
+  ): Promise<{ ok: boolean; error?: string }>;
+  stopAuthLoopbackBridge?(sessionId: string): Promise<void>;
   onQuickDelegate(callback: () => void): () => void;
   onFocusTask(callback: (taskId: string) => void): () => void;
 }

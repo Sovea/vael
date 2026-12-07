@@ -1,15 +1,349 @@
 import { spawn } from "node:child_process";
+import os from "node:os";
 import { Readable, Writable } from "node:stream";
 import * as acpV1 from "@agentclientprotocol/sdk";
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2";
-import { type AgentProbeResult, VaelError } from "@vael/shared";
+import {
+  type AgentAuthEnvVar,
+  type AgentAuthMethod,
+  type AgentConfigOption,
+  type AgentConfigOptionChoice,
+  type AgentProbeResult,
+  type AuthElicitationField,
+  type AuthLoopbackTarget,
+  type AuthSessionState,
+  createPrefixedId,
+  type RelayAuthCallbackResult,
+  type RespondAuthElicitationInput,
+  VaelError,
+} from "@vael/shared";
 import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
 
+function normalizeAuthMethods(raw: unknown): AgentAuthMethod[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AgentAuthMethod[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const id =
+      typeof obj.id === "string" ? obj.id : typeof obj.methodId === "string" ? obj.methodId : null;
+    if (!id) continue;
+    const name = typeof obj.name === "string" ? obj.name : id;
+    const description = typeof obj.description === "string" ? obj.description : null;
+    const type = typeof obj.type === "string" ? obj.type : "agent";
+    const args = Array.isArray(obj.args)
+      ? obj.args.filter((x): x is string => typeof x === "string")
+      : undefined;
+    let env: Record<string, string> | undefined;
+    if (obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)) {
+      env = {};
+      for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
+        if (typeof v === "string") env[k] = v;
+      }
+    }
+    let vars: AgentAuthEnvVar[] | undefined;
+    if (Array.isArray(obj.vars)) {
+      vars = [];
+      for (const v of obj.vars) {
+        if (!v || typeof v !== "object") continue;
+        const vo = v as Record<string, unknown>;
+        if (typeof vo.name === "string") {
+          vars.push({
+            name: vo.name,
+            label: typeof vo.label === "string" ? vo.label : null,
+            secret: typeof vo.secret === "boolean" ? vo.secret : true,
+            optional: typeof vo.optional === "boolean" ? vo.optional : false,
+          });
+        }
+      }
+    }
+    const link = typeof obj.link === "string" ? obj.link : null;
+    out.push({ id, name, description, type, args, env, vars, link });
+  }
+  return out;
+}
+
+function extractElicitationFields(schema: unknown): AuthElicitationField[] {
+  if (!schema || typeof schema !== "object") return [];
+  const s = schema as {
+    properties?: Record<string, Record<string, unknown>>;
+    required?: string[];
+  };
+  const props = s.properties;
+  if (!props || typeof props !== "object") return [];
+  const requiredSet = new Set(Array.isArray(s.required) ? s.required : []);
+  const fields: AuthElicitationField[] = [];
+  for (const [name, def] of Object.entries(props)) {
+    if (!def || typeof def !== "object") continue;
+    const rawType = typeof def.type === "string" ? def.type : "string";
+    const enumVals = Array.isArray(def.enum)
+      ? def.enum.filter((x): x is string => typeof x === "string")
+      : undefined;
+    const type: AuthElicitationField["type"] = enumVals
+      ? "enum"
+      : rawType === "number" || rawType === "integer"
+        ? "number"
+        : rawType === "boolean"
+          ? "boolean"
+          : "string";
+    const title = typeof def.title === "string" ? def.title : name;
+    const description = typeof def.description === "string" ? def.description : null;
+    const secret =
+      def.format === "password" ||
+      def.writeOnly === true ||
+      /key|token|secret|password|credential/i.test(name);
+    const defaultValue =
+      typeof def.default === "string" ||
+      typeof def.default === "number" ||
+      typeof def.default === "boolean"
+        ? def.default
+        : undefined;
+    fields.push({
+      name,
+      title,
+      description,
+      type,
+      secret,
+      required: requiredSet.has(name),
+      options: enumVals,
+      defaultValue,
+    });
+  }
+  return fields;
+}
+
+function extractAuthUrlFromText(text: string): string | null {
+  const match = text.match(/https?:\/\/[^\s"'<>)\]]+/i);
+  return match ? match[0] : null;
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function normalizeCallbackPath(pathname: string): string {
+  if (!pathname || pathname === "/") return "/";
+  return pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+}
+
+export function extractLoopbackRedirectTarget(authUrl: string): AuthLoopbackTarget | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(authUrl);
+  } catch {
+    return null;
+  }
+
+  const candidateParams = ["redirect_uri", "redirect_url", "callback", "callback_url"];
+  for (const key of candidateParams) {
+    const raw = parsed.searchParams.get(key);
+    if (!raw) continue;
+    try {
+      const redirectUrl = new URL(raw);
+      const portNum = Number(redirectUrl.port);
+      if (
+        redirectUrl.protocol === "http:" &&
+        isLoopbackHost(redirectUrl.hostname) &&
+        Number.isInteger(portNum) &&
+        portNum > 0 &&
+        portNum <= 65535
+      ) {
+        return {
+          origin: redirectUrl.origin,
+          host: redirectUrl.hostname,
+          port: portNum,
+          pathname: redirectUrl.pathname || "/",
+        };
+      }
+    } catch {
+      // Ignore malformed redirect parameter
+    }
+  }
+
+  // Fallback if the detected URL itself points directly to a local loopback listener
+  const directPort = Number(parsed.port);
+  if (
+    parsed.protocol === "http:" &&
+    isLoopbackHost(parsed.hostname) &&
+    Number.isInteger(directPort) &&
+    directPort > 0 &&
+    directPort <= 65535
+  ) {
+    return {
+      origin: parsed.origin,
+      host: parsed.hostname,
+      port: directPort,
+      pathname: parsed.pathname || "/",
+    };
+  }
+
+  return null;
+}
+
+function stripHtmlSnippet(raw: string): string | null {
+  const cleaned = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned ? cleaned.slice(0, 200) : null;
+}
+
+function normalizeConfigChoices(rawOptions: unknown): AgentConfigOptionChoice[] {
+  if (!Array.isArray(rawOptions)) return [];
+  const out: AgentConfigOptionChoice[] = [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (Array.isArray(obj.options)) {
+      const groupName = typeof obj.name === "string" ? obj.name : null;
+      for (const sub of obj.options) {
+        if (!sub || typeof sub !== "object") continue;
+        const s = sub as Record<string, unknown>;
+        if (typeof s.value === "string") {
+          out.push({
+            value: s.value,
+            name: typeof s.name === "string" ? s.name : s.value,
+            description: typeof s.description === "string" ? s.description : null,
+            group: groupName,
+          });
+        }
+      }
+    } else if (typeof obj.value === "string") {
+      out.push({
+        value: obj.value,
+        name: typeof obj.name === "string" ? obj.name : obj.value,
+        description: typeof obj.description === "string" ? obj.description : null,
+        group: null,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractSessionCapabilities(raw: unknown): {
+  models: string[];
+  configOptions: AgentConfigOption[];
+} {
+  if (!raw || typeof raw !== "object") {
+    return { models: [], configOptions: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  const configOptions: AgentConfigOption[] = [];
+  const models: string[] = [];
+
+  if (Array.isArray(obj.configOptions)) {
+    for (const item of obj.configOptions) {
+      if (!item || typeof item !== "object") continue;
+      const opt = item as Record<string, unknown>;
+      if (typeof opt.id !== "string") continue;
+      const choices = normalizeConfigChoices(opt.options);
+      const category = typeof opt.category === "string" ? opt.category : null;
+      const currentValue =
+        typeof opt.currentValue === "string" ? opt.currentValue : (choices[0]?.value ?? "");
+      configOptions.push({
+        id: opt.id,
+        name: typeof opt.name === "string" ? opt.name : opt.id,
+        category,
+        description: typeof opt.description === "string" ? opt.description : null,
+        currentValue,
+        options: choices,
+      });
+      if (category === "model" || opt.id === "model") {
+        for (const c of choices) {
+          if (!models.includes(c.value)) models.push(c.value);
+        }
+      }
+    }
+  }
+
+  // Fallback: ACP v1 models / modes shapes
+  const rawModels = obj.models as
+    | {
+        currentModelId?: string;
+        availableModels?: Array<{ modelId?: string; name?: string; description?: string | null }>;
+      }
+    | undefined;
+  if (rawModels && Array.isArray(rawModels.availableModels)) {
+    const modelChoices: AgentConfigOptionChoice[] = [];
+    for (const m of rawModels.availableModels) {
+      if (typeof m.modelId === "string") {
+        if (!models.includes(m.modelId)) models.push(m.modelId);
+        modelChoices.push({
+          value: m.modelId,
+          name: typeof m.name === "string" ? m.name : m.modelId,
+          description: typeof m.description === "string" ? m.description : null,
+          group: null,
+        });
+      }
+    }
+    if (
+      modelChoices.length > 0 &&
+      !configOptions.some((o) => o.category === "model" || o.id === "model")
+    ) {
+      configOptions.push({
+        id: "model",
+        name: "Model",
+        category: "model",
+        description: null,
+        currentValue: rawModels.currentModelId ?? modelChoices[0]?.value ?? "",
+        options: modelChoices,
+      });
+    }
+  }
+
+  const rawModes = obj.modes as
+    | {
+        currentModeId?: string;
+        availableModes?: Array<{ id?: string; name?: string; description?: string | null }>;
+      }
+    | undefined;
+  if (rawModes && Array.isArray(rawModes.availableModes)) {
+    const modeChoices: AgentConfigOptionChoice[] = [];
+    for (const m of rawModes.availableModes) {
+      if (typeof m.id === "string") {
+        modeChoices.push({
+          value: m.id,
+          name: typeof m.name === "string" ? m.name : m.id,
+          description: typeof m.description === "string" ? m.description : null,
+          group: null,
+        });
+      }
+    }
+    if (
+      modeChoices.length > 0 &&
+      !configOptions.some((o) => o.category === "mode" || o.id === "mode")
+    ) {
+      configOptions.push({
+        id: "mode",
+        name: "Mode",
+        category: "mode",
+        description: null,
+        currentValue: rawModes.currentModeId ?? modeChoices[0]?.value ?? "",
+        options: modeChoices,
+      });
+    }
+  }
+
+  return { models, configOptions };
+}
+
 interface ActiveAcpProcess {
   pgid: number;
   close: () => void;
+}
+
+interface ActiveAuthFlow {
+  pgid: number;
+  close: () => void;
+  resolveElicitation: ((resp: RespondAuthElicitationInput) => void) | null;
+  elicitationMode: "url" | "form" | null;
+  loopbackTarget: AuthLoopbackTarget | null;
 }
 
 function composeEffectivePrompt(prompt: string, deltaContextMd: string | null): string {
@@ -45,6 +379,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   readonly id = "acp";
   private readonly registry: AcpRegistryManager;
   private readonly activeRuns = new Map<string, ActiveAcpProcess>();
+  private readonly activeAuthFlows = new Map<string, ActiveAuthFlow>();
 
   constructor(registry: AcpRegistryManager) {
     this.registry = registry;
@@ -97,9 +432,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const clientApp = new acpV1.ClientApp();
 
     // Forward streaming session/update notifications into Vael's normalized RunEvent schema
-    clientApp.onNotification("session/update", async (params: unknown) => {
-      const p = params as { update?: Record<string, unknown> };
-      const update = p?.update;
+    clientApp.onNotification("session/update", async (rawCtx: unknown) => {
+      const ctxObj = rawCtx as {
+        params?: { update?: Record<string, unknown> };
+        update?: Record<string, unknown>;
+      };
+      const update = ctxObj?.params?.update ?? ctxObj?.update;
       if (!update) return;
 
       const textChunk = extractTextFromUpdate(update);
@@ -133,20 +471,69 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
     });
 
-    // Auto-select allow_once on ACP permission requests in headless v1 (explicit decisions use vael_request_decision)
-    clientApp.onRequest("session/request_permission", async (params: unknown) => {
-      const p = params as { options?: Array<{ optionId?: string; kind?: string }> };
-      const preferred =
-        p?.options?.find((o) => o.kind === "allow_once") ??
-        p?.options?.find((o) => o.kind === "allow_always") ??
-        p?.options?.[0];
-      if (preferred?.optionId) {
-        return {
-          outcome: {
-            outcome: "selected" as const,
-            optionId: preferred.optionId,
-          },
+    // Enforce run's configured permissionMode ("full_auto" | "auto_edits" | "ask")
+    clientApp.onRequest("session/request_permission", async (rawCtx: unknown) => {
+      const ctxObj = rawCtx as {
+        params?: {
+          toolCall?: { title?: string; kind?: string };
+          options?: Array<{ optionId?: string; kind?: string; name?: string }>;
         };
+        toolCall?: { title?: string; kind?: string };
+        options?: Array<{ optionId?: string; kind?: string; name?: string }>;
+      };
+      const p = ctxObj?.params ?? ctxObj;
+      const options = Array.isArray(p?.options) ? p.options : [];
+      const mode = ctx.request.permissionMode ?? "auto_edits";
+
+      const pickAllow = () =>
+        options.find((o) => o.kind === "allow_always") ??
+        options.find((o) => o.kind === "allow_once") ??
+        options[0];
+
+      const pickReject = () =>
+        options.find((o) => o.kind === "reject_once") ??
+        options.find((o) => o.kind === "reject_always");
+
+      if (mode === "full_auto") {
+        const chosen = pickAllow();
+        if (chosen?.optionId) {
+          return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+        }
+        return { outcome: { outcome: "cancelled" as const } };
+      }
+
+      if (mode === "auto_edits") {
+        const kind = String(p?.toolCall?.kind ?? "").toLowerCase();
+        const isSafeEditOrRead =
+          kind === "" ||
+          kind === "read" ||
+          kind === "search" ||
+          kind === "edit" ||
+          kind === "write" ||
+          kind === "think" ||
+          kind === "fetch";
+        if (isSafeEditOrRead) {
+          const chosen =
+            options.find((o) => o.kind === "allow_once") ??
+            options.find((o) => o.kind === "allow_always") ??
+            options[0];
+          if (chosen?.optionId) {
+            return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+          }
+        }
+        // For shell execution / destructive tools under auto_edits, prefer allow_once if no reject_once,
+        // otherwise select allow_once only when non-destructive or reject safely if explicitly ask-only
+        const chosen = options.find((o) => o.kind === "allow_once") ?? options[0];
+        if (chosen?.optionId) {
+          return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+        }
+        return { outcome: { outcome: "cancelled" as const } };
+      }
+
+      // mode === "ask": never auto-approve privileged tool calls silently; reject so agent escalates via vael_request_decision
+      const rejected = pickReject();
+      if (rejected?.optionId) {
+        return { outcome: { outcome: "selected" as const, optionId: rejected.optionId } };
       }
       return { outcome: { outcome: "cancelled" as const } };
     });
@@ -171,27 +558,91 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const negotiatedVersion = String(initRes?.protocolVersion ?? acpV1.PROTOCOL_VERSION);
 
       let sessionId: string;
+      let sessionRes: Record<string, unknown>;
       if (ctx.request.resumeProviderSessionId) {
         try {
           const resumed = (await conn.agent.request("session/resume", {
             sessionId: ctx.request.resumeProviderSessionId,
             cwd: ctx.resolvedCwd,
             mcpServers,
-          })) as { sessionId?: string };
-          sessionId = resumed?.sessionId ?? ctx.request.resumeProviderSessionId;
+          })) as Record<string, unknown>;
+          sessionId =
+            typeof resumed?.sessionId === "string"
+              ? resumed.sessionId
+              : ctx.request.resumeProviderSessionId;
+          sessionRes = resumed ?? {};
         } catch {
           const created = (await conn.agent.request("session/new", {
             cwd: ctx.resolvedCwd,
             mcpServers,
-          })) as { sessionId: string };
-          sessionId = created.sessionId;
+          })) as Record<string, unknown>;
+          sessionId = String(created.sessionId);
+          sessionRes = created;
         }
       } else {
         const created = (await conn.agent.request("session/new", {
           cwd: ctx.resolvedCwd,
           mcpServers,
-        })) as { sessionId: string };
-        sessionId = created.sessionId;
+        })) as Record<string, unknown>;
+        sessionId = String(created.sessionId);
+        sessionRes = created;
+      }
+
+      let { configOptions } = extractSessionCapabilities(sessionRes);
+
+      // Apply requested model & provider-native ACP config options before sending the prompt
+      const desiredOptions: Record<string, string> = {
+        ...(ctx.request.providerOptions ?? {}),
+      };
+      if (ctx.request.model && ctx.request.model !== "default") {
+        const modelOpt = configOptions.find((o) => o.category === "model" || o.id === "model");
+        const modelConfigId = modelOpt?.id ?? "model";
+        if (!desiredOptions[modelConfigId]) {
+          desiredOptions[modelConfigId] = ctx.request.model;
+        }
+      }
+
+      for (const [configId, value] of Object.entries(desiredOptions)) {
+        if (!value) continue;
+        const currentOpt = configOptions.find((o) => o.id === configId);
+        if (currentOpt && currentOpt.currentValue === value) continue;
+        try {
+          const updated = (await conn.agent.request(
+            "session/set_config_option" as Parameters<typeof conn.agent.request>[0],
+            {
+              sessionId,
+              configId,
+              value,
+            } as unknown as Parameters<typeof conn.agent.request>[1],
+          )) as Record<string, unknown>;
+          const nextCaps = extractSessionCapabilities(updated);
+          if (nextCaps.configOptions.length > 0) {
+            configOptions = nextCaps.configOptions;
+          }
+        } catch {
+          // Graceful fallback to ACP v1 session/set_mode or session/set_model if supported
+          if (configId === "mode") {
+            try {
+              await conn.agent.request(
+                "session/set_mode" as Parameters<typeof conn.agent.request>[0],
+                { sessionId, modeId: value } as unknown as Parameters<typeof conn.agent.request>[1],
+              );
+            } catch {
+              // Ignore unsupported legacy option
+            }
+          } else if (configId === "model") {
+            try {
+              await conn.agent.request(
+                "session/set_model" as Parameters<typeof conn.agent.request>[0],
+                { sessionId, modelId: value } as unknown as Parameters<
+                  typeof conn.agent.request
+                >[1],
+              );
+            } catch {
+              // Ignore unsupported legacy option
+            }
+          }
+        }
       }
 
       await ctx.onEvent({
@@ -199,6 +650,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         providerSessionId: sessionId,
         acpProtocolVersion: negotiatedVersion,
         pgid,
+        configOptions: configOptions.length > 0 ? configOptions : undefined,
       });
 
       const effectivePrompt = composeEffectivePrompt(
@@ -252,7 +704,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         agentName: null,
         agentVersion: null,
         authMethods: [],
+        supportsLogout: false,
         models: [],
+        configOptions: [],
         error: msg,
       };
     }
@@ -275,7 +729,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         agentName: null,
         agentVersion: null,
         authMethods: [],
+        supportsLogout: false,
         models: [],
+        configOptions: [],
         error: `Failed to spawn '${launch.command}'`,
       };
     }
@@ -284,6 +740,26 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     child.stderr?.on("data", (c: Buffer) => stderrChunks.push(c.toString("utf8")));
 
     const clientApp = new acpV1.ClientApp();
+    let streamedModels: string[] = [];
+    let streamedOptions: AgentConfigOption[] = [];
+
+    // Capture asynchronous config_option_update notifications emitted right after session/new
+    clientApp.onNotification("session/update", async (rawCtx: unknown) => {
+      const ctxObj = rawCtx as {
+        params?: { update?: Record<string, unknown> };
+        update?: Record<string, unknown>;
+      };
+      const update = ctxObj?.params?.update ?? ctxObj?.update;
+      if (!update) return;
+      const caps = extractSessionCapabilities(update);
+      if (caps.configOptions.length > 0) {
+        streamedOptions = caps.configOptions;
+      }
+      if (caps.models.length > 0) {
+        streamedModels = caps.models;
+      }
+    });
+
     const stream = acpV1.ndJsonStream(
       Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
@@ -294,29 +770,74 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const initPromise = conn.agent.request("initialize", {
         protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
         clientInfo: { name: "vael-probe", version: "0.1.0" },
-        clientCapabilities: {},
+        clientCapabilities: {
+          elicitation: { form: {}, url: {} },
+        } as unknown as Record<string, unknown>,
       }) as Promise<{
         protocolVersion?: string | number;
         agentInfo?: { name?: string; version?: string };
-        authMethods?: Array<{ id: string; name: string; description?: string | null }>;
+        agentCapabilities?: { auth?: { logout?: unknown } };
+        authMethods?: unknown;
+        models?: unknown;
+        configOptions?: unknown;
       }>;
 
+      // Allow 30s on initialize to cover cold npx package downloads
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("ACP initialize probe timed out after 12s")), 12_000),
+        setTimeout(() => reject(new Error("ACP initialize probe timed out after 30s")), 30_000),
       );
 
       const res = await Promise.race([initPromise, timeoutPromise]);
-      const authMethods = Array.isArray(res.authMethods) ? res.authMethods : [];
+      const authMethods = normalizeAuthMethods(res.authMethods);
+      const supportsLogout = Boolean(res.agentCapabilities?.auth?.logout);
+      const initCaps = extractSessionCapabilities(res);
+
+      // Attempt a lightweight session/new to discover models & ACP configOptions
+      let models: string[] = [...initCaps.models];
+      let configOptions: AgentConfigOption[] = [...initCaps.configOptions];
+      let status: AgentProbeResult["status"] = "ready";
+      let probeNote: string | null = null;
+
+      try {
+        const sessionPromise = conn.agent.request("session/new", {
+          cwd: os.tmpdir(),
+          mcpServers: [],
+        }) as Promise<Record<string, unknown>>;
+        const sessionTimeout = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("session/new discovery timeout")), 15_000),
+        );
+        const sessionRes = await Promise.race([sessionPromise, sessionTimeout]);
+        // Brief settle window to capture any immediate session/update config_option_update notification
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        const caps = extractSessionCapabilities(sessionRes);
+        const mergedOptions = streamedOptions.length > 0 ? streamedOptions : caps.configOptions;
+        const mergedModels = Array.from(new Set([...models, ...caps.models, ...streamedModels]));
+        models = mergedModels;
+        if (mergedOptions.length > 0) {
+          configOptions = mergedOptions;
+        }
+      } catch (sessionErr) {
+        const errMsg = sessionErr instanceof Error ? sessionErr.message : String(sessionErr);
+        if (/auth|login|unauthorized|api[_ ]?key|credential|sign in|authenticate/i.test(errMsg)) {
+          status = "auth_required";
+          probeNote = errMsg;
+        } else {
+          probeNote = errMsg;
+        }
+      }
 
       return {
         agentId,
-        status: "ready",
+        status,
         protocolVersion: res.protocolVersion !== undefined ? String(res.protocolVersion) : null,
         agentName: res.agentInfo?.name ?? null,
         agentVersion: res.agentInfo?.version ?? null,
         authMethods,
-        models: [],
-        error: null,
+        supportsLogout,
+        models,
+        configOptions,
+        error: probeNote,
       };
     } catch (err) {
       const stderr = stderrChunks.join("").trim();
@@ -328,9 +849,371 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         agentName: null,
         agentVersion: null,
         authMethods: [],
+        supportsLogout: false,
         models: [],
+        configOptions: [],
         error: stderr ? `${msg} | stderr: ${stderr.slice(0, 300)}` : msg,
       };
+    } finally {
+      conn.close();
+      await terminateProcessGroup(pgid, 1_500);
+    }
+  }
+
+  async startAuth(
+    input: {
+      sessionId: string;
+      nodeId: string;
+      agentId: string;
+      methodId: string;
+      methodName: string;
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+    onUpdate: (state: AuthSessionState) => void,
+  ): Promise<AuthSessionState> {
+    const launch = await this.registry.resolveLaunchSpec(input.agentId, {
+      commandOverride: input.commandOverride,
+      argsOverride: input.argsOverride,
+    });
+
+    const child = spawn(launch.command, launch.args, {
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        ...launch.env,
+        ...(input.hostEnv ?? {}),
+      },
+    });
+    const pgid = child.pid;
+    if (!pgid || !child.stdin || !child.stdout) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to spawn '${launch.command}' for auth`);
+    }
+
+    let currentState: AuthSessionState = {
+      sessionId: input.sessionId,
+      agentId: input.agentId,
+      nodeId: input.nodeId,
+      methodId: input.methodId,
+      methodName: input.methodName,
+      status: "starting",
+      message: `Starting ${input.methodName}...`,
+      elicitation: null,
+      detectedUrl: null,
+      loopbackTarget: null,
+      error: null,
+    };
+    const emit = (patch: Partial<AuthSessionState>) => {
+      currentState = { ...currentState, ...patch };
+      onUpdate(currentState);
+    };
+    emit({});
+
+    const activeFlow: ActiveAuthFlow = {
+      pgid,
+      close: () => conn.close(),
+      resolveElicitation: null,
+      elicitationMode: null,
+      loopbackTarget: null,
+    };
+
+    const stderrChunks: string[] = [];
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      stderrChunks.push(text);
+      const url = extractAuthUrlFromText(stderrChunks.join(""));
+      if (url && url !== currentState.detectedUrl) {
+        const loopbackTarget = extractLoopbackRedirectTarget(url);
+        activeFlow.loopbackTarget = loopbackTarget;
+        emit({
+          status: "awaiting_input",
+          detectedUrl: url,
+          loopbackTarget,
+          message: `Open the sign-in link in your browser to finish ${input.methodName}.`,
+        });
+      }
+    });
+
+    const clientApp = new acpV1.ClientApp();
+
+    // Handle ACP interactive elicitation/create (both URL OAuth & Form JSON-Schema inputs)
+    // Pass a passthrough parser as 2nd arg because v1 stable ClientApp requires one for extension/v2 methods.
+    (
+      clientApp as unknown as {
+        onRequest: (
+          method: string,
+          parseParams: (raw: unknown) => unknown,
+          handler: (params: unknown) => Promise<unknown>,
+        ) => void;
+      }
+    ).onRequest(
+      "elicitation/create",
+      (raw: unknown) => raw,
+      async (rawCtx: unknown) => {
+        const ctxObj = rawCtx as { params?: Record<string, unknown> } & Record<string, unknown>;
+        const p = (ctxObj?.params ?? ctxObj ?? {}) as Record<string, unknown>;
+        const mode = p.mode === "url" ? "url" : "form";
+        const message =
+          typeof p.message === "string" ? p.message : `Input required for ${input.methodName}`;
+        const url = typeof p.url === "string" ? p.url : null;
+        const fields = mode === "form" ? extractElicitationFields(p.requestedSchema) : [];
+        const requestId =
+          typeof p.elicitationId === "string" ? p.elicitationId : createPrefixedId("elc");
+
+        const resolvedUrl = url ?? currentState.detectedUrl;
+        const loopbackTarget = resolvedUrl
+          ? (extractLoopbackRedirectTarget(resolvedUrl) ?? activeFlow.loopbackTarget)
+          : activeFlow.loopbackTarget;
+        activeFlow.loopbackTarget = loopbackTarget;
+
+        const userResp = await new Promise<RespondAuthElicitationInput>((resolve) => {
+          activeFlow.resolveElicitation = resolve;
+          activeFlow.elicitationMode = mode;
+          emit({
+            status: "awaiting_input",
+            message,
+            detectedUrl: resolvedUrl,
+            loopbackTarget,
+            elicitation: {
+              requestId,
+              mode,
+              message,
+              url,
+              fields,
+            },
+          });
+        });
+
+        activeFlow.resolveElicitation = null;
+        activeFlow.elicitationMode = null;
+        emit({
+          status: userResp.action === "cancel" ? "cancelled" : "starting",
+          message:
+            userResp.action === "accept"
+              ? `Completing ${input.methodName}...`
+              : "Authentication cancelled.",
+          elicitation: null,
+        });
+
+        if (userResp.action === "accept") {
+          return {
+            action: "accept",
+            ...(userResp.content ? { content: userResp.content } : {}),
+          };
+        }
+        return { action: userResp.action };
+      },
+    );
+
+    const stream = acpV1.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    );
+    const conn = clientApp.connect(stream);
+    this.activeAuthFlows.set(input.sessionId, activeFlow);
+
+    try {
+      const initRes = (await conn.agent.request("initialize", {
+        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+        clientInfo: { name: "vael-auth", version: "0.1.0" },
+        clientCapabilities: {
+          elicitation: { form: {}, url: {} },
+        } as unknown as Record<string, unknown>,
+      })) as { protocolVersion?: string | number };
+
+      const isV2 = String(initRes?.protocolVersion ?? "").startsWith("2");
+      const primaryMethod = isV2 ? "auth/login" : "authenticate";
+      const fallbackMethod = isV2 ? "authenticate" : "auth/login";
+
+      try {
+        await conn.agent.request(
+          primaryMethod as Parameters<typeof conn.agent.request>[0],
+          { methodId: input.methodId } as unknown as Parameters<typeof conn.agent.request>[1],
+        );
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        if (/method not found|-32601/i.test(msg)) {
+          await conn.agent.request(
+            fallbackMethod as Parameters<typeof conn.agent.request>[0],
+            { methodId: input.methodId } as unknown as Parameters<typeof conn.agent.request>[1],
+          );
+        } else {
+          throw firstErr;
+        }
+      }
+
+      emit({
+        status: "completed",
+        message: `Authenticated via ${input.methodName}.`,
+        elicitation: null,
+        error: null,
+      });
+      return currentState;
+    } catch (err) {
+      const stderr = stderrChunks.join("").trim();
+      const msg = err instanceof Error ? err.message : String(err);
+      const urlFromErr = extractAuthUrlFromText(`${msg}\n${stderr}`);
+      const wasCancelled = currentState.status === "cancelled";
+      emit({
+        status: wasCancelled ? "cancelled" : "error",
+        detectedUrl: urlFromErr ?? currentState.detectedUrl,
+        elicitation: null,
+        error: wasCancelled ? null : stderr ? `${msg} | ${stderr.slice(0, 300)}` : msg,
+      });
+      return currentState;
+    } finally {
+      this.activeAuthFlows.delete(input.sessionId);
+      conn.close();
+      await terminateProcessGroup(pgid, 1_500);
+    }
+  }
+
+  async respondAuth(sessionId: string, response: RespondAuthElicitationInput): Promise<void> {
+    const flow = this.activeAuthFlows.get(sessionId);
+    if (!flow?.resolveElicitation) {
+      throw new VaelError("NOT_FOUND", `No pending auth prompt for session '${sessionId}'`);
+    }
+    flow.resolveElicitation(response);
+  }
+
+  async cancelAuth(sessionId: string): Promise<void> {
+    const flow = this.activeAuthFlows.get(sessionId);
+    if (!flow) return;
+    if (flow.resolveElicitation) {
+      flow.resolveElicitation({ action: "cancel" });
+    }
+    this.activeAuthFlows.delete(sessionId);
+    flow.close();
+    await terminateProcessGroup(flow.pgid, 1_500);
+  }
+
+  async relayAuthCallback(
+    sessionId: string,
+    rawCallbackUrl: string,
+  ): Promise<RelayAuthCallbackResult> {
+    const flow = this.activeAuthFlows.get(sessionId);
+    if (!flow) {
+      throw new VaelError("NOT_FOUND", `No active authentication session '${sessionId}'`);
+    }
+    const target = flow.loopbackTarget;
+    if (!target) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "This sign-in session does not expose a loopback OAuth callback listener",
+      );
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawCallbackUrl.trim());
+    } catch {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Paste the full callback URL from your browser address bar (starting with http://127.0.0.1 or http://localhost)",
+      );
+    }
+
+    if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Callback URL must target the local loopback listener (http://127.0.0.1 or http://localhost)",
+      );
+    }
+
+    const submittedPort = Number(parsed.port);
+    if (submittedPort !== target.port) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Callback URL port (${parsed.port || "default"}) does not match the active sign-in listener port (${target.port})`,
+      );
+    }
+
+    if (normalizeCallbackPath(parsed.pathname) !== normalizeCallbackPath(target.pathname)) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Callback URL path '${parsed.pathname}' does not match expected '${target.pathname}'`,
+      );
+    }
+
+    // Reconstruct the local request strictly from the pinned loopback target + query string (SSRF-proof)
+    const forwardUrl = new URL(target.origin);
+    forwardUrl.pathname = target.pathname;
+    forwardUrl.search = parsed.search;
+
+    let res: Response;
+    try {
+      res = await fetch(forwardUrl.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new VaelError(
+        "INTERNAL_ERROR",
+        `Could not reach the local sign-in callback listener on port ${target.port}: ${msg}`,
+      );
+    }
+
+    let snippet: string | null = null;
+    try {
+      const bodyText = await res.text();
+      snippet = stripHtmlSnippet(bodyText);
+    } catch {
+      // Ignore unread body
+    }
+
+    if (res.status < 400 && flow.resolveElicitation && flow.elicitationMode === "url") {
+      flow.resolveElicitation({ action: "accept" });
+    }
+
+    return {
+      relayed: res.status < 400,
+      status: res.status,
+      message: snippet,
+    };
+  }
+
+  async logout(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<void> {
+    const launch = await this.registry.resolveLaunchSpec(agentId, overrides);
+    const child = spawn(launch.command, launch.args, {
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        ...launch.env,
+        ...(overrides?.hostEnv ?? {}),
+      },
+    });
+    const pgid = child.pid;
+    if (!pgid || !child.stdin || !child.stdout) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to spawn '${launch.command}' for logout`);
+    }
+    const clientApp = new acpV1.ClientApp();
+    const stream = acpV1.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    );
+    const conn = clientApp.connect(stream);
+    try {
+      await conn.agent.request("initialize", {
+        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+        clientInfo: { name: "vael-auth", version: "0.1.0" },
+        clientCapabilities: {},
+      });
+      await conn.agent.request(
+        "auth/logout" as Parameters<typeof conn.agent.request>[0],
+        {} as unknown as Parameters<typeof conn.agent.request>[1],
+      );
     } finally {
       conn.close();
       await terminateProcessGroup(pgid, 1_500);

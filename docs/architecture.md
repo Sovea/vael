@@ -134,6 +134,7 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 
 - **Migration 001**: `nodes`, `repos`, `node_repos`, `tasks`, `task_repos`, `provider_sessions`, `runs`, `decisions`, `artifacts`, `port_slots`, `process_groups`, `outbox_commands`, `events`, `idempotency_keys`.
 - **Migration 002**: `vael_settings` (global orchestrator defaults) and `node_agent_configs` (per-node enabled flag, default model, command/args overrides, host-only env secrets).
+- **Migration 003–005**: Configured-provider isolation (`configured`, `discovered_config_options_json`, `discovered_auth_methods_json`, `supports_logout`), per-provider/task `permission_mode` (`ask` / `auto_edits` / `full_auto`) and `provider_options_json`, and persisted `discovered_instructions_json` / `discovered_skills_json` on `task_repos`.
 
 ---
 
@@ -194,7 +195,7 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
 ### 5.1 ACP-First + Official Registry
 
 - `AcpRegistryManager` fetches and caches `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` (46+ agents including `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, `cursor`) alongside local `~/.vael/agents/custom.json` overrides.
-- Supports `npx`, `uvx`, custom command overrides, and **SHA-256 verified binary archive installation** (`installAgent`), plus live ACP `initialize` probing (`probeAgent`).
+- Supports `npx`, `uvx`, custom command overrides, and **SHA-256 verified binary archive installation** (`installAgent`) with live streaming download/verify/extract progress (`vael.agentProgress`), live ACP `initialize` + `session/new` capability probing (`probeAgent`), and dynamic **ACP Authentication, Elicitation & Remote Loopback OAuth Relay** (`authenticate`, `elicitation/create` URL/form flows, SSRF-pinned `POST /api/agents/auth/:sessionId/relay-callback` + zero-click Electron local loopback bridge, `auth/logout`) over ephemeral WebSocket notifications (`vael.agentAuth`).
 - `AcpAgentAdapter` negotiates ACP v2 Preview with v1 fallback via `@agentclientprotocol/sdk`, injects `vael-mcp` via standard `session/new` `mcpServers` (using an absolute `process.execPath` command per ACP v2 rules), and normalizes all stream updates into Vael's `NormalizedRunEvent` union.
 - Built-in `MockProviderAdapter` powers zero-token end-to-end integration tests.
 
@@ -216,26 +217,29 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
 
 ## 6. Client Experience, Diff Inspector & Visual Identity
 
-- **Visual System**: React 19 + `@base-ui/react` headless primitives + CSS Modules + semantic design tokens (`packages/web/src/styles/tokens.css`).
-  - **Forged Iron (Default Dark)** & **Parchment (Light)** dual themes built on **Parchment White (`#F3EFE6`)**, **Forged Iron Charcoal (`#1C1E21`)**, **Deep Moss Green (`#233D32`)**, and **Amber Gold (`#D49A3A`)**.
-- **Rich Rendering Stack (Zero Tailwind)**:
-  - **Cross-Repo Diff Inspector**: Collapsible right-hand inspector powered by `@pierre/diffs`, aggregating live diffs across every mounted worktree (local or remote node) with Unified/Split switching and Shiki syntax highlighting.
-  - **Streaming Markdown**: Isolated `<MarkdownView>` wrapper over `@pierre/words` (WASM incremental parser + built-in CJK support + shared `@pierre/highlights`).
+- **Visual System**: React 19 + `@base-ui/react` headless primitives + CSS Modules + semantic design tokens (`packages/web/src/styles/tokens.css`), paired with **Plus Jakarta Sans** and **JetBrains Mono**.
+  - **Forged Obsidian (Default Dark)** & **Archival Paper (Light)** dual themes tuned for long engineering sessions, anchored by Vael's **Forged Iron**, **Parchment**, **Deep Moss**, and **Amber Gold / Forged Brass** palette—reserving brass strictly for human decisions and focal highlights, with inverted high-contrast monochrome primary actions.
+- **Conversational Mission Control & Capability-Driven Providers**:
+  - **Streamlined Single-Rail Mission Control & `⌘K` Command Palette**: Collapsible 248px left sidebar with live Attention-priority task groups (`Needs Decision` → `Ready for Review` → `Active` → collapsible `Archive`), global `⌘K` command palette (`⌘N` for new task), and an Attention Focus bar for rapid cross-task triage. Opening the Diff Inspector auto-collapses the sidebar to maximize code-review space.
+  - **Ghost Composer, Editorial `72ch` Timeline & Keyboard Decision Triage**: Starting a new task opens a centered Draft Composer with weightless Ghost controls. Active tasks render a calm editorial conversation timeline with `@pierre/words` streaming Markdown, quiet left-bordered Thinking & Tool Call disclosures, keyboard-driven Decision Triage (`1–9` to select options, `⌘↵` to confirm), **Multi-Brain Squad filter pills**, and inline **Delta Context Sync** handoff dividers.
+  - **Unified Flat Settings & Interactive ACP Auth**: Providers, Repositories, and Machines live in a unified hairline-divided Settings workspace (with no nested card boxes). Guided `POST /api/agents/:id/setup` streams binary installation progress (`downloading` → `verifying` → `extracting` → `probing`), dynamically renders each adapter's advertised `authMethods` and interactive `elicitation/create` sign-in flows (URL OAuth or API-key forms), and populates selectable models and ACP `configOptions` alongside Vael's native Permission Policy (`ask` / `auto_edits` / `full_auto`).
+  - **Unified Right Inspector Drawer**: Collapsible right-hand inspector housing the Cross-Repo Git Diff viewer (`@pierre/diffs`), Workspace panel (mounted worktrees, discovered `AGENTS.md`/`CLAUDE.md` & projected `<repo>--<skill>` entries, port leases, IDE/Terminal escape hatches), and Activity panel (artifacts & event log).
 - **Client-First Notifications & Escape Hatches**:
   1. **Ambient Tray Badge** (`packages/desktop`): Displays live counts (`!decisions ✓reviews active`) without stealing focus.
   2. **High-Signal Client Notifications**: Fires only on `decision.requested`, `task.ready_for_review`, and `run.failed`; clicking focuses the exact task. External IM notifications stay outside core for future out-of-process plugins.
-  3. **Global Quick-Delegate Hotkey (`CommandOrControl+Shift+V`)**: Opens the repo-less delegation modal from anywhere on the desktop.
+  3. **Global Quick-Delegate Hotkey (`CommandOrControl+Shift+V`)**: Focuses Vael and opens the centered Draft Composer from anywhere on the desktop.
   4. **Restrained Escape Hatches (IDE & External Terminal)**: Opens local worktrees in Cursor/VSCode or the OS terminal, and remote node worktrees via SSH Remote URI (`cursor://vscode-remote/ssh-remote+<sshHost><path>`).
 
 ---
 
 ## 7. Implementation Roadmap
 
-| Milestone  | Scope                                                                                                                                                                                                                             | Status    |
-| :--------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
-| **M0**     | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                   | Completed |
-| **M1**     | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync           | Completed |
-| **M2a**    | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting | Completed |
-| **M2b**    | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                            | Completed |
-| **M3**     | Collapsible Cross-Repo Git Diff Inspector (`@pierre/diffs`, multi-device), WASM Markdown rendering (`@pierre/words`), and desktop external terminal escape hatch                                                                  | Completed |
-| **Future** | Out-of-process Event/RPC plugin system (IM notifications, custom verifiers, cross-repo PR orchestration) and optional on-demand single-session PTY drawer                                                                         | Planned   |
+| Milestone  | Scope                                                                                                                                                                                                                                                                                                                                      | Status    |
+| :--------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
+| **M0**     | Control plane skeleton, SQLite WAL + Drizzle, `LocalInProcessNode`, local-first + bare-pool worktrees, per-repo mutex, port slots, PGID GC, Transactional Outbox, Dispatch Fencing, HTTP + WS JSON-RPC 2.0, CLI                                                                                                                            | Completed |
+| **M1**     | Multi-repo instructions/skills discovery & projection, ACP Registry + ACP v2/v1 runner + `MockProviderAdapter`, `vael-mcp` 9-tool bridge, async Suspend/Resume decision loop, Dual-Layer `provider_sessions` Delta Sync                                                                                                                    | Completed |
+| **M2a**    | SHA-256 verified ACP binary auto-installer, live ACP `initialize` probe, host-isolated provider config persistence, React 19 + `@base-ui/react` Mission Control UI (Forged Iron / Parchment palette), same-origin `vaeld` hosting                                                                                                          | Completed |
+| **M2b**    | Outbound multi-device `RemoteWsNode` (`/ws/node`, `vael node join`), offline-node delayed Outbox GC over WS, thin Electron desktop shell (`packages/desktop`) + progressive Web bridge                                                                                                                                                     | Completed |
+| **M3**     | Collapsible Cross-Repo Git Diff Inspector (`@pierre/diffs`, multi-device), WASM Markdown rendering (`@pierre/words`), and desktop external terminal escape hatch                                                                                                                                                                           | Completed |
+| **M4**     | Conversational Draft Composer & editorial Chat Timeline, strict Configured-Provider isolation, streaming binary setup progress, dynamic ACP Auth & `elicitation/create` flows, ACP `configOptions` & permission policies, unified Settings, `⌘K` Command Palette, keyboard Decision Triage, and Forged Obsidian / Archival Paper UI polish | Completed |
+| **Future** | Out-of-process Event/RPC plugin system (IM notifications, custom verifiers, cross-repo PR orchestration) and optional on-demand single-session PTY drawer                                                                                                                                                                                  | Planned   |

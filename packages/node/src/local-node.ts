@@ -3,6 +3,8 @@ import {
   type AgentCatalogEntry,
   type AgentInstallResult,
   type AgentProbeResult,
+  type AgentSetupProgress,
+  type AuthSessionState,
   type DiscoveredRepo,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -16,6 +18,8 @@ import {
   type NodeReconcileResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type RelayAuthCallbackResult,
+  type RespondAuthElicitationInput,
   type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
@@ -78,8 +82,52 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.acpRegistry.listCatalog({ refresh: options?.refreshRegistry });
   }
 
-  installAgent(agentId: string): Promise<AgentInstallResult> {
-    return this.acpRegistry.installBinaryAgent(agentId);
+  installAgent(
+    agentId: string,
+    onProgress?: (progress: AgentSetupProgress) => void,
+  ): Promise<AgentInstallResult> {
+    return this.acpRegistry.installBinaryAgent(agentId, onProgress);
+  }
+
+  startAgentAuth(
+    input: {
+      sessionId: string;
+      agentId: string;
+      methodId: string;
+      methodName: string;
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+    onUpdate: (state: AuthSessionState) => void,
+  ): Promise<AuthSessionState> {
+    return this.acpAdapter.startAuth({ ...input, nodeId: this.descriptor.id }, onUpdate);
+  }
+
+  respondAgentAuth(sessionId: string, response: RespondAuthElicitationInput): Promise<void> {
+    return this.acpAdapter.respondAuth(sessionId, response);
+  }
+
+  cancelAgentAuth(sessionId: string): Promise<void> {
+    return this.acpAdapter.cancelAuth(sessionId);
+  }
+
+  relayAgentAuthCallback(sessionId: string, callbackUrl: string): Promise<RelayAuthCallbackResult> {
+    return this.acpAdapter.relayAuthCallback(sessionId, callbackUrl);
+  }
+
+  logoutAgent(
+    agentId: string,
+    overrides?: {
+      commandOverride?: string | null;
+      argsOverride?: string[] | null;
+      hostEnv?: Record<string, string>;
+    },
+  ): Promise<void> {
+    if (agentId === "mock" || agentId.startsWith("mock:")) {
+      return Promise.resolve();
+    }
+    return this.acpAdapter.logout(agentId, overrides);
   }
 
   async probeAgent(
@@ -98,7 +146,33 @@ export class LocalInProcessNode implements NodeExecutor {
         agentName: "Vael Mock Agent",
         agentVersion: "0.1.0",
         authMethods: [],
+        supportsLogout: false,
         models: ["default", "claude-opus-4-6", "gpt-5.3-codex", "gemini-3-pro"],
+        configOptions: [
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            description: "Agent execution mode",
+            currentValue: "default",
+            options: [
+              { value: "default", name: "Default", description: "Autonomous execution" },
+              { value: "plan", name: "Plan", description: "Propose plan before edits" },
+            ],
+          },
+          {
+            id: "thought_level",
+            name: "Reasoning",
+            category: "thought_level",
+            description: "Reasoning depth",
+            currentValue: "medium",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
         error: null,
       };
     }

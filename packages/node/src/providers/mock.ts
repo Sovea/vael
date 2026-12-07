@@ -10,6 +10,7 @@ export interface MockSessionTrace {
   alias: string;
   cwd: string;
   prompt: string;
+  providerOptions: Record<string, string>;
   deltaContextMd: string | null;
   resumed: boolean;
 }
@@ -43,6 +44,7 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
       alias: ctx.request.alias,
       cwd: ctx.resolvedCwd,
       prompt: ctx.request.prompt,
+      providerOptions: ctx.request.providerOptions ?? {},
       deltaContextMd: ctx.request.deltaContextMd,
       resumed,
     });
@@ -68,7 +70,12 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
     }
 
     // Default echo behavior if no custom handler is attached
-    const summary = `[mock:${ctx.request.model}] Executed in ${ctx.resolvedCwd} (resumed=${resumed})`;
+    const optEntries = Object.entries(ctx.request.providerOptions ?? {});
+    const optSuffix =
+      optEntries.length > 0
+        ? ` | options: ${optEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`
+        : "";
+    const summary = `[mock:${ctx.request.model}] Executed in ${ctx.resolvedCwd} (resumed=${resumed}${optSuffix})`;
     await ctx.onEvent({
       kind: "delta",
       channel: "assistant",

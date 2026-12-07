@@ -1,0 +1,106 @@
+import { ArrowLeft, Bot, FolderGit2, Server } from "lucide-react";
+import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
+import ui from "../styles/ui.module.css";
+import { NodesView } from "./NodesView.js";
+import { ProvidersView } from "./ProvidersView.js";
+import { ReposView } from "./ReposView.js";
+
+export function SettingsView() {
+  const settingsTab = useVaelStore((s) => s.settingsTab);
+  const openSettings = useVaelStore((s) => s.openSettings);
+  const setNav = useVaelStore((s) => s.setNav);
+  const agents = useVaelStore((s) => s.agents);
+  const repos = useVaelStore((s) => s.repos);
+  const nodes = useVaelStore((s) => s.nodes);
+
+  const configuredProviders = agents.filter((a) => a.configured && a.enabled).length;
+  const onlineNodes = nodes.filter((n) => n.status === "online").length;
+
+  const tabs: Array<{ id: SettingsTab; label: string; count: string; icon: React.ReactNode }> = [
+    {
+      id: "providers",
+      label: "Providers",
+      count: String(configuredProviders),
+      icon: <Bot size={14} />,
+    },
+    {
+      id: "repos",
+      label: "Repositories",
+      count: String(repos.length),
+      icon: <FolderGit2 size={14} />,
+    },
+    {
+      id: "nodes",
+      label: "Machines",
+      count: `${onlineNodes}/${nodes.length}`,
+      icon: <Server size={14} />,
+    },
+  ];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <header
+        style={{
+          padding: "12px 24px 0",
+          borderBottom: "1px solid var(--border-hairline)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 16,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnGhost}`}
+            style={{ marginBottom: 8 }}
+            onClick={() => setNav("tasks")}
+          >
+            <ArrowLeft size={14} /> Tasks
+          </button>
+
+          <nav style={{ display: "flex", gap: 4 }}>
+            {tabs.map((tab) => {
+              const active = settingsTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => openSettings(tab.id)}
+                  style={{
+                    border: 0,
+                    background: "transparent",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    borderBottom: active ? "2px solid var(--brand-gold)" : "2px solid transparent",
+                    padding: "8px 12px 10px",
+                    fontSize: 13,
+                    fontWeight: active ? 600 : 500,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 7,
+                    marginBottom: -1,
+                  }}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                  <span className={ui.countPill}>{tab.count}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+
+      <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
+        {settingsTab === "providers" ? (
+          <ProvidersView />
+        ) : settingsTab === "repos" ? (
+          <ReposView />
+        ) : (
+          <NodesView />
+        )}
+      </div>
+    </div>
+  );
+}

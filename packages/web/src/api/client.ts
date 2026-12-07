@@ -3,10 +3,14 @@ import type {
   AgentConfigInput,
   AgentInstallResult,
   AgentProbeResult,
+  AuthSessionState,
   GlobalSettings,
   NodeRecord,
+  RelayAuthCallbackResult,
   RepoWithLocations,
+  RespondAuthElicitationInput,
   RunRecord,
+  StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
   VaelEvent,
@@ -66,26 +70,72 @@ export const vaelApi = {
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
 
-  listAgents: (refresh = false) =>
-    apiFetch<{ agents: AgentCatalogEntry[] }>(
-      "GET",
-      `/api/agents${refresh ? "?refresh=true" : ""}`,
-    ),
-  installAgent: (agentId: string) =>
+  listAgents: (refresh = false, nodeId?: string) => {
+    const params = new URLSearchParams();
+    if (refresh) params.set("refresh", "true");
+    if (nodeId) params.set("nodeId", nodeId);
+    const qs = params.toString();
+    return apiFetch<{ agents: AgentCatalogEntry[] }>("GET", `/api/agents${qs ? `?${qs}` : ""}`);
+  },
+  installAgent: (agentId: string, nodeId?: string) =>
     apiFetch<{ result: AgentInstallResult }>(
       "POST",
-      `/api/agents/${encodeURIComponent(agentId)}/install`,
+      `/api/agents/${encodeURIComponent(agentId)}/install${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
-  probeAgent: (agentId: string) =>
+  probeAgent: (agentId: string, nodeId?: string) =>
     apiFetch<{ result: AgentProbeResult }>(
       "POST",
-      `/api/agents/${encodeURIComponent(agentId)}/probe`,
+      `/api/agents/${encodeURIComponent(agentId)}/probe${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
+  setupAgent: (agentId: string, nodeId?: string) =>
+    apiFetch<{
+      result: {
+        installed: AgentInstallResult | null;
+        probe: AgentProbeResult;
+        agent: AgentCatalogEntry | null;
+      };
+    }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/setup${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
+  startAgentAuth: (agentId: string, input: StartAgentAuthInput) =>
+    apiFetch<{ session: AuthSessionState }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/auth/start`,
+      input,
+    ),
+  respondAgentAuth: (sessionId: string, input: RespondAuthElicitationInput) =>
+    apiFetch<{ session: AuthSessionState }>(
+      "POST",
+      `/api/agents/auth/${encodeURIComponent(sessionId)}/respond`,
+      input,
+    ),
+  relayAgentAuthCallback: (sessionId: string, callbackUrl: string) =>
+    apiFetch<{ result: RelayAuthCallbackResult; session: AuthSessionState }>(
+      "POST",
+      `/api/agents/auth/${encodeURIComponent(sessionId)}/relay-callback`,
+      { callbackUrl },
+    ),
+  cancelAgentAuth: (sessionId: string) =>
+    apiFetch<{ session: AuthSessionState }>(
+      "POST",
+      `/api/agents/auth/${encodeURIComponent(sessionId)}/cancel`,
+    ),
+  logoutAgent: (agentId: string, nodeId?: string) =>
+    apiFetch<{ result: AgentProbeResult }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/auth/logout${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
   configureAgent: (agentId: string, input: AgentConfigInput) =>
     apiFetch<{ result: { nodeId: string; agentId: string } }>(
       "PUT",
       `/api/agents/${encodeURIComponent(agentId)}/config`,
       input,
+    ),
+  unconfigureAgent: (agentId: string, nodeId?: string) =>
+    apiFetch<{ result: { nodeId: string; agentId: string } }>(
+      "DELETE",
+      `/api/agents/${encodeURIComponent(agentId)}/config${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
 
   listRepos: (q?: string) =>
@@ -107,13 +157,22 @@ export const vaelApi = {
   getTaskDiff: (taskId: string) =>
     apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
   createTask: (input: {
-    title: string;
-    specMd: string;
+    title?: string;
+    prompt?: string;
+    specMd?: string;
+    preferredNodeId?: string;
     defaultAgentId?: string;
     defaultModel?: string;
+    permissionMode?: "ask" | "auto_edits" | "full_auto";
+    providerOptions?: Record<string, string>;
+    initialRepos?: string[];
     autoStart?: boolean;
     cwdScope?: string;
   }) => apiFetch<{ task: TaskDetail }>("POST", "/api/tasks", input),
+  updateTask: (
+    taskId: string,
+    input: { title?: string; defaultAgentId?: string; defaultModel?: string },
+  ) => apiFetch<{ task: TaskDetail }>("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, input),
   mountRepo: (
     taskId: string,
     input: { repoRef: string; baseRef?: string; fetchRemote?: boolean },
@@ -129,12 +188,17 @@ export const vaelApi = {
       prompt: string;
       agentId: string;
       model: string;
-      alias: string;
-      role: "lead" | "worker" | "reviewer" | "researcher";
-      cwdScope: string;
+      alias?: string;
+      role?: "lead" | "worker" | "reviewer" | "researcher";
+      cwdScope?: string;
+      nodeId?: string;
+      permissionMode?: "ask" | "auto_edits" | "full_auto";
+      providerOptions?: Record<string, string>;
       reuseSession?: boolean;
     },
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
+  cancelRun: (runId: string) =>
+    apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),
   respondDecision: (decisionId: string, input: { selectedOption?: string; answerText?: string }) =>
     apiFetch<{ decision: unknown; resumedRun: RunRecord | null }>(
       "POST",
@@ -148,5 +212,5 @@ export const vaelApi = {
     }),
 
   listEvents: (sinceSeq = 0) =>
-    apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?sinceSeq=${sinceSeq}&limit=300`),
+    apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?sinceSeq=${sinceSeq}&limit=1000`),
 };

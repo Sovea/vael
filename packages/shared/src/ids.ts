@@ -17,7 +17,20 @@ export function shortTaskId(taskId: string): string {
 }
 
 export function createPrefixedId(
-  prefix: "node" | "repo" | "nrepo" | "mnt" | "run" | "dsp" | "ps" | "dec" | "art" | "pg" | "cmd",
+  prefix:
+    | "node"
+    | "repo"
+    | "nrepo"
+    | "mnt"
+    | "run"
+    | "dsp"
+    | "ps"
+    | "dec"
+    | "art"
+    | "pg"
+    | "cmd"
+    | "auth"
+    | "elc",
 ): string {
   return `${prefix}_${longNano()}`;
 }

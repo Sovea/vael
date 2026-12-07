@@ -1,0 +1,245 @@
+import { Dialog } from "@base-ui/react/dialog";
+import { Bot, FolderGit2, Moon, Plus, Search, Server, Sun } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVaelStore } from "../store/vael-store.js";
+import styles from "../styles/command.module.css";
+import ui from "../styles/ui.module.css";
+
+interface PaletteItem {
+  id: string;
+  group: "Actions" | "Tasks";
+  title: string;
+  hint?: string;
+  icon: React.ReactNode;
+  run: () => void;
+}
+
+export function CommandPalette({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const tasks = useVaelStore((s) => s.tasks);
+  const theme = useVaelStore((s) => s.theme);
+  const setTheme = useVaelStore((s) => s.setTheme);
+  const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
+  const selectTask = useVaelStore((s) => s.selectTask);
+  const openSettings = useVaelStore((s) => s.openSettings);
+
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setActiveIndex(0);
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const actions: PaletteItem[] = [
+      {
+        id: "act:new-task",
+        group: "Actions",
+        title: "New task",
+        hint: "⌘N",
+        icon: <Plus size={14} />,
+        run: () => openNewTaskDraft(),
+      },
+      {
+        id: "act:providers",
+        group: "Actions",
+        title: "Settings: Providers",
+        hint: "Agents & auth",
+        icon: <Bot size={14} />,
+        run: () => openSettings("providers"),
+      },
+      {
+        id: "act:repos",
+        group: "Actions",
+        title: "Settings: Repositories",
+        hint: "Indexed workspaces",
+        icon: <FolderGit2 size={14} />,
+        run: () => openSettings("repos"),
+      },
+      {
+        id: "act:nodes",
+        group: "Actions",
+        title: "Settings: Machines",
+        hint: "Connected nodes",
+        icon: <Server size={14} />,
+        run: () => openSettings("nodes"),
+      },
+      {
+        id: "act:theme",
+        group: "Actions",
+        title:
+          theme === "dark"
+            ? "Switch to Archival Paper (light)"
+            : "Switch to Forged Obsidian (dark)",
+        icon: theme === "dark" ? <Sun size={14} /> : <Moon size={14} />,
+        run: () => setTheme(theme === "dark" ? "light" : "dark"),
+      },
+    ];
+
+    const taskItems: PaletteItem[] = tasks.map((t) => ({
+      id: `tsk:${t.id}`,
+      group: "Tasks",
+      title: t.title,
+      hint: t.status.replace(/_/g, " "),
+      icon: (
+        <span
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: "50%",
+            background:
+              t.status === "needs_decision"
+                ? "var(--status-decision)"
+                : t.status === "ready_for_review"
+                  ? "var(--status-review)"
+                  : t.status === "failed"
+                    ? "var(--status-failed)"
+                    : t.status === "active"
+                      ? "var(--status-active)"
+                      : "var(--status-closed)",
+          }}
+        />
+      ),
+      run: () => selectTask(t.id),
+    }));
+
+    const q = query.trim().toLowerCase();
+    const all = [...actions, ...taskItems];
+    if (!q) return all;
+    return all.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) || (item.hint?.toLowerCase().includes(q) ?? false),
+    );
+  }, [tasks, theme, query, openNewTaskDraft, openSettings, setTheme, selectTask]);
+
+  const clampedIndex = items.length === 0 ? 0 : Math.min(activeIndex, items.length - 1);
+
+  function executeItem(item: PaletteItem | undefined) {
+    if (!item) return;
+    item.run();
+    onOpenChange(false);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((i) => (items.length === 0 ? 0 : (i + 1) % items.length));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((i) => (items.length === 0 ? 0 : (i - 1 + items.length) % items.length));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      executeItem(items[clampedIndex]);
+    }
+  }
+
+  const actionsGroup = items.filter((i) => i.group === "Actions");
+  const tasksGroup = items.filter((i) => i.group === "Tasks");
+
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className={styles.backdrop} />
+        <Dialog.Popup className={styles.popup}>
+          <div className={styles.searchRow}>
+            <Search size={15} color="var(--text-muted)" />
+            <input
+              ref={inputRef}
+              className={styles.searchInput}
+              placeholder="Jump to a task, setting, or command..."
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActiveIndex(0);
+              }}
+              onKeyDown={handleKeyDown}
+            />
+            <span className={ui.kbd}>Esc</span>
+          </div>
+
+          <div className={styles.list}>
+            {items.length === 0 ? (
+              <div
+                style={{
+                  padding: "24px 12px",
+                  textAlign: "center",
+                  fontSize: 13,
+                  color: "var(--text-muted)",
+                }}
+              >
+                No matching tasks or commands.
+              </div>
+            ) : (
+              <>
+                {actionsGroup.length > 0 && (
+                  <>
+                    <div className={styles.groupLabel}>Actions</div>
+                    {actionsGroup.map((item) => {
+                      const idx = items.indexOf(item);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={styles.item}
+                          data-active={idx === clampedIndex}
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          onClick={() => executeItem(item)}
+                        >
+                          <span className={styles.itemLeft}>
+                            {item.icon}
+                            <span className={styles.itemTitle}>{item.title}</span>
+                          </span>
+                          {item.hint && <span className={styles.itemHint}>{item.hint}</span>}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {tasksGroup.length > 0 && (
+                  <>
+                    <div className={styles.groupLabel}>Tasks</div>
+                    {tasksGroup.map((item) => {
+                      const idx = items.indexOf(item);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={styles.item}
+                          data-active={idx === clampedIndex}
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          onClick={() => executeItem(item)}
+                        >
+                          <span className={styles.itemLeft}>
+                            {item.icon}
+                            <span className={styles.itemTitle}>{item.title}</span>
+                          </span>
+                          {item.hint && <span className={styles.itemHint}>{item.hint}</span>}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className={styles.footer}>
+            <span>Navigate with ↑ ↓ and Enter</span>
+            <span>⌘N for new task</span>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
