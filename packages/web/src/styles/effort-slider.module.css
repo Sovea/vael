@@ -1,0 +1,355 @@
+/* Agent Icon, Harmonic Effort Signal Meter & Calibrated Brass Detent Slider */
+
+.agentIconWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-primary);
+}
+
+.agentIconImg {
+  display: block;
+  object-fit: contain;
+  user-select: none;
+  pointer-events: none;
+  transition:
+    opacity 120ms var(--ease-out),
+    filter 120ms var(--ease-out);
+}
+
+/* Official ACP Registry SVGs use fill="currentColor" (which renders black inside <img>).
+ * Adapt them cleanly to Forged Obsidian (dark) and Archival Paper (light) without CORS fetches. */
+:root .agentIconImg[data-monochrome="true"],
+[data-theme="dark"] .agentIconImg[data-monochrome="true"] {
+  filter: brightness(0) invert(0.93);
+}
+
+[data-theme="light"] .agentIconImg[data-monochrome="true"] {
+  filter: brightness(0) opacity(0.86);
+}
+
+.agentMonogram {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 680;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.agentDegradedDot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--bg-surface);
+  background: var(--status-decision);
+}
+
+.agentDegradedDot[data-status="error"],
+.agentDegradedDot[data-status="not_installed"] {
+  background: var(--status-failed);
+}
+
+/* Harmonic Effort Signal Meter — shared visual motif between outer capsule & inner slider */
+.signalMeter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.signalMeter[data-size="sm"] {
+  height: 11px;
+}
+
+.signalMeter[data-size="md"] {
+  height: 13px;
+  gap: 2.5px;
+}
+
+.signalBar {
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transform-origin: bottom center;
+  transition:
+    background-color 180ms var(--ease-out),
+    transform 240ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    box-shadow 200ms var(--ease-out),
+    opacity 180ms var(--ease-out);
+  opacity: 0.48;
+}
+
+.signalMeter[data-size="md"] .signalBar {
+  width: 2.5px;
+}
+
+.signalBar[data-lit="true"] {
+  background: var(--brand-gold);
+  opacity: 1;
+}
+
+.signalBar[data-peak="true"] {
+  box-shadow: 0 0 6px color-mix(in srgb, var(--brand-gold) 55%, transparent);
+}
+
+/* Calibrated Detent Slider */
+.sliderBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sliderHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sliderLabel {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+}
+
+.sliderValueReadout {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--brand-gold);
+  letter-spacing: -0.01em;
+}
+
+.sliderRoot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  user-select: none;
+  touch-action: none;
+}
+
+.sliderControl {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.sliderTrack {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.42),
+    0 0 0 1px var(--border-subtle);
+}
+
+[data-theme="light"] .sliderTrack {
+  background: var(--bg-surface-raised);
+  box-shadow:
+    inset 0 1px 2px rgba(24, 24, 22, 0.12),
+    0 0 0 1px var(--border-subtle);
+}
+
+/* Progressive Forged Brass fill with spring detent snap (disabled while actively dragging) */
+.sliderIndicator {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--brand-gold) 58%, transparent) 0%,
+    var(--brand-gold) 100%
+  );
+  box-shadow: 0 0 calc(4px + var(--effort-intensity, 0.5) * 8px)
+    color-mix(in srgb, var(--brand-gold) 32%, transparent);
+  transition:
+    width 220ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    box-shadow 220ms var(--ease-out);
+}
+
+.sliderRoot[data-dragging] .sliderIndicator {
+  transition: box-shadow 120ms var(--ease-out);
+}
+
+/* Engraved detent ticks along the rail */
+.tickLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tickMark {
+  position: absolute;
+  top: 50%;
+  width: 1.5px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transform: translate(-50%, -50%);
+  transition:
+    background-color 180ms var(--ease-out),
+    height 180ms var(--ease-out),
+    opacity 180ms var(--ease-out);
+  opacity: 0.72;
+}
+
+.tickMark[data-passed="true"] {
+  background: color-mix(in srgb, var(--brand-gold) 78%, var(--text-primary));
+  opacity: 0.92;
+}
+
+.tickMark[data-current="true"] {
+  opacity: 0;
+}
+
+/* Machined Vernier Thumb — slender brass cursor with engraved center hairline */
+.sliderThumb {
+  width: 11px;
+  height: 20px;
+  border-radius: 4px;
+  background: var(--brand-gold);
+  border: 1px solid color-mix(in srgb, #ffffff 34%, var(--brand-gold));
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.45),
+    0 0 0 1px rgba(17, 17, 16, 0.38),
+    0 0 calc(6px + var(--effort-intensity, 0.5) * 7px)
+    color-mix(in srgb, var(--brand-gold) 36%, transparent);
+  cursor: grab;
+  outline: none;
+  transition:
+    inset-inline-start 220ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    left 220ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    transform 150ms var(--ease-out),
+    box-shadow 160ms var(--ease-out);
+}
+
+.sliderThumb::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  bottom: 4px;
+  width: 1.5px;
+  border-radius: 1px;
+  transform: translateX(-50%);
+  background: rgba(17, 17, 16, 0.48);
+}
+
+.sliderThumb:hover {
+  transform: scale(1.06, 1.04);
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.52),
+    0 0 0 3px color-mix(in srgb, var(--brand-gold) 20%, transparent);
+}
+
+.sliderThumb:focus-visible,
+.sliderThumb:has(:focus-visible) {
+  box-shadow:
+    0 0 0 2px var(--bg-surface),
+    0 0 0 4px var(--brand-gold);
+}
+
+[data-theme="light"] .sliderThumb {
+  border-color: color-mix(in srgb, #ffffff 22%, var(--brand-gold));
+  box-shadow:
+    0 2px 6px rgba(24, 24, 22, 0.24),
+    0 0 0 1px rgba(24, 24, 22, 0.16);
+}
+
+[data-theme="light"] .sliderThumb::after {
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.sliderRoot[data-dragging] .sliderThumb {
+  cursor: grabbing;
+  transform: scale(1.08, 1.1);
+  transition:
+    transform 120ms var(--ease-out),
+    box-shadow 120ms var(--ease-out);
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.56),
+    0 0 0 4px color-mix(in srgb, var(--brand-gold) 26%, transparent);
+}
+
+/* Discrete Stop Labels aligned directly under ticks */
+.stopLabels {
+  display: grid;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.stopLabelBtn {
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    color 140ms var(--ease-out),
+    background-color 140ms var(--ease-out);
+}
+
+.stopLabelBtn:hover {
+  color: var(--text-primary);
+}
+
+.stopLabelBtn[data-active="true"] {
+  color: var(--text-primary);
+  font-weight: 640;
+}
+
+.stopLabelBtn:first-child {
+  text-align: left;
+}
+
+.stopLabelBtn:last-child {
+  text-align: right;
+}
+
+.stopLabelBtn:not(:first-child):not(:last-child) {
+  text-align: center;
+}
+
+.sliderDescription {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  min-height: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signalBar,
+  .sliderIndicator,
+  .tickMark,
+  .sliderThumb,
+  .stopLabelBtn {
+    transition: none;
+  }
+}

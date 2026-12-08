@@ -9,20 +9,31 @@ import type {
 import {
   AlertCircle,
   ArrowUp,
-  Bot,
   Check,
   ChevronDown,
   FolderGit2,
   Layers,
+  Plus,
+  Search,
   Server,
+  Settings2,
   Shield,
   Square,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
+import { AgentIcon } from "./AgentIcon.js";
 import { PERMISSION_MODE_META, VaelSelect } from "./Primitives.js";
+import {
+  EffortSignalMeter,
+  isModeConfigOption,
+  isThinkingConfigOption,
+  resolveModelDisplayName,
+  ThinkingEffortSlider,
+} from "./ThinkingEffortSlider.js";
 
 const STICKY_PROVIDER_KEY = "vael_composer_selection";
 
@@ -56,6 +67,13 @@ function saveStickySelection(sel: StickySelection): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+interface ModelListItem {
+  value: string;
+  label: string;
+  description?: string | null;
+  showSlug: boolean;
 }
 
 export interface ChatComposerSubmitPayload {
@@ -122,13 +140,16 @@ export function ChatComposer({
   const [role, setRole] = useState<RunRole>("lead");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
-  const [customModelDraft, setCustomModelDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [activeRailTab, setActiveRailTab] = useState<string>("");
+  const [modelSearch, setModelSearch] = useState("");
+  const [highlightedIdx, setHighlightedIdx] = useState(0);
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const sticky = loadStickySelection();
@@ -214,12 +235,150 @@ export function ChatComposer({
   const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
 
+  // Sync rail tab & focus search when popover opens
+  useEffect(() => {
+    if (!pickerOpen) return;
+    setModelSearch("");
+    setHighlightedIdx(0);
+    if (selectedProfileId && enabledProfiles.length > 0) {
+      setActiveRailTab("profiles");
+    } else if (activeProvider) {
+      setActiveRailTab(activeProvider.id);
+    } else if (enabledProviders[0]) {
+      setActiveRailTab(enabledProviders[0].id);
+    }
+    const raf = requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pickerOpen, activeProvider, enabledProviders, enabledProfiles.length, selectedProfileId]);
+
+  const railProvider =
+    activeRailTab === "profiles"
+      ? null
+      : (enabledProviders.find((a) => a.id === activeRailTab) ?? activeProvider);
+
   const nonModelConfigOptions = useMemo(() => {
     if (!activeProvider) return [];
     return activeProvider.configOptions.filter(
       (opt) => opt.category !== "model" && opt.id !== "model" && opt.options.length > 0,
     );
   }, [activeProvider]);
+
+  const thinkingOption = useMemo(
+    () => nonModelConfigOptions.find(isThinkingConfigOption) ?? null,
+    [nonModelConfigOptions],
+  );
+
+  const modeOption = useMemo(
+    () =>
+      nonModelConfigOptions.find(
+        (opt) => opt.id !== thinkingOption?.id && isModeConfigOption(opt),
+      ) ?? null,
+    [nonModelConfigOptions, thinkingOption],
+  );
+
+  const otherConfigOptions = useMemo(
+    () =>
+      nonModelConfigOptions.filter(
+        (opt) => opt.id !== thinkingOption?.id && opt.id !== modeOption?.id,
+      ),
+    [nonModelConfigOptions, thinkingOption, modeOption],
+  );
+
+  const hasInspectorPane =
+    activeRailTab !== "profiles" && Boolean(activeProvider) && nonModelConfigOptions.length > 0;
+
+  // Resolve thinking level index & display name for outer capsule
+  const activeThinkingValue = thinkingOption
+    ? (optionValues[thinkingOption.id] ?? thinkingOption.currentValue)
+    : null;
+  const activeThinkingIndex = useMemo(() => {
+    if (!thinkingOption || !activeThinkingValue) return 0;
+    const idx = thinkingOption.options.findIndex((c) => c.value === activeThinkingValue);
+    return Math.max(idx, 0);
+  }, [thinkingOption, activeThinkingValue]);
+  const activeThinkingChoice = thinkingOption?.options[activeThinkingIndex] ?? null;
+
+  // Build normalized model list for the rail-selected provider
+  const providerModelItems = useMemo<ModelListItem[]>(() => {
+    if (!railProvider) return [];
+    const modelOpt = railProvider.configOptions.find(
+      (opt) => opt.category === "model" || opt.id === "model",
+    );
+    const metaBySlug = new Map((modelOpt?.options ?? []).map((choice) => [choice.value, choice]));
+    const orderedSlugs: string[] = [];
+    const seen = new Set<string>();
+    const addSlug = (slug: string | null | undefined) => {
+      if (!slug || seen.has(slug)) return;
+      seen.add(slug);
+      orderedSlugs.push(slug);
+    };
+
+    for (const m of railProvider.models) addSlug(m);
+    if (orderedSlugs.length === 0) {
+      addSlug(railProvider.defaultModel || "default");
+    }
+    if (railProvider.id === selectedAgentId && selectedModel) {
+      addSlug(selectedModel);
+    }
+
+    return orderedSlugs.map((slug) => {
+      const meta = metaBySlug.get(slug);
+      const label = meta?.name?.trim() || (slug === "default" ? "Provider default" : slug);
+      return {
+        value: slug,
+        label,
+        description: meta?.description ?? null,
+        showSlug: label !== slug && slug !== "default",
+      };
+    });
+  }, [railProvider, selectedAgentId, selectedModel]);
+
+  const trimmedQuery = modelSearch.trim();
+  const normalizedQuery = trimmedQuery.toLowerCase();
+
+  const filteredModels = useMemo(() => {
+    if (!normalizedQuery) return providerModelItems;
+    return providerModelItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(normalizedQuery) ||
+        item.value.toLowerCase().includes(normalizedQuery) ||
+        (item.description?.toLowerCase().includes(normalizedQuery) ?? false),
+    );
+  }, [providerModelItems, normalizedQuery]);
+
+  const filteredProfiles = useMemo(() => {
+    if (!normalizedQuery) return enabledProfiles;
+    return enabledProfiles.filter(
+      (p) =>
+        p.name.toLowerCase().includes(normalizedQuery) ||
+        p.model.toLowerCase().includes(normalizedQuery) ||
+        p.agentId.toLowerCase().includes(normalizedQuery),
+    );
+  }, [enabledProfiles, normalizedQuery]);
+
+  const canOfferCustomModel =
+    activeRailTab !== "profiles" &&
+    Boolean(railProvider) &&
+    Boolean(trimmedQuery) &&
+    !providerModelItems.some(
+      (item) =>
+        item.value.toLowerCase() === normalizedQuery ||
+        item.label.toLowerCase() === normalizedQuery,
+    );
+
+  // Clamp keyboard highlight index when search changes
+  const totalVisibleChoices =
+    activeRailTab === "profiles"
+      ? filteredProfiles.length
+      : filteredModels.length + (canOfferCustomModel ? 1 : 0);
+
+  useEffect(() => {
+    setHighlightedIdx((prev) =>
+      totalVisibleChoices === 0 ? 0 : Math.max(0, Math.min(prev, totalVisibleChoices - 1)),
+    );
+  }, [totalVisibleChoices]);
 
   function handleSelectProfile(profile: AgentProfile) {
     const prov = enabledProviders.find((a) => a.id === profile.agentId);
@@ -239,7 +398,7 @@ export function ChatComposer({
     setPickerOpen(false);
   }
 
-  function handleSelectProviderModel(agent: AgentCatalogEntry, model: string) {
+  function handleSelectProviderModel(agent: AgentCatalogEntry, model: string, closeAfter = false) {
     setSelectedProfileId(null);
     setSelectedAgentId(agent.id);
     setSelectedModel(model);
@@ -260,7 +419,20 @@ export function ChatComposer({
       permissionMode: nextPerm,
       options: nextOpts,
     });
-    setPickerOpen(false);
+    if (closeAfter) {
+      setPickerOpen(false);
+    }
+  }
+
+  function handleRailProviderClick(agent: AgentCatalogEntry) {
+    setActiveRailTab(agent.id);
+    setModelSearch("");
+    setHighlightedIdx(0);
+    if (agent.id !== selectedAgentId || selectedProfileId) {
+      const nextModel = agent.defaultModel || agent.models[0] || "default";
+      handleSelectProviderModel(agent, nextModel, false);
+    }
+    searchInputRef.current?.focus();
   }
 
   function handlePermissionChange(nextPerm: PermissionMode) {
@@ -285,6 +457,55 @@ export function ChatComposer({
         permissionMode,
         options: next,
       });
+    }
+  }
+
+  function handlePickerKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    // Ctrl+1..9 quick select for visible models/profiles
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key >= "1" && e.key <= "9") {
+      const slot = Number.parseInt(e.key, 10) - 1;
+      if (activeRailTab === "profiles") {
+        const target = filteredProfiles[slot];
+        if (target) {
+          e.preventDefault();
+          handleSelectProfile(target);
+        }
+      } else if (railProvider) {
+        const target = filteredModels[slot];
+        if (target) {
+          e.preventDefault();
+          handleSelectProviderModel(railProvider, target.value, true);
+        }
+      }
+      return;
+    }
+
+    if (e.key === "ArrowDown" && totalVisibleChoices > 0) {
+      e.preventDefault();
+      setHighlightedIdx((prev) => (prev + 1) % totalVisibleChoices);
+      return;
+    }
+
+    if (e.key === "ArrowUp" && totalVisibleChoices > 0) {
+      e.preventDefault();
+      setHighlightedIdx((prev) => (prev - 1 + totalVisibleChoices) % totalVisibleChoices);
+      return;
+    }
+
+    if (e.key === "Enter" && document.activeElement === searchInputRef.current) {
+      e.preventDefault();
+      if (activeRailTab === "profiles") {
+        const target = filteredProfiles[highlightedIdx];
+        if (target) handleSelectProfile(target);
+        return;
+      }
+      if (!railProvider) return;
+      const target = filteredModels[highlightedIdx];
+      if (target) {
+        handleSelectProviderModel(railProvider, target.value, true);
+      } else if (canOfferCustomModel && trimmedQuery) {
+        handleSelectProviderModel(railProvider, trimmedQuery, true);
+      }
     }
   }
 
@@ -329,6 +550,14 @@ export function ChatComposer({
       void submitMessage();
     }
   }
+
+  const capsuleModelLabel = activeProfile
+    ? activeProfile.name
+    : activeProvider
+      ? resolveModelDisplayName(activeProvider, selectedModel)
+      : isProviderLocked
+        ? `${selectedAgentId} (disabled)`
+        : "Select model";
 
   const canSend = Boolean(prompt.trim() && activeProvider && !submitting && !busy);
 
@@ -382,234 +611,482 @@ export function ChatComposer({
 
       <div className={styles.composerFooter}>
         <div className={styles.composerControls}>
-          {/* Composite Provider + Model Picker */}
+          {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
           <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
             <Popover.Trigger
-              className={styles.pillTrigger}
+              className={styles.agentCapsule}
               disabled={enabledProviders.length === 0}
+              aria-label="Configure provider, model, thinking level, and mode"
             >
-              <span
-                className={styles.statusDot}
-                data-status={activeProvider?.lastProbeStatus ?? "unknown"}
-              />
-              {activeProfile ? <Layers size={13} color="var(--brand-gold)" /> : <Bot size={13} />}
-              <span
-                style={{
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {activeProfile
-                  ? `${activeProfile.name}${selectedModel && selectedModel !== "default" ? ` · ${selectedModel}` : ""}`
-                  : activeProvider
-                    ? `${activeProvider.name}${selectedModel && selectedModel !== "default" ? ` · ${selectedModel}` : ""}`
-                    : isProviderLocked
-                      ? `${selectedAgentId} (disabled)`
-                      : "Select Provider"}
+              <span className={styles.capsuleIdentity}>
+                {activeProfile ? (
+                  <Layers size={14} className={styles.capsuleProfileGlyph} />
+                ) : (
+                  <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
+                )}
+                <span className={styles.capsuleModel}>{capsuleModelLabel}</span>
               </span>
-              <ChevronDown size={12} style={{ opacity: 0.7, flexShrink: 0 }} />
+
+              {thinkingOption && activeThinkingChoice && (
+                <>
+                  <span className={styles.capsuleDivider} aria-hidden="true" />
+                  <span className={styles.capsuleEffort}>
+                    <EffortSignalMeter
+                      levelIndex={activeThinkingIndex}
+                      totalLevels={thinkingOption.options.length}
+                      size="sm"
+                    />
+                    <span className={styles.capsuleEffortLabel}>
+                      {activeThinkingChoice.name || activeThinkingChoice.value}
+                    </span>
+                  </span>
+                </>
+              )}
+
+              <ChevronDown size={12} className={styles.capsuleChevron} />
             </Popover.Trigger>
 
             <Popover.Portal>
-              <Popover.Positioner sideOffset={6} align="start">
-                <Popover.Popup className={styles.popoverPopup}>
-                  {enabledProfiles.length > 0 && (
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        paddingBottom: 6,
-                        marginBottom: 6,
-                        borderBottom: "1px solid var(--border-hairline)",
-                      }}
-                    >
-                      <div className={styles.popoverSectionLabel}>
-                        <span className={ui.row} style={{ gap: 6 }}>
-                          <Layers size={11} color="var(--brand-gold)" />
-                          Agent Profiles
-                        </span>
-                      </div>
-                      {enabledProfiles.map((p) => {
-                        const isSelected = selectedProfileId === p.id;
-                        return (
+              <Popover.Positioner side="top" align="start" sideOffset={8}>
+                <Popover.Popup
+                  className={styles.pickerPopup}
+                  data-columns={hasInspectorPane ? "3" : "2"}
+                  onKeyDown={handlePickerKeyDown}
+                >
+                  <div className={styles.pickerBody}>
+                    {/* Left Vertical Provider Icon Rail */}
+                    <div className={styles.providerRail} role="tablist" aria-label="Providers">
+                      {enabledProfiles.length > 0 && (
+                        <>
                           <button
-                            key={`profile:${p.id}`}
                             type="button"
-                            className={styles.popoverItem}
-                            data-selected={isSelected}
-                            onClick={() => handleSelectProfile(p)}
+                            role="tab"
+                            aria-selected={activeRailTab === "profiles"}
+                            className={styles.railBtn}
+                            data-active={activeRailTab === "profiles" ? "true" : "false"}
+                            title="Agent Profiles"
+                            onClick={() => {
+                              setActiveRailTab("profiles");
+                              setModelSearch("");
+                              setHighlightedIdx(0);
+                              searchInputRef.current?.focus();
+                            }}
                           >
-                            <span
-                              style={{
-                                display: "flex",
-                                flexDirection: "column",
-                                textAlign: "left",
-                              }}
-                            >
-                              <span style={{ fontSize: 12.5, fontWeight: 540 }}>{p.name}</span>
-                              <span
-                                className="mono"
-                                style={{ fontSize: 10.5, color: "var(--text-muted)" }}
-                              >
-                                {p.agentId}/{p.model}
-                                {p.readOnly ? " · read-only" : ""}
-                              </span>
-                            </span>
-                            {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                            <Layers size={16} />
                           </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                          <div className={styles.railSeparator} aria-hidden="true" />
+                        </>
+                      )}
 
-                  {enabledProviders.map((agent) => {
-                    const models =
-                      agent.models.length > 0 ? agent.models : [agent.defaultModel || "default"];
-                    return (
-                      <div key={agent.id} style={{ display: "flex", flexDirection: "column" }}>
-                        <div className={styles.popoverSectionLabel}>
-                          <span className={ui.row} style={{ gap: 6 }}>
-                            <span
-                              className={styles.statusDot}
-                              data-status={agent.lastProbeStatus ?? "unknown"}
-                            />
-                            {agent.name}
-                          </span>
-                        </div>
-                        {models.map((m) => {
-                          const isSelected =
-                            !selectedProfileId &&
-                            selectedAgentId === agent.id &&
-                            selectedModel === m;
+                      <div className={styles.railProviders}>
+                        {enabledProviders.map((agent) => {
+                          const isTabActive = activeRailTab === agent.id;
                           return (
                             <button
-                              key={`${agent.id}:${m}`}
+                              key={agent.id}
                               type="button"
-                              className={styles.popoverItem}
-                              data-selected={isSelected}
-                              onClick={() => handleSelectProviderModel(agent, m)}
+                              role="tab"
+                              aria-selected={isTabActive}
+                              className={styles.railBtn}
+                              data-active={isTabActive ? "true" : "false"}
+                              title={agent.name}
+                              onClick={() => handleRailProviderClick(agent)}
                             >
-                              <span className="mono" style={{ fontSize: 12 }}>
-                                {m === "default" ? "Provider Default" : m}
-                              </span>
-                              {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                              <AgentIcon agent={agent} size={18} showDegradedBadge />
                             </button>
                           );
                         })}
                       </div>
-                    );
-                  })}
 
-                  {activeProvider && (
-                    <div
-                      style={{
-                        borderTop: "1px solid var(--border-subtle)",
-                        paddingTop: 8,
-                        display: "flex",
-                        gap: 6,
-                      }}
-                    >
-                      <input
-                        className={ui.input}
-                        style={{ padding: "4px 8px", fontSize: 12 }}
-                        placeholder="Custom model slug..."
-                        value={customModelDraft}
-                        onChange={(e) => setCustomModelDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && customModelDraft.trim()) {
-                            e.preventDefault();
-                            handleSelectProviderModel(activeProvider, customModelDraft.trim());
-                            setCustomModelDraft("");
-                          }
-                        }}
-                      />
                       <button
                         type="button"
-                        className={ui.btn}
-                        style={{ padding: "4px 8px", fontSize: 11.5 }}
-                        disabled={!customModelDraft.trim()}
+                        className={`${styles.railBtn} ${styles.railSettingsBtn}`}
+                        title="Manage providers"
                         onClick={() => {
-                          if (!customModelDraft.trim()) return;
-                          handleSelectProviderModel(activeProvider, customModelDraft.trim());
-                          setCustomModelDraft("");
+                          setPickerOpen(false);
+                          openSettings("providers");
                         }}
                       >
-                        Use
+                        <Settings2 size={15} />
                       </button>
                     </div>
-                  )}
 
-                  <button
-                    type="button"
-                    className={styles.popoverItem}
-                    style={{
-                      borderTop: "1px solid var(--border-subtle)",
-                      marginTop: 2,
-                      color: "var(--text-secondary)",
-                      fontSize: 11.5,
-                    }}
-                    onClick={() => {
-                      setPickerOpen(false);
-                      openSettings("providers");
-                    }}
-                  >
-                    Manage providers
-                  </button>
+                    {/* Center Column: Searchable Models or Profiles */}
+                    <div className={styles.modelColumn}>
+                      <div className={styles.pickerSearchRow}>
+                        <Search size={13} className={styles.pickerSearchIcon} />
+                        <input
+                          ref={searchInputRef}
+                          type="text"
+                          className={styles.pickerSearchInput}
+                          placeholder={
+                            activeRailTab === "profiles"
+                              ? "Search profiles..."
+                              : `Search ${railProvider?.name ?? "models"}...`
+                          }
+                          value={modelSearch}
+                          onChange={(e) => {
+                            setModelSearch(e.target.value);
+                            setHighlightedIdx(0);
+                          }}
+                        />
+                        {modelSearch && (
+                          <button
+                            type="button"
+                            className={styles.pickerSearchClear}
+                            aria-label="Clear search"
+                            onClick={() => {
+                              setModelSearch("");
+                              searchInputRef.current?.focus();
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className={styles.modelList} role="listbox">
+                        {activeRailTab === "profiles" ? (
+                          filteredProfiles.length === 0 ? (
+                            <div className={styles.modelEmpty}>No matching profiles</div>
+                          ) : (
+                            filteredProfiles.map((profile, idx) => {
+                              const prov = enabledProviders.find((a) => a.id === profile.agentId);
+                              const isSelected = selectedProfileId === profile.id;
+                              const isHighlighted = idx === highlightedIdx;
+                              return (
+                                <button
+                                  key={profile.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  className={styles.modelRow}
+                                  data-selected={isSelected ? "true" : "false"}
+                                  data-highlighted={isHighlighted ? "true" : "false"}
+                                  onMouseEnter={() => setHighlightedIdx(idx)}
+                                  onClick={() => handleSelectProfile(profile)}
+                                >
+                                  <span className={styles.modelRowMain}>
+                                    <AgentIcon agent={prov} size={15} />
+                                    <span className={styles.modelRowText}>
+                                      <span className={styles.modelRowName}>{profile.name}</span>
+                                      <span className={styles.modelRowSub}>
+                                        {resolveModelDisplayName(prov, profile.model)}
+                                        {profile.readOnly ? " · Read-only" : ""}
+                                      </span>
+                                    </span>
+                                  </span>
+                                  <span className={styles.modelRowMeta}>
+                                    {isSelected && (
+                                      <Check size={13} className={styles.modelCheck} />
+                                    )}
+                                    {idx < 9 && (
+                                      <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )
+                        ) : (
+                          <>
+                            {filteredModels.length === 0 && !canOfferCustomModel ? (
+                              <div className={styles.modelEmpty}>No matching models</div>
+                            ) : (
+                              filteredModels.map((item, idx) => {
+                                const isSelected =
+                                  !selectedProfileId &&
+                                  railProvider?.id === selectedAgentId &&
+                                  selectedModel === item.value;
+                                const isHighlighted = idx === highlightedIdx;
+                                return (
+                                  <button
+                                    key={item.value}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    className={styles.modelRow}
+                                    data-selected={isSelected ? "true" : "false"}
+                                    data-highlighted={isHighlighted ? "true" : "false"}
+                                    title={item.description ?? item.value}
+                                    onMouseEnter={() => setHighlightedIdx(idx)}
+                                    onClick={() => {
+                                      if (!railProvider) return;
+                                      const shouldClose = isSelected || !hasInspectorPane;
+                                      handleSelectProviderModel(
+                                        railProvider,
+                                        item.value,
+                                        shouldClose,
+                                      );
+                                    }}
+                                  >
+                                    <span className={styles.modelRowMain}>
+                                      <span className={styles.modelRowText}>
+                                        <span className={styles.modelRowName}>{item.label}</span>
+                                        {item.showSlug && (
+                                          <span className={`${styles.modelRowSub} mono`}>
+                                            {item.value}
+                                          </span>
+                                        )}
+                                      </span>
+                                    </span>
+                                    <span className={styles.modelRowMeta}>
+                                      {isSelected && (
+                                        <Check size={13} className={styles.modelCheck} />
+                                      )}
+                                      {idx < 9 && (
+                                        <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })
+                            )}
+
+                            {canOfferCustomModel && railProvider && (
+                              <button
+                                type="button"
+                                className={`${styles.modelRow} ${styles.customModelRow}`}
+                                data-highlighted={
+                                  highlightedIdx === filteredModels.length ? "true" : "false"
+                                }
+                                onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                                onClick={() => {
+                                  handleSelectProviderModel(railProvider, trimmedQuery, true);
+                                }}
+                              >
+                                <span className={styles.modelRowMain}>
+                                  <Plus size={13} color="var(--brand-gold)" />
+                                  <span className={styles.modelRowName}>
+                                    Use custom model <span className="mono">{trimmedQuery}</span>
+                                  </span>
+                                </span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right Column: Thinking Level Detent Slider & ACP Session Mode */}
+                    {hasInspectorPane && (
+                      <div className={styles.inspectorColumn}>
+                        {thinkingOption && (
+                          <div className={styles.inspectorSection}>
+                            <ThinkingEffortSlider
+                              option={thinkingOption}
+                              value={optionValues[thinkingOption.id] ?? thinkingOption.currentValue}
+                              onChange={(val) => handleOptionChange(thinkingOption.id, val)}
+                            />
+                          </div>
+                        )}
+
+                        {modeOption && (
+                          <div className={styles.inspectorSection}>
+                            <div className={styles.inspectorHeader}>
+                              <span className={styles.inspectorTitle}>{modeOption.name}</span>
+                              <span className={styles.inspectorTag}>ACP</span>
+                            </div>
+                            {modeOption.options.length <= 3 ? (
+                              <div className={styles.modeSegmented}>
+                                {modeOption.options.map((ch) => {
+                                  const active =
+                                    (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                    ch.value;
+                                  return (
+                                    <button
+                                      key={ch.value}
+                                      type="button"
+                                      aria-pressed={active}
+                                      className={styles.modeSegmentBtn}
+                                      data-active={active ? "true" : "false"}
+                                      title={ch.description ?? ch.name}
+                                      onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                    >
+                                      {ch.name || ch.value}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className={styles.modeList}>
+                                {modeOption.options.map((ch) => {
+                                  const active =
+                                    (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                    ch.value;
+                                  return (
+                                    <button
+                                      key={ch.value}
+                                      type="button"
+                                      className={styles.modeListRow}
+                                      data-active={active ? "true" : "false"}
+                                      title={ch.description ?? ch.name}
+                                      onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                    >
+                                      <span>{ch.name || ch.value}</span>
+                                      {active && <Check size={12} className={styles.modelCheck} />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {otherConfigOptions.map((opt) => (
+                          <div key={opt.id} className={styles.inspectorSection}>
+                            <div className={styles.inspectorHeader}>
+                              <span className={styles.inspectorTitle}>{opt.name}</span>
+                              {opt.category && (
+                                <span className={styles.inspectorTag}>{opt.category}</span>
+                              )}
+                            </div>
+                            {opt.options.length <= 3 ? (
+                              <div className={styles.modeSegmented}>
+                                {opt.options.map((ch) => {
+                                  const active =
+                                    (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                  return (
+                                    <button
+                                      key={ch.value}
+                                      type="button"
+                                      aria-pressed={active}
+                                      className={styles.modeSegmentBtn}
+                                      data-active={active ? "true" : "false"}
+                                      title={ch.description ?? ch.name}
+                                      onClick={() => handleOptionChange(opt.id, ch.value)}
+                                    >
+                                      {ch.name || ch.value}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className={styles.modeList}>
+                                {opt.options.map((ch) => {
+                                  const active =
+                                    (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                  return (
+                                    <button
+                                      key={ch.value}
+                                      type="button"
+                                      className={styles.modeListRow}
+                                      data-active={active ? "true" : "false"}
+                                      onClick={() => handleOptionChange(opt.id, ch.value)}
+                                    >
+                                      <span>{ch.name || ch.value}</span>
+                                      {active && <Check size={12} className={styles.modelCheck} />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
+                  <div className={styles.pickerFooter}>
+                    <div className={styles.approvalGroup}>
+                      <span className={styles.approvalLabel}>
+                        <Shield size={12} />
+                        Approval
+                      </span>
+                      <div className={styles.approvalPills}>
+                        {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
+                          const active = permissionMode === m;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              aria-pressed={active}
+                              className={styles.approvalBtn}
+                              data-active={active ? "true" : "false"}
+                              title={PERMISSION_MODE_META[m].description}
+                              onClick={() => handlePermissionChange(m)}
+                            >
+                              {PERMISSION_MODE_META[m].shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className={styles.pickerFooterRight}>
+                      {mode === "reply" && (
+                        <VaelSelect
+                          variant="pill"
+                          ariaLabel="Run Role"
+                          value={role}
+                          onChange={(val) => setRole(val as RunRole)}
+                          options={[
+                            { value: "lead", label: "Lead", description: "Primary orchestrator" },
+                            {
+                              value: "worker",
+                              label: "Worker",
+                              description: "Focused repo implementation",
+                            },
+                            {
+                              value: "reviewer",
+                              label: "Reviewer",
+                              description: "Independent review pass",
+                            },
+                            {
+                              value: "researcher",
+                              label: "Researcher",
+                              description: "Read-only exploration",
+                            },
+                          ]}
+                        />
+                      )}
+
+                      {mode === "draft" && onlineNodes.length > 1 && (
+                        <VaelSelect
+                          variant="pill"
+                          ariaLabel="Target Execution Node"
+                          prefix={<Server size={12} />}
+                          value={selectedNodeId}
+                          onChange={setSelectedNodeId}
+                          options={[
+                            {
+                              value: "",
+                              label: "Auto machine",
+                              description: "Route to preferred online node",
+                            },
+                            ...onlineNodes.map((n) => ({
+                              value: n.id,
+                              label: n.name,
+                              description: `${n.os} · ${n.arch}`,
+                            })),
+                          ]}
+                        />
+                      )}
+                    </div>
+                  </div>
                 </Popover.Popup>
               </Popover.Positioner>
             </Popover.Portal>
           </Popover.Root>
 
-          {/* Vael Tool Approval Policy Pill (Base UI Select) */}
-          {activeProvider && (
-            <VaelSelect
-              variant="pill"
-              ariaLabel="Tool Approval Policy"
-              prefix={<Shield size={12} />}
-              value={permissionMode}
-              onChange={(val) => handlePermissionChange(val as PermissionMode)}
-              options={(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => ({
-                value: m,
-                label: PERMISSION_MODE_META[m].shortLabel,
-                description: PERMISSION_MODE_META[m].description,
-              }))}
-            />
-          )}
-
-          {/* Dynamic ACP Provider Session Options (Base UI Select) */}
-          {nonModelConfigOptions.map((opt) => (
-            <VaelSelect
-              key={opt.id}
-              variant="pill"
-              ariaLabel={opt.name}
-              value={optionValues[opt.id] ?? opt.currentValue}
-              onChange={(val) => handleOptionChange(opt.id, val)}
-              options={opt.options.map((ch) => ({
-                value: ch.value,
-                label: `${opt.name}: ${ch.name || ch.value}`,
-                description: ch.description,
-              }))}
-            />
-          ))}
-
-          {/* Draft Mode: Optional initial repos & target node */}
+          {/* Quiet Task Context Trigger: Pre-mount repos (draft) or CWD scope (reply with repos) */}
           {mode === "draft" && repos.length > 0 && (
             <Popover.Root open={repoPickerOpen} onOpenChange={setRepoPickerOpen}>
-              <Popover.Trigger className={styles.pillTrigger}>
+              <Popover.Trigger className={styles.contextTrigger}>
                 <FolderGit2 size={12} />
                 <span>
                   {selectedRepos.length === 0
                     ? "Repo-less"
                     : `${selectedRepos.length} repo${selectedRepos.length > 1 ? "s" : ""}`}
                 </span>
-                <ChevronDown size={11} style={{ opacity: 0.7 }} />
+                <ChevronDown size={11} style={{ opacity: 0.65 }} />
               </Popover.Trigger>
               <Popover.Portal>
-                <Popover.Positioner sideOffset={6} align="start">
+                <Popover.Positioner side="top" align="start" sideOffset={8}>
                   <Popover.Popup className={styles.popoverPopup}>
                     <div className={styles.popoverSectionLabel}>
-                      Pre-mount Repositories (optional)
+                      Pre-mount repositories (optional)
                     </div>
                     {repos.map((r) => {
                       const checked = selectedRepos.includes(r.slug);
@@ -644,67 +1121,30 @@ export function ChatComposer({
             </Popover.Root>
           )}
 
-          {mode === "draft" && onlineNodes.length > 1 && (
+          {mode === "reply" && mountedRepos.length > 0 && (
             <VaelSelect
               variant="pill"
-              ariaLabel="Target Execution Node"
-              prefix={<Server size={12} />}
-              value={selectedNodeId}
-              onChange={setSelectedNodeId}
+              ariaLabel="Working Directory Scope"
+              prefix={<FolderGit2 size={12} />}
+              value={cwdScope}
+              onChange={setCwdScope}
               options={[
-                { value: "", label: "Node: Auto", description: "Route to preferred online node" },
-                ...onlineNodes.map((n) => ({
-                  value: n.id,
-                  label: `Node: ${n.name}`,
-                  description: `${n.os} · ${n.arch}`,
+                {
+                  value: ".",
+                  label: "Workspace (.)",
+                  description: "Cross-repo coordination root with projected skills",
+                },
+                ...mountedRepos.map((m) => ({
+                  value: `repos/${m.mountSlug}`,
+                  label: `repos/${m.mountSlug}`,
+                  description: `Native repo cwd on ${m.branchName}`,
                 })),
               ]}
             />
           )}
-
-          {/* Reply Mode: Workspace Scope & Role pills */}
-          {mode === "reply" && (
-            <>
-              <VaelSelect
-                variant="pill"
-                ariaLabel="Working Directory Scope"
-                prefix={<FolderGit2 size={12} />}
-                value={cwdScope}
-                onChange={setCwdScope}
-                options={[
-                  {
-                    value: ".",
-                    label: "Workspace (.)",
-                    description: "Cross-repo coordination root with projected skills",
-                  },
-                  ...mountedRepos.map((m) => ({
-                    value: `repos/${m.mountSlug}`,
-                    label: `repos/${m.mountSlug}`,
-                    description: `Native repo cwd on ${m.branchName}`,
-                  })),
-                ]}
-              />
-              <VaelSelect
-                variant="pill"
-                ariaLabel="Run Role"
-                value={role}
-                onChange={(val) => setRole(val as RunRole)}
-                options={[
-                  { value: "lead", label: "Lead", description: "Primary orchestrator brain" },
-                  { value: "worker", label: "Worker", description: "Focused repo implementation" },
-                  { value: "reviewer", label: "Reviewer", description: "Independent review pass" },
-                  {
-                    value: "researcher",
-                    label: "Researcher",
-                    description: "Read-only exploration",
-                  },
-                ]}
-              />
-            </>
-          )}
         </div>
 
-        <div className={ui.row}>
+        <div className={styles.composerActions}>
           {activeRunId && onCancelRun ? (
             <button
               type="button"
