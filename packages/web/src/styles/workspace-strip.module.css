@@ -1,0 +1,535 @@
+/* M8: Multi-Repo Assembly — @Mention Autocomplete, Staged Ribbon, Live Workspace Strip & Mount Cards */
+
+.composerAnchor {
+  position: relative;
+  width: 100%;
+}
+
+/* Floating @mention autocomplete anchored above composer */
+@keyframes mentionReveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mentionPopup {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 65;
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  animation: mentionReveal 120ms var(--ease-out);
+}
+
+.mentionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 11px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 11px;
+  font-weight: 540;
+  color: var(--text-muted);
+}
+
+.mentionList {
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mentionSection {
+  font-size: 10.5px;
+  font-weight: 580;
+  color: var(--text-muted);
+  padding: 6px 9px 2px;
+}
+
+.mentionEmpty {
+  padding: 16px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mentionModeBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-weight: 560;
+}
+
+.mentionTriggerChar {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--brand-gold);
+}
+
+.mentionRow {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms var(--ease-out);
+}
+
+.mentionRow:hover,
+.mentionRow[data-highlighted="true"] {
+  background: var(--bg-surface-hover);
+}
+
+.mentionRowMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mentionRowText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.mentionRowTitle {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mentionRowSub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mentionKindTag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-rail);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Staged Repos & Related Suggestions Ribbon inside Draft Composer */
+.stagedRibbon {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 2px 14px 6px;
+}
+
+.stagedChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 530;
+}
+
+.stagedChipRemove {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.stagedChipRemove:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-raised);
+}
+
+/* Ghost Neighbor Suggestion Chip (shared by Composer Ribbon & Task Workspace Strip) */
+.ghostRepoChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition:
+    border-color 140ms var(--ease-out),
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out);
+}
+
+.ghostRepoChip:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.ghostRepoChip:hover:not(:disabled) {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--brand-gold) 65%, var(--border-strong));
+  background: var(--status-decision-bg);
+  color: var(--text-primary);
+}
+
+.ghostRepoMeta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Task Live Multi-Repo Workspace Strip */
+.workspaceStrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.mountChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 540;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.mountChip:focus-visible {
+  outline: none;
+  border-color: var(--border-strong);
+}
+
+.mountChip:hover,
+.mountChip[data-popup-open] {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.mountLiveDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-review);
+  flex-shrink: 0;
+}
+
+.mountWorkerTag {
+  font-size: 10.5px;
+  font-weight: 560;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--status-decision-bg);
+  color: var(--brand-gold);
+}
+
+.stripActionBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 530;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.stripActionBtn:hover,
+.stripActionBtn[data-popup-open] {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+}
+
+/* Popover for Repo/Stack quick mount or Save Stack */
+.repoPickerPopup {
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  width: min(340px, calc(100vw - 24px));
+  max-height: 390px;
+  overflow: hidden;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+}
+
+.repoPickerSearch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.repoPickerSearchInput {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.repoPickerSearchInput:focus-visible {
+  outline: none;
+}
+
+.repoPickerSearchInput::placeholder {
+  color: var(--text-muted);
+}
+
+.repoPickerScroll {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.repoPickerSection {
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--text-muted);
+  padding: 5px 8px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.repoPickerItem {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 7px 8px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 100ms var(--ease-out);
+}
+
+.repoPickerItem:hover {
+  background: var(--bg-surface-hover);
+}
+
+.repoPickerItem[data-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.repoPickerItemText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.repoPickerItemName {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repoPickerItemSub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Structured Workspace Mount Event Card in Timeline */
+.mountEventCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-left: 2px solid var(--status-review);
+  font-size: 12.5px;
+}
+
+.mountEventCard[data-kind="unmounted"] {
+  border-left-color: var(--status-closed);
+  opacity: 0.78;
+}
+
+.mountEventTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mountEventMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mountContractList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.mountContractRow {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* Editorial Sub-Tabs for Repositories / Stacks / Relations */
+.subTabBar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.subTabBtn {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 8px 2px;
+  font-size: 13px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition:
+    color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.subTabBtn:hover {
+  color: var(--text-primary);
+}
+
+.subTabBtn[data-active="true"] {
+  color: var(--text-primary);
+  font-weight: 620;
+  border-bottom-color: var(--brand-gold);
+}
+
+.relationCard {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+
+.relationEdgeLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.relationKindBadge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  color: var(--brand-gold);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mentionPopup {
+    animation: none;
+  }
+}

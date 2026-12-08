@@ -6,6 +6,7 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   type DiscoveredRepo,
+  type GlobalSkillRecord,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -38,6 +39,7 @@ import {
   resolveSafeCwdScope,
 } from "./providers/index.js";
 import { scanLocalRepos } from "./scanner.js";
+import { discoverGlobalSkills } from "./workspace-projection.js";
 import { WorktreeManager } from "./worktree.js";
 
 export interface LocalNodeOptions {
@@ -82,6 +84,10 @@ export class LocalInProcessNode implements NodeExecutor {
 
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
     return scanLocalRepos(roots, maxDepth);
+  }
+
+  listSkills(): Promise<GlobalSkillRecord[]> {
+    return discoverGlobalSkills();
   }
 
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]> {
@@ -179,6 +185,7 @@ export class LocalInProcessNode implements NodeExecutor {
             ],
           },
         ],
+        commands: [],
         error: null,
       };
     }

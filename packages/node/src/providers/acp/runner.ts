@@ -9,6 +9,7 @@ import {
   type AgentConfigOption,
   type AgentConfigOptionChoice,
   type AgentProbeResult,
+  type AgentSlashCommand,
   type AuthElicitationField,
   type AuthLoopbackTarget,
   type AuthSessionState,
@@ -22,6 +23,32 @@ import {
 import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
+
+function extractAvailableCommands(payload: unknown): AgentSlashCommand[] {
+  if (!payload || typeof payload !== "object") return [];
+  const obj = payload as Record<string, unknown>;
+  const raw =
+    obj.sessionUpdate === "available_commands_update"
+      ? obj.availableCommands
+      : (obj.availableCommands ?? obj.commands);
+  if (!Array.isArray(raw)) return [];
+  const out: AgentSlashCommand[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+    const name = rawName.replace(/^\/+/, "");
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const description = typeof rec.description === "string" ? rec.description.trim() : "";
+    const inputObj = rec.input as { hint?: unknown } | undefined;
+    const inputHint =
+      typeof inputObj?.hint === "string" && inputObj.hint.trim() ? inputObj.hint.trim() : null;
+    out.push({ name, description, inputHint });
+  }
+  return out;
+}
 
 function normalizeAuthMethods(raw: unknown): AgentAuthMethod[] {
   if (!Array.isArray(raw)) return [];
@@ -837,6 +864,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         supportsLogout: false,
         models: [],
         configOptions: [],
+        commands: [],
         error: msg,
       };
     }
@@ -862,6 +890,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         supportsLogout: false,
         models: [],
         configOptions: [],
+        commands: [],
         error: `Failed to spawn '${launch.command}'`,
       };
     }
@@ -872,8 +901,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const clientApp = new acpV1.ClientApp();
     let streamedModels: string[] = [];
     let streamedOptions: AgentConfigOption[] = [];
+    let streamedCommands: AgentSlashCommand[] = [];
 
-    // Capture asynchronous config_option_update notifications emitted right after session/new
+    // Capture asynchronous config_option_update & available_commands_update emitted right after session/new
     clientApp.onNotification("session/update", async (rawCtx: unknown) => {
       const ctxObj = rawCtx as {
         params?: { update?: Record<string, unknown> };
@@ -887,6 +917,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
       if (caps.models.length > 0) {
         streamedModels = caps.models;
+      }
+      const cmds = extractAvailableCommands(update);
+      if (cmds.length > 0) {
+        streamedCommands = cmds;
       }
     });
 
@@ -922,9 +956,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const supportsLogout = Boolean(res.agentCapabilities?.auth?.logout);
       const initCaps = extractSessionCapabilities(res);
 
-      // Attempt a lightweight session/new to discover models & ACP configOptions
+      // Attempt a lightweight session/new to discover models, ACP configOptions & slash commands
       let models: string[] = [...initCaps.models];
       let configOptions: AgentConfigOption[] = [...initCaps.configOptions];
+      let commands: AgentSlashCommand[] = extractAvailableCommands(res);
       let status: AgentProbeResult["status"] = "ready";
       let probeNote: string | null = null;
 
@@ -937,15 +972,21 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           setTimeout(() => reject(new Error("session/new discovery timeout")), 15_000),
         );
         const sessionRes = await Promise.race([sessionPromise, sessionTimeout]);
-        // Brief settle window to capture any immediate session/update config_option_update notification
+        // Brief settle window to capture any immediate session/update notifications
         await new Promise((resolve) => setTimeout(resolve, 350));
 
         const caps = extractSessionCapabilities(sessionRes);
         const mergedOptions = streamedOptions.length > 0 ? streamedOptions : caps.configOptions;
         const mergedModels = Array.from(new Set([...models, ...caps.models, ...streamedModels]));
+        const sessionCmds = extractAvailableCommands(sessionRes);
         models = mergedModels;
         if (mergedOptions.length > 0) {
           configOptions = mergedOptions;
+        }
+        if (streamedCommands.length > 0) {
+          commands = streamedCommands;
+        } else if (sessionCmds.length > 0) {
+          commands = sessionCmds;
         }
       } catch (sessionErr) {
         const errMsg = sessionErr instanceof Error ? sessionErr.message : String(sessionErr);
@@ -967,6 +1008,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         supportsLogout,
         models,
         configOptions,
+        commands,
         error: probeNote,
       };
     } catch (err) {
@@ -982,6 +1024,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         supportsLogout: false,
         models: [],
         configOptions: [],
+        commands: [],
         error: stderr ? `${msg} | stderr: ${stderr.slice(0, 300)}` : msg,
       };
     } finally {

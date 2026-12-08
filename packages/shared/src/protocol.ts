@@ -8,8 +8,10 @@ import {
   ArtifactKindSchema,
   ArtifactStatusSchema,
   type AuthSessionState,
+  CrossRepoContractHintSchema,
   DecisionOptionSchema,
   DiscoveredSkillSchema,
+  type GlobalSkillRecord,
   type MountGitStatus,
   type PendingPermissionRequest,
   PermissionModeSchema,
@@ -254,6 +256,7 @@ export const DiscoveredRepoSchema = z.object({
   defaultBranch: z.string(),
   stack: z.array(z.string()),
   summary: z.string(),
+  detectedDeps: z.array(z.string()).optional(),
 });
 export type DiscoveredRepo = z.infer<typeof DiscoveredRepoSchema>;
 
@@ -271,6 +274,7 @@ export const NodeMountRepoRequestSchema = z.object({
   baseRef: z.string().optional(),
   envCopyPatterns: z.array(z.string()).default([]),
   fetchRemote: z.boolean().default(false),
+  crossRepoContracts: z.array(CrossRepoContractHintSchema).optional(),
   portSlot: z.object({
     slotId: z.number().int().positive(),
     portBase: z.number().int(),
@@ -485,6 +489,7 @@ export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
+  listSkills?(): Promise<GlobalSkillRecord[]>;
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
   installAgent(
     agentId: string,

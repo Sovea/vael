@@ -6,11 +6,14 @@ import type {
   AgentProfile,
   AuthSessionState,
   GlobalSettings,
+  GlobalSkillRecord,
   MountGitStatus,
   NodeRecord,
   NodeShipMountResult,
   PendingPermissionRequest,
   RelayAuthCallbackResult,
+  RepoEdgeRecord,
+  RepoStackRecord,
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
@@ -21,6 +24,8 @@ import type {
   TaskRepoDiff,
   UpdateRepoInput,
   UpsertAgentProfileInput,
+  UpsertRepoEdgeInput,
+  UpsertRepoStackInput,
   VaelEvent,
 } from "@vael/shared";
 
@@ -159,10 +164,42 @@ export const vaelApi = {
       `/api/profiles/${encodeURIComponent(profileId)}`,
     ),
 
+  listSkills: (nodeId?: string) =>
+    apiFetch<{ skills: GlobalSkillRecord[] }>(
+      "GET",
+      `/api/skills${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
+
   listRepos: (q?: string) =>
     apiFetch<{ repos: RepoWithLocations[] }>(
       "GET",
       `/api/repos${q ? `?q=${encodeURIComponent(q)}` : ""}`,
+    ),
+  listRepoEdges: (repo?: string) =>
+    apiFetch<{ edges: RepoEdgeRecord[] }>(
+      "GET",
+      `/api/repo-edges${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`,
+    ),
+  upsertRepoEdge: (input: UpsertRepoEdgeInput) =>
+    apiFetch<{ edge: RepoEdgeRecord }>("POST", "/api/repo-edges", input),
+  deleteRepoEdge: (edgeId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/api/repo-edges/${encodeURIComponent(edgeId)}`,
+    ),
+  listRepoStacks: () => apiFetch<{ stacks: RepoStackRecord[] }>("GET", "/api/repo-stacks"),
+  upsertRepoStack: (input: UpsertRepoStackInput) =>
+    apiFetch<{ stack: RepoStackRecord }>("POST", "/api/repo-stacks", input),
+  updateRepoStack: (stackId: string, input: UpsertRepoStackInput) =>
+    apiFetch<{ stack: RepoStackRecord }>(
+      "PATCH",
+      `/api/repo-stacks/${encodeURIComponent(stackId)}`,
+      input,
+    ),
+  deleteRepoStack: (stackId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/api/repo-stacks/${encodeURIComponent(stackId)}`,
     ),
   scanRepos: (roots: string[], maxDepth = 2) =>
     apiFetch<{ repos: RepoWithLocations[] }>("POST", "/api/repos/scan", { roots, maxDepth }),

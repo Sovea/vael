@@ -18,13 +18,17 @@ import {
   Server,
   Settings2,
   Shield,
+  Sparkles,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
+import ws from "../styles/workspace-strip.module.css";
 import { AgentIcon } from "./AgentIcon.js";
 import { PERMISSION_MODE_META, VaelSelect } from "./Primitives.js";
 import {
@@ -89,16 +93,35 @@ export interface ChatComposerSubmitPayload {
   initialRepos: string[];
 }
 
+type TriggerPrefix = "@" | "/" | "$";
+
+interface TriggerCandidate {
+  section: string;
+  kind: "stack" | "repo" | "profile" | "vael_cmd" | "acp_cmd" | "repo_skill" | "global_skill";
+  key: string;
+  token: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  repoSlugs?: string[];
+  profile?: AgentProfile;
+  vaelAction?: "model" | "mount" | "diff" | "review" | "research" | "new";
+}
+
 export function ChatComposer({
   mode,
   initialAgentId,
   initialModel,
   initialPermissionMode,
   mountedRepos = [],
+  preferredCwdScope,
   activeRunId = null,
   busy = false,
   prefillPrompt,
   onPrefillConsumed,
+  onRequestMountRepo,
+  onOpenMountPicker,
+  onToggleInspector,
   onSubmit,
   onCancelRun,
 }: {
@@ -107,19 +130,27 @@ export function ChatComposer({
   initialModel?: string | null;
   initialPermissionMode?: PermissionMode | null;
   mountedRepos?: TaskRepoRecord[];
+  preferredCwdScope?: string | null;
   activeRunId?: string | null;
   busy?: boolean;
   prefillPrompt?: string | null;
   onPrefillConsumed?: () => void;
+  onRequestMountRepo?: (repoSlug: string) => Promise<void>;
+  onOpenMountPicker?: () => void;
+  onToggleInspector?: () => void;
   onSubmit: (payload: ChatComposerSubmitPayload) => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
+  const repoEdges = useVaelStore((s) => s.repoEdges);
+  const repoStacks = useVaelStore((s) => s.repoStacks);
+  const globalSkills = useVaelStore((s) => s.globalSkills);
   const nodes = useVaelStore((s) => s.nodes);
   const settings = useVaelStore((s) => s.settings);
   const openSettings = useVaelStore((s) => s.openSettings);
+  const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
 
   // Strictly show ONLY configured & enabled providers and enabled profiles in the composer
   const enabledProviders = useMemo(() => agents.filter((a) => a.configured && a.enabled), [agents]);
@@ -145,11 +176,26 @@ export function ChatComposer({
   const [modelSearch, setModelSearch] = useState("");
   const [highlightedIdx, setHighlightedIdx] = useState(0);
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [triggerState, setTriggerState] = useState<{
+    trigger: TriggerPrefix;
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+  const [triggerIdx, setTriggerIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (preferredCwdScope) {
+      setCwdScope(preferredCwdScope);
+      textareaRef.current?.focus();
+    }
+  }, [preferredCwdScope]);
 
   useEffect(() => {
     const sticky = loadStickySelection();
@@ -515,11 +561,351 @@ export function ChatComposer({
     );
   }
 
+  function addInitialRepos(slugs: string[]) {
+    setSelectedRepos((prev) => Array.from(new Set([...prev, ...slugs])));
+  }
+
+  const draftRelatedSuggestions = useMemo(
+    () =>
+      mode === "draft" ? computeRelatedRepoSuggestions(selectedRepos, repos, repoEdges, 2) : [],
+    [mode, selectedRepos, repos, repoEdges],
+  );
+
+  const triggerCandidates = useMemo<TriggerCandidate[]>(() => {
+    if (!triggerState) return [];
+    const q = triggerState.query.trim().toLowerCase();
+
+    const buildSkillItems = (): TriggerCandidate[] => {
+      const seen = new Set<string>();
+      const repoSkillItems: TriggerCandidate[] = [];
+      for (const m of mountedRepos) {
+        for (const s of m.discoveredSkills) {
+          if (seen.has(s.namespacedName)) continue;
+          seen.add(s.namespacedName);
+          if (
+            !q ||
+            s.namespacedName.toLowerCase().includes(q) ||
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q)
+          ) {
+            repoSkillItems.push({
+              section: "Workspace skills",
+              kind: "repo_skill",
+              key: `rskill:${s.namespacedName}`,
+              token: `$${s.namespacedName}`,
+              title: s.namespacedName,
+              subtitle: s.description || `Skill from repos/${m.mountSlug}`,
+              badge: `repo:${m.mountSlug}`,
+            });
+          }
+        }
+      }
+
+      const globalSkillItems: TriggerCandidate[] = [];
+      for (const gs of globalSkills) {
+        if (seen.has(gs.name)) continue;
+        seen.add(gs.name);
+        if (!q || gs.name.toLowerCase().includes(q) || gs.description.toLowerCase().includes(q)) {
+          globalSkillItems.push({
+            section: "Global skills",
+            kind: "global_skill",
+            key: `gskill:${gs.name}`,
+            token: `$${gs.name}`,
+            title: gs.name,
+            subtitle: gs.description || gs.rootLabel || "Global skill",
+            badge: "global",
+          });
+        }
+      }
+      return [...repoSkillItems, ...globalSkillItems];
+    };
+
+    if (triggerState.trigger === "$") {
+      return buildSkillItems().slice(0, 12);
+    }
+
+    if (triggerState.trigger === "@") {
+      const stackItems: TriggerCandidate[] = repoStacks
+        .filter((stk) => stk.repoSlugs.length > 0)
+        .filter(
+          (stk) =>
+            !q ||
+            stk.slug.toLowerCase().includes(q) ||
+            stk.name.toLowerCase().includes(q) ||
+            stk.repoSlugs.some((s) => s.toLowerCase().includes(q)),
+        )
+        .map((stk) => ({
+          section: "Repo stacks",
+          kind: "stack",
+          key: `stack:${stk.id}`,
+          token: `@${stk.slug}`,
+          title: stk.name !== stk.slug ? `@${stk.slug} · ${stk.name}` : `@${stk.slug}`,
+          subtitle: stk.repoSlugs.join(" · "),
+          badge: `${stk.repoSlugs.length} repos`,
+          repoSlugs: stk.repoSlugs,
+        }));
+
+      const repoItems: TriggerCandidate[] = repos
+        .filter(
+          (r) =>
+            !q ||
+            r.slug.toLowerCase().includes(q) ||
+            r.name.toLowerCase().includes(q) ||
+            r.summary.toLowerCase().includes(q),
+        )
+        .map((r) => ({
+          section: "Repositories",
+          kind: "repo",
+          key: `repo:${r.id}`,
+          token: `@${r.slug}`,
+          title: `@${r.slug}`,
+          subtitle: r.summary || r.stack.join(" · ") || r.defaultBranch,
+          badge: "repo",
+          repoSlugs: [r.slug],
+        }));
+
+      const profileItems: TriggerCandidate[] = enabledProfiles
+        .filter(
+          (p) =>
+            !q ||
+            p.name.toLowerCase().includes(q) ||
+            p.role.toLowerCase().includes(q) ||
+            p.description.toLowerCase().includes(q),
+        )
+        .map((p) => ({
+          section: "Agent profiles",
+          kind: "profile",
+          key: `profile:${p.id}`,
+          token: `@${p.name}`,
+          title: p.name,
+          subtitle: p.description || `${p.role} · ${p.model}`,
+          badge: p.readOnly ? "read-only" : p.role,
+          profile: p,
+        }));
+
+      return [...stackItems, ...repoItems, ...profileItems].slice(0, 12);
+    }
+
+    // "/" — Vael built-in commands + ACP native provider commands + Skills
+    const builtinCommands: Array<{
+      name: string;
+      subtitle: string;
+      action: NonNullable<TriggerCandidate["vaelAction"]>;
+      available: boolean;
+    }> = [
+      {
+        name: "model",
+        subtitle: "Switch provider, model, thinking level, or mode",
+        action: "model",
+        available: enabledProviders.length > 0,
+      },
+      {
+        name: "mount",
+        subtitle:
+          mode === "draft"
+            ? "Pick repositories or stacks to pre-mount"
+            : "Mount another repository worktree into this task",
+        action: "mount",
+        available: mode === "draft" ? repos.length > 0 : Boolean(onOpenMountPicker),
+      },
+      {
+        name: "diff",
+        subtitle: "Open or close the cross-repo Diff & Ship inspector",
+        action: "diff",
+        available: mode === "reply" && Boolean(onToggleInspector),
+      },
+      {
+        name: "review",
+        subtitle:
+          mode === "reply"
+            ? "Switch this turn to Reviewer role"
+            : "Start a code review & contract audit task",
+        action: "review",
+        available: true,
+      },
+      {
+        name: "research",
+        subtitle:
+          mode === "reply"
+            ? "Switch this turn to read-only Researcher role"
+            : "Start a read-only exploration & architecture analysis task",
+        action: "research",
+        available: true,
+      },
+      {
+        name: "new",
+        subtitle: "Start a fresh Task draft",
+        action: "new",
+        available: mode === "reply",
+      },
+    ];
+
+    const vaelCmdItems: TriggerCandidate[] = builtinCommands
+      .filter((cmd) => cmd.available)
+      .filter((cmd) => !q || cmd.name.includes(q) || cmd.subtitle.toLowerCase().includes(q))
+      .map((cmd) => ({
+        section: "Vael commands",
+        kind: "vael_cmd",
+        key: `vcmd:${cmd.name}`,
+        token: `/${cmd.name}`,
+        title: `/${cmd.name}`,
+        subtitle: cmd.subtitle,
+        badge: "vael",
+        vaelAction: cmd.action,
+      }));
+
+    const acpCmdItems: TriggerCandidate[] = (activeProvider?.commands ?? [])
+      .filter(
+        (cmd) =>
+          !q ||
+          cmd.name.toLowerCase().includes(q) ||
+          cmd.description.toLowerCase().includes(q) ||
+          (cmd.inputHint?.toLowerCase().includes(q) ?? false),
+      )
+      .map((cmd) => ({
+        section: `${activeProvider?.name ?? "Provider"} commands`,
+        kind: "acp_cmd",
+        key: `acpcmd:${cmd.name}`,
+        token: `/${cmd.name}`,
+        title: cmd.inputHint ? `/${cmd.name} ${cmd.inputHint}` : `/${cmd.name}`,
+        subtitle: cmd.description || "Native provider slash command",
+        badge: "acp",
+      }));
+
+    const skillItems = buildSkillItems().slice(0, 6);
+    return [...vaelCmdItems, ...acpCmdItems, ...skillItems].slice(0, 14);
+  }, [
+    triggerState,
+    mountedRepos,
+    globalSkills,
+    repoStacks,
+    repos,
+    enabledProfiles,
+    enabledProviders.length,
+    activeProvider,
+    mode,
+    onOpenMountPicker,
+    onToggleInspector,
+  ]);
+
+  function detectTriggerAtCursor(text: string, cursor: number) {
+    const before = text.slice(0, cursor);
+    const match = before.match(/(?:^|\s)([@/$])([a-zA-Z0-9._-]*)$/);
+    if (!match?.[1]) {
+      setTriggerState(null);
+      return;
+    }
+    const trigger = match[1] as TriggerPrefix;
+    const query = match[2] ?? "";
+    const start = cursor - query.length - 1;
+    setTriggerState({ trigger, start, end: cursor, query });
+    setTriggerIdx(0);
+  }
+
+  function applyTriggerCandidate(candidate: TriggerCandidate) {
+    if (!triggerState) return;
+    const prefix = prompt.slice(0, triggerState.start);
+    const suffix = prompt.slice(triggerState.end);
+    setTriggerState(null);
+
+    if (candidate.kind === "vael_cmd" && candidate.vaelAction) {
+      const cleanedPrompt = `${prefix}${suffix}`.replace(/^\s+/, "");
+      if (candidate.vaelAction === "model") {
+        setPrompt(cleanedPrompt);
+        setPickerOpen(true);
+        return;
+      }
+      if (candidate.vaelAction === "mount") {
+        setPrompt(cleanedPrompt);
+        if (mode === "draft") {
+          setRepoPickerOpen(true);
+        } else {
+          onOpenMountPicker?.();
+        }
+        return;
+      }
+      if (candidate.vaelAction === "diff") {
+        setPrompt(cleanedPrompt);
+        onToggleInspector?.();
+        return;
+      }
+      if (candidate.vaelAction === "new") {
+        setPrompt("");
+        openNewTaskDraft();
+        return;
+      }
+      if (candidate.vaelAction === "review") {
+        setRole("reviewer");
+        const nextText =
+          mode === "draft" && !cleanedPrompt
+            ? "Review recent changes, flag regressions, and check cross-repo contracts: "
+            : cleanedPrompt;
+        setPrompt(nextText);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+        return;
+      }
+      if (candidate.vaelAction === "research") {
+        setRole("researcher");
+        const nextText =
+          mode === "draft" && !cleanedPrompt
+            ? "Investigate and summarize the architecture and dependencies for: "
+            : cleanedPrompt;
+        setPrompt(nextText);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+        return;
+      }
+    }
+
+    if (candidate.kind === "profile" && candidate.profile) {
+      const cleanedPrompt = `${prefix}${suffix}`;
+      setPrompt(cleanedPrompt);
+      handleSelectProfile(candidate.profile);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+
+    const insertion = `${candidate.token} `;
+    const nextPrompt = `${prefix}${insertion}${suffix}`;
+    const nextCursor = prefix.length + insertion.length;
+    setPrompt(nextPrompt);
+
+    if ((candidate.kind === "stack" || candidate.kind === "repo") && candidate.repoSlugs) {
+      if (mode === "draft") {
+        addInitialRepos(candidate.repoSlugs);
+      } else if (mode === "reply") {
+        const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
+        if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
+          const single = candidate.repoSlugs[0];
+          if (mountedSlugs.has(single)) {
+            setCwdScope(`repos/${single}`);
+          } else if (onRequestMountRepo) {
+            void onRequestMountRepo(single);
+          }
+        } else if (onRequestMountRepo) {
+          for (const slug of candidate.repoSlugs) {
+            if (!mountedSlugs.has(slug)) {
+              void onRequestMountRepo(slug);
+            }
+          }
+        }
+      }
+    }
+
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }
+
   async function submitMessage() {
     const trimmed = prompt.trim();
     if (!trimmed || !activeProvider || submitting || busy) return;
     setSubmitting(true);
     setError(null);
+    setTriggerState(null);
     try {
       await onSubmit({
         prompt: trimmed,
@@ -545,11 +931,64 @@ export function ChatComposer({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (triggerState) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setTriggerState(null);
+        return;
+      }
+      if (triggerCandidates.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setTriggerIdx((prev) => (prev + 1) % triggerCandidates.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setTriggerIdx((prev) => (prev - 1 + triggerCandidates.length) % triggerCandidates.length);
+          return;
+        }
+        if ((e.key === "Enter" || e.key === "Tab") && !e.nativeEvent.isComposing) {
+          const chosen = triggerCandidates[triggerIdx];
+          if (chosen) {
+            e.preventDefault();
+            applyTriggerCandidate(chosen);
+            return;
+          }
+        }
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void submitMessage();
     }
   }
+
+  const normalizedRepoSearch = repoSearch.trim().toLowerCase();
+  const filteredRepoStacks = useMemo(
+    () =>
+      repoStacks.filter(
+        (stk) =>
+          stk.repoSlugs.length > 0 &&
+          (!normalizedRepoSearch ||
+            stk.name.toLowerCase().includes(normalizedRepoSearch) ||
+            stk.slug.toLowerCase().includes(normalizedRepoSearch) ||
+            stk.repoSlugs.some((s) => s.toLowerCase().includes(normalizedRepoSearch))),
+      ),
+    [repoStacks, normalizedRepoSearch],
+  );
+  const filteredReposForPicker = useMemo(
+    () =>
+      repos.filter(
+        (r) =>
+          !normalizedRepoSearch ||
+          r.slug.toLowerCase().includes(normalizedRepoSearch) ||
+          r.name.toLowerCase().includes(normalizedRepoSearch) ||
+          r.summary.toLowerCase().includes(normalizedRepoSearch),
+      ),
+    [repos, normalizedRepoSearch],
+  );
 
   const capsuleModelLabel = activeProfile
     ? activeProfile.name
@@ -562,272 +1001,370 @@ export function ChatComposer({
   const canSend = Boolean(prompt.trim() && activeProvider && !submitting && !busy);
 
   return (
-    <div className={styles.composerSurface}>
-      {enabledProviders.length === 0 && (
-        <div className={styles.composerBanner}>
-          <span className={ui.row} style={{ gap: 6 }}>
-            <AlertCircle size={14} />
-            No coding agent provider is configured yet.
-          </span>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnPrimary}`}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-            onClick={() => openSettings("providers")}
-          >
-            Configure provider
-          </button>
-        </div>
-      )}
-
-      {isProviderLocked && enabledProviders.length > 0 && (
-        <div className={styles.composerBanner}>
-          <span>
-            Previous provider <span className="mono">{selectedAgentId}</span> is currently disabled.
-            Pick an enabled provider below to continue.
-          </span>
-        </div>
-      )}
-
-      <textarea
-        ref={textareaRef}
-        className={styles.composerTextarea}
-        rows={mode === "draft" ? 3 : 2}
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-        onKeyDown={handleKeyDown}
-        placeholder={
-          mode === "draft"
-            ? "Describe what you want to build, investigate, or coordinate..."
-            : "Follow up, steer, or switch models..."
-        }
-      />
-
-      {error && (
-        <div style={{ padding: "0 14px 6px", fontSize: 12, color: "var(--status-failed)" }}>
-          {error}
-        </div>
-      )}
-
-      <div className={styles.composerFooter}>
-        <div className={styles.composerControls}>
-          {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
-          <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
-            <Popover.Trigger
-              className={styles.agentCapsule}
-              disabled={enabledProviders.length === 0}
-              aria-label="Configure provider, model, thinking level, and mode"
-            >
-              <span className={styles.capsuleIdentity}>
-                {activeProfile ? (
-                  <Layers size={14} className={styles.capsuleProfileGlyph} />
-                ) : (
-                  <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
-                )}
-                <span className={styles.capsuleModel}>{capsuleModelLabel}</span>
+    <div className={ws.composerAnchor}>
+      {triggerState && (
+        <div
+          className={ws.mentionPopup}
+          role="listbox"
+          aria-label="Composer commands, skills, and repository mentions"
+        >
+          <div className={ws.mentionHeader}>
+            <span className={ws.mentionModeBadge}>
+              <span className={ws.mentionTriggerChar}>{triggerState.trigger}</span>
+              <span>
+                {triggerState.trigger === "@"
+                  ? "Repos, stacks & profiles"
+                  : triggerState.trigger === "/"
+                    ? "Commands & skills"
+                    : "Skills"}
               </span>
+            </span>
+            <span className="mono" style={{ fontSize: 10 }}>
+              ↑↓ · Enter · Esc
+            </span>
+          </div>
 
-              {thinkingOption && activeThinkingChoice && (
-                <>
-                  <span className={styles.capsuleDivider} aria-hidden="true" />
-                  <span className={styles.capsuleEffort}>
-                    <EffortSignalMeter
-                      levelIndex={activeThinkingIndex}
-                      totalLevels={thinkingOption.options.length}
-                      size="sm"
-                    />
-                    <span className={styles.capsuleEffortLabel}>
-                      {activeThinkingChoice.name || activeThinkingChoice.value}
-                    </span>
-                  </span>
-                </>
-              )}
-
-              <ChevronDown size={12} className={styles.capsuleChevron} />
-            </Popover.Trigger>
-
-            <Popover.Portal>
-              <Popover.Positioner side="top" align="start" sideOffset={8}>
-                <Popover.Popup
-                  className={styles.pickerPopup}
-                  data-columns={hasInspectorPane ? "3" : "2"}
-                  onKeyDown={handlePickerKeyDown}
+          {triggerCandidates.length === 0 ? (
+            <div className={ws.mentionEmpty}>
+              <span>
+                {triggerState.trigger === "@"
+                  ? repos.length === 0
+                    ? "No repositories indexed yet."
+                    : "No matching repos, stacks, or profiles."
+                  : triggerState.trigger === "$"
+                    ? "No skills found in mounted repos or ~/.agents/skills."
+                    : "No matching commands or skills."}
+              </span>
+              {triggerState.trigger === "@" && repos.length === 0 && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setTriggerState(null);
+                    openSettings("repos");
+                  }}
                 >
-                  <div className={styles.pickerBody}>
-                    {/* Left Vertical Provider Icon Rail */}
-                    <div className={styles.providerRail} role="tablist" aria-label="Providers">
-                      {enabledProfiles.length > 0 && (
-                        <>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={activeRailTab === "profiles"}
-                            className={styles.railBtn}
-                            data-active={activeRailTab === "profiles" ? "true" : "false"}
-                            title="Agent Profiles"
-                            onClick={() => {
-                              setActiveRailTab("profiles");
-                              setModelSearch("");
-                              setHighlightedIdx(0);
-                              searchInputRef.current?.focus();
-                            }}
-                          >
-                            <Layers size={16} />
-                          </button>
-                          <div className={styles.railSeparator} aria-hidden="true" />
-                        </>
-                      )}
+                  Open Repositories
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className={ws.mentionList}>
+              {triggerCandidates.map((cand, idx) => {
+                const prevSection = idx > 0 ? triggerCandidates[idx - 1]?.section : null;
+                const showSectionHeader = cand.section !== prevSection;
+                return (
+                  <div key={cand.key}>
+                    {showSectionHeader && <div className={ws.mentionSection}>{cand.section}</div>}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={idx === triggerIdx}
+                      className={ws.mentionRow}
+                      data-highlighted={idx === triggerIdx ? "true" : "false"}
+                      onMouseEnter={() => setTriggerIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyTriggerCandidate(cand);
+                      }}
+                    >
+                      <span className={ws.mentionRowMain}>
+                        {cand.kind === "stack" ? (
+                          <Layers size={14} color="var(--brand-gold)" />
+                        ) : cand.kind === "repo" ? (
+                          <FolderGit2 size={14} color="var(--text-secondary)" />
+                        ) : cand.kind === "profile" ||
+                          cand.kind === "repo_skill" ||
+                          cand.kind === "global_skill" ? (
+                          <Sparkles
+                            size={14}
+                            color={
+                              cand.kind === "repo_skill"
+                                ? "var(--status-review)"
+                                : "var(--brand-gold)"
+                            }
+                          />
+                        ) : (
+                          <Terminal size={13} color="var(--text-secondary)" />
+                        )}
+                        <span className={ws.mentionRowText}>
+                          <span className={`${ws.mentionRowTitle} mono`}>{cand.title}</span>
+                          <span className={ws.mentionRowSub}>{cand.subtitle}</span>
+                        </span>
+                      </span>
+                      <span className={ws.mentionKindTag}>{cand.badge}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
-                      <div className={styles.railProviders}>
-                        {enabledProviders.map((agent) => {
-                          const isTabActive = activeRailTab === agent.id;
-                          return (
+      <div className={styles.composerSurface}>
+        {enabledProviders.length === 0 && (
+          <div className={styles.composerBanner}>
+            <span className={ui.row} style={{ gap: 6 }}>
+              <AlertCircle size={14} />
+              No coding agent provider is configured yet.
+            </span>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => openSettings("providers")}
+            >
+              Configure provider
+            </button>
+          </div>
+        )}
+
+        {isProviderLocked && enabledProviders.length > 0 && (
+          <div className={styles.composerBanner}>
+            <span>
+              Previous provider <span className="mono">{selectedAgentId}</span> is currently
+              disabled. Pick an enabled provider below to continue.
+            </span>
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          className={styles.composerTextarea}
+          rows={mode === "draft" ? 3 : 2}
+          value={prompt}
+          onChange={(e) => {
+            const val = e.target.value;
+            setPrompt(val);
+            detectTriggerAtCursor(val, e.target.selectionStart ?? val.length);
+          }}
+          onClick={(e) => {
+            const el = e.currentTarget;
+            detectTriggerAtCursor(el.value, el.selectionStart ?? el.value.length);
+          }}
+          onBlur={() => {
+            // Delay close slightly so pointer click on a palette row succeeds
+            setTimeout(() => setTriggerState(null), 120);
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            mode === "draft"
+              ? "Describe what to ship — @ repos & stacks, / commands, $ skills"
+              : "Follow up or steer — @ repos, / commands, $ skills"
+          }
+        />
+
+        {mode === "draft" && selectedRepos.length > 0 && (
+          <div className={ws.stagedRibbon}>
+            {selectedRepos.map((slug) => (
+              <span key={slug} className={ws.stagedChip}>
+                <FolderGit2 size={11} color="var(--status-review)" />
+                <span className="mono">{slug}</span>
+                <button
+                  type="button"
+                  className={ws.stagedChipRemove}
+                  aria-label={`Remove ${slug}`}
+                  onClick={() => toggleInitialRepo(slug)}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+
+            {draftRelatedSuggestions.map((sug) => (
+              <button
+                key={sug.repo.id}
+                type="button"
+                className={ws.ghostRepoChip}
+                title={
+                  sug.note
+                    ? `Add ${sug.repo.slug} (${sug.badgeText}) — ${sug.note}`
+                    : `Add related repo ${sug.repo.slug} (${sug.badgeText})`
+                }
+                onClick={() => addInitialRepos([sug.repo.slug])}
+              >
+                <Plus size={11} />
+                <span className="mono">{sug.repo.slug}</span>
+                <span className={ws.ghostRepoMeta}>{sug.badgeText}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {error && (
+          <div style={{ padding: "0 14px 6px", fontSize: 12, color: "var(--status-failed)" }}>
+            {error}
+          </div>
+        )}
+
+        <div className={styles.composerFooter}>
+          <div className={styles.composerControls}>
+            {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
+            <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
+              <Popover.Trigger
+                className={styles.agentCapsule}
+                disabled={enabledProviders.length === 0}
+                aria-label="Configure provider, model, thinking level, and mode"
+              >
+                <span className={styles.capsuleIdentity}>
+                  {activeProfile ? (
+                    <Layers size={14} className={styles.capsuleProfileGlyph} />
+                  ) : (
+                    <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
+                  )}
+                  <span className={styles.capsuleModel}>{capsuleModelLabel}</span>
+                </span>
+
+                {thinkingOption && activeThinkingChoice && (
+                  <>
+                    <span className={styles.capsuleDivider} aria-hidden="true" />
+                    <span className={styles.capsuleEffort}>
+                      <EffortSignalMeter
+                        levelIndex={activeThinkingIndex}
+                        totalLevels={thinkingOption.options.length}
+                        size="sm"
+                      />
+                      <span className={styles.capsuleEffortLabel}>
+                        {activeThinkingChoice.name || activeThinkingChoice.value}
+                      </span>
+                    </span>
+                  </>
+                )}
+
+                <ChevronDown size={12} className={styles.capsuleChevron} />
+              </Popover.Trigger>
+
+              <Popover.Portal>
+                <Popover.Positioner side="top" align="start" sideOffset={8}>
+                  <Popover.Popup
+                    className={styles.pickerPopup}
+                    data-columns={hasInspectorPane ? "3" : "2"}
+                    onKeyDown={handlePickerKeyDown}
+                  >
+                    <div className={styles.pickerBody}>
+                      {/* Left Vertical Provider Icon Rail */}
+                      <div className={styles.providerRail} role="tablist" aria-label="Providers">
+                        {enabledProfiles.length > 0 && (
+                          <>
                             <button
-                              key={agent.id}
                               type="button"
                               role="tab"
-                              aria-selected={isTabActive}
+                              aria-selected={activeRailTab === "profiles"}
                               className={styles.railBtn}
-                              data-active={isTabActive ? "true" : "false"}
-                              title={agent.name}
-                              onClick={() => handleRailProviderClick(agent)}
+                              data-active={activeRailTab === "profiles" ? "true" : "false"}
+                              title="Agent Profiles"
+                              onClick={() => {
+                                setActiveRailTab("profiles");
+                                setModelSearch("");
+                                setHighlightedIdx(0);
+                                searchInputRef.current?.focus();
+                              }}
                             >
-                              <AgentIcon agent={agent} size={18} showDegradedBadge />
+                              <Layers size={16} />
                             </button>
-                          );
-                        })}
-                      </div>
-
-                      <button
-                        type="button"
-                        className={`${styles.railBtn} ${styles.railSettingsBtn}`}
-                        title="Manage providers"
-                        onClick={() => {
-                          setPickerOpen(false);
-                          openSettings("providers");
-                        }}
-                      >
-                        <Settings2 size={15} />
-                      </button>
-                    </div>
-
-                    {/* Center Column: Searchable Models or Profiles */}
-                    <div className={styles.modelColumn}>
-                      <div className={styles.pickerSearchRow}>
-                        <Search size={13} className={styles.pickerSearchIcon} />
-                        <input
-                          ref={searchInputRef}
-                          type="text"
-                          className={styles.pickerSearchInput}
-                          placeholder={
-                            activeRailTab === "profiles"
-                              ? "Search profiles..."
-                              : `Search ${railProvider?.name ?? "models"}...`
-                          }
-                          value={modelSearch}
-                          onChange={(e) => {
-                            setModelSearch(e.target.value);
-                            setHighlightedIdx(0);
-                          }}
-                        />
-                        {modelSearch && (
-                          <button
-                            type="button"
-                            className={styles.pickerSearchClear}
-                            aria-label="Clear search"
-                            onClick={() => {
-                              setModelSearch("");
-                              searchInputRef.current?.focus();
-                            }}
-                          >
-                            <X size={12} />
-                          </button>
+                            <div className={styles.railSeparator} aria-hidden="true" />
+                          </>
                         )}
+
+                        <div className={styles.railProviders}>
+                          {enabledProviders.map((agent) => {
+                            const isTabActive = activeRailTab === agent.id;
+                            return (
+                              <button
+                                key={agent.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={isTabActive}
+                                className={styles.railBtn}
+                                data-active={isTabActive ? "true" : "false"}
+                                title={agent.name}
+                                onClick={() => handleRailProviderClick(agent)}
+                              >
+                                <AgentIcon agent={agent} size={18} showDegradedBadge />
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`${styles.railBtn} ${styles.railSettingsBtn}`}
+                          title="Manage providers"
+                          onClick={() => {
+                            setPickerOpen(false);
+                            openSettings("providers");
+                          }}
+                        >
+                          <Settings2 size={15} />
+                        </button>
                       </div>
 
-                      <div className={styles.modelList} role="listbox">
-                        {activeRailTab === "profiles" ? (
-                          filteredProfiles.length === 0 ? (
-                            <div className={styles.modelEmpty}>No matching profiles</div>
-                          ) : (
-                            filteredProfiles.map((profile, idx) => {
-                              const prov = enabledProviders.find((a) => a.id === profile.agentId);
-                              const isSelected = selectedProfileId === profile.id;
-                              const isHighlighted = idx === highlightedIdx;
-                              return (
-                                <button
-                                  key={profile.id}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={isSelected}
-                                  className={styles.modelRow}
-                                  data-selected={isSelected ? "true" : "false"}
-                                  data-highlighted={isHighlighted ? "true" : "false"}
-                                  onMouseEnter={() => setHighlightedIdx(idx)}
-                                  onClick={() => handleSelectProfile(profile)}
-                                >
-                                  <span className={styles.modelRowMain}>
-                                    <AgentIcon agent={prov} size={15} />
-                                    <span className={styles.modelRowText}>
-                                      <span className={styles.modelRowName}>{profile.name}</span>
-                                      <span className={styles.modelRowSub}>
-                                        {resolveModelDisplayName(prov, profile.model)}
-                                        {profile.readOnly ? " · Read-only" : ""}
-                                      </span>
-                                    </span>
-                                  </span>
-                                  <span className={styles.modelRowMeta}>
-                                    {isSelected && (
-                                      <Check size={13} className={styles.modelCheck} />
-                                    )}
-                                    {idx < 9 && (
-                                      <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
-                                    )}
-                                  </span>
-                                </button>
-                              );
-                            })
-                          )
-                        ) : (
-                          <>
-                            {filteredModels.length === 0 && !canOfferCustomModel ? (
-                              <div className={styles.modelEmpty}>No matching models</div>
+                      {/* Center Column: Searchable Models or Profiles */}
+                      <div className={styles.modelColumn}>
+                        <div className={styles.pickerSearchRow}>
+                          <Search size={13} className={styles.pickerSearchIcon} />
+                          <input
+                            ref={searchInputRef}
+                            type="text"
+                            className={styles.pickerSearchInput}
+                            placeholder={
+                              activeRailTab === "profiles"
+                                ? "Search profiles..."
+                                : `Search ${railProvider?.name ?? "models"}...`
+                            }
+                            value={modelSearch}
+                            onChange={(e) => {
+                              setModelSearch(e.target.value);
+                              setHighlightedIdx(0);
+                            }}
+                          />
+                          {modelSearch && (
+                            <button
+                              type="button"
+                              className={styles.pickerSearchClear}
+                              aria-label="Clear search"
+                              onClick={() => {
+                                setModelSearch("");
+                                searchInputRef.current?.focus();
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className={styles.modelList} role="listbox">
+                          {activeRailTab === "profiles" ? (
+                            filteredProfiles.length === 0 ? (
+                              <div className={styles.modelEmpty}>No matching profiles</div>
                             ) : (
-                              filteredModels.map((item, idx) => {
-                                const isSelected =
-                                  !selectedProfileId &&
-                                  railProvider?.id === selectedAgentId &&
-                                  selectedModel === item.value;
+                              filteredProfiles.map((profile, idx) => {
+                                const prov = enabledProviders.find((a) => a.id === profile.agentId);
+                                const isSelected = selectedProfileId === profile.id;
                                 const isHighlighted = idx === highlightedIdx;
                                 return (
                                   <button
-                                    key={item.value}
+                                    key={profile.id}
                                     type="button"
                                     role="option"
                                     aria-selected={isSelected}
                                     className={styles.modelRow}
                                     data-selected={isSelected ? "true" : "false"}
                                     data-highlighted={isHighlighted ? "true" : "false"}
-                                    title={item.description ?? item.value}
                                     onMouseEnter={() => setHighlightedIdx(idx)}
-                                    onClick={() => {
-                                      if (!railProvider) return;
-                                      const shouldClose = isSelected || !hasInspectorPane;
-                                      handleSelectProviderModel(
-                                        railProvider,
-                                        item.value,
-                                        shouldClose,
-                                      );
-                                    }}
+                                    onClick={() => handleSelectProfile(profile)}
                                   >
                                     <span className={styles.modelRowMain}>
+                                      <AgentIcon agent={prov} size={15} />
                                       <span className={styles.modelRowText}>
-                                        <span className={styles.modelRowName}>{item.label}</span>
-                                        {item.showSlug && (
-                                          <span className={`${styles.modelRowSub} mono`}>
-                                            {item.value}
-                                          </span>
-                                        )}
+                                        <span className={styles.modelRowName}>{profile.name}</span>
+                                        <span className={styles.modelRowSub}>
+                                          {resolveModelDisplayName(prov, profile.model)}
+                                          {profile.readOnly ? " · Read-only" : ""}
+                                        </span>
                                       </span>
                                     </span>
                                     <span className={styles.modelRowMeta}>
@@ -841,329 +1378,494 @@ export function ChatComposer({
                                   </button>
                                 );
                               })
-                            )}
+                            )
+                          ) : (
+                            <>
+                              {filteredModels.length === 0 && !canOfferCustomModel ? (
+                                <div className={styles.modelEmpty}>No matching models</div>
+                              ) : (
+                                filteredModels.map((item, idx) => {
+                                  const isSelected =
+                                    !selectedProfileId &&
+                                    railProvider?.id === selectedAgentId &&
+                                    selectedModel === item.value;
+                                  const isHighlighted = idx === highlightedIdx;
+                                  return (
+                                    <button
+                                      key={item.value}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isSelected}
+                                      className={styles.modelRow}
+                                      data-selected={isSelected ? "true" : "false"}
+                                      data-highlighted={isHighlighted ? "true" : "false"}
+                                      title={item.description ?? item.value}
+                                      onMouseEnter={() => setHighlightedIdx(idx)}
+                                      onClick={() => {
+                                        if (!railProvider) return;
+                                        const shouldClose = isSelected || !hasInspectorPane;
+                                        handleSelectProviderModel(
+                                          railProvider,
+                                          item.value,
+                                          shouldClose,
+                                        );
+                                      }}
+                                    >
+                                      <span className={styles.modelRowMain}>
+                                        <span className={styles.modelRowText}>
+                                          <span className={styles.modelRowName}>{item.label}</span>
+                                          {item.showSlug && (
+                                            <span className={`${styles.modelRowSub} mono`}>
+                                              {item.value}
+                                            </span>
+                                          )}
+                                        </span>
+                                      </span>
+                                      <span className={styles.modelRowMeta}>
+                                        {isSelected && (
+                                          <Check size={13} className={styles.modelCheck} />
+                                        )}
+                                        {idx < 9 && (
+                                          <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
+                                        )}
+                                      </span>
+                                    </button>
+                                  );
+                                })
+                              )}
 
-                            {canOfferCustomModel && railProvider && (
-                              <button
-                                type="button"
-                                className={`${styles.modelRow} ${styles.customModelRow}`}
-                                data-highlighted={
-                                  highlightedIdx === filteredModels.length ? "true" : "false"
-                                }
-                                onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
-                                onClick={() => {
-                                  handleSelectProviderModel(railProvider, trimmedQuery, true);
-                                }}
-                              >
-                                <span className={styles.modelRowMain}>
-                                  <Plus size={13} color="var(--brand-gold)" />
-                                  <span className={styles.modelRowName}>
-                                    Use custom model <span className="mono">{trimmedQuery}</span>
+                              {canOfferCustomModel && railProvider && (
+                                <button
+                                  type="button"
+                                  className={`${styles.modelRow} ${styles.customModelRow}`}
+                                  data-highlighted={
+                                    highlightedIdx === filteredModels.length ? "true" : "false"
+                                  }
+                                  onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                                  onClick={() => {
+                                    handleSelectProviderModel(railProvider, trimmedQuery, true);
+                                  }}
+                                >
+                                  <span className={styles.modelRowMain}>
+                                    <Plus size={13} color="var(--brand-gold)" />
+                                    <span className={styles.modelRowName}>
+                                      Use custom model <span className="mono">{trimmedQuery}</span>
+                                    </span>
                                   </span>
-                                </span>
-                              </button>
-                            )}
-                          </>
-                        )}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
-                    </div>
 
-                    {/* Right Column: Thinking Level Detent Slider & ACP Session Mode */}
-                    {hasInspectorPane && (
-                      <div className={styles.inspectorColumn}>
-                        {thinkingOption && (
-                          <div className={styles.inspectorSection}>
-                            <ThinkingEffortSlider
-                              option={thinkingOption}
-                              value={optionValues[thinkingOption.id] ?? thinkingOption.currentValue}
-                              onChange={(val) => handleOptionChange(thinkingOption.id, val)}
-                            />
-                          </div>
-                        )}
-
-                        {modeOption && (
-                          <div className={styles.inspectorSection}>
-                            <div className={styles.inspectorHeader}>
-                              <span className={styles.inspectorTitle}>{modeOption.name}</span>
-                              <span className={styles.inspectorTag}>ACP</span>
+                      {/* Right Column: Thinking Level Detent Slider & ACP Session Mode */}
+                      {hasInspectorPane && (
+                        <div className={styles.inspectorColumn}>
+                          {thinkingOption && (
+                            <div className={styles.inspectorSection}>
+                              <ThinkingEffortSlider
+                                option={thinkingOption}
+                                value={
+                                  optionValues[thinkingOption.id] ?? thinkingOption.currentValue
+                                }
+                                onChange={(val) => handleOptionChange(thinkingOption.id, val)}
+                              />
                             </div>
-                            {modeOption.options.length <= 3 ? (
-                              <div className={styles.modeSegmented}>
-                                {modeOption.options.map((ch) => {
-                                  const active =
-                                    (optionValues[modeOption.id] ?? modeOption.currentValue) ===
-                                    ch.value;
-                                  return (
-                                    <button
-                                      key={ch.value}
-                                      type="button"
-                                      aria-pressed={active}
-                                      className={styles.modeSegmentBtn}
-                                      data-active={active ? "true" : "false"}
-                                      title={ch.description ?? ch.name}
-                                      onClick={() => handleOptionChange(modeOption.id, ch.value)}
-                                    >
-                                      {ch.name || ch.value}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            ) : (
-                              <div className={styles.modeList}>
-                                {modeOption.options.map((ch) => {
-                                  const active =
-                                    (optionValues[modeOption.id] ?? modeOption.currentValue) ===
-                                    ch.value;
-                                  return (
-                                    <button
-                                      key={ch.value}
-                                      type="button"
-                                      className={styles.modeListRow}
-                                      data-active={active ? "true" : "false"}
-                                      title={ch.description ?? ch.name}
-                                      onClick={() => handleOptionChange(modeOption.id, ch.value)}
-                                    >
-                                      <span>{ch.name || ch.value}</span>
-                                      {active && <Check size={12} className={styles.modelCheck} />}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        )}
+                          )}
 
-                        {otherConfigOptions.map((opt) => (
-                          <div key={opt.id} className={styles.inspectorSection}>
-                            <div className={styles.inspectorHeader}>
-                              <span className={styles.inspectorTitle}>{opt.name}</span>
-                              {opt.category && (
-                                <span className={styles.inspectorTag}>{opt.category}</span>
+                          {modeOption && (
+                            <div className={styles.inspectorSection}>
+                              <div className={styles.inspectorHeader}>
+                                <span className={styles.inspectorTitle}>{modeOption.name}</span>
+                                <span className={styles.inspectorTag}>ACP</span>
+                              </div>
+                              {modeOption.options.length <= 3 ? (
+                                <div className={styles.modeSegmented}>
+                                  {modeOption.options.map((ch) => {
+                                    const active =
+                                      (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                      ch.value;
+                                    return (
+                                      <button
+                                        key={ch.value}
+                                        type="button"
+                                        aria-pressed={active}
+                                        className={styles.modeSegmentBtn}
+                                        data-active={active ? "true" : "false"}
+                                        title={ch.description ?? ch.name}
+                                        onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                      >
+                                        {ch.name || ch.value}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className={styles.modeList}>
+                                  {modeOption.options.map((ch) => {
+                                    const active =
+                                      (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                      ch.value;
+                                    return (
+                                      <button
+                                        key={ch.value}
+                                        type="button"
+                                        className={styles.modeListRow}
+                                        data-active={active ? "true" : "false"}
+                                        title={ch.description ?? ch.name}
+                                        onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                      >
+                                        <span>{ch.name || ch.value}</span>
+                                        {active && (
+                                          <Check size={12} className={styles.modelCheck} />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
                               )}
                             </div>
-                            {opt.options.length <= 3 ? (
-                              <div className={styles.modeSegmented}>
-                                {opt.options.map((ch) => {
-                                  const active =
-                                    (optionValues[opt.id] ?? opt.currentValue) === ch.value;
-                                  return (
-                                    <button
-                                      key={ch.value}
-                                      type="button"
-                                      aria-pressed={active}
-                                      className={styles.modeSegmentBtn}
-                                      data-active={active ? "true" : "false"}
-                                      title={ch.description ?? ch.name}
-                                      onClick={() => handleOptionChange(opt.id, ch.value)}
-                                    >
-                                      {ch.name || ch.value}
-                                    </button>
-                                  );
-                                })}
+                          )}
+
+                          {otherConfigOptions.map((opt) => (
+                            <div key={opt.id} className={styles.inspectorSection}>
+                              <div className={styles.inspectorHeader}>
+                                <span className={styles.inspectorTitle}>{opt.name}</span>
+                                {opt.category && (
+                                  <span className={styles.inspectorTag}>{opt.category}</span>
+                                )}
                               </div>
-                            ) : (
-                              <div className={styles.modeList}>
-                                {opt.options.map((ch) => {
-                                  const active =
-                                    (optionValues[opt.id] ?? opt.currentValue) === ch.value;
-                                  return (
-                                    <button
-                                      key={ch.value}
-                                      type="button"
-                                      className={styles.modeListRow}
-                                      data-active={active ? "true" : "false"}
-                                      onClick={() => handleOptionChange(opt.id, ch.value)}
-                                    >
-                                      <span>{ch.name || ch.value}</span>
-                                      {active && <Check size={12} className={styles.modelCheck} />}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
-                  <div className={styles.pickerFooter}>
-                    <div className={styles.approvalGroup}>
-                      <span className={styles.approvalLabel}>
-                        <Shield size={12} />
-                        Approval
-                      </span>
-                      <div className={styles.approvalPills}>
-                        {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
-                          const active = permissionMode === m;
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              aria-pressed={active}
-                              className={styles.approvalBtn}
-                              data-active={active ? "true" : "false"}
-                              title={PERMISSION_MODE_META[m].description}
-                              onClick={() => handlePermissionChange(m)}
-                            >
-                              {PERMISSION_MODE_META[m].shortLabel}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className={styles.pickerFooterRight}>
-                      {mode === "reply" && (
-                        <VaelSelect
-                          variant="pill"
-                          ariaLabel="Run Role"
-                          value={role}
-                          onChange={(val) => setRole(val as RunRole)}
-                          options={[
-                            { value: "lead", label: "Lead", description: "Primary orchestrator" },
-                            {
-                              value: "worker",
-                              label: "Worker",
-                              description: "Focused repo implementation",
-                            },
-                            {
-                              value: "reviewer",
-                              label: "Reviewer",
-                              description: "Independent review pass",
-                            },
-                            {
-                              value: "researcher",
-                              label: "Researcher",
-                              description: "Read-only exploration",
-                            },
-                          ]}
-                        />
-                      )}
-
-                      {mode === "draft" && onlineNodes.length > 1 && (
-                        <VaelSelect
-                          variant="pill"
-                          ariaLabel="Target Execution Node"
-                          prefix={<Server size={12} />}
-                          value={selectedNodeId}
-                          onChange={setSelectedNodeId}
-                          options={[
-                            {
-                              value: "",
-                              label: "Auto machine",
-                              description: "Route to preferred online node",
-                            },
-                            ...onlineNodes.map((n) => ({
-                              value: n.id,
-                              label: n.name,
-                              description: `${n.os} · ${n.arch}`,
-                            })),
-                          ]}
-                        />
+                              {opt.options.length <= 3 ? (
+                                <div className={styles.modeSegmented}>
+                                  {opt.options.map((ch) => {
+                                    const active =
+                                      (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                    return (
+                                      <button
+                                        key={ch.value}
+                                        type="button"
+                                        aria-pressed={active}
+                                        className={styles.modeSegmentBtn}
+                                        data-active={active ? "true" : "false"}
+                                        title={ch.description ?? ch.name}
+                                        onClick={() => handleOptionChange(opt.id, ch.value)}
+                                      >
+                                        {ch.name || ch.value}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <div className={styles.modeList}>
+                                  {opt.options.map((ch) => {
+                                    const active =
+                                      (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                    return (
+                                      <button
+                                        key={ch.value}
+                                        type="button"
+                                        className={styles.modeListRow}
+                                        data-active={active ? "true" : "false"}
+                                        onClick={() => handleOptionChange(opt.id, ch.value)}
+                                      >
+                                        <span>{ch.name || ch.value}</span>
+                                        {active && (
+                                          <Check size={12} className={styles.modelCheck} />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       )}
                     </div>
-                  </div>
-                </Popover.Popup>
-              </Popover.Positioner>
-            </Popover.Portal>
-          </Popover.Root>
 
-          {/* Quiet Task Context Trigger: Pre-mount repos (draft) or CWD scope (reply with repos) */}
-          {mode === "draft" && repos.length > 0 && (
-            <Popover.Root open={repoPickerOpen} onOpenChange={setRepoPickerOpen}>
-              <Popover.Trigger className={styles.contextTrigger}>
-                <FolderGit2 size={12} />
-                <span>
-                  {selectedRepos.length === 0
-                    ? "Repo-less"
-                    : `${selectedRepos.length} repo${selectedRepos.length > 1 ? "s" : ""}`}
-                </span>
-                <ChevronDown size={11} style={{ opacity: 0.65 }} />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner side="top" align="start" sideOffset={8}>
-                  <Popover.Popup className={styles.popoverPopup}>
-                    <div className={styles.popoverSectionLabel}>
-                      Pre-mount repositories (optional)
+                    {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
+                    <div className={styles.pickerFooter}>
+                      <div className={styles.approvalGroup}>
+                        <span className={styles.approvalLabel}>
+                          <Shield size={12} />
+                          Approval
+                        </span>
+                        <div className={styles.approvalPills}>
+                          {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
+                            const active = permissionMode === m;
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                aria-pressed={active}
+                                className={styles.approvalBtn}
+                                data-active={active ? "true" : "false"}
+                                title={PERMISSION_MODE_META[m].description}
+                                onClick={() => handlePermissionChange(m)}
+                              >
+                                {PERMISSION_MODE_META[m].shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className={styles.pickerFooterRight}>
+                        {mode === "reply" && (
+                          <VaelSelect
+                            variant="pill"
+                            ariaLabel="Run Role"
+                            value={role}
+                            onChange={(val) => setRole(val as RunRole)}
+                            options={[
+                              { value: "lead", label: "Lead", description: "Primary orchestrator" },
+                              {
+                                value: "worker",
+                                label: "Worker",
+                                description: "Focused repo implementation",
+                              },
+                              {
+                                value: "reviewer",
+                                label: "Reviewer",
+                                description: "Independent review pass",
+                              },
+                              {
+                                value: "researcher",
+                                label: "Researcher",
+                                description: "Read-only exploration",
+                              },
+                            ]}
+                          />
+                        )}
+
+                        {mode === "draft" && onlineNodes.length > 1 && (
+                          <VaelSelect
+                            variant="pill"
+                            ariaLabel="Target Execution Node"
+                            prefix={<Server size={12} />}
+                            value={selectedNodeId}
+                            onChange={setSelectedNodeId}
+                            options={[
+                              {
+                                value: "",
+                                label: "Auto machine",
+                                description: "Route to preferred online node",
+                              },
+                              ...onlineNodes.map((n) => ({
+                                value: n.id,
+                                label: n.name,
+                                description: `${n.os} · ${n.arch}`,
+                              })),
+                            ]}
+                          />
+                        )}
+                      </div>
                     </div>
-                    {repos.map((r) => {
-                      const checked = selectedRepos.includes(r.slug);
-                      return (
-                        <button
-                          key={r.id}
-                          type="button"
-                          className={styles.popoverItem}
-                          data-selected={checked}
-                          onClick={() => toggleInitialRepo(r.slug)}
-                        >
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            {r.slug}
-                          </span>
-                          {checked && <Check size={13} color="var(--brand-gold)" />}
-                        </button>
-                      );
-                    })}
-                    {selectedRepos.length > 0 && (
-                      <button
-                        type="button"
-                        className={styles.popoverItem}
-                        style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
-                        onClick={() => setSelectedRepos([])}
-                      >
-                        Reset to Repo-less
-                      </button>
-                    )}
                   </Popover.Popup>
                 </Popover.Positioner>
               </Popover.Portal>
             </Popover.Root>
-          )}
 
-          {mode === "reply" && mountedRepos.length > 0 && (
-            <VaelSelect
-              variant="pill"
-              ariaLabel="Working Directory Scope"
-              prefix={<FolderGit2 size={12} />}
-              value={cwdScope}
-              onChange={setCwdScope}
-              options={[
-                {
-                  value: ".",
-                  label: "Workspace (.)",
-                  description: "Cross-repo coordination root with projected skills",
-                },
-                ...mountedRepos.map((m) => ({
-                  value: `repos/${m.mountSlug}`,
-                  label: `repos/${m.mountSlug}`,
-                  description: `Native repo cwd on ${m.branchName}`,
-                })),
-              ]}
-            />
-          )}
-        </div>
+            {/* Quiet Task Context Trigger: Auto repos / Repo Stacks (draft) or CWD scope (reply) */}
+            {mode === "draft" && repos.length > 0 && (
+              <Popover.Root
+                open={repoPickerOpen}
+                onOpenChange={(open) => {
+                  setRepoPickerOpen(open);
+                  if (!open) setRepoSearch("");
+                }}
+              >
+                <Popover.Trigger className={styles.contextTrigger}>
+                  <FolderGit2 size={12} />
+                  <span>
+                    {selectedRepos.length === 0
+                      ? `Auto · ${repos.length} repo${repos.length > 1 ? "s" : ""}`
+                      : `${selectedRepos.length} repo${selectedRepos.length > 1 ? "s" : ""}`}
+                  </span>
+                  <ChevronDown size={11} style={{ opacity: 0.65 }} />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side="top" align="start" sideOffset={8}>
+                    <Popover.Popup className={ws.repoPickerPopup}>
+                      <div className={ws.repoPickerSearch}>
+                        <Search size={12} color="var(--text-muted)" />
+                        <input
+                          type="text"
+                          className={ws.repoPickerSearchInput}
+                          placeholder="Filter repos or stacks..."
+                          value={repoSearch}
+                          onChange={(e) => setRepoSearch(e.target.value)}
+                        />
+                        {repoSearch && (
+                          <button
+                            type="button"
+                            className={styles.pickerSearchClear}
+                            aria-label="Clear filter"
+                            onClick={() => setRepoSearch("")}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
 
-        <div className={styles.composerActions}>
-          {activeRunId && onCancelRun ? (
-            <button
-              type="button"
-              className={styles.stopBtn}
-              onClick={() => void onCancelRun(activeRunId)}
-            >
-              <Square size={12} /> Stop
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={styles.sendBtn}
-              disabled={!canSend}
-              onClick={() => void submitMessage()}
-            >
-              <ArrowUp size={14} />
-              {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
-            </button>
-          )}
+                      <div className={ws.repoPickerScroll}>
+                        {filteredRepoStacks.length > 0 && (
+                          <>
+                            <div className={ws.repoPickerSection}>
+                              <span>Repo stacks</span>
+                              <span className="mono">{filteredRepoStacks.length}</span>
+                            </div>
+                            {filteredRepoStacks.map((stk) => {
+                              const allPicked = stk.repoSlugs.every((s) =>
+                                selectedRepos.includes(s),
+                              );
+                              return (
+                                <button
+                                  key={stk.id}
+                                  type="button"
+                                  className={ws.repoPickerItem}
+                                  data-selected={allPicked ? "true" : "false"}
+                                  onClick={() => addInitialRepos(stk.repoSlugs)}
+                                >
+                                  <span className={ws.repoPickerItemText}>
+                                    <span className={ws.repoPickerItemName}>
+                                      <Layers
+                                        size={11}
+                                        color="var(--brand-gold)"
+                                        style={{ marginRight: 6, verticalAlign: "middle" }}
+                                      />
+                                      {stk.name}
+                                    </span>
+                                    <span className={`${ws.repoPickerItemSub} mono`}>
+                                      {stk.repoSlugs.join(" · ")}
+                                    </span>
+                                  </span>
+                                  {allPicked && <Check size={13} color="var(--brand-gold)" />}
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+
+                        {draftRelatedSuggestions.length > 0 && !normalizedRepoSearch && (
+                          <>
+                            <div className={ws.repoPickerSection}>
+                              <span>Related to selection</span>
+                            </div>
+                            {draftRelatedSuggestions.map((sug) => (
+                              <button
+                                key={`rel:${sug.repo.id}`}
+                                type="button"
+                                className={ws.repoPickerItem}
+                                onClick={() => addInitialRepos([sug.repo.slug])}
+                              >
+                                <span className={ws.repoPickerItemText}>
+                                  <span className={`${ws.repoPickerItemName} mono`}>
+                                    + {sug.repo.slug}
+                                  </span>
+                                  <span className={ws.repoPickerItemSub}>
+                                    {sug.badgeText}
+                                    {sug.note ? ` — ${sug.note}` : ""}
+                                  </span>
+                                </span>
+                                <Plus size={12} color="var(--brand-gold)" />
+                              </button>
+                            ))}
+                          </>
+                        )}
+
+                        <div className={ws.repoPickerSection}>
+                          <span>Repositories</span>
+                          <span className="mono">{filteredReposForPicker.length}</span>
+                        </div>
+                        {filteredReposForPicker.map((r) => {
+                          const checked = selectedRepos.includes(r.slug);
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              className={ws.repoPickerItem}
+                              data-selected={checked ? "true" : "false"}
+                              onClick={() => toggleInitialRepo(r.slug)}
+                            >
+                              <span className={ws.repoPickerItemText}>
+                                <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                                {r.summary && (
+                                  <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                )}
+                              </span>
+                              {checked && <Check size={13} color="var(--brand-gold)" />}
+                            </button>
+                          );
+                        })}
+
+                        {selectedRepos.length > 0 && (
+                          <button
+                            type="button"
+                            className={ws.repoPickerItem}
+                            style={{
+                              borderTop: "1px solid var(--border-hairline)",
+                              marginTop: 4,
+                              color: "var(--text-secondary)",
+                              fontSize: 11.5,
+                            }}
+                            onClick={() => setSelectedRepos([])}
+                          >
+                            Reset to Auto (mount on demand)
+                          </button>
+                        )}
+                      </div>
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
+            )}
+
+            {mode === "reply" && mountedRepos.length > 0 && (
+              <VaelSelect
+                variant="pill"
+                ariaLabel="Working Directory Scope"
+                prefix={<FolderGit2 size={12} />}
+                value={cwdScope}
+                onChange={setCwdScope}
+                options={[
+                  {
+                    value: ".",
+                    label: "Workspace (.)",
+                    description: "Cross-repo coordination root with projected skills",
+                  },
+                  ...mountedRepos.map((m) => ({
+                    value: `repos/${m.mountSlug}`,
+                    label: `repos/${m.mountSlug}`,
+                    description: `Native repo cwd on ${m.branchName}`,
+                  })),
+                ]}
+              />
+            )}
+          </div>
+
+          <div className={styles.composerActions}>
+            {activeRunId && onCancelRun ? (
+              <button
+                type="button"
+                className={styles.stopBtn}
+                onClick={() => void onCancelRun(activeRunId)}
+              >
+                <Square size={12} /> Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={styles.sendBtn}
+                disabled={!canSend}
+                onClick={() => void submitMessage()}
+              >
+                <ArrowUp size={14} />
+                {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

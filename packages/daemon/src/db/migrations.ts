@@ -288,6 +288,46 @@ ALTER TABLE runs ADD COLUMN resume_note TEXT;
 ALTER TABLE runs ADD COLUMN transcript_json TEXT;
 `,
   },
+  {
+    version: 8,
+    name: "008_repo_edges_and_stacks",
+    sql: `
+CREATE TABLE IF NOT EXISTS repo_edges (
+  id                TEXT PRIMARY KEY,
+  source_repo_id    TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  target_repo_id    TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  relation          TEXT NOT NULL,
+  origin            TEXT NOT NULL,
+  weight            INTEGER NOT NULL DEFAULT 1,
+  note              TEXT NOT NULL DEFAULT '',
+  last_seen_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE(source_repo_id, target_repo_id, relation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_repo_edges_source ON repo_edges(source_repo_id);
+CREATE INDEX IF NOT EXISTS idx_repo_edges_target ON repo_edges(target_repo_id);
+
+CREATE TABLE IF NOT EXISTS repo_stacks (
+  id              TEXT PRIMARY KEY,
+  slug            TEXT NOT NULL UNIQUE,
+  name            TEXT NOT NULL,
+  description     TEXT NOT NULL DEFAULT '',
+  repo_ids_json   TEXT NOT NULL DEFAULT '[]',
+  source_task_id  TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+`,
+  },
+  {
+    version: 9,
+    name: "009_agent_slash_commands",
+    sql: `
+ALTER TABLE node_agent_configs ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]';
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

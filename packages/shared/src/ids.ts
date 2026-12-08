@@ -21,6 +21,8 @@ export function createPrefixedId(
     | "node"
     | "repo"
     | "nrepo"
+    | "redge"
+    | "stk"
     | "mnt"
     | "run"
     | "dsp"

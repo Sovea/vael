@@ -47,6 +47,46 @@ export const nodeRepos = sqliteTable(
   (table) => [uniqueIndex("node_repos_node_repo_uidx").on(table.nodeId, table.repoId)],
 );
 
+export const repoEdges = sqliteTable(
+  "repo_edges",
+  {
+    id: text("id").primaryKey(),
+    sourceRepoId: text("source_repo_id")
+      .notNull()
+      .references(() => repos.id, { onDelete: "cascade" }),
+    targetRepoId: text("target_repo_id")
+      .notNull()
+      .references(() => repos.id, { onDelete: "cascade" }),
+    relation: text("relation").notNull(),
+    origin: text("origin").notNull(),
+    weight: integer("weight").notNull().default(1),
+    note: text("note").notNull().default(""),
+    lastSeenTaskId: text("last_seen_task_id").references(() => tasks.id, {
+      onDelete: "set null",
+    }),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("repo_edges_src_tgt_rel_uidx").on(
+      table.sourceRepoId,
+      table.targetRepoId,
+      table.relation,
+    ),
+  ],
+);
+
+export const repoStacks = sqliteTable("repo_stacks", {
+  id: text("id").primaryKey(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  repoIdsJson: text("repo_ids_json").notNull().default("[]"),
+  sourceTaskId: text("source_task_id").references(() => tasks.id, { onDelete: "set null" }),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
@@ -286,6 +326,7 @@ export const nodeAgentConfigs = sqliteTable(
     defaultOptionsJson: text("default_options_json").notNull().default("{}"),
     discoveredModelsJson: text("discovered_models_json").notNull().default("[]"),
     discoveredOptionsJson: text("discovered_options_json").notNull().default("[]"),
+    commandsJson: text("commands_json").notNull().default("[]"),
     authMethodsJson: text("auth_methods_json").notNull().default("[]"),
     supportsLogout: integer("supports_logout").notNull().default(0),
     lastProbeStatus: text("last_probe_status"),

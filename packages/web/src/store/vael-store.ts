@@ -5,9 +5,12 @@ import type {
   AgentSetupProgress,
   AuthSessionState,
   GlobalSettings,
+  GlobalSkillRecord,
   NodeRecord,
   PendingPermissionRequest,
   RelayAuthCallbackResult,
+  RepoEdgeRecord,
+  RepoStackRecord,
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
@@ -44,6 +47,9 @@ interface VaelStoreState {
   authSessions: Record<string, AuthSessionState>;
   pendingPermissions: PendingPermissionRequest[];
   repos: RepoWithLocations[];
+  repoEdges: RepoEdgeRecord[];
+  repoStacks: RepoStackRecord[];
+  globalSkills: GlobalSkillRecord[];
   tasks: TaskDetail[];
   events: VaelEvent[];
   loadedTaskEvents: Record<string, boolean>;
@@ -151,6 +157,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   authSessions: {},
   pendingPermissions: [],
   repos: [],
+  repoEdges: [],
+  repoStacks: [],
+  globalSkills: [],
   tasks: [],
   events: [],
   loadedTaskEvents: {},
@@ -203,6 +212,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         settingsRes,
         nodesRes,
         reposRes,
+        edgesRes,
+        stacksRes,
+        skillsRes,
         tasksRes,
         agentsRes,
         profilesRes,
@@ -212,10 +224,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.getSettings(),
         vaelApi.listNodes(),
         vaelApi.listRepos(),
+        vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
+        vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
+        vaelApi.listSkills().catch(() => ({ skills: [] })),
         vaelApi.listTasks(),
         vaelApi.listAgents(false),
         vaelApi.listProfiles(false),
-        vaelApi.listPendingPermissions(),
+        vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
         vaelApi.listEvents(0, undefined, 1000),
       ]);
 
@@ -236,6 +251,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         settings: settingsRes.settings,
         nodes: nodesRes.nodes,
         repos: reposRes.repos,
+        repoEdges: edgesRes.edges,
+        repoStacks: stacksRes.stacks,
+        globalSkills: skillsRes.skills,
         tasks,
         agents: agentsRes.agents,
         profiles: profilesRes.profiles,
@@ -288,8 +306,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async refreshRepos() {
-    const { repos } = await vaelApi.listRepos();
-    set({ repos });
+    const [reposRes, edgesRes, stacksRes] = await Promise.all([
+      vaelApi.listRepos(),
+      vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
+      vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
+    ]);
+    set({
+      repos: reposRes.repos,
+      repoEdges: edgesRes.edges,
+      repoStacks: stacksRes.stacks,
+    });
   },
 
   async refreshNodes() {
@@ -518,6 +544,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
             if (ev.type.startsWith("repo.")) {
               void get().refreshRepos();
+            } else if (ev.type === "task.closed") {
+              void get().refreshRepos();
+              scheduleRefresh();
             } else if (ev.type.startsWith("node.")) {
               void get().refreshNodes();
             } else if (ev.type.startsWith("agent.")) {

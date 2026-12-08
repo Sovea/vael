@@ -93,6 +93,43 @@ async function extractSummary(repoDir: string): Promise<string> {
   return "";
 }
 
+async function extractDetectedDeps(repoDir: string): Promise<string[]> {
+  const deps = new Set<string>();
+  try {
+    const raw = await readFile(path.join(repoDir, "package.json"), "utf8");
+    const pkg = JSON.parse(raw) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    const allNames = [
+      ...Object.keys(pkg.dependencies ?? {}),
+      ...Object.keys(pkg.devDependencies ?? {}),
+      ...Object.keys(pkg.peerDependencies ?? {}),
+    ];
+    for (const depName of allNames) {
+      deps.add(depName.toLowerCase());
+      const unscoped = depName.includes("/") ? depName.split("/").pop() : depName;
+      if (unscoped) deps.add(unscoped.toLowerCase());
+    }
+  } catch {
+    // No package.json
+  }
+  try {
+    const goMod = await readFile(path.join(repoDir, "go.mod"), "utf8");
+    for (const line of goMod.split("\n")) {
+      const m = line.trim().match(/^(?:require\s+)?([^\s()]+)\s+v[\d.]/);
+      if (m?.[1]) {
+        const lastSeg = m[1].split("/").pop();
+        if (lastSeg) deps.add(lastSeg.toLowerCase());
+      }
+    }
+  } catch {
+    // No go.mod
+  }
+  return Array.from(deps).slice(0, 120);
+}
+
 async function isPrimaryGitRepo(dir: string): Promise<boolean> {
   try {
     const gitStat = await lstat(path.join(dir, ".git"));
@@ -141,11 +178,12 @@ export async function scanLocalRepos(roots: string[], maxDepth = 2): Promise<Dis
   const results: DiscoveredRepo[] = [];
   for (const localPath of discoveredDirs) {
     const name = path.basename(localPath);
-    const [remoteUrl, defaultBranch, stack, summary] = await Promise.all([
+    const [remoteUrl, defaultBranch, stack, summary, detectedDeps] = await Promise.all([
       getRemoteUrl(localPath),
       detectDefaultBranch(localPath),
       detectStack(localPath),
       extractSummary(localPath),
+      extractDetectedDeps(localPath),
     ]);
     results.push({
       slug: slugify(name),
@@ -155,6 +193,7 @@ export async function scanLocalRepos(roots: string[], maxDepth = 2): Promise<Dis
       defaultBranch,
       stack,
       summary,
+      detectedDeps,
     });
   }
 

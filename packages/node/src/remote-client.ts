@@ -235,6 +235,9 @@ export class VaelNodeWsClient {
         const p = params as { roots: string[]; maxDepth?: number };
         return await this.localNode.scanRepos(p.roots, p.maxDepth);
       }
+      case "node.listSkills": {
+        return await this.localNode.listSkills();
+      }
       case "node.listAgents": {
         const p = (params ?? {}) as { refreshRegistry?: boolean };
         return await this.localNode.listAgents(p);

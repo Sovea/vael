@@ -37,6 +37,8 @@ import {
   UpdateRepoInputSchema,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
+  UpsertRepoEdgeInputSchema,
+  UpsertRepoStackInputSchema,
   VaelError,
   WaitRunsInputSchema,
 } from "@vael/shared";
@@ -263,6 +265,13 @@ export class VaelServer {
     // --- Inbox ---
     app.get("/api/inbox", (c) => c.json({ inbox: this.controlPlane.getInbox() }));
 
+    // --- Global Skills ---
+    app.get("/api/skills", async (c) => {
+      const nodeId = c.req.query("nodeId") ?? undefined;
+      const skills = await this.controlPlane.listGlobalSkills(nodeId);
+      return c.json({ skills });
+    });
+
     // --- Repos ---
     app.get("/api/repos", (c) => {
       const q = c.req.query("q");
@@ -289,6 +298,44 @@ export class VaelServer {
 
     app.delete("/api/repos/:id", (c) => {
       const result = this.controlPlane.deleteRepo(c.req.param("id"));
+      return c.json(result);
+    });
+
+    // --- M8: Repo Topology Edges & Reusable Stacks ---
+    app.get("/api/repo-edges", (c) => {
+      const repo = c.req.query("repo");
+      return c.json({ edges: this.controlPlane.listRepoEdges(repo) });
+    });
+
+    app.post("/api/repo-edges", async (c) => {
+      const body = UpsertRepoEdgeInputSchema.parse(await c.req.json());
+      const edge = this.controlPlane.upsertRepoEdge(body);
+      return c.json({ edge }, 201);
+    });
+
+    app.delete("/api/repo-edges/:id", (c) => {
+      const result = this.controlPlane.deleteRepoEdge(c.req.param("id"));
+      return c.json(result);
+    });
+
+    app.get("/api/repo-stacks", (c) => {
+      return c.json({ stacks: this.controlPlane.listRepoStacks() });
+    });
+
+    app.post("/api/repo-stacks", async (c) => {
+      const body = UpsertRepoStackInputSchema.parse(await c.req.json());
+      const stack = this.controlPlane.upsertRepoStack(body);
+      return c.json({ stack }, 201);
+    });
+
+    app.patch("/api/repo-stacks/:id", async (c) => {
+      const body = UpsertRepoStackInputSchema.parse(await c.req.json());
+      const stack = this.controlPlane.upsertRepoStack(body, c.req.param("id"));
+      return c.json({ stack });
+    });
+
+    app.delete("/api/repo-stacks/:id", (c) => {
+      const result = this.controlPlane.deleteRepoStack(c.req.param("id"));
       return c.json(result);
     });
 
@@ -422,7 +469,17 @@ export class VaelServer {
 
     app.get("/api/mcp/repos", (c) => {
       this.authenticateMcpHeader(c.req.header("authorization"));
-      return c.json({ repos: this.controlPlane.listRepos(c.req.query("q")) });
+      return c.json(this.controlPlane.searchReposWithTopology(c.req.query("q")));
+    });
+
+    app.post("/api/mcp/repo-relations", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const body = UpsertRepoEdgeInputSchema.parse(await c.req.json());
+      const edge = this.controlPlane.upsertRepoEdge(
+        { ...body, origin: "agent" },
+        { taskId: claims.taskId },
+      );
+      return c.json({ edge }, 201);
     });
 
     app.post("/api/mcp/mount-repo", async (c) => {

@@ -1,6 +1,12 @@
 import { access, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { type DiscoveredSkill, shortTaskId } from "@vael/shared";
+import {
+  type CrossRepoContractHint,
+  type DiscoveredSkill,
+  type GlobalSkillRecord,
+  shortTaskId,
+} from "@vael/shared";
 
 const INSTRUCTION_CANDIDATES = [
   "AGENTS.md",
@@ -11,6 +17,57 @@ const INSTRUCTION_CANDIDATES = [
 ];
 
 const SKILL_ROOT_CANDIDATES = [".agents/skills", ".claude/skills"];
+
+const GLOBAL_SKILL_ROOTS = [
+  { rel: ".agents/skills", label: "~/.agents/skills" },
+  { rel: ".claude/skills", label: "~/.claude/skills" },
+  { rel: ".codex/skills", label: "~/.codex/skills" },
+];
+
+export async function discoverGlobalSkills(homeDir = os.homedir()): Promise<GlobalSkillRecord[]> {
+  const seen = new Set<string>();
+  const skills: GlobalSkillRecord[] = [];
+
+  for (const rootSpec of GLOBAL_SKILL_ROOTS) {
+    const absRoot = path.join(homeDir, rootSpec.rel);
+    if (!(await exists(absRoot))) continue;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(absRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".")) continue;
+      if (seen.has(entry.name)) continue;
+
+      const skillFile = path.join(absRoot, entry.name, "SKILL.md");
+      if (!(await exists(skillFile))) continue;
+
+      let description = "";
+      try {
+        const content = await readFile(skillFile, "utf8");
+        description = parseSkillDescription(content);
+      } catch {
+        description = "";
+      }
+
+      seen.add(entry.name);
+      skills.push({
+        name: entry.name,
+        description,
+        source: "global",
+        rootLabel: rootSpec.label,
+        skillFilePath: skillFile,
+      });
+    }
+  }
+
+  skills.sort((a, b) => a.name.localeCompare(b.name));
+  return skills;
+}
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -118,6 +175,7 @@ export async function projectWorkspaceContext(input: {
   workspaceDir: string;
   specMd: string;
   portSlot: { slotId: number; portBase: number; portEnd: number };
+  crossRepoContracts?: CrossRepoContractHint[];
 }): Promise<{
   repos: RepoContextDiscovery[];
 }> {
@@ -201,6 +259,18 @@ export async function projectWorkspaceContext(input: {
     }
   }
 
+  const contractLines: string[] = [];
+  if (input.crossRepoContracts && input.crossRepoContracts.length > 0) {
+    contractLines.push("", "## Cross-Repo Contracts & Topology", "");
+    for (const edge of input.crossRepoContracts) {
+      const weightTag = edge.weight > 1 ? ` (seen in ${edge.weight} tasks)` : "";
+      const noteText = edge.note.trim() ? `: ${edge.note.trim()}` : "";
+      contractLines.push(
+        `- \`${edge.sourceSlug}\` --${edge.relation}--> \`${edge.targetSlug}\`${weightTag}${noteText}`,
+      );
+    }
+  }
+
   const contextDoc = [
     `# Vael Task Workspace: ${input.taskId}`,
     "",
@@ -211,11 +281,13 @@ export async function projectWorkspaceContext(input: {
     "",
     "- Each mounted repository lives under `repos/<slug>/` on its own isolated `vael/*` git branch.",
     '- Call `vael_list_profiles` to inspect available specialist Agent Profiles (sidekicks, reviewers, researchers, device-specific runners). For deep repo-specific or isolated work, delegate via `vael_spawn_run({ profileId, cwdScope: "repos/<slug>", prompt })` and suspend cleanly with `vael_wait_runs({ runIds })` — Vael automatically resumes your session once children finish.',
+    "- When you discover a lasting cross-repo API contract or dependency between repositories, record it via `vael_record_repo_relation` so future tasks inherit it automatically.",
     "- When working directly from this workspace root, read the target repository's instruction files listed below before making changes.",
     "",
     "## Mounted Repositories & Discovered Context",
     "",
     ...repoLines,
+    ...contractLines,
     "",
     "## Task Specification",
     "",

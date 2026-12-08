@@ -183,6 +183,7 @@ export class WorktreeManager {
         workspaceDir,
         specMd: input.specMd,
         portSlot: input.portSlot,
+        crossRepoContracts: input.crossRepoContracts,
       });
       const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
 

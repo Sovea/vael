@@ -12,10 +12,12 @@ import {
   type AgentProbeStatus,
   type AgentProfile,
   type AgentSetupProgress,
+  type AgentSlashCommand,
   type ArtifactRecord,
   type AuthSessionState,
   type CloseTaskInput,
   type CreateTaskInput,
+  type CrossRepoContractHint,
   createPrefixedId,
   createTaskId,
   DEFAULT_MAX_PORT_SLOTS,
@@ -24,6 +26,7 @@ import {
   type DiscoveredSkill,
   type GlobalSettings,
   GlobalSettingsSchema,
+  type GlobalSkillRecord,
   KeyedAsyncLock,
   type MarkTaskReadyInput,
   type MountGitStatus,
@@ -46,7 +49,11 @@ import {
   type RegisterRepoInput,
   type RelayAuthCallbackInput,
   type RelayAuthCallbackResult,
+  type RepoEdgeOrigin,
+  type RepoEdgeRecord,
   type RepoRecord,
+  type RepoRelationKind,
+  type RepoStackRecord,
   type RepoWithLocations,
   type RequestDecisionInput,
   type RespondAuthElicitationInput,
@@ -70,6 +77,8 @@ import {
   type UpdateRepoInput,
   type UpdateTaskInput,
   type UpsertAgentProfileInput,
+  type UpsertRepoEdgeInput,
+  type UpsertRepoStackInput,
   VaelError,
   type VaelEvent,
   type WaitRunsInput,
@@ -91,6 +100,8 @@ import {
   portSlots,
   processGroups,
   providerSessions,
+  repoEdges,
+  repoStacks,
   repos,
   runs,
   taskRepos,
@@ -175,6 +186,15 @@ function parseConfigOptions(raw: string): AgentConfigOption[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? (parsed as AgentConfigOption[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseSlashCommands(raw: string): AgentSlashCommand[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AgentSlashCommand[]) : [];
   } catch {
     return [];
   }
@@ -663,6 +683,7 @@ export class VaelControlPlane {
       const discoveredModels = parseJsonArray(cfg.discoveredModelsJson);
       const defaultOptions = parseStringRecord(cfg.defaultOptionsJson);
       const configOptions = parseConfigOptions(cfg.discoveredOptionsJson);
+      const commands = parseSlashCommands(cfg.commandsJson);
       const mergedModels: string[] = [];
       for (const m of [...discoveredModels, ...customModels, ...entry.models]) {
         if (m && !mergedModels.includes(m)) mergedModels.push(m);
@@ -679,6 +700,7 @@ export class VaelControlPlane {
         models: mergedModels,
         customModels,
         configOptions,
+        commands,
         defaultOptions,
         authMethods: parseAuthMethods(cfg.authMethodsJson),
         supportsLogout: cfg.supportsLogout === 1,
@@ -773,6 +795,7 @@ export class VaelControlPlane {
             defaultOptionsJson,
             discoveredModelsJson: "[]",
             discoveredOptionsJson: "[]",
+            commandsJson: "[]",
             authMethodsJson: "[]",
             supportsLogout: 0,
             lastProbeStatus: null,
@@ -907,6 +930,10 @@ export class VaelControlPlane {
               result.configOptions && result.configOptions.length > 0
                 ? JSON.stringify(result.configOptions)
                 : cfg.discoveredOptionsJson,
+            commandsJson:
+              result.commands && result.commands.length > 0
+                ? JSON.stringify(result.commands)
+                : cfg.commandsJson,
             authMethodsJson: JSON.stringify(result.authMethods ?? []),
             supportsLogout: result.supportsLogout ? 1 : 0,
             lastProbeStatus: result.status,
@@ -1218,6 +1245,17 @@ export class VaelControlPlane {
     return online.id;
   }
 
+  async listGlobalSkills(nodeId?: string): Promise<GlobalSkillRecord[]> {
+    try {
+      const targetNodeId = this.resolveTargetNodeId(nodeId);
+      const executor = this.getOnlineExecutor(targetNodeId);
+      if (!executor.listSkills) return [];
+      return await executor.listSkills();
+    } catch {
+      return [];
+    }
+  }
+
   // --- Repo Registry ---
 
   async scanRepos(input: ScanReposInput): Promise<RepoWithLocations[]> {
@@ -1304,6 +1342,57 @@ export class VaelControlPlane {
         }
 
         touchedIds.add(repoRow.id);
+      }
+
+      // Auto-discover static `depends_on` edges between registered repositories
+      const allKnownRepos = this.db.select().from(repos).all();
+      const repoIdByToken = new Map<string, string>();
+      for (const r of allKnownRepos) {
+        repoIdByToken.set(r.slug.toLowerCase(), r.id);
+        repoIdByToken.set(r.name.toLowerCase(), r.id);
+      }
+      for (const item of discovered) {
+        const deps = item.detectedDeps ?? [];
+        if (deps.length === 0) continue;
+        const sourceId = repoIdByToken.get(item.slug.toLowerCase());
+        if (!sourceId) continue;
+        const matchedTargets = new Set<string>();
+        for (const dep of deps) {
+          const targetId = repoIdByToken.get(dep.toLowerCase());
+          if (targetId && targetId !== sourceId) {
+            matchedTargets.add(targetId);
+          }
+        }
+        for (const targetId of matchedTargets) {
+          const existingEdge = this.db
+            .select()
+            .from(repoEdges)
+            .where(
+              and(
+                eq(repoEdges.sourceRepoId, sourceId),
+                eq(repoEdges.targetRepoId, targetId),
+                eq(repoEdges.relation, "depends_on"),
+              ),
+            )
+            .get();
+          if (!existingEdge) {
+            this.db
+              .insert(repoEdges)
+              .values({
+                id: createPrefixedId("redge"),
+                sourceRepoId: sourceId,
+                targetRepoId: targetId,
+                relation: "depends_on",
+                origin: "static_scan",
+                weight: 1,
+                note: "",
+                lastSeenTaskId: null,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .run();
+          }
+        }
       }
 
       emitted.push(
@@ -1540,6 +1629,404 @@ export class VaelControlPlane {
           r.stack.some((s) => s.toLowerCase().includes(q))
         );
       });
+  }
+
+  // --- M8: Repo Topology Edges & Reusable Repo Stacks ---
+
+  private resolveRepoByRef(repoRef: string): typeof repos.$inferSelect {
+    const trimmed = repoRef.trim();
+    const row =
+      this.db.select().from(repos).where(eq(repos.id, trimmed)).get() ??
+      this.db.select().from(repos).where(eq(repos.slug, trimmed)).get() ??
+      this.db.select().from(repos).where(eq(repos.name, trimmed)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Repository '${repoRef}' not found`);
+    }
+    return row;
+  }
+
+  listRepoEdges(repoIdOrSlug?: string): RepoEdgeRecord[] {
+    const allRepos = this.db.select().from(repos).all();
+    const slugById = new Map(allRepos.map((r) => [r.id, r.slug]));
+    const filterRepoId = repoIdOrSlug ? this.resolveRepoByRef(repoIdOrSlug).id : null;
+
+    const rows = this.db
+      .select()
+      .from(repoEdges)
+      .orderBy(desc(repoEdges.weight), desc(repoEdges.updatedAt))
+      .all();
+
+    return rows
+      .filter((row) =>
+        filterRepoId
+          ? row.sourceRepoId === filterRepoId || row.targetRepoId === filterRepoId
+          : true,
+      )
+      .map((row) => ({
+        id: row.id,
+        sourceRepoId: row.sourceRepoId,
+        targetRepoId: row.targetRepoId,
+        sourceSlug: slugById.get(row.sourceRepoId) ?? row.sourceRepoId,
+        targetSlug: slugById.get(row.targetRepoId) ?? row.targetRepoId,
+        relation: row.relation as RepoRelationKind,
+        origin: row.origin as RepoEdgeOrigin,
+        weight: row.weight,
+        note: row.note,
+        lastSeenTaskId: row.lastSeenTaskId ?? null,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      }));
+  }
+
+  upsertRepoEdge(input: UpsertRepoEdgeInput, context?: { taskId?: string }): RepoEdgeRecord {
+    const source = this.resolveRepoByRef(input.sourceRepoRef);
+    const target = this.resolveRepoByRef(input.targetRepoRef);
+    if (source.id === target.id) {
+      throw new VaelError("VALIDATION_ERROR", "Source and target repositories must be different");
+    }
+
+    // Canonicalize symmetric co_changes_with ordering so (A, B) never duplicates (B, A)
+    let src = source;
+    let tgt = target;
+    if (input.relation === "co_changes_with" && src.slug.localeCompare(tgt.slug) > 0) {
+      [src, tgt] = [tgt, src];
+    }
+
+    const now = Date.now();
+    const origin: RepoEdgeOrigin = input.origin ?? "manual";
+    const note = input.note.trim();
+    const emitted: VaelEvent[] = [];
+    let edgeId = "";
+
+    this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(repoEdges)
+        .where(
+          and(
+            eq(repoEdges.sourceRepoId, src.id),
+            eq(repoEdges.targetRepoId, tgt.id),
+            eq(repoEdges.relation, input.relation),
+          ),
+        )
+        .get();
+
+      if (existing) {
+        edgeId = existing.id;
+        this.db
+          .update(repoEdges)
+          .set({
+            origin: origin === "manual" ? "manual" : existing.origin,
+            weight: existing.weight + (origin === "co_change" ? 1 : 0),
+            note: note || existing.note,
+            lastSeenTaskId: context?.taskId ?? existing.lastSeenTaskId,
+            updatedAt: now,
+          })
+          .where(eq(repoEdges.id, existing.id))
+          .run();
+      } else {
+        edgeId = createPrefixedId("redge");
+        this.db
+          .insert(repoEdges)
+          .values({
+            id: edgeId,
+            sourceRepoId: src.id,
+            targetRepoId: tgt.id,
+            relation: input.relation,
+            origin,
+            weight: 1,
+            note,
+            lastSeenTaskId: context?.taskId ?? null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId: context?.taskId,
+          type: "repo.edge.upserted",
+          payload: {
+            edgeId,
+            sourceSlug: src.slug,
+            targetSlug: tgt.slug,
+            relation: input.relation,
+            origin,
+            note,
+          },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    const saved = this.listRepoEdges().find((e) => e.id === edgeId);
+    if (!saved) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to load repo edge '${edgeId}'`);
+    }
+    return saved;
+  }
+
+  deleteRepoEdge(edgeId: string): { deleted: boolean; id: string } {
+    const existing = this.db.select().from(repoEdges).where(eq(repoEdges.id, edgeId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Repo relation '${edgeId}' not found`);
+    }
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      this.db.delete(repoEdges).where(eq(repoEdges.id, edgeId)).run();
+      emitted.push(
+        this.insertEventInTx({
+          type: "repo.edge.deleted",
+          payload: { edgeId },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return { deleted: true, id: edgeId };
+  }
+
+  private recordCoChangeEdgesInTx(taskId: string, repoIds: string[], now: number): void {
+    const uniqueIds = Array.from(new Set(repoIds));
+    if (uniqueIds.length < 2) return;
+
+    const repoRows = this.db
+      .select()
+      .from(repos)
+      .where(inArray(repos.id, uniqueIds))
+      .all()
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+
+    for (let i = 0; i < repoRows.length; i++) {
+      const left = repoRows[i];
+      if (!left) continue;
+      for (let j = i + 1; j < repoRows.length; j++) {
+        const right = repoRows[j];
+        if (!right) continue;
+        const existing = this.db
+          .select()
+          .from(repoEdges)
+          .where(
+            and(
+              eq(repoEdges.sourceRepoId, left.id),
+              eq(repoEdges.targetRepoId, right.id),
+              eq(repoEdges.relation, "co_changes_with"),
+            ),
+          )
+          .get();
+
+        if (existing) {
+          this.db
+            .update(repoEdges)
+            .set({
+              weight: existing.weight + 1,
+              lastSeenTaskId: taskId,
+              updatedAt: now,
+            })
+            .where(eq(repoEdges.id, existing.id))
+            .run();
+        } else {
+          this.db
+            .insert(repoEdges)
+            .values({
+              id: createPrefixedId("redge"),
+              sourceRepoId: left.id,
+              targetRepoId: right.id,
+              relation: "co_changes_with",
+              origin: "co_change",
+              weight: 1,
+              note: "",
+              lastSeenTaskId: taskId,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run();
+        }
+      }
+    }
+  }
+
+  private collectCrossRepoContractsForRepos(repoIds: string[]): CrossRepoContractHint[] {
+    const idSet = new Set(repoIds);
+    if (idSet.size < 2) return [];
+    const allEdges = this.listRepoEdges();
+    return allEdges
+      .filter((edge) => idSet.has(edge.sourceRepoId) && idSet.has(edge.targetRepoId))
+      .map((edge) => ({
+        sourceSlug: edge.sourceSlug,
+        targetSlug: edge.targetSlug,
+        relation: edge.relation,
+        weight: edge.weight,
+        note: edge.note,
+      }));
+  }
+
+  listRepoStacks(): RepoStackRecord[] {
+    const allRepos = this.db.select().from(repos).all();
+    const slugById = new Map(allRepos.map((r) => [r.id, r.slug]));
+    const rows = this.db.select().from(repoStacks).orderBy(asc(repoStacks.name)).all();
+
+    return rows.map((row) => {
+      const repoIds = parseJsonArray(row.repoIdsJson).filter((id) => slugById.has(id));
+      const repoSlugs = repoIds
+        .map((id) => slugById.get(id))
+        .filter((s): s is string => Boolean(s));
+      return {
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        description: row.description,
+        repoIds,
+        repoSlugs,
+        sourceTaskId: row.sourceTaskId ?? null,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      };
+    });
+  }
+
+  upsertRepoStack(input: UpsertRepoStackInput, stackId?: string): RepoStackRecord {
+    const resolvedRepos = input.repoRefs.map((ref) => this.resolveRepoByRef(ref));
+    const uniqueRepoIds = Array.from(new Set(resolvedRepos.map((r) => r.id)));
+    if (uniqueRepoIds.length === 0) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "A repo stack requires at least one valid repository",
+      );
+    }
+
+    const now = Date.now();
+    const baseSlug = slugify(input.slug ?? input.name);
+    const emitted: VaelEvent[] = [];
+    let targetId = stackId ?? "";
+
+    this.sqlite.transaction(() => {
+      if (stackId) {
+        const existing = this.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
+        if (!existing) {
+          throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
+        }
+        this.db
+          .update(repoStacks)
+          .set({
+            slug: baseSlug,
+            name: input.name.trim(),
+            description: input.description.trim(),
+            repoIdsJson: JSON.stringify(uniqueRepoIds),
+            updatedAt: now,
+          })
+          .where(eq(repoStacks.id, stackId))
+          .run();
+      } else {
+        let candidateSlug = baseSlug;
+        let suffix = 2;
+        while (this.db.select().from(repoStacks).where(eq(repoStacks.slug, candidateSlug)).get()) {
+          candidateSlug = `${baseSlug}-${suffix}`;
+          suffix += 1;
+        }
+        targetId = createPrefixedId("stk");
+        this.db
+          .insert(repoStacks)
+          .values({
+            id: targetId,
+            slug: candidateSlug,
+            name: input.name.trim(),
+            description: input.description.trim(),
+            repoIdsJson: JSON.stringify(uniqueRepoIds),
+            sourceTaskId: input.sourceTaskId ?? null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId: input.sourceTaskId,
+          type: "repo.stack.upserted",
+          payload: { stackId: targetId, name: input.name.trim(), repoCount: uniqueRepoIds.length },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    const saved = this.listRepoStacks().find((s) => s.id === targetId);
+    if (!saved) {
+      throw new VaelError("INTERNAL_ERROR", `Failed to load repo stack '${targetId}'`);
+    }
+    return saved;
+  }
+
+  deleteRepoStack(stackId: string): { deleted: boolean; id: string } {
+    const existing = this.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
+    }
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      this.db.delete(repoStacks).where(eq(repoStacks.id, stackId)).run();
+      emitted.push(
+        this.insertEventInTx({
+          type: "repo.stack.deleted",
+          payload: { stackId, slug: existing.slug },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return { deleted: true, id: stackId };
+  }
+
+  searchReposWithTopology(query?: string): {
+    repos: Array<
+      RepoWithLocations & {
+        relatedRepos: Array<{
+          repoId: string;
+          slug: string;
+          relation: RepoRelationKind;
+          direction: "outbound" | "inbound" | "bidirectional";
+          weight: number;
+          note: string;
+        }>;
+      }
+    >;
+    stacks: RepoStackRecord[];
+  } {
+    const repoList = this.listRepos(query);
+    const allEdges = this.listRepoEdges();
+    const stacks = this.listRepoStacks();
+
+    const enriched = repoList.map((repo) => {
+      const relatedRepos = allEdges
+        .filter((e) => e.sourceRepoId === repo.id || e.targetRepoId === repo.id)
+        .map((e) => {
+          const isSource = e.sourceRepoId === repo.id;
+          return {
+            repoId: isSource ? e.targetRepoId : e.sourceRepoId,
+            slug: isSource ? e.targetSlug : e.sourceSlug,
+            relation: e.relation,
+            direction:
+              e.relation === "co_changes_with"
+                ? ("bidirectional" as const)
+                : isSource
+                  ? ("outbound" as const)
+                  : ("inbound" as const),
+            weight: e.weight,
+            note: e.note,
+          };
+        });
+      return {
+        ...repo,
+        relatedRepos,
+      };
+    });
+
+    return { repos: enriched, stacks };
   }
 
   // --- Port Lease Helper ---
@@ -1887,6 +2374,16 @@ export class VaelControlPlane {
         lease = this.ensurePortLeaseInTx(targetNodeId, taskId, now);
       })();
 
+      const existingTaskMounts = this.db
+        .select()
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .all();
+      const crossRepoContracts = this.collectCrossRepoContractsForRepos([
+        ...existingTaskMounts.map((m) => m.repoId),
+        repo.id,
+      ]);
+
       const mountResult = await executor.mountRepo({
         taskId,
         specMd: task.specMd,
@@ -1901,6 +2398,7 @@ export class VaelControlPlane {
         baseRef: input.baseRef,
         envCopyPatterns: repo.envCopyPatterns,
         fetchRemote: input.fetchRemote,
+        crossRepoContracts,
         portSlot: {
           slotId: lease.slotId,
           portBase: lease.portBase,
@@ -1941,6 +2439,19 @@ export class VaelControlPlane {
           }
         }
 
+        // Clear any previous unmounted row for the same (task, node, slug) so re-mounting succeeds cleanly
+        this.db
+          .delete(taskRepos)
+          .where(
+            and(
+              eq(taskRepos.taskId, taskId),
+              eq(taskRepos.nodeId, targetNodeId),
+              eq(taskRepos.mountSlug, mountSlug),
+              eq(taskRepos.status, "unmounted"),
+            ),
+          )
+          .run();
+
         this.db
           .insert(taskRepos)
           .values({
@@ -1977,6 +2488,7 @@ export class VaelControlPlane {
               sourceMode,
               discoveredInstructions: mountResult.discoveredInstructions,
               discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
+              injectedContracts: crossRepoContracts,
             },
             now: mountedAt,
           }),
@@ -3923,6 +4435,15 @@ export class VaelControlPlane {
           .from(taskRepos)
           .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
           .all();
+
+        // Compounding memory: record co-change weights across repositories worked on together
+        if (input.mode === "completed" && mounts.length >= 2) {
+          this.recordCoChangeEdgesInTx(
+            taskId,
+            mounts.map((m) => m.repoId),
+            now,
+          );
+        }
         const leases = this.db.select().from(portSlots).where(eq(portSlots.taskId, taskId)).all();
         const pgs = this.db
           .select()

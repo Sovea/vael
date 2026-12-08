@@ -356,6 +356,22 @@ export const AgentConfigOptionSchema = z.object({
 });
 export type AgentConfigOption = z.infer<typeof AgentConfigOptionSchema>;
 
+export const AgentSlashCommandSchema = z.object({
+  name: z.string(),
+  description: z.string().default(""),
+  inputHint: z.string().nullable().optional(),
+});
+export type AgentSlashCommand = z.infer<typeof AgentSlashCommandSchema>;
+
+export const GlobalSkillRecordSchema = z.object({
+  name: z.string(),
+  description: z.string().default(""),
+  source: z.enum(["global", "repo"]).default("global"),
+  rootLabel: z.string().default(""),
+  skillFilePath: z.string(),
+});
+export type GlobalSkillRecord = z.infer<typeof GlobalSkillRecordSchema>;
+
 export const AgentProbeStatusSchema = z.enum(["ready", "auth_required", "not_installed", "error"]);
 export type AgentProbeStatus = z.infer<typeof AgentProbeStatusSchema>;
 
@@ -451,6 +467,7 @@ export const AgentCatalogEntrySchema = z.object({
   models: z.array(z.string()).default([]),
   customModels: z.array(z.string()).default([]),
   configOptions: z.array(AgentConfigOptionSchema).default([]),
+  commands: z.array(AgentSlashCommandSchema).default([]),
   defaultOptions: z.record(z.string(), z.string()).default({}),
   authMethods: z.array(AgentAuthMethodSchema).default([]),
   supportsLogout: z.boolean().default(false),
@@ -473,6 +490,7 @@ export const AgentProbeResultSchema = z.object({
   supportsLogout: z.boolean().default(false),
   models: z.array(z.string()),
   configOptions: z.array(AgentConfigOptionSchema).default([]),
+  commands: z.array(AgentSlashCommandSchema).default([]),
   error: z.string().nullable(),
 });
 export type AgentProbeResult = z.infer<typeof AgentProbeResultSchema>;
@@ -590,3 +608,72 @@ export const MountGitStatusSchema = z.object({
   error: z.string().nullable().default(null),
 });
 export type MountGitStatus = z.infer<typeof MountGitStatusSchema>;
+
+// --- M8: Multi-Repo Topology & Compounding Memory ---
+
+export const RepoRelationKindSchema = z.enum([
+  "depends_on",
+  "consumes_api",
+  "shares_contract",
+  "co_changes_with",
+]);
+export type RepoRelationKind = z.infer<typeof RepoRelationKindSchema>;
+
+export const RepoEdgeOriginSchema = z.enum(["static_scan", "co_change", "agent", "manual"]);
+export type RepoEdgeOrigin = z.infer<typeof RepoEdgeOriginSchema>;
+
+export const RepoEdgeRecordSchema = z.object({
+  id: z.string(),
+  sourceRepoId: z.string(),
+  targetRepoId: z.string(),
+  sourceSlug: z.string(),
+  targetSlug: z.string(),
+  relation: RepoRelationKindSchema,
+  origin: RepoEdgeOriginSchema,
+  weight: z.number().int().positive().default(1),
+  note: z.string().default(""),
+  lastSeenTaskId: z.string().nullable().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type RepoEdgeRecord = z.infer<typeof RepoEdgeRecordSchema>;
+
+export const UpsertRepoEdgeInputSchema = z.object({
+  sourceRepoRef: z.string().min(1),
+  targetRepoRef: z.string().min(1),
+  relation: RepoRelationKindSchema.default("shares_contract"),
+  note: z.string().max(600).default(""),
+  origin: RepoEdgeOriginSchema.optional(),
+});
+export type UpsertRepoEdgeInput = z.infer<typeof UpsertRepoEdgeInputSchema>;
+
+export const RepoStackRecordSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  description: z.string().default(""),
+  repoIds: z.array(z.string()).default([]),
+  repoSlugs: z.array(z.string()).default([]),
+  sourceTaskId: z.string().nullable().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type RepoStackRecord = z.infer<typeof RepoStackRecordSchema>;
+
+export const UpsertRepoStackInputSchema = z.object({
+  name: z.string().min(1).max(80),
+  slug: z.string().min(1).max(64).optional(),
+  description: z.string().max(400).default(""),
+  repoRefs: z.array(z.string().min(1)).min(1),
+  sourceTaskId: z.string().optional(),
+});
+export type UpsertRepoStackInput = z.infer<typeof UpsertRepoStackInputSchema>;
+
+export const CrossRepoContractHintSchema = z.object({
+  sourceSlug: z.string(),
+  targetSlug: z.string(),
+  relation: RepoRelationKindSchema,
+  weight: z.number().int().positive().default(1),
+  note: z.string().default(""),
+});
+export type CrossRepoContractHint = z.infer<typeof CrossRepoContractHintSchema>;

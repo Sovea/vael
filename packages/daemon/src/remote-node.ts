@@ -5,6 +5,7 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   type DiscoveredRepo,
+  type GlobalSkillRecord,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -156,6 +157,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
     return this.call<DiscoveredRepo[]>("node.scanRepos", { roots, maxDepth });
+  }
+
+  listSkills(): Promise<GlobalSkillRecord[]> {
+    return this.call<GlobalSkillRecord[]>("node.listSkills", {});
   }
 
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]> {
