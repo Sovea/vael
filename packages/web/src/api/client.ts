@@ -19,6 +19,7 @@ import type {
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
+  UpdateRepoInput,
   UpsertAgentProfileInput,
   VaelEvent,
 } from "@vael/shared";
@@ -172,6 +173,17 @@ export const vaelApi = {
     defaultBranch?: string;
     envCopyPatterns?: string[];
   }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos", input),
+  updateRepo: (repoId: string, input: UpdateRepoInput) =>
+    apiFetch<{ repo: RepoWithLocations }>(
+      "PATCH",
+      `/api/repos/${encodeURIComponent(repoId)}`,
+      input,
+    ),
+  deleteRepo: (repoId: string) =>
+    apiFetch<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/api/repos/${encodeURIComponent(repoId)}`,
+    ),
 
   listTasks: () => apiFetch<{ tasks: TaskDetail[] }>("GET", "/api/tasks"),
   getTaskDiff: (taskId: string) =>
@@ -225,6 +237,11 @@ export const vaelApi = {
       discoveredInstructions: string[];
       discoveredSkills: Array<{ namespacedName: string }>;
     }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/mounts`, input),
+  unmountRepo: (taskId: string, slug: string, deleteBranch = false) =>
+    apiFetch<{ ok: boolean }>(
+      "DELETE",
+      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}${deleteBranch ? "?deleteBranch=true" : ""}`,
+    ),
   startRun: (
     taskId: string,
     input: {
@@ -243,6 +260,8 @@ export const vaelApi = {
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
   cancelRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),
+  retryRun: (runId: string) =>
+    apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/retry`),
   respondDecision: (decisionId: string, input: { selectedOption?: string; answerText?: string }) =>
     apiFetch<{ decision: unknown; resumedRun: RunRecord | null }>(
       "POST",

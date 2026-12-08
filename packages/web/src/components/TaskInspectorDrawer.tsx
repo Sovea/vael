@@ -8,8 +8,11 @@ import {
   GitBranch,
   Plus,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
+import { useState } from "react";
+import { vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
@@ -27,7 +30,23 @@ export function TaskInspectorDrawer({
 }) {
   const nodes = useVaelStore((s) => s.nodes);
   const events = useVaelStore((s) => s.events);
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const desktop = getDesktopBridge();
+  const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
+  const [unmountError, setUnmountError] = useState<string | null>(null);
+
+  async function handleUnmount(mountSlug: string) {
+    setUnmountingSlug(mountSlug);
+    setUnmountError(null);
+    try {
+      await vaelApi.unmountRepo(task.id, mountSlug, false);
+      await refreshTasks();
+    } catch (err) {
+      setUnmountError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnmountingSlug(null);
+    }
+  }
 
   const isClosed = task.status === "completed" || task.status === "killed";
   const taskEvents = events
@@ -91,6 +110,10 @@ export function TaskInspectorDrawer({
                 </button>
               )}
             </div>
+
+            {unmountError && (
+              <span style={{ fontSize: 12, color: "var(--status-failed)" }}>{unmountError}</span>
+            )}
 
             {task.mounts.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
@@ -166,35 +189,51 @@ export function TaskInspectorDrawer({
                       )}
                     </div>
                   )}
-                  {desktop && m.status === "mounted" && (
+                  {m.status === "mounted" && (desktop || !isClosed) && (
                     <div className={ui.row}>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        onClick={() => {
-                          const node = nodes.find((n) => n.id === m.nodeId);
-                          void desktop.openIde({
-                            worktreePath: m.worktreePath,
-                            sshHost: node?.sshHost ?? null,
-                            editor: "cursor",
-                          });
-                        }}
-                      >
-                        <ExternalLink size={12} /> Open IDE
-                      </button>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        onClick={() => {
-                          const node = nodes.find((n) => n.id === m.nodeId);
-                          void desktop.openTerminal({
-                            worktreePath: m.worktreePath,
-                            sshHost: node?.sshHost ?? null,
-                          });
-                        }}
-                      >
-                        <Terminal size={12} /> Terminal
-                      </button>
+                      {desktop && (
+                        <>
+                          <button
+                            type="button"
+                            className={ui.btn}
+                            onClick={() => {
+                              const node = nodes.find((n) => n.id === m.nodeId);
+                              void desktop.openIde({
+                                worktreePath: m.worktreePath,
+                                sshHost: node?.sshHost ?? null,
+                                editor: "cursor",
+                              });
+                            }}
+                          >
+                            <ExternalLink size={12} /> Open IDE
+                          </button>
+                          <button
+                            type="button"
+                            className={ui.btn}
+                            onClick={() => {
+                              const node = nodes.find((n) => n.id === m.nodeId);
+                              void desktop.openTerminal({
+                                worktreePath: m.worktreePath,
+                                sshHost: node?.sshHost ?? null,
+                              });
+                            }}
+                          >
+                            <Terminal size={12} /> Terminal
+                          </button>
+                        </>
+                      )}
+                      {!isClosed && (
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ color: "var(--status-failed)", fontSize: 12 }}
+                          disabled={unmountingSlug === m.mountSlug}
+                          onClick={() => void handleUnmount(m.mountSlug)}
+                        >
+                          <Trash2 size={12} />
+                          {unmountingSlug === m.mountSlug ? "Unmounting..." : "Unmount"}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

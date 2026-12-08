@@ -3,6 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
+import {
+  removeDaemonPidFile,
+  resolveDaemonAuthToken,
+  writeDaemonPidFile,
+} from "./runtime-security.js";
 import { VaelServer } from "./server.js";
 
 function parseArgs(argv: string[]): {
@@ -10,11 +15,13 @@ function parseArgs(argv: string[]): {
   port: number;
   dataDir: string;
   authToken?: string;
+  allowInsecureNoAuth: boolean;
 } {
   let host = process.env.VAEL_HOST ?? "127.0.0.1";
   let port = Number(process.env.VAEL_PORT ?? "7420");
   let dataDir = process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael");
   let authToken = process.env.VAEL_AUTH_TOKEN;
+  let allowInsecureNoAuth = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -31,10 +38,12 @@ function parseArgs(argv: string[]): {
     } else if (arg === "--token" && next) {
       authToken = next;
       i += 1;
+    } else if (arg === "--allow-insecure-no-auth") {
+      allowInsecureNoAuth = true;
     }
   }
 
-  return { host, port, dataDir, authToken };
+  return { host, port, dataDir, authToken, allowInsecureNoAuth };
 }
 
 async function main() {
@@ -44,6 +53,13 @@ async function main() {
     level: process.env.VAEL_LOG_LEVEL ?? "info",
   });
 
+  const auth = await resolveDaemonAuthToken({
+    host: opts.host,
+    dataDir: opts.dataDir,
+    explicitToken: opts.authToken,
+    allowInsecureNoAuth: opts.allowInsecureNoAuth,
+  });
+
   const controlPlane = new VaelControlPlane({
     dataDir: opts.dataDir,
     logger,
@@ -51,14 +67,39 @@ async function main() {
   const server = new VaelServer(controlPlane, {
     host: opts.host,
     port: opts.port,
-    authToken: opts.authToken,
+    authToken: auth.token,
   });
 
   const bound = await server.start();
-  logger.info({ url: bound.url, wsUrl: bound.wsUrl, dataDir: opts.dataDir }, "vaeld started");
+  await writeDaemonPidFile(opts.dataDir, {
+    pid: process.pid,
+    host: bound.host,
+    port: bound.port,
+    url: bound.url,
+    startedAt: Date.now(),
+  });
+
+  logger.info(
+    {
+      url: bound.url,
+      wsUrl: bound.wsUrl,
+      dataDir: opts.dataDir,
+      authSource: auth.source,
+    },
+    "vaeld started",
+  );
+  if (auth.source === "generated" || auth.source === "persisted") {
+    console.log(
+      `[vaeld security] Non-loopback host (${opts.host}) protected with bearer token (${auth.source}): ${auth.token}`,
+    );
+    if (auth.tokenFilePath) {
+      console.log(`[vaeld security] Token file: ${auth.tokenFilePath}`);
+    }
+  }
 
   const shutdown = async (signal: string) => {
     logger.info({ signal }, "Shutting down vaeld");
+    await removeDaemonPidFile(opts.dataDir, process.pid);
     await server.stop();
     process.exit(0);
   };

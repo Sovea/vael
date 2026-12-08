@@ -90,6 +90,15 @@ export const RegisterRepoInputSchema = z.object({
 });
 export type RegisterRepoInput = z.infer<typeof RegisterRepoInputSchema>;
 
+export const UpdateRepoInputSchema = z.object({
+  name: z.string().min(1).optional(),
+  defaultBranch: z.string().min(1).optional(),
+  summary: z.string().max(1000).optional(),
+  stack: z.array(z.string().min(1)).optional(),
+  envCopyPatterns: z.array(z.string().min(1)).optional(),
+});
+export type UpdateRepoInput = z.infer<typeof UpdateRepoInputSchema>;
+
 export const CreateTaskInputSchema = z
   .object({
     title: z.string().optional(),

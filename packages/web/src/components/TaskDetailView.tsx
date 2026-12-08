@@ -19,6 +19,7 @@ import {
   PanelLeft,
   PanelRight,
   Plus,
+  RotateCcw,
   Shield,
   Skull,
   Sparkles,
@@ -434,6 +435,8 @@ function RunTurn({
   primaryPendingDecisionId,
   agentDisplayName,
   profileDisplayName,
+  canRetry,
+  onRetryRun,
 }: {
   run: RunRecord;
   prevRun: RunRecord | null;
@@ -442,7 +445,10 @@ function RunTurn({
   primaryPendingDecisionId: string | null;
   agentDisplayName: string;
   profileDisplayName: string | null;
+  canRetry: boolean;
+  onRetryRun: (runId: string) => Promise<void>;
 }) {
+  const [retrying, setRetrying] = useState(false);
   const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
     const assistantParts: string[] = [];
     const thoughtParts: string[] = [];
@@ -595,7 +601,7 @@ function RunTurn({
               <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Working...</span>
             ) : null}
 
-            {run.errorMessage && (
+            {(run.errorMessage || run.status === "cancelled") && (
               <div
                 style={{
                   padding: "10px 14px",
@@ -604,9 +610,31 @@ function RunTurn({
                   borderRadius: "var(--radius-sm)",
                   color: "var(--status-failed)",
                   fontSize: 12.5,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
                 }}
               >
-                {run.errorMessage}
+                <span>{run.errorMessage ?? "Run was cancelled."}</span>
+                {canRetry && (run.status === "failed" || run.status === "cancelled") && (
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    style={{ fontSize: 12, padding: "4px 10px", flexShrink: 0 }}
+                    disabled={retrying}
+                    onClick={async () => {
+                      setRetrying(true);
+                      try {
+                        await onRetryRun(run.id);
+                      } finally {
+                        setRetrying(false);
+                      }
+                    }}
+                  >
+                    <RotateCcw size={12} /> {retrying ? "Retrying..." : "Retry"}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -751,7 +779,7 @@ function RunTurn({
           <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Thinking...</span>
         ) : null}
 
-        {run.errorMessage && (
+        {(run.errorMessage || run.status === "cancelled") && (
           <div
             style={{
               padding: "10px 14px",
@@ -760,9 +788,31 @@ function RunTurn({
               borderRadius: "var(--radius-sm)",
               color: "var(--status-failed)",
               fontSize: 12.5,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
             }}
           >
-            {run.errorMessage}
+            <span>{run.errorMessage ?? "Run was cancelled."}</span>
+            {canRetry && (run.status === "failed" || run.status === "cancelled") && (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ fontSize: 12, padding: "4px 10px", flexShrink: 0 }}
+                disabled={retrying}
+                onClick={async () => {
+                  setRetrying(true);
+                  try {
+                    await onRetryRun(run.id);
+                  } finally {
+                    setRetrying(false);
+                  }
+                }}
+              >
+                <RotateCcw size={12} /> {retrying ? "Retrying..." : "Retry"}
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -945,6 +995,11 @@ export function TaskDetailView({
 
   async function handleCancelRun(runId: string) {
     await vaelApi.cancelRun(runId);
+    await refreshTasks();
+  }
+
+  async function handleRetryRun(runId: string) {
+    await vaelApi.retryRun(runId);
     await refreshTasks();
   }
 
@@ -1176,6 +1231,8 @@ export function TaskDetailView({
                 profileDisplayName={
                   run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
                 }
+                canRetry={!isClosed && !activeRun}
+                onRetryRun={handleRetryRun}
               />
             ))
           )}

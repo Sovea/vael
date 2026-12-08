@@ -34,6 +34,7 @@ import {
   StartAgentAuthInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
+  UpdateRepoInputSchema,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
   VaelError,
@@ -280,6 +281,17 @@ export class VaelServer {
       return c.json({ repo }, 201);
     });
 
+    app.patch("/api/repos/:id", async (c) => {
+      const body = UpdateRepoInputSchema.parse(await c.req.json());
+      const repo = this.controlPlane.updateRepo(c.req.param("id"), body);
+      return c.json({ repo });
+    });
+
+    app.delete("/api/repos/:id", (c) => {
+      const result = this.controlPlane.deleteRepo(c.req.param("id"));
+      return c.json(result);
+    });
+
     // --- Tasks ---
     app.get("/api/tasks", (c) => {
       const rawStatus = c.req.query("status");
@@ -371,6 +383,11 @@ export class VaelServer {
     app.post("/api/runs/:runId/cancel", async (c) => {
       const run = await this.controlPlane.cancelRun(c.req.param("runId"));
       return c.json({ run });
+    });
+
+    app.post("/api/runs/:runId/retry", async (c) => {
+      const run = await this.controlPlane.retryRun(c.req.param("runId"));
+      return c.json({ run }, 201);
     });
 
     app.post("/api/decisions/:id/respond", async (c) => {

@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { VaelControlPlane, VaelServer } from "@vael/daemon";
+import {
+  isPidAlive,
+  readDaemonPidFile,
+  removeDaemonPidFile,
+  resolveDaemonAuthToken,
+  VaelControlPlane,
+  VaelServer,
+  writeDaemonPidFile,
+} from "@vael/daemon";
 import { VaelNodeWsClient } from "@vael/node";
 import type {
   AgentCatalogEntry,
@@ -52,24 +60,95 @@ function createProgram(): Command {
       "Data directory",
       process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
     )
-    .action(async (opts: { host: string; port: string; dataDir: string }) => {
-      const globalOpts = program.opts<{ token?: string }>();
-      const cp = new VaelControlPlane({ dataDir: opts.dataDir });
-      const server = new VaelServer(cp, {
-        host: opts.host,
-        port: Number(opts.port),
-        authToken: globalOpts.token,
-      });
-      const bound = await server.start();
-      console.log(`vaeld listening on ${bound.url} (ws: ${bound.wsUrl})`);
-      console.log(`dataDir: ${opts.dataDir}`);
+    .option(
+      "--allow-insecure-no-auth",
+      "Allow unauthenticated binding on non-loopback hosts",
+      false,
+    )
+    .action(
+      async (opts: {
+        host: string;
+        port: string;
+        dataDir: string;
+        allowInsecureNoAuth: boolean;
+      }) => {
+        const globalOpts = program.opts<{ token?: string }>();
+        const auth = await resolveDaemonAuthToken({
+          host: opts.host,
+          dataDir: opts.dataDir,
+          explicitToken: globalOpts.token,
+          allowInsecureNoAuth: opts.allowInsecureNoAuth,
+        });
+        const cp = new VaelControlPlane({ dataDir: opts.dataDir });
+        const server = new VaelServer(cp, {
+          host: opts.host,
+          port: Number(opts.port),
+          authToken: auth.token,
+        });
+        const bound = await server.start();
+        await writeDaemonPidFile(opts.dataDir, {
+          pid: process.pid,
+          host: bound.host,
+          port: bound.port,
+          url: bound.url,
+          startedAt: Date.now(),
+        });
+        console.log(`vaeld listening on ${bound.url} (ws: ${bound.wsUrl})`);
+        console.log(`dataDir: ${opts.dataDir}`);
+        if (auth.source === "generated" || auth.source === "persisted") {
+          console.log(`Auth token (${auth.source}, required for non-loopback bind): ${auth.token}`);
+          if (auth.tokenFilePath) {
+            console.log(`Token file: ${auth.tokenFilePath}`);
+          }
+        }
 
-      const shutdown = async () => {
-        await server.stop();
-        process.exit(0);
-      };
-      process.on("SIGINT", () => void shutdown());
-      process.on("SIGTERM", () => void shutdown());
+        const shutdown = async () => {
+          await removeDaemonPidFile(opts.dataDir, process.pid);
+          await server.stop();
+          process.exit(0);
+        };
+        process.on("SIGINT", () => void shutdown());
+        process.on("SIGTERM", () => void shutdown());
+      },
+    );
+
+  daemonCmd
+    .command("status")
+    .description("Check local vaeld daemon status")
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const info = await readDaemonPidFile(opts.dataDir);
+      const running = info ? isPidAlive(info.pid) : false;
+      printOutput({ running, info }, () => {
+        if (running && info) {
+          console.log(`vaeld is running (pid=${info.pid}, url=${info.url})`);
+        } else {
+          console.log("vaeld is not running.");
+        }
+      });
+    });
+
+  daemonCmd
+    .command("stop")
+    .description("Stop the local vaeld daemon tracked in vaeld.pid")
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const info = await readDaemonPidFile(opts.dataDir);
+      if (!info || !isPidAlive(info.pid)) {
+        await removeDaemonPidFile(opts.dataDir);
+        console.log("vaeld is not running.");
+        return;
+      }
+      process.kill(info.pid, "SIGTERM");
+      console.log(`Sent SIGTERM to vaeld (pid=${info.pid}).`);
     });
 
   // --- health ---

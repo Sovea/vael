@@ -67,6 +67,7 @@ import {
   type TaskRepoDiff,
   type TaskRepoRecord,
   type TaskStatus,
+  type UpdateRepoInput,
   type UpdateTaskInput,
   type UpsertAgentProfileInput,
   VaelError,
@@ -257,6 +258,7 @@ export class VaelControlPlane {
   }
 
   async start(): Promise<void> {
+    this.reconcileOrphanedRunsOnStartup();
     await this.reconcileNode(this.localNodeId);
     await this.flushOutbox();
 
@@ -268,6 +270,76 @@ export class VaelControlPlane {
       }, this.outboxPollIntervalMs);
       this.outboxTimer.unref();
     }
+  }
+
+  /**
+   * Marks any in-flight runs left behind by a prior crash or daemon restart as failed
+   * so they never remain stuck in "running" and can be resumed with one-click Retry.
+   */
+  private reconcileOrphanedRunsOnStartup(): void {
+    const staleRuns = this.db
+      .select()
+      .from(runs)
+      .where(inArray(runs.status, ["queued", "starting", "running"]))
+      .all()
+      .filter((r) => !this.activeRunPromises.has(r.id));
+
+    if (staleRuns.length === 0) return;
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    const affectedTaskIds = new Set<string>();
+
+    this.sqlite.transaction(() => {
+      for (const r of staleRuns) {
+        affectedTaskIds.add(r.taskId);
+        this.db
+          .update(runs)
+          .set({
+            status: "failed",
+            currentDispatchId: null,
+            errorMessage: "Interrupted by daemon restart — click Retry to resume.",
+            endedAt: now,
+          })
+          .where(eq(runs.id, r.id))
+          .run();
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId: r.taskId,
+            runId: r.id,
+            nodeId: r.nodeId,
+            type: "run.failed",
+            payload: {
+              runId: r.id,
+              alias: r.alias,
+              error: "Interrupted by daemon restart — click Retry to resume.",
+              recoveredOnStartup: true,
+            },
+            now,
+          }),
+        );
+      }
+
+      for (const taskId of affectedTaskIds) {
+        const taskRow = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+        if (taskRow?.status !== "active") continue;
+        const pendingDecs = this.db
+          .select()
+          .from(decisions)
+          .where(and(eq(decisions.taskId, taskId), eq(decisions.status, "pending")))
+          .all();
+        if (pendingDecs.length > 0) continue;
+
+        this.db
+          .update(tasks)
+          .set({ status: "failed", updatedAt: now })
+          .where(eq(tasks.id, taskId))
+          .run();
+      }
+    })();
+
+    this.emitEvents(emitted);
   }
 
   stop(): void {
@@ -1355,6 +1427,77 @@ export class VaelControlPlane {
 
     this.emitEvents(emitted);
     return this.getRepo(repoId);
+  }
+
+  updateRepo(repoIdOrSlug: string, input: UpdateRepoInput): RepoWithLocations {
+    const existing = this.getRepo(repoIdOrSlug);
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+
+    this.sqlite.transaction(() => {
+      this.db
+        .update(repos)
+        .set({
+          name: input.name?.trim() ?? existing.name,
+          defaultBranch: input.defaultBranch?.trim() ?? existing.defaultBranch,
+          summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
+          stackJson:
+            input.stack !== undefined
+              ? JSON.stringify(input.stack)
+              : JSON.stringify(existing.stack),
+          envCopyPatterns:
+            input.envCopyPatterns !== undefined
+              ? JSON.stringify(input.envCopyPatterns.map((p) => p.trim()).filter(Boolean))
+              : JSON.stringify(existing.envCopyPatterns),
+          updatedAt: now,
+        })
+        .where(eq(repos.id, existing.id))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          type: "repo.updated",
+          payload: { repoId: existing.id, slug: existing.slug },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return this.getRepo(existing.id);
+  }
+
+  deleteRepo(repoIdOrSlug: string): { deleted: boolean; id: string } {
+    const existing = this.getRepo(repoIdOrSlug);
+    const activeMounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.repoId, existing.id), eq(taskRepos.status, "mounted")))
+      .all();
+    if (activeMounts.length > 0) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot remove repository '${existing.slug}' while it is mounted on ${activeMounts.length} active task(s). Unmount or close those tasks first.`,
+      );
+    }
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      // Remove historical unmounted/cleaned mount records so FK constraints do not block repo removal
+      this.db.delete(taskRepos).where(eq(taskRepos.repoId, existing.id)).run();
+      this.db.delete(repos).where(eq(repos.id, existing.id)).run();
+      emitted.push(
+        this.insertEventInTx({
+          type: "repo.deleted",
+          payload: { repoId: existing.id, slug: existing.slug },
+          now,
+        }),
+      );
+    })();
+
+    this.emitEvents(emitted);
+    return { deleted: true, id: existing.id };
   }
 
   getRepo(repoIdOrSlug: string): RepoWithLocations {
@@ -3128,6 +3271,34 @@ export class VaelControlPlane {
     }
     void this.maybeWakeWaitingParents(run.taskId);
     return this.getRun(runId);
+  }
+
+  async retryRun(runId: string): Promise<RunRecord> {
+    const original = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!original) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    if (
+      original.status === "running" ||
+      original.status === "starting" ||
+      original.status === "queued"
+    ) {
+      throw new VaelError("CONFLICT", `Run '${runId}' is already '${original.status}'`);
+    }
+    return this.startRun(original.taskId, {
+      parentRunId: original.parentRunId ?? undefined,
+      profileId: original.profileId ?? undefined,
+      nodeId: original.nodeId,
+      alias: original.alias,
+      role: original.role as RunRole,
+      agentId: original.agentId,
+      model: original.model,
+      cwdScope: original.cwdScope,
+      prompt: original.prompt,
+      permissionMode: (original.permissionMode as PermissionMode) || "auto_edits",
+      providerOptions: parseStringRecord(original.providerOptionsJson),
+      reuseSession: true,
+    });
   }
 
   // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
