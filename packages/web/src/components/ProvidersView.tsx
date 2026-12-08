@@ -1353,7 +1353,8 @@ function ProviderDetailPane({
 
         <div className={styles.settingRow}>
           <div className={styles.settingHeader}>
-            <span className={styles.settingTitle}>Permissions</span>
+            <span className={styles.settingTitle}>Tool approval</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Vael · approval</span>
           </div>
           <PermissionModeSegmented
             value={agent.permissionMode}

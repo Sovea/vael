@@ -561,11 +561,11 @@ export function ChatComposer({
             </Popover.Portal>
           </Popover.Root>
 
-          {/* Permission Mode Pill (Base UI Select) */}
+          {/* Vael Tool Approval Policy Pill (Base UI Select) */}
           {activeProvider && (
             <VaelSelect
               variant="pill"
-              ariaLabel="Permission Policy"
+              ariaLabel="Tool Approval Policy"
               prefix={<Shield size={12} />}
               value={permissionMode}
               onChange={(val) => handlePermissionChange(val as PermissionMode)}

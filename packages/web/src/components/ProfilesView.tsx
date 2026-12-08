@@ -510,7 +510,7 @@ export function ProfilesView() {
 
               {!draft.readOnly && (
                 <div className={ui.field}>
-                  <span className={ui.fieldLabel}>Permission policy</span>
+                  <span className={ui.fieldLabel}>Tool approval (Vael)</span>
                   <PermissionModeSegmented
                     value={draft.permissionMode}
                     onChange={(m) => setDraft({ ...draft, permissionMode: m })}

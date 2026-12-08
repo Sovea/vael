@@ -131,19 +131,22 @@ export const PERMISSION_MODE_META: Record<
   { label: string; shortLabel: string; description: string }
 > = {
   ask: {
-    label: "Ask First",
+    label: "Ask every tool",
     shortLabel: "Ask",
-    description: "Never auto-approve privileged tool requests; escalate to Vael Decisions.",
+    description:
+      "Vael prompts for your approval whenever the agent requests permission to run a tool.",
   },
   auto_edits: {
-    label: "Auto-Accept Edits",
-    shortLabel: "Auto-Edit",
-    description: "Automatically permit workspace reads and file edits while keeping guardrails.",
+    label: "Auto-approve edits",
+    shortLabel: "Auto-Edits",
+    description:
+      "Vael auto-approves reads and file edits, and prompts you before shell or privileged commands.",
   },
   full_auto: {
-    label: "Full Auto",
-    shortLabel: "Full Auto",
-    description: "Unattended autonomous execution inside isolated worktrees.",
+    label: "Auto-approve all",
+    shortLabel: "Auto-All",
+    description:
+      "Vael auto-approves every tool permission request from the agent inside isolated worktrees.",
   },
 };
 
@@ -164,19 +167,19 @@ export function PermissionModeSegmented({
       options={[
         {
           value: "ask",
-          label: "Ask First",
+          label: "Ask every tool",
           icon: <ShieldAlert size={13} />,
           title: PERMISSION_MODE_META.ask.description,
         },
         {
           value: "auto_edits",
-          label: "Auto-Edit",
+          label: "Auto-approve edits",
           icon: <Shield size={13} />,
           title: PERMISSION_MODE_META.auto_edits.description,
         },
         {
           value: "full_auto",
-          label: "Full Auto",
+          label: "Auto-approve all",
           icon: <ShieldCheck size={13} />,
           title: PERMISSION_MODE_META.full_auto.description,
         },
