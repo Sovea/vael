@@ -6,12 +6,15 @@ import {
   type NodeCleanupTaskRequest,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
+  type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeReconcileRequest,
+  type NodeShipMountRequest,
   type NodeUnmountRepoRequest,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
+  type RespondPermissionInput,
 } from "@vael/shared";
 import WebSocket from "ws";
 import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
@@ -314,15 +317,37 @@ export class VaelNodeWsClient {
         return { ok: true };
       case "node.getRepoDiff":
         return await this.localNode.getRepoDiff(params as NodeGetRepoDiffRequest);
+      case "node.getMountGitStatus":
+        return await this.localNode.getMountGitStatus(params as NodeGetMountGitStatusRequest);
+      case "node.shipMount":
+        return await this.localNode.shipMount(params as NodeShipMountRequest);
       case "node.executeRun": {
         const input = params as NodeExecuteRunRequest;
-        await this.localNode.executeRun(input, (event) => {
-          this.sendNotification("node.runEvent", {
-            runId: input.runId,
-            dispatchId: input.dispatchId,
-            event,
-          });
-        });
+        await this.localNode.executeRun(
+          input,
+          (event) => {
+            this.sendNotification("node.runEvent", {
+              runId: input.runId,
+              dispatchId: input.dispatchId,
+              event,
+            });
+          },
+          (request) => {
+            this.sendNotification("node.permissionRequest", {
+              runId: input.runId,
+              request,
+            });
+          },
+        );
+        return { ok: true };
+      }
+      case "node.respondRunPermission": {
+        const p = params as {
+          runId: string;
+          requestId: string;
+          response: RespondPermissionInput;
+        };
+        await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
         return { ok: true };
       }
       case "node.cancelRun": {

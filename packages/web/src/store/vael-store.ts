@@ -6,9 +6,11 @@ import type {
   AuthSessionState,
   GlobalSettings,
   NodeRecord,
+  PendingPermissionRequest,
   RelayAuthCallbackResult,
   RepoWithLocations,
   RespondAuthElicitationInput,
+  RespondPermissionInput,
   StartAgentAuthInput,
   TaskDetail,
   UpsertAgentProfileInput,
@@ -40,9 +42,11 @@ interface VaelStoreState {
   probeResults: Record<string, AgentProbeResult>;
   agentProgress: Record<string, AgentSetupProgress>;
   authSessions: Record<string, AuthSessionState>;
+  pendingPermissions: PendingPermissionRequest[];
   repos: RepoWithLocations[];
   tasks: TaskDetail[];
   events: VaelEvent[];
+  loadedTaskEvents: Record<string, boolean>;
   errorBanner: string | null;
 
   setTheme: (theme: "dark" | "light") => void;
@@ -54,6 +58,12 @@ interface VaelStoreState {
   clearError: () => void;
 
   bootstrap: () => Promise<void>;
+  loadTaskEvents: (taskId: string) => Promise<void>;
+  respondRunPermission: (
+    runId: string,
+    requestId: string,
+    input: RespondPermissionInput,
+  ) => Promise<void>;
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
@@ -139,9 +149,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   probeResults: {},
   agentProgress: {},
   authSessions: {},
+  pendingPermissions: [],
   repos: [],
   tasks: [],
   events: [],
+  loadedTaskEvents: {},
   errorBanner: null,
 
   setTheme(theme) {
@@ -163,6 +175,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   selectTask(taskId) {
     set({ nav: "tasks", selectedTaskId: taskId, draftMode: taskId === null });
+    if (taskId) {
+      void get().loadTaskEvents(taskId);
+    }
   },
 
   openNewTaskDraft() {
@@ -184,16 +199,25 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async bootstrap() {
     try {
-      const [settingsRes, nodesRes, reposRes, tasksRes, agentsRes, profilesRes, eventsRes] =
-        await Promise.all([
-          vaelApi.getSettings(),
-          vaelApi.listNodes(),
-          vaelApi.listRepos(),
-          vaelApi.listTasks(),
-          vaelApi.listAgents(false),
-          vaelApi.listProfiles(false),
-          vaelApi.listEvents(0),
-        ]);
+      const [
+        settingsRes,
+        nodesRes,
+        reposRes,
+        tasksRes,
+        agentsRes,
+        profilesRes,
+        permsRes,
+        eventsRes,
+      ] = await Promise.all([
+        vaelApi.getSettings(),
+        vaelApi.listNodes(),
+        vaelApi.listRepos(),
+        vaelApi.listTasks(),
+        vaelApi.listAgents(false),
+        vaelApi.listProfiles(false),
+        vaelApi.listPendingPermissions(),
+        vaelApi.listEvents(0, undefined, 1000),
+      ]);
 
       const maxSeq = eventsRes.events[eventsRes.events.length - 1]?.seq ?? 0;
       const tasks = tasksRes.tasks;
@@ -215,16 +239,46 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         tasks,
         agents: agentsRes.agents,
         profiles: profilesRes.profiles,
+        pendingPermissions: permsRes.permissions,
         events: eventsRes.events,
-        lastSeq: maxSeq,
+        lastSeq: Math.max(get().lastSeq, maxSeq),
         selectedTaskId: nextSelected,
         draftMode: nextSelected === null,
         errorBanner: null,
       });
       syncTrayBadge(tasks);
+      if (nextSelected) {
+        void get().loadTaskEvents(nextSelected);
+      }
     } catch (err) {
       set({ errorBanner: err instanceof Error ? err.message : String(err) });
     }
+  },
+
+  async loadTaskEvents(taskId) {
+    if (get().loadedTaskEvents[taskId]) return;
+    try {
+      const { events: taskEvents } = await vaelApi.listEvents(0, taskId, 2000);
+      set((s) => {
+        const bySeq = new Map<number, VaelEvent>();
+        for (const ev of s.events) bySeq.set(ev.seq, ev);
+        for (const ev of taskEvents) bySeq.set(ev.seq, ev);
+        const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-4000);
+        return {
+          events: merged,
+          loadedTaskEvents: { ...s.loadedTaskEvents, [taskId]: true },
+        };
+      });
+    } catch {
+      // Non-fatal: persisted run transcripts still render directly from task.runs
+    }
+  },
+
+  async respondRunPermission(runId, requestId, input) {
+    await vaelApi.respondRunPermission(runId, requestId, input);
+    set((s) => ({
+      pendingPermissions: s.pendingPermissions.filter((p) => p.requestId !== requestId),
+    }));
   },
 
   async refreshTasks() {
@@ -418,6 +472,35 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             }));
             if (authState.status === "completed") {
               void get().refreshAgents(false);
+            }
+            return;
+          }
+          if (parsed.method === "vael.permissionRequest" && parsed.params) {
+            const perm = parsed.params as PendingPermissionRequest;
+            set((s) => ({
+              pendingPermissions: [
+                ...s.pendingPermissions.filter((p) => p.requestId !== perm.requestId),
+                perm,
+              ],
+            }));
+            const desktop = getDesktopBridge();
+            if (desktop) {
+              desktop.notify({
+                title: "Vael — Tool Approval Needed",
+                body: perm.toolTitle,
+                taskId: perm.taskId,
+              });
+            }
+            return;
+          }
+          if (parsed.method === "vael.permissionResolved" && parsed.params) {
+            const p = parsed.params as { requestId?: string };
+            if (p.requestId) {
+              set((s) => ({
+                pendingPermissions: s.pendingPermissions.filter(
+                  (item) => item.requestId !== p.requestId,
+                ),
+              }));
             }
             return;
           }

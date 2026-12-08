@@ -158,6 +158,22 @@ export const PortLeaseSchema = z.object({
 });
 export type PortLease = z.infer<typeof PortLeaseSchema>;
 
+export const RunToolCallRecordSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  status: z.enum(["running", "completed", "failed"]),
+  input: z.unknown().optional(),
+  output: z.unknown().optional(),
+});
+export type RunToolCallRecord = z.infer<typeof RunToolCallRecordSchema>;
+
+export const RunTranscriptSchema = z.object({
+  assistantText: z.string().default(""),
+  thoughtText: z.string().default(""),
+  tools: z.array(RunToolCallRecordSchema).default([]),
+});
+export type RunTranscript = z.infer<typeof RunTranscriptSchema>;
+
 export const RunRecordSchema = z.object({
   id: z.string(),
   taskId: z.string(),
@@ -177,6 +193,7 @@ export const RunRecordSchema = z.object({
   status: RunStatusSchema,
   waitingForRunIds: z.array(z.string()).default([]),
   summary: z.string().nullable(),
+  transcript: RunTranscriptSchema.nullable().optional(),
   errorMessage: z.string().nullable(),
   tokenUsage: z.record(z.string(), z.unknown()).nullable(),
   createdAt: z.number().int(),
@@ -184,6 +201,26 @@ export const RunRecordSchema = z.object({
   endedAt: z.number().int().nullable(),
 });
 export type RunRecord = z.infer<typeof RunRecordSchema>;
+
+export const PendingPermissionOptionSchema = z.object({
+  optionId: z.string(),
+  name: z.string(),
+  kind: z.string(),
+});
+export type PendingPermissionOption = z.infer<typeof PendingPermissionOptionSchema>;
+
+export const PendingPermissionRequestSchema = z.object({
+  requestId: z.string(),
+  taskId: z.string(),
+  runId: z.string(),
+  nodeId: z.string(),
+  toolTitle: z.string(),
+  toolKind: z.string().nullable().optional(),
+  rawInput: z.unknown().optional(),
+  options: z.array(PendingPermissionOptionSchema),
+  createdAt: z.number().int(),
+});
+export type PendingPermissionRequest = z.infer<typeof PendingPermissionRequestSchema>;
 
 export const ProviderSessionRecordSchema = z.object({
   id: z.string(),
@@ -537,3 +574,19 @@ export const TaskRepoDiffSchema = z.object({
   error: z.string().nullable().default(null),
 });
 export type TaskRepoDiff = z.infer<typeof TaskRepoDiffSchema>;
+
+export const MountGitStatusSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+  dirtyFilesCount: z.number().int().nonnegative(),
+  stagedCount: z.number().int().nonnegative(),
+  untrackedCount: z.number().int().nonnegative(),
+  aheadCount: z.number().int().nonnegative(),
+  hasUpstream: z.boolean(),
+  headSha: z.string().nullable().optional(),
+  error: z.string().nullable().default(null),
+});
+export type MountGitStatus = z.infer<typeof MountGitStatusSchema>;

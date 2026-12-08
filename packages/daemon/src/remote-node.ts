@@ -5,20 +5,26 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   type DiscoveredRepo,
+  type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
+  type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeShipMountRequest,
+  type NodeShipMountResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingPermissionRequest,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
+  type RespondPermissionInput,
   type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
@@ -43,6 +49,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   private readonly runEventListeners = new Map<
     string,
     (event: NormalizedRunEvent) => void | Promise<void>
+  >();
+  private readonly permissionListeners = new Map<
+    string,
+    (request: PendingPermissionRequest) => void | Promise<void>
   >();
   private readonly installProgressListeners = new Map<
     string,
@@ -74,6 +84,16 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
   }
 
+  async handlePermissionRequestNotification(
+    runId: string,
+    request: PendingPermissionRequest,
+  ): Promise<void> {
+    const listener = this.permissionListeners.get(runId);
+    if (listener) {
+      await listener(request);
+    }
+  }
+
   handleAgentProgressNotification(progress: AgentSetupProgress): void {
     const listener = this.installProgressListeners.get(progress.agentId);
     if (listener) {
@@ -99,6 +119,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
       this.pending.delete(id);
     }
     this.runEventListeners.clear();
+    this.permissionListeners.clear();
     this.installProgressListeners.clear();
     this.authStateListeners.clear();
   }
@@ -235,16 +256,37 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.call<TaskRepoDiff>("node.getRepoDiff", input, 60_000);
   }
 
+  getMountGitStatus(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus> {
+    return this.call<MountGitStatus>("node.getMountGitStatus", input, 30_000);
+  }
+
+  shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
+    return this.call<NodeShipMountResult>("node.shipMount", input, 120_000);
+  }
+
   async executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
+    onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
   ): Promise<void> {
     this.runEventListeners.set(input.runId, onEvent);
+    if (onPermissionRequest) {
+      this.permissionListeners.set(input.runId, onPermissionRequest);
+    }
     try {
       await this.call("node.executeRun", input, 3_600_000);
     } finally {
       this.runEventListeners.delete(input.runId);
+      this.permissionListeners.delete(input.runId);
     }
+  }
+
+  async respondRunPermission(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<void> {
+    await this.call("node.respondRunPermission", { runId, requestId, response }, 30_000);
   }
 
   async cancelRun(runId: string): Promise<void> {

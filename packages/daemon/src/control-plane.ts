@@ -26,14 +26,17 @@ import {
   GlobalSettingsSchema,
   KeyedAsyncLock,
   type MarkTaskReadyInput,
+  type MountGitStatus,
   type MountTaskRepoInput,
   type NodeCleanupTaskRequest,
   type NodeExecutor,
   type NodeMcpServerSpec,
   type NodeRecord,
   type NodeRepoRecord,
+  type NodeShipMountResult,
   type NormalizedRunEvent,
   type OutboxCommandRecord,
+  type PendingPermissionRequest,
   type PermissionMode,
   type PortLease,
   type ProcessGroupRecord,
@@ -48,10 +51,14 @@ import {
   type RequestDecisionInput,
   type RespondAuthElicitationInput,
   type RespondDecisionInput,
+  type RespondPermissionInput,
   type RunRecord,
   type RunRole,
   type RunStatus,
+  type RunToolCallRecord,
+  type RunTranscript,
   type ScanReposInput,
+  type ShipMountInput,
   type StartAgentAuthInput,
   type StartRunInput,
   slugify,
@@ -208,6 +215,7 @@ export class VaelControlPlane {
   private readonly listeners = new Set<EventListener>();
   private readonly transientListeners = new Set<TransientListener>();
   private readonly authSessions = new Map<string, AuthSessionState>();
+  private readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly localNodeId: string;
@@ -1909,6 +1917,179 @@ export class VaelControlPlane {
     );
   }
 
+  async getTaskShipStatus(taskId: string): Promise<MountGitStatus[]> {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
+    const activeMounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .orderBy(asc(taskRepos.mountedAt))
+      .all();
+
+    return Promise.all(
+      activeMounts.map(async (mount) => {
+        const executor = this.executors.get(mount.nodeId);
+        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
+        if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
+          return {
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            nodeId: mount.nodeId,
+            branchName: mount.branchName,
+            baseRef: mount.baseRef,
+            dirtyFilesCount: 0,
+            stagedCount: 0,
+            untrackedCount: 0,
+            aheadCount: 0,
+            hasUpstream: false,
+            headSha: null,
+            error: `Execution node '${mount.nodeId}' is offline`,
+          };
+        }
+        return executor.getMountGitStatus({
+          mountId: mount.id,
+          mountSlug: mount.mountSlug,
+          nodeId: mount.nodeId,
+          worktreePath: mount.worktreePath,
+          branchName: mount.branchName,
+          baseRef: mount.baseRef,
+        });
+      }),
+    );
+  }
+
+  async shipTaskMount(
+    taskId: string,
+    mountId: string,
+    input: ShipMountInput,
+  ): Promise<NodeShipMountResult> {
+    const mount = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.id, mountId)))
+      .get();
+    if (mount?.status !== "mounted") {
+      throw new VaelError("NOT_FOUND", `Mounted repository '${mountId}' not found on task`);
+    }
+    const executor = this.getOnlineExecutor(mount.nodeId);
+    if (!executor.shipMount) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${mount.nodeId}' does not support Git shipping`,
+      );
+    }
+
+    const result = await executor.shipMount({
+      repoId: mount.repoId,
+      mountId: mount.id,
+      mountSlug: mount.mountSlug,
+      worktreePath: mount.worktreePath,
+      branchName: mount.branchName,
+      baseRef: mount.baseRef,
+      action: input.action,
+      commitMessage: input.commitMessage,
+      prTitle: input.prTitle,
+      prBody: input.prBody,
+      draft: input.draft,
+    });
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      emitted.push(
+        this.insertEventInTx({
+          taskId,
+          nodeId: mount.nodeId,
+          type: "task.repo.shipped",
+          payload: {
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            action: result.action,
+            branchName: result.branchName,
+            committed: result.committed,
+            commitSha: result.commitSha,
+            pushed: result.pushed,
+            prUrl: result.prUrl,
+            message: result.message,
+          },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+
+    if (result.prUrl) {
+      this.publishArtifact(
+        taskId,
+        {
+          kind: "pr",
+          title: input.prTitle?.trim() || `PR: ${mount.mountSlug} (${mount.branchName})`,
+          status: "info",
+          pathOrUrl: result.prUrl,
+          metadata: {
+            mountId: mount.id,
+            mountSlug: mount.mountSlug,
+            branchName: mount.branchName,
+            commitSha: result.commitSha,
+          },
+        },
+        { nodeId: mount.nodeId },
+      );
+    }
+
+    return result;
+  }
+
+  listPendingPermissions(taskId?: string): PendingPermissionRequest[] {
+    const all = [...this.pendingPermissions.values()];
+    return taskId ? all.filter((p) => p.taskId === taskId) : all;
+  }
+
+  async respondRunPermission(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<{ ok: boolean }> {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending || pending.runId !== runId) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending permission request '${requestId}' for run '${runId}'`,
+      );
+    }
+    const executor = this.getOnlineExecutor(pending.nodeId);
+    if (!executor.respondRunPermission) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${pending.nodeId}' does not support interactive permission responses`,
+      );
+    }
+    this.pendingPermissions.delete(requestId);
+    this.emitTransient("vael.permissionResolved", {
+      requestId,
+      taskId: pending.taskId,
+      runId,
+    });
+    await executor.respondRunPermission(runId, requestId, response);
+    return { ok: true };
+  }
+
+  private clearPendingPermissionsForRun(runId: string): void {
+    for (const [reqId, req] of this.pendingPermissions.entries()) {
+      if (req.runId !== runId) continue;
+      this.pendingPermissions.delete(reqId);
+      this.emitTransient("vael.permissionResolved", {
+        requestId: reqId,
+        taskId: req.taskId,
+        runId,
+      });
+    }
+  }
+
   async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
     return this.taskLock.withLock(taskId, async () => {
       const mount = this.db
@@ -2500,6 +2681,20 @@ export class VaelControlPlane {
     mcpServers: NodeMcpServerSpec[];
   }): Promise<void> {
     let lastDeltaChunks: string[] = [];
+    const assistantParts: string[] = [];
+    const thoughtParts: string[] = [];
+    const toolMap = new Map<string, RunToolCallRecord>();
+
+    const buildTranscriptJson = (fallbackSummary?: string): string => {
+      const assistantText = (assistantParts.join("") || fallbackSummary || "").slice(0, 200_000);
+      const thoughtText = thoughtParts.join("").slice(0, 100_000);
+      const transcript: RunTranscript = {
+        assistantText,
+        thoughtText,
+        tools: [...toolMap.values()].slice(0, 200),
+      };
+      return JSON.stringify(transcript);
+    };
 
     const handleEvent = async (ev: NormalizedRunEvent) => {
       // Dispatch fencing: silently ignore stale/cancelled dispatch events
@@ -2587,8 +2782,11 @@ export class VaelControlPlane {
         })();
       } else if (ev.kind === "delta") {
         if (ev.channel === "assistant") {
+          assistantParts.push(ev.text);
           lastDeltaChunks.push(ev.text);
           if (lastDeltaChunks.length > 50) lastDeltaChunks = lastDeltaChunks.slice(-50);
+        } else {
+          thoughtParts.push(ev.text);
         }
         this.sqlite.transaction(() => {
           emitted.push(
@@ -2603,6 +2801,28 @@ export class VaelControlPlane {
           );
         })();
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
+        if (ev.kind === "tool_use") {
+          const id = ev.toolCallId || `tool_${toolMap.size + 1}`;
+          toolMap.set(id, {
+            id,
+            name: ev.name,
+            status: "running",
+            input: ev.input,
+          });
+        } else {
+          const existing = toolMap.get(ev.toolCallId);
+          if (existing) {
+            existing.status = ev.status;
+            existing.output = ev.output;
+          } else if (ev.toolCallId) {
+            toolMap.set(ev.toolCallId, {
+              id: ev.toolCallId,
+              name: ev.toolCallId,
+              status: ev.status,
+              output: ev.output,
+            });
+          }
+        }
         this.sqlite.transaction(() => {
           emitted.push(
             this.insertEventInTx({
@@ -2623,6 +2843,7 @@ export class VaelControlPlane {
           .run();
       } else if (ev.kind === "finished") {
         const summary = ev.summary ?? lastDeltaChunks.join("").trim().slice(0, 1000);
+        const transcriptJson = buildTranscriptJson(summary);
         this.sqlite.transaction(() => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
           if (!fresh || fresh.currentDispatchId !== params.dispatchId) return;
@@ -2642,6 +2863,7 @@ export class VaelControlPlane {
             .set({
               status: nextStatus,
               summary: summary || fresh.summary,
+              transcriptJson,
               providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
               endedAt:
                 nextStatus === "waiting_decision" || nextStatus === "waiting_children" ? null : now,
@@ -2691,10 +2913,11 @@ export class VaelControlPlane {
           }
         })();
       } else if (ev.kind === "error") {
+        const transcriptJson = buildTranscriptJson();
         this.sqlite.transaction(() => {
           this.db
             .update(runs)
-            .set({ status: "failed", errorMessage: ev.message, endedAt: now })
+            .set({ status: "failed", transcriptJson, errorMessage: ev.message, endedAt: now })
             .where(eq(runs.id, params.runId))
             .run();
           emitted.push(
@@ -2715,6 +2938,11 @@ export class VaelControlPlane {
       }
 
       this.emitEvents(emitted);
+    };
+
+    const handlePermissionRequest = (req: PendingPermissionRequest) => {
+      this.pendingPermissions.set(req.requestId, req);
+      this.emitTransient("vael.permissionRequest", req);
     };
 
     try {
@@ -2739,6 +2967,7 @@ export class VaelControlPlane {
           mcpServers: params.mcpServers,
         },
         handleEvent,
+        handlePermissionRequest,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2749,11 +2978,12 @@ export class VaelControlPlane {
         current.status !== "failed"
       ) {
         const now = Date.now();
+        const transcriptJson = buildTranscriptJson();
         const emitted: VaelEvent[] = [];
         this.sqlite.transaction(() => {
           this.db
             .update(runs)
-            .set({ status: "failed", errorMessage: msg, endedAt: now })
+            .set({ status: "failed", transcriptJson, errorMessage: msg, endedAt: now })
             .where(eq(runs.id, params.runId))
             .run();
           if (current.role === "lead") {
@@ -2777,6 +3007,7 @@ export class VaelControlPlane {
         this.emitEvents(emitted);
       }
     } finally {
+      this.clearPendingPermissionsForRun(params.runId);
       this.revokeTokensForRun(params.runId);
     }
   }
@@ -2864,6 +3095,7 @@ export class VaelControlPlane {
     if (!run) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
+    this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
     const now = Date.now();
     const emitted: VaelEvent[] = [];
@@ -3001,7 +3233,9 @@ export class VaelControlPlane {
   }
 
   private async maybeWakeWaitingParents(taskId: string): Promise<void> {
+    if (!this.sqlite.open) return;
     await this.taskLock.withLock(`wake:${taskId}`, async () => {
+      if (!this.sqlite.open) return;
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task || task.status === "completed" || task.status === "killed") return;
 
@@ -3444,6 +3678,22 @@ export class VaelControlPlane {
         return this.getTask(taskId);
       }
 
+      // Guard against silently discarding uncommitted worktree edits when completing a task
+      if (input.mode === "completed" && !input.force) {
+        const statuses = await this.getTaskShipStatus(taskId);
+        const dirtyMounts = statuses.filter((s) => s.dirtyFilesCount > 0);
+        if (dirtyMounts.length > 0) {
+          const summary = dirtyMounts
+            .map((m) => `${m.mountSlug} (${m.dirtyFilesCount} uncommitted)`)
+            .join(", ");
+          throw new VaelError(
+            "CONFLICT",
+            `Cannot clean up completed task while worktrees have uncommitted changes: ${summary}. Commit/push in Diff Inspector first, or pass force=true to discard.`,
+            { dirtyMounts },
+          );
+        }
+      }
+
       // Cancel any in-flight runs first
       const liveRuns = this.db
         .select()
@@ -3451,11 +3701,18 @@ export class VaelControlPlane {
         .where(
           and(
             eq(runs.taskId, taskId),
-            inArray(runs.status, ["queued", "starting", "running", "waiting_decision"]),
+            inArray(runs.status, [
+              "queued",
+              "starting",
+              "running",
+              "waiting_decision",
+              "waiting_children",
+            ]),
           ),
         )
         .all();
       for (const r of liveRuns) {
+        this.clearPendingPermissionsForRun(r.id);
         this.revokeTokensForRun(r.id);
         const exec = this.executors.get(r.nodeId);
         if (exec) {
@@ -3991,6 +4248,14 @@ export class VaelControlPlane {
   }
 
   private mapRunRow(row: typeof runs.$inferSelect): RunRecord {
+    let transcript: RunTranscript | null = null;
+    if (row.transcriptJson) {
+      try {
+        transcript = JSON.parse(row.transcriptJson) as RunTranscript;
+      } catch {
+        transcript = null;
+      }
+    }
     return {
       id: row.id,
       taskId: row.taskId,
@@ -4010,6 +4275,7 @@ export class VaelControlPlane {
       status: row.status as RunStatus,
       waitingForRunIds: parseJsonArray(row.waitingForRunIdsJson),
       summary: row.summary,
+      transcript,
       errorMessage: row.errorMessage,
       tokenUsage: row.tokenUsageJson ? parseJsonRecord(row.tokenUsageJson) : null,
       createdAt: row.createdAt,

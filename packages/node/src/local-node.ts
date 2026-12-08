@@ -6,20 +6,26 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   type DiscoveredRepo,
+  type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
+  type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeShipMountRequest,
+  type NodeShipMountResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingPermissionRequest,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
+  type RespondPermissionInput,
   type TaskRepoDiff,
   VaelError,
 } from "@vael/shared";
@@ -199,9 +205,18 @@ export class LocalInProcessNode implements NodeExecutor {
     return collectWorktreeDiff(input);
   }
 
+  getMountGitStatus(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus> {
+    return this.worktreeManager.getMountGitStatus(input);
+  }
+
+  shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
+    return this.worktreeManager.shipMount(input);
+  }
+
   async executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
+    onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
   ): Promise<void> {
     const adapter = this.adapters.find((a) => a.canHandle(input.agentId));
     if (!adapter) {
@@ -210,10 +225,33 @@ export class LocalInProcessNode implements NodeExecutor {
     const workspaceDir = this.worktreeManager.getWorkspaceDir(input.taskId);
     const resolvedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
     await adapter.execute({
+      nodeId: this.descriptor.id,
       request: input,
       resolvedCwd,
       onEvent,
+      onPermissionRequest,
     });
+  }
+
+  async respondRunPermission(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<void> {
+    for (const adapter of this.adapters) {
+      if (adapter.respondPermission) {
+        try {
+          await adapter.respondPermission(runId, requestId, response);
+          return;
+        } catch {
+          // Try next adapter
+        }
+      }
+    }
+    throw new VaelError(
+      "NOT_FOUND",
+      `No pending permission request '${requestId}' for run '${runId}'`,
+    );
   }
 
   async cancelRun(runId: string): Promise<void> {

@@ -13,8 +13,10 @@ import {
   type AuthLoopbackTarget,
   type AuthSessionState,
   createPrefixedId,
+  type PendingPermissionRequest,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
+  type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
 import { terminateProcessGroup } from "../../process-groups.js";
@@ -336,6 +338,51 @@ export function extractSessionCapabilities(raw: unknown): {
 interface ActiveAcpProcess {
   pgid: number;
   close: () => void;
+  alwaysAllowedKeys: Set<string>;
+  pendingPermissions: Map<string, (resp: RespondPermissionInput) => void>;
+}
+
+function extractUsageFromPayload(raw: unknown): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+} | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const usageObj = (obj.usage && typeof obj.usage === "object" ? obj.usage : obj) as Record<
+    string,
+    unknown
+  >;
+
+  const num = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = usageObj[k];
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        return Math.round(v);
+      }
+    }
+    return undefined;
+  };
+
+  const inputTokens = num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "used");
+  const outputTokens = num(
+    "outputTokens",
+    "output_tokens",
+    "completionTokens",
+    "completion_tokens",
+  );
+  const cachedInputTokens = num(
+    "cachedInputTokens",
+    "cached_input_tokens",
+    "cachedReadTokens",
+    "cacheReadInputTokens",
+    "cache_read_input_tokens",
+  );
+
+  if (inputTokens === undefined && outputTokens === undefined && cachedInputTokens === undefined) {
+    return null;
+  }
+  return { inputTokens, outputTokens, cachedInputTokens };
 }
 
 interface ActiveAuthFlow {
@@ -468,34 +515,51 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
             output: update.rawOutput,
           });
         }
+      } else if (kind === "usage_update" || kind === "usage") {
+        const usage = extractUsageFromPayload(update);
+        if (usage) {
+          await ctx.onEvent({ kind: "usage", ...usage });
+        }
       }
     });
+
+    const activeProc: ActiveAcpProcess = {
+      pgid,
+      close: () => conn.close(),
+      alwaysAllowedKeys: new Set<string>(),
+      pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
+    };
 
     // Enforce run's configured permissionMode ("full_auto" | "auto_edits" | "ask")
     clientApp.onRequest("session/request_permission", async (rawCtx: unknown) => {
       const ctxObj = rawCtx as {
         params?: {
-          toolCall?: { title?: string; kind?: string };
+          toolCall?: { title?: string; kind?: string; rawInput?: unknown };
           options?: Array<{ optionId?: string; kind?: string; name?: string }>;
         };
-        toolCall?: { title?: string; kind?: string };
+        toolCall?: { title?: string; kind?: string; rawInput?: unknown };
         options?: Array<{ optionId?: string; kind?: string; name?: string }>;
       };
       const p = ctxObj?.params ?? ctxObj;
       const options = Array.isArray(p?.options) ? p.options : [];
       const mode = ctx.request.permissionMode ?? "auto_edits";
+      const toolTitle = String(p?.toolCall?.title ?? p?.toolCall?.kind ?? "Tool execution");
+      const toolKind = String(p?.toolCall?.kind ?? "").toLowerCase();
+      const allowKey = toolKind || toolTitle.toLowerCase();
 
-      const pickAllow = () =>
-        options.find((o) => o.kind === "allow_always") ??
-        options.find((o) => o.kind === "allow_once") ??
-        options[0];
+      const pickAllow = (preferAlways = true) =>
+        (preferAlways
+          ? (options.find((o) => o.kind === "allow_always") ??
+            options.find((o) => o.kind === "allow_once"))
+          : (options.find((o) => o.kind === "allow_once") ??
+            options.find((o) => o.kind === "allow_always"))) ?? options[0];
 
       const pickReject = () =>
         options.find((o) => o.kind === "reject_once") ??
         options.find((o) => o.kind === "reject_always");
 
-      if (mode === "full_auto") {
-        const chosen = pickAllow();
+      if (mode === "full_auto" || activeProc.alwaysAllowedKeys.has(allowKey)) {
+        const chosen = pickAllow(true);
         if (chosen?.optionId) {
           return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
         }
@@ -503,34 +567,77 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
 
       if (mode === "auto_edits") {
-        const kind = String(p?.toolCall?.kind ?? "").toLowerCase();
         const isSafeEditOrRead =
-          kind === "" ||
-          kind === "read" ||
-          kind === "search" ||
-          kind === "edit" ||
-          kind === "write" ||
-          kind === "think" ||
-          kind === "fetch";
+          toolKind === "" ||
+          toolKind === "read" ||
+          toolKind === "search" ||
+          toolKind === "edit" ||
+          toolKind === "write" ||
+          toolKind === "think" ||
+          toolKind === "fetch";
         if (isSafeEditOrRead) {
-          const chosen =
-            options.find((o) => o.kind === "allow_once") ??
-            options.find((o) => o.kind === "allow_always") ??
-            options[0];
+          const chosen = pickAllow(false);
           if (chosen?.optionId) {
             return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
           }
         }
-        // For shell execution / destructive tools under auto_edits, prefer allow_once if no reject_once,
-        // otherwise select allow_once only when non-destructive or reject safely if explicitly ask-only
-        const chosen = options.find((o) => o.kind === "allow_once") ?? options[0];
-        if (chosen?.optionId) {
-          return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
-        }
-        return { outcome: { outcome: "cancelled" as const } };
       }
 
-      // mode === "ask": never auto-approve privileged tool calls silently; reject so agent escalates via vael_request_decision
+      // Interactive approval path for "ask" mode or privileged tools under "auto_edits"
+      if (ctx.onPermissionRequest) {
+        const requestId = createPrefixedId("perm");
+        const normalizedOptions = options
+          .filter((o): o is { optionId: string; kind?: string; name?: string } =>
+            Boolean(o?.optionId),
+          )
+          .map((o) => ({
+            optionId: o.optionId,
+            name: o.name ?? o.kind ?? o.optionId,
+            kind: o.kind ?? "allow_once",
+          }));
+
+        const permRequest: PendingPermissionRequest = {
+          requestId,
+          taskId: ctx.request.taskId,
+          runId: ctx.request.runId,
+          nodeId: ctx.nodeId,
+          toolTitle,
+          toolKind: toolKind || null,
+          rawInput: p?.toolCall?.rawInput,
+          options: normalizedOptions,
+          createdAt: Date.now(),
+        };
+
+        const humanDecision = await new Promise<RespondPermissionInput>((resolve) => {
+          activeProc.pendingPermissions.set(requestId, resolve);
+          void Promise.resolve(ctx.onPermissionRequest?.(permRequest)).catch(() => {
+            if (activeProc.pendingPermissions.delete(requestId)) {
+              resolve({ decision: "reject" });
+            }
+          });
+        });
+
+        if (humanDecision.optionId) {
+          const matched = normalizedOptions.find((o) => o.optionId === humanDecision.optionId);
+          if (matched?.kind === "allow_always") {
+            activeProc.alwaysAllowedKeys.add(allowKey);
+          }
+          return { outcome: { outcome: "selected" as const, optionId: humanDecision.optionId } };
+        }
+        if (humanDecision.decision === "allow_always") {
+          activeProc.alwaysAllowedKeys.add(allowKey);
+          const chosen = pickAllow(true);
+          if (chosen?.optionId) {
+            return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+          }
+        } else if (humanDecision.decision === "allow_once") {
+          const chosen = pickAllow(false);
+          if (chosen?.optionId) {
+            return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+          }
+        }
+      }
+
       const rejected = pickReject();
       if (rejected?.optionId) {
         return { outcome: { outcome: "selected" as const, optionId: rejected.optionId } };
@@ -540,10 +647,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const stream = acpV1.ndJsonStream(writable, readable);
     const conn = clientApp.connect(stream);
-    this.activeRuns.set(ctx.request.runId, {
-      pgid,
-      close: () => conn.close(),
-    });
+    this.activeRuns.set(ctx.request.runId, activeProc);
 
     try {
       const initRes = (await conn.agent.request("initialize", {
@@ -572,12 +676,29 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
               : ctx.request.resumeProviderSessionId;
           sessionRes = resumed ?? {};
         } catch {
-          const created = (await conn.agent.request("session/new", {
-            cwd: ctx.resolvedCwd,
-            mcpServers,
-          })) as Record<string, unknown>;
-          sessionId = String(created.sessionId);
-          sessionRes = created;
+          // Graceful fallback to ACP v1 session/load before creating a brand-new session
+          try {
+            const loaded = (await conn.agent.request(
+              "session/load" as Parameters<typeof conn.agent.request>[0],
+              {
+                sessionId: ctx.request.resumeProviderSessionId,
+                cwd: ctx.resolvedCwd,
+                mcpServers,
+              } as unknown as Parameters<typeof conn.agent.request>[1],
+            )) as Record<string, unknown>;
+            sessionId =
+              typeof loaded?.sessionId === "string"
+                ? loaded.sessionId
+                : ctx.request.resumeProviderSessionId;
+            sessionRes = loaded ?? {};
+          } catch {
+            const created = (await conn.agent.request("session/new", {
+              cwd: ctx.resolvedCwd,
+              mcpServers,
+            })) as Record<string, unknown>;
+            sessionId = String(created.sessionId);
+            sessionRes = created;
+          }
         }
       } else {
         const created = (await conn.agent.request("session/new", {
@@ -661,7 +782,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const promptRes = (await conn.agent.request("session/prompt", {
         sessionId,
         prompt: [{ type: "text", text: effectivePrompt }],
-      })) as { stopReason?: string };
+      })) as { stopReason?: string; usage?: unknown };
+
+      const promptUsage = extractUsageFromPayload(promptRes);
+      if (promptUsage) {
+        await ctx.onEvent({ kind: "usage", ...promptUsage });
+      }
 
       await ctx.onEvent({
         kind: "finished",
@@ -677,6 +803,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       });
       throw err;
     } finally {
+      for (const resolve of activeProc.pendingPermissions.values()) {
+        resolve({ decision: "reject" });
+      }
+      activeProc.pendingPermissions.clear();
       this.activeRuns.delete(ctx.request.runId);
       conn.close();
       await terminateProcessGroup(pgid, 2_000);
@@ -1220,9 +1350,30 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
   }
 
+  async respondPermission(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<void> {
+    const active = this.activeRuns.get(runId);
+    const resolve = active?.pendingPermissions.get(requestId);
+    if (!active || !resolve) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending permission request '${requestId}' for run '${runId}'`,
+      );
+    }
+    active.pendingPermissions.delete(requestId);
+    resolve(response);
+  }
+
   async cancel(runId: string): Promise<void> {
     const active = this.activeRuns.get(runId);
     if (!active) return;
+    for (const resolve of active.pendingPermissions.values()) {
+      resolve({ decision: "reject" });
+    }
+    active.pendingPermissions.clear();
     this.activeRuns.delete(runId);
     active.close();
     await terminateProcessGroup(active.pgid, 2_000);

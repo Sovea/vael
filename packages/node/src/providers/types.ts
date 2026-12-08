@@ -1,16 +1,29 @@
 import path from "node:path";
-import { type NodeExecuteRunRequest, type NormalizedRunEvent, VaelError } from "@vael/shared";
+import {
+  type NodeExecuteRunRequest,
+  type NormalizedRunEvent,
+  type PendingPermissionRequest,
+  type RespondPermissionInput,
+  VaelError,
+} from "@vael/shared";
 
 export interface AgentRunExecutionContext {
+  nodeId: string;
   request: NodeExecuteRunRequest;
   resolvedCwd: string;
   onEvent: (event: NormalizedRunEvent) => void | Promise<void>;
+  onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>;
 }
 
 export interface AgentRuntimeAdapter {
   readonly id: string;
   canHandle(agentId: string): boolean;
   execute(ctx: AgentRunExecutionContext): Promise<void>;
+  respondPermission?(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<void>;
   cancel(runId: string): Promise<void>;
 }
 

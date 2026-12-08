@@ -20,6 +20,7 @@ import {
   MountTaskRepoInputSchema,
   type NodeDescriptor,
   type NormalizedRunEvent,
+  type PendingPermissionRequest,
   PROTOCOL_VERSION,
   PublishArtifactInputSchema,
   RegisterRepoInputSchema,
@@ -27,7 +28,9 @@ import {
   RequestDecisionInputSchema,
   RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
+  RespondPermissionInputSchema,
   ScanReposInputSchema,
+  ShipMountInputSchema,
   StartAgentAuthInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
@@ -304,6 +307,36 @@ export class VaelServer {
     app.get("/api/tasks/:id/diff", async (c) => {
       const diffs = await this.controlPlane.getTaskDiff(c.req.param("id"));
       return c.json({ diffs });
+    });
+
+    app.get("/api/tasks/:id/ship-status", async (c) => {
+      const statuses = await this.controlPlane.getTaskShipStatus(c.req.param("id"));
+      return c.json({ statuses });
+    });
+
+    app.post("/api/tasks/:id/mounts/:mountId/ship", async (c) => {
+      const body = ShipMountInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.shipTaskMount(
+        c.req.param("id"),
+        c.req.param("mountId"),
+        body,
+      );
+      return c.json({ result });
+    });
+
+    app.get("/api/permissions", (c) => {
+      const taskId = c.req.query("taskId");
+      return c.json({ permissions: this.controlPlane.listPendingPermissions(taskId) });
+    });
+
+    app.post("/api/runs/:runId/permissions/:requestId/respond", async (c) => {
+      const body = RespondPermissionInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.respondRunPermission(
+        c.req.param("runId"),
+        c.req.param("requestId"),
+        body,
+      );
+      return c.json(result);
     });
 
     app.post("/api/tasks/:id/mounts", async (c) => {
@@ -632,6 +665,13 @@ export class VaelServer {
           const params = msg.params as { runId?: string; event?: NormalizedRunEvent } | undefined;
           if (params?.runId && params.event) {
             await remoteExecutor.handleRunEventNotification(params.runId, params.event);
+          }
+        } else if (msg.method === "node.permissionRequest" && remoteExecutor) {
+          const params = msg.params as
+            | { runId?: string; request?: PendingPermissionRequest }
+            | undefined;
+          if (params?.runId && params.request) {
+            await remoteExecutor.handlePermissionRequestNotification(params.runId, params.request);
           }
         } else if (msg.method === "node.agentProgress" && remoteExecutor) {
           const params = msg.params as { progress?: AgentSetupProgress } | undefined;

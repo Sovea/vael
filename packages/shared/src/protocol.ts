@@ -10,6 +10,8 @@ import {
   type AuthSessionState,
   DecisionOptionSchema,
   DiscoveredSkillSchema,
+  type MountGitStatus,
+  type PendingPermissionRequest,
   PermissionModeSchema,
   RepoSourceModeSchema,
   RunRoleSchema,
@@ -131,6 +133,7 @@ export const CloseTaskInputSchema = z.object({
   mode: z.enum(["completed", "killed"]),
   reason: z.string().optional(),
   deleteBranches: z.boolean().default(true),
+  force: z.boolean().default(false),
   clientRequestId: z.string().min(1).optional(),
 });
 export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
@@ -416,6 +419,60 @@ export const RelayAuthCallbackResultSchema = z.object({
 });
 export type RelayAuthCallbackResult = z.infer<typeof RelayAuthCallbackResultSchema>;
 
+export const RespondPermissionInputSchema = z.object({
+  optionId: z.string().min(1).optional(),
+  decision: z.enum(["allow_once", "allow_always", "reject"]).optional(),
+});
+export type RespondPermissionInput = z.infer<typeof RespondPermissionInputSchema>;
+
+export const ShipMountActionSchema = z.enum(["commit", "push", "pr"]);
+export type ShipMountAction = z.infer<typeof ShipMountActionSchema>;
+
+export const ShipMountInputSchema = z.object({
+  action: ShipMountActionSchema,
+  commitMessage: z.string().max(500).optional(),
+  prTitle: z.string().max(200).optional(),
+  prBody: z.string().max(8000).optional(),
+  draft: z.boolean().default(false),
+});
+export type ShipMountInput = z.infer<typeof ShipMountInputSchema>;
+
+export const NodeGetMountGitStatusRequestSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+});
+export type NodeGetMountGitStatusRequest = z.infer<typeof NodeGetMountGitStatusRequestSchema>;
+
+export const NodeShipMountRequestSchema = z.object({
+  repoId: z.string(),
+  mountId: z.string(),
+  mountSlug: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  baseRef: z.string(),
+  action: ShipMountActionSchema,
+  commitMessage: z.string().optional(),
+  prTitle: z.string().optional(),
+  prBody: z.string().optional(),
+  draft: z.boolean().default(false),
+});
+export type NodeShipMountRequest = z.infer<typeof NodeShipMountRequestSchema>;
+
+export const NodeShipMountResultSchema = z.object({
+  action: ShipMountActionSchema,
+  branchName: z.string(),
+  committed: z.boolean(),
+  commitSha: z.string().nullable(),
+  pushed: z.boolean(),
+  prUrl: z.string().nullable(),
+  message: z.string(),
+});
+export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
@@ -463,9 +520,17 @@ export interface NodeExecutor {
   mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult>;
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void>;
   getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff>;
+  getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;
+  shipMount?(input: NodeShipMountRequest): Promise<NodeShipMountResult>;
   executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
+    onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+  ): Promise<void>;
+  respondRunPermission?(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
   ): Promise<void>;
   cancelRun(runId: string): Promise<void>;
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult>;

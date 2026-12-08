@@ -141,6 +141,7 @@ export const runs = sqliteTable("runs", {
   waitingForRunIdsJson: text("waiting_for_run_ids_json").notNull().default("[]"),
   resumeNote: text("resume_note"),
   summary: text("summary"),
+  transcriptJson: text("transcript_json"),
   errorMessage: text("error_message"),
   tokenUsageJson: text("token_usage_json"),
   createdAt: integer("created_at").notNull(),

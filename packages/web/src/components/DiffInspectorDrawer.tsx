@@ -1,13 +1,18 @@
 import { PatchDiff } from "@pierre/diffs/react";
-import type { TaskDiffFile, TaskRepoDiff } from "@vael/shared";
+import type { MountGitStatus, ShipMountAction, TaskDiffFile, TaskRepoDiff } from "@vael/shared";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Columns2,
+  ExternalLink,
   FileDiff,
   GitBranch,
+  GitCommitHorizontal,
+  GitPullRequest,
   RefreshCw,
   Rows2,
+  Upload,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -95,7 +100,16 @@ export function DiffInspectorDrawer({
   embedded?: boolean;
 }) {
   const theme = useVaelStore((s) => s.theme);
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const [diffs, setDiffs] = useState<TaskRepoDiff[]>([]);
+  const [statusesByMount, setStatusesByMount] = useState<Record<string, MountGitStatus>>({});
+  const [openShipMountId, setOpenShipMountId] = useState<string | null>(null);
+  const [commitMsgByMount, setCommitMsgByMount] = useState<Record<string, string>>({});
+  const [prTitleByMount, setPrTitleByMount] = useState<Record<string, string>>({});
+  const [shippingMountId, setShippingMountId] = useState<string | null>(null);
+  const [shipResultByMount, setShipResultByMount] = useState<
+    Record<string, { kind: "ok" | "error"; message: string; prUrl?: string | null }>
+  >({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">("unified");
@@ -104,14 +118,58 @@ export function DiffInspectorDrawer({
     setLoading(true);
     setError(null);
     try {
-      const res = await vaelApi.getTaskDiff(taskId);
-      setDiffs(res.diffs);
+      const [diffRes, statusRes] = await Promise.all([
+        vaelApi.getTaskDiff(taskId),
+        vaelApi.getTaskShipStatus(taskId),
+      ]);
+      setDiffs(diffRes.diffs);
+      const map: Record<string, MountGitStatus> = {};
+      for (const s of statusRes.statuses) {
+        map[s.mountId] = s;
+      }
+      setStatusesByMount(map);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
   }, [taskId]);
+
+  async function handleShip(repo: TaskRepoDiff, action: ShipMountAction) {
+    setShippingMountId(repo.mountId);
+    setShipResultByMount((prev) => {
+      const next = { ...prev };
+      delete next[repo.mountId];
+      return next;
+    });
+    try {
+      const { result } = await vaelApi.shipTaskMount(taskId, repo.mountId, {
+        action,
+        commitMessage: commitMsgByMount[repo.mountId]?.trim() || undefined,
+        prTitle: prTitleByMount[repo.mountId]?.trim() || undefined,
+        draft: false,
+      });
+      setShipResultByMount((prev) => ({
+        ...prev,
+        [repo.mountId]: {
+          kind: "ok",
+          message: result.message,
+          prUrl: result.prUrl,
+        },
+      }));
+      await Promise.all([load(), refreshTasks()]);
+    } catch (err) {
+      setShipResultByMount((prev) => ({
+        ...prev,
+        [repo.mountId]: {
+          kind: "error",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    } finally {
+      setShippingMountId(null);
+    }
+  }
 
   useEffect(() => {
     if (refreshKey >= 0) {
@@ -180,41 +238,167 @@ export function DiffInspectorDrawer({
             <span>No mounted repositories on this task yet.</span>
           </div>
         ) : (
-          diffs.map((repo) => (
-            <div key={repo.mountId} className={styles.repoGroup}>
-              <div className={styles.repoHeader}>
-                <div className={ui.row} style={{ minWidth: 0 }}>
-                  <strong className="mono">{repo.mountSlug}</strong>
-                  <span className={ui.monoChip}>
-                    <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                    {repo.branchName}
-                  </span>
-                  <span className={ui.monoChip}>{repo.nodeId}</span>
-                </div>
-                <span className={styles.stats}>
-                  <span className={styles.add}>+{repo.totalAdditions}</span>
-                  <span className={styles.del}>-{repo.totalDeletions}</span>
-                </span>
-              </div>
+          diffs.map((repo) => {
+            const gitStatus = statusesByMount[repo.mountId];
+            const shipOpen = openShipMountId === repo.mountId;
+            const shipResult = shipResultByMount[repo.mountId];
+            const isShipping = shippingMountId === repo.mountId;
 
-              {repo.error ? (
-                <div
-                  className={ui.card}
-                  style={{ padding: 10, fontSize: 12, color: "var(--status-decision)" }}
-                >
-                  {repo.error}
+            return (
+              <div key={repo.mountId} className={styles.repoGroup}>
+                <div className={styles.repoHeader}>
+                  <div className={ui.row} style={{ minWidth: 0, flexWrap: "wrap" }}>
+                    <strong className="mono">{repo.mountSlug}</strong>
+                    <span className={ui.monoChip}>
+                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                      {repo.branchName}
+                    </span>
+                    {gitStatus && gitStatus.dirtyFilesCount > 0 && (
+                      <span className={ui.badge} data-tone="decision">
+                        {gitStatus.dirtyFilesCount} uncommitted
+                      </span>
+                    )}
+                    {gitStatus && gitStatus.aheadCount > 0 && (
+                      <span className={ui.badge} data-tone="active">
+                        {gitStatus.aheadCount} ahead
+                      </span>
+                    )}
+                    {gitStatus?.hasUpstream && (
+                      <span className={ui.badge} data-tone="review">
+                        pushed
+                      </span>
+                    )}
+                  </div>
+                  <div className={ui.row} style={{ gap: 8 }}>
+                    <span className={styles.stats}>
+                      <span className={styles.add}>+{repo.totalAdditions}</span>
+                      <span className={styles.del}>-{repo.totalDeletions}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className={shipOpen ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => setOpenShipMountId(shipOpen ? null : repo.mountId)}
+                    >
+                      <Upload size={11} /> Ship
+                    </button>
+                  </div>
                 </div>
-              ) : repo.files.length === 0 ? (
-                <div style={{ padding: "4px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                  Working tree clean relative to <code>{repo.baseRef}</code>.
-                </div>
-              ) : (
-                repo.files.map((file) => (
-                  <FileDiffCard key={file.path} file={file} diffStyle={diffStyle} theme={theme} />
-                ))
-              )}
-            </div>
-          ))
+
+                {shipOpen && (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-md)",
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--bg-surface)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <input
+                      className={ui.input}
+                      style={{ fontSize: 12, padding: "6px 9px" }}
+                      placeholder={`Commit message (e.g. feat(${repo.mountSlug}): ...)`}
+                      value={commitMsgByMount[repo.mountId] ?? ""}
+                      onChange={(e) =>
+                        setCommitMsgByMount((prev) => ({ ...prev, [repo.mountId]: e.target.value }))
+                      }
+                    />
+                    <input
+                      className={ui.input}
+                      style={{ fontSize: 12, padding: "6px 9px" }}
+                      placeholder="Optional PR title (defaults to commit message)"
+                      value={prTitleByMount[repo.mountId] ?? ""}
+                      onChange={(e) =>
+                        setPrTitleByMount((prev) => ({ ...prev, [repo.mountId]: e.target.value }))
+                      }
+                    />
+                    <div className={ui.row} style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        style={{ fontSize: 12, padding: "5px 10px" }}
+                        disabled={isShipping}
+                        onClick={() => void handleShip(repo, "commit")}
+                      >
+                        <GitCommitHorizontal size={12} /> Commit
+                      </button>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        style={{ fontSize: 12, padding: "5px 10px" }}
+                        disabled={isShipping}
+                        onClick={() => void handleShip(repo, "push")}
+                      >
+                        <Upload size={12} /> Push
+                      </button>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        style={{ fontSize: 12, padding: "5px 10px" }}
+                        disabled={isShipping}
+                        onClick={() => void handleShip(repo, "pr")}
+                      >
+                        <GitPullRequest size={12} /> {isShipping ? "Shipping..." : "Push & PR"}
+                      </button>
+                    </div>
+                    {shipResult && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color:
+                            shipResult.kind === "ok"
+                              ? "var(--status-active)"
+                              : "var(--status-failed)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        {shipResult.kind === "ok" && <Check size={12} />}
+                        <span>{shipResult.message}</span>
+                        {shipResult.prUrl && (
+                          <a
+                            href={shipResult.prUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{
+                              color: "var(--brand-gold)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            Open PR <ExternalLink size={11} />
+                          </a>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {repo.error ? (
+                  <div
+                    className={ui.card}
+                    style={{ padding: 10, fontSize: 12, color: "var(--status-decision)" }}
+                  >
+                    {repo.error}
+                  </div>
+                ) : repo.files.length === 0 ? (
+                  <div style={{ padding: "4px 8px", fontSize: 12, color: "var(--text-muted)" }}>
+                    Working tree clean relative to <code>{repo.baseRef}</code>.
+                  </div>
+                ) : (
+                  repo.files.map((file) => (
+                    <FileDiffCard key={file.path} file={file} diffStyle={diffStyle} theme={theme} />
+                  ))
+                )}
+              </div>
+            );
+          })
         )}
       </div>
     </aside>

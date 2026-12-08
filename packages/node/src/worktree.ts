@@ -1,17 +1,26 @@
+import { execFile } from "node:child_process";
 import { access, copyFile, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   KeyedAsyncLock,
+  type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
+  type NodeGetMountGitStatusRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeShipMountRequest,
+  type NodeShipMountResult,
   type NodeUnmountRepoRequest,
   shortTaskId,
   VaelError,
 } from "@vael/shared";
+
+const execFileAsync = promisify(execFile);
+
 import { execGit, hasGitRef, listWorktrees, resolveBaseRef, tryExecGit } from "./git.js";
 import { isProcessGroupAlive, terminateProcessGroup } from "./process-groups.js";
 import { projectWorkspaceContext } from "./workspace-projection.js";
@@ -256,6 +265,186 @@ export class WorktreeManager {
       deletedBranches,
       removedWorkspace: hadWorkspace,
     };
+  }
+
+  async getMountGitStatus(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus> {
+    if (!(await pathExists(input.worktreePath))) {
+      return {
+        mountId: input.mountId,
+        mountSlug: input.mountSlug,
+        nodeId: input.nodeId,
+        branchName: input.branchName,
+        baseRef: input.baseRef,
+        dirtyFilesCount: 0,
+        stagedCount: 0,
+        untrackedCount: 0,
+        aheadCount: 0,
+        hasUpstream: false,
+        headSha: null,
+        error: "Worktree directory not found on disk",
+      };
+    }
+
+    try {
+      const statusRes = await execGit(["status", "--porcelain=v1"], input.worktreePath);
+      const lines = statusRes.stdout
+        ? statusRes.stdout.split("\n").filter((l) => l.trim().length > 0)
+        : [];
+      let stagedCount = 0;
+      let untrackedCount = 0;
+      for (const line of lines) {
+        if (line.startsWith("??")) {
+          untrackedCount += 1;
+        } else if (line[0] && line[0] !== " ") {
+          stagedCount += 1;
+        }
+      }
+
+      const aheadRes = await tryExecGit(
+        ["rev-list", "--count", `${input.baseRef}..HEAD`],
+        input.worktreePath,
+      );
+      const aheadCount = aheadRes?.stdout ? Number.parseInt(aheadRes.stdout, 10) || 0 : 0;
+
+      const upstreamRes = await tryExecGit(
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        input.worktreePath,
+      );
+      const headRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
+
+      return {
+        mountId: input.mountId,
+        mountSlug: input.mountSlug,
+        nodeId: input.nodeId,
+        branchName: input.branchName,
+        baseRef: input.baseRef,
+        dirtyFilesCount: lines.length,
+        stagedCount,
+        untrackedCount,
+        aheadCount,
+        hasUpstream: Boolean(upstreamRes?.stdout),
+        headSha: headRes?.stdout || null,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        mountId: input.mountId,
+        mountSlug: input.mountSlug,
+        nodeId: input.nodeId,
+        branchName: input.branchName,
+        baseRef: input.baseRef,
+        dirtyFilesCount: 0,
+        stagedCount: 0,
+        untrackedCount: 0,
+        aheadCount: 0,
+        hasUpstream: false,
+        headSha: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
+    if (!(await pathExists(input.worktreePath))) {
+      throw new VaelError("NOT_FOUND", `Worktree '${input.worktreePath}' does not exist`);
+    }
+
+    return this.repoLock.withLock(input.repoId, async () => {
+      const statusRes = await execGit(["status", "--porcelain=v1"], input.worktreePath);
+      const isDirty = statusRes.stdout.trim().length > 0;
+
+      let committed = false;
+      let commitSha: string | null = null;
+
+      if (isDirty) {
+        if (input.action === "commit" || input.commitMessage?.trim()) {
+          const message =
+            input.commitMessage?.trim() || `chore(${input.mountSlug}): ${input.branchName}`;
+          await execGit(["add", "-A"], input.worktreePath);
+          await execGit(["commit", "-m", message], input.worktreePath);
+          const shaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
+          commitSha = shaRes?.stdout || null;
+          committed = true;
+        } else {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            `Worktree '${input.mountSlug}' has uncommitted changes. Commit them or provide a commit message before pushing.`,
+          );
+        }
+      } else {
+        const shaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
+        commitSha = shaRes?.stdout || null;
+      }
+
+      if (input.action === "commit") {
+        return {
+          action: "commit",
+          branchName: input.branchName,
+          committed,
+          commitSha,
+          pushed: false,
+          prUrl: null,
+          message: committed
+            ? `Committed changes as ${commitSha ?? "HEAD"} on ${input.branchName}.`
+            : `Working tree is already clean on ${input.branchName}.`,
+        };
+      }
+
+      // Push branch to origin
+      await execGit(["push", "-u", "origin", input.branchName], input.worktreePath, 120_000);
+
+      if (input.action === "push") {
+        return {
+          action: "push",
+          branchName: input.branchName,
+          committed,
+          commitSha,
+          pushed: true,
+          prUrl: null,
+          message: `Pushed branch ${input.branchName} to origin.`,
+        };
+      }
+
+      // Create pull request via gh CLI
+      const title = input.prTitle?.trim() || input.commitMessage?.trim() || input.branchName;
+      const body =
+        input.prBody?.trim() || `Automated changes from Vael branch \`${input.branchName}\`.`;
+      const ghArgs = ["pr", "create", "--head", input.branchName, "--title", title, "--body", body];
+      if (input.draft) ghArgs.push("--draft");
+
+      try {
+        const { stdout } = await execFileAsync("gh", ghArgs, {
+          cwd: input.worktreePath,
+          timeout: 60_000,
+          env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+        });
+        const urlMatch = stdout.match(/https?:\/\/\S+/);
+        const prUrl = urlMatch?.[0] ?? null;
+        return {
+          action: "pr",
+          branchName: input.branchName,
+          committed,
+          commitSha,
+          pushed: true,
+          prUrl,
+          message: prUrl
+            ? `Created pull request: ${prUrl}`
+            : `Pushed ${input.branchName} and created pull request.`,
+        };
+      } catch (err) {
+        const e = err as Error & { stderr?: string };
+        const detail = (e.stderr ?? e.message ?? "").trim();
+        return {
+          action: "pr",
+          branchName: input.branchName,
+          committed,
+          commitSha,
+          pushed: true,
+          prUrl: null,
+          message: `Branch ${input.branchName} was pushed to origin, but 'gh pr create' failed: ${detail.slice(0, 260)}`,
+        };
+      }
+    });
   }
 
   async reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {

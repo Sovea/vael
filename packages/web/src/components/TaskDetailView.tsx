@@ -1,6 +1,13 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
-import type { DecisionRecord, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type {
+  DecisionRecord,
+  PendingPermissionRequest,
+  RunRecord,
+  RunToolCallRecord,
+  TaskDetail,
+  VaelEvent,
+} from "@vael/shared";
 import {
   ArrowRightLeft,
   Brain,
@@ -185,10 +192,217 @@ function DecisionCard({
   );
 }
 
-interface ToolActivityItem {
-  id: string;
-  name: string;
-  status: "running" | "completed" | "failed";
+function formatToolPayload(val: unknown): string {
+  if (val === undefined || val === null) return "";
+  if (typeof val === "string") return val.slice(0, 4000);
+  try {
+    return JSON.stringify(val, null, 2).slice(0, 4000);
+  } catch {
+    return String(val).slice(0, 4000);
+  }
+}
+
+function PermissionApprovalCard({ request }: { request: PendingPermissionRequest }) {
+  const respondRunPermission = useVaelStore((s) => s.respondRunPermission);
+  const [submitting, setSubmitting] = useState(false);
+  const inputText = formatToolPayload(request.rawInput);
+
+  async function decide(payload: {
+    optionId?: string;
+    decision?: "allow_once" | "allow_always" | "reject";
+  }) {
+    setSubmitting(true);
+    try {
+      await respondRunPermission(request.runId, request.requestId, payload);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className={ui.decisionCard}>
+      <div className={ui.rowBetween}>
+        <div className={ui.row} style={{ gap: 7 }}>
+          <Shield size={14} color="var(--brand-gold)" />
+          <strong style={{ fontSize: 13.5 }}>Tool approval needed</strong>
+          {request.toolKind && <span className={ui.monoChip}>{request.toolKind}</span>}
+        </div>
+        <span className={ui.badge} data-tone="decision">
+          Waiting for approval
+        </span>
+      </div>
+
+      <div style={{ fontSize: 13, color: "var(--text-primary)", fontWeight: 540 }}>
+        {request.toolTitle}
+      </div>
+
+      {inputText && (
+        <pre
+          className="mono"
+          style={{
+            margin: 0,
+            padding: "8px 10px",
+            borderRadius: "var(--radius-sm)",
+            background: "var(--bg-canvas)",
+            border: "1px solid var(--border-hairline)",
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+            maxHeight: 160,
+            overflow: "auto",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {inputText}
+        </pre>
+      )}
+
+      <div className={ui.row}>
+        {request.options.length > 0 ? (
+          request.options.map((opt) => {
+            const isAllow = opt.kind.startsWith("allow");
+            const isReject = opt.kind.startsWith("reject");
+            return (
+              <button
+                key={opt.optionId}
+                type="button"
+                className={
+                  opt.kind === "allow_once"
+                    ? `${ui.btn} ${ui.btnPrimary}`
+                    : isReject
+                      ? `${ui.btn} ${ui.btnDanger}`
+                      : ui.btn
+                }
+                disabled={submitting}
+                onClick={() => void decide({ optionId: opt.optionId })}
+              >
+                {opt.name || (isAllow ? "Allow" : "Reject")}
+              </button>
+            );
+          })
+        ) : (
+          <>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              disabled={submitting}
+              onClick={() => void decide({ decision: "allow_once" })}
+            >
+              Allow once
+            </button>
+            <button
+              type="button"
+              className={ui.btn}
+              disabled={submitting}
+              onClick={() => void decide({ decision: "allow_always" })}
+            >
+              Allow for run
+            </button>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnDanger}`}
+              disabled={submitting}
+              onClick={() => void decide({ decision: "reject" })}
+            >
+              Reject
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ToolCallItem({ tool }: { tool: RunToolCallRecord }) {
+  const inputText = formatToolPayload(tool.input);
+  const outputText = formatToolPayload(tool.output);
+  const hasDetails = Boolean(inputText || outputText);
+
+  if (!hasDetails) {
+    return (
+      <div className={styles.toolRow}>
+        <span className="mono">{tool.name}</span>
+        <span
+          className={ui.badge}
+          data-tone={
+            tool.status === "completed" ? "review" : tool.status === "failed" ? "failed" : "active"
+          }
+        >
+          {tool.status}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <details style={{ borderTop: "1px solid var(--border-hairline)", padding: "4px 0" }}>
+      <summary
+        style={{
+          cursor: "pointer",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          fontSize: 12,
+          listStyle: "none",
+        }}
+      >
+        <span className="mono" style={{ color: "var(--text-primary)" }}>
+          {tool.name}
+        </span>
+        <span
+          className={ui.badge}
+          data-tone={
+            tool.status === "completed" ? "review" : tool.status === "failed" ? "failed" : "active"
+          }
+        >
+          {tool.status}
+        </span>
+      </summary>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+        {inputText && (
+          <pre
+            className="mono"
+            style={{
+              margin: 0,
+              padding: "7px 9px",
+              borderRadius: "var(--radius-sm)",
+              background: "var(--bg-canvas)",
+              border: "1px solid var(--border-hairline)",
+              fontSize: 11,
+              color: "var(--text-secondary)",
+              maxHeight: 160,
+              overflow: "auto",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {inputText}
+          </pre>
+        )}
+        {outputText && (
+          <pre
+            className="mono"
+            style={{
+              margin: 0,
+              padding: "7px 9px",
+              borderRadius: "var(--radius-sm)",
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-hairline)",
+              fontSize: 11,
+              color: "var(--text-muted)",
+              maxHeight: 160,
+              overflow: "auto",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {outputText}
+          </pre>
+        )}
+      </div>
+    </details>
+  );
 }
 
 function formatRunDuration(run: RunRecord): string | null {
@@ -232,7 +446,7 @@ function RunTurn({
   const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
     const assistantParts: string[] = [];
     const thoughtParts: string[] = [];
-    const toolMap = new Map<string, ToolActivityItem>();
+    const toolMap = new Map<string, RunToolCallRecord>();
     let deltaSynced = false;
 
     for (const ev of runEvents) {
@@ -252,6 +466,7 @@ function RunTurn({
           id: toolCallId,
           name: String(ev.payload.name ?? "tool"),
           status: "running",
+          input: ev.payload.input,
         });
       } else if (ev.type === "run.tool_result") {
         const toolCallId = String(ev.payload.toolCallId ?? "");
@@ -259,19 +474,30 @@ function RunTurn({
         const status = ev.payload.status === "failed" ? "failed" : "completed";
         if (prev) {
           prev.status = status;
+          prev.output = ev.payload.output;
         } else if (toolCallId) {
-          toolMap.set(toolCallId, { id: toolCallId, name: toolCallId, status });
+          toolMap.set(toolCallId, {
+            id: toolCallId,
+            name: toolCallId,
+            status,
+            output: ev.payload.output,
+          });
         }
       }
     }
 
+    const liveAssistant = assistantParts.join("");
+    const liveThought = thoughtParts.join("");
+    const liveTools = Array.from(toolMap.values());
+    const persisted = run.transcript ?? null;
+
     return {
-      assistantText: assistantParts.join("") || run.summary || "",
-      thoughtText: thoughtParts.join(""),
-      tools: Array.from(toolMap.values()),
+      assistantText: liveAssistant || persisted?.assistantText || run.summary || "",
+      thoughtText: liveThought || persisted?.thoughtText || "",
+      tools: liveTools.length > 0 ? liveTools : (persisted?.tools ?? []),
       hasDeltaContext: deltaSynced,
     };
-  }, [runEvents, run.summary]);
+  }, [runEvents, run.summary, run.transcript]);
 
   const isStreaming = run.status === "running" || run.status === "starting";
   const isDelegatedChild = Boolean(run.parentRunId);
@@ -357,21 +583,7 @@ function RunTurn({
                 </summary>
                 <div style={{ marginTop: 6 }}>
                   {tools.map((t) => (
-                    <div key={t.id} className={styles.toolRow}>
-                      <span className="mono">{t.name}</span>
-                      <span
-                        className={ui.badge}
-                        data-tone={
-                          t.status === "completed"
-                            ? "review"
-                            : t.status === "failed"
-                              ? "failed"
-                              : "active"
-                        }
-                      >
-                        {t.status}
-                      </span>
-                    </div>
+                    <ToolCallItem key={t.id} tool={t} />
                   ))}
                 </div>
               </details>
@@ -527,21 +739,7 @@ function RunTurn({
             </summary>
             <div style={{ marginTop: 6 }}>
               {tools.map((t) => (
-                <div key={t.id} className={styles.toolRow}>
-                  <span className="mono">{t.name}</span>
-                  <span
-                    className={ui.badge}
-                    data-tone={
-                      t.status === "completed"
-                        ? "review"
-                        : t.status === "failed"
-                          ? "failed"
-                          : "active"
-                    }
-                  >
-                    {t.status}
-                  </span>
-                </div>
+                <ToolCallItem key={t.id} tool={t} />
               ))}
             </div>
           </details>
@@ -612,6 +810,7 @@ export function TaskDetailView({
   const repos = useVaelStore((s) => s.repos);
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
+  const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
 
@@ -621,6 +820,7 @@ export function TaskDetailView({
   const [repoRef, setRepoRef] = useState("");
   const [mountBusy, setMountBusy] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -762,16 +962,21 @@ export function TaskDetailView({
     }
   }
 
-  async function handleClose(mode: "completed" | "killed") {
+  async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
     setClosing(true);
+    setCloseWarning(null);
     try {
-      await vaelApi.closeTask(task.id, mode, mode === "killed");
+      await vaelApi.closeTask(task.id, mode, mode === "killed", force);
       await refreshTasks();
+    } catch (err) {
+      setCloseWarning(err instanceof Error ? err.message : String(err));
     } finally {
       setClosing(false);
     }
   }
+
+  const taskPermissions = pendingPermissions.filter((p) => p.taskId === task.id);
 
   const runIds = new Set(task.runs.map((r) => r.id));
   const orphanDecisions = task.decisions.filter((d) => !runIds.has(d.runId));
@@ -982,6 +1187,51 @@ export function TaskDetailView({
               isPrimaryPending={d.id === primaryPendingDecisionId}
             />
           ))}
+
+          {taskPermissions.map((perm) => (
+            <PermissionApprovalCard key={perm.requestId} request={perm} />
+          ))}
+
+          {closeWarning && (
+            <div className={ui.decisionCard}>
+              <div className={ui.rowBetween}>
+                <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "3px 8px", fontSize: 12 }}
+                  onClick={() => setCloseWarning(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                {closeWarning}
+              </span>
+              <div className={ui.row}>
+                {!inspectorOpen && (
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    onClick={() => {
+                      setCloseWarning(null);
+                      onToggleInspector();
+                    }}
+                  >
+                    Open Diff & Ship
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnDanger}`}
+                  disabled={closing}
+                  onClick={() => void handleClose("completed", true)}
+                >
+                  Discard uncommitted & clean up
+                </button>
+              </div>
+            </div>
+          )}
 
           {task.reviewSummaryMd && (
             <div

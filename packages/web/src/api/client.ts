@@ -6,11 +6,16 @@ import type {
   AgentProfile,
   AuthSessionState,
   GlobalSettings,
+  MountGitStatus,
   NodeRecord,
+  NodeShipMountResult,
+  PendingPermissionRequest,
   RelayAuthCallbackResult,
   RepoWithLocations,
   RespondAuthElicitationInput,
+  RespondPermissionInput,
   RunRecord,
+  ShipMountInput,
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
@@ -171,6 +176,28 @@ export const vaelApi = {
   listTasks: () => apiFetch<{ tasks: TaskDetail[] }>("GET", "/api/tasks"),
   getTaskDiff: (taskId: string) =>
     apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
+  getTaskShipStatus: (taskId: string) =>
+    apiFetch<{ statuses: MountGitStatus[] }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}/ship-status`,
+    ),
+  shipTaskMount: (taskId: string, mountId: string, input: ShipMountInput) =>
+    apiFetch<{ result: NodeShipMountResult }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(mountId)}/ship`,
+      input,
+    ),
+  listPendingPermissions: (taskId?: string) =>
+    apiFetch<{ permissions: PendingPermissionRequest[] }>(
+      "GET",
+      `/api/permissions${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`,
+    ),
+  respondRunPermission: (runId: string, requestId: string, input: RespondPermissionInput) =>
+    apiFetch<{ ok: boolean }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/permissions/${encodeURIComponent(requestId)}/respond`,
+      input,
+    ),
   createTask: (input: {
     title?: string;
     prompt?: string;
@@ -222,12 +249,16 @@ export const vaelApi = {
       `/api/decisions/${encodeURIComponent(decisionId)}/respond`,
       input,
     ),
-  closeTask: (taskId: string, mode: "completed" | "killed", deleteBranches = true) =>
+  closeTask: (taskId: string, mode: "completed" | "killed", deleteBranches = true, force = false) =>
     apiFetch<{ task: TaskDetail }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/close`, {
       mode,
       deleteBranches,
+      force,
     }),
 
-  listEvents: (sinceSeq = 0) =>
-    apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?sinceSeq=${sinceSeq}&limit=1000`),
+  listEvents: (sinceSeq = 0, taskId?: string, limit = 1000) => {
+    const params = new URLSearchParams({ sinceSeq: String(sinceSeq), limit: String(limit) });
+    if (taskId) params.set("taskId", taskId);
+    return apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?${params.toString()}`);
+  },
 };

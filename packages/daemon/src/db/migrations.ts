@@ -281,6 +281,13 @@ ALTER TABLE runs ADD COLUMN waiting_for_run_ids_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE runs ADD COLUMN resume_note TEXT;
 `,
   },
+  {
+    version: 7,
+    name: "007_mvp_run_transcript",
+    sql: `
+ALTER TABLE runs ADD COLUMN transcript_json TEXT;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {
