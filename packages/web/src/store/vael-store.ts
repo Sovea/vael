@@ -36,6 +36,7 @@ interface VaelStoreState {
   settingsTab: SettingsTab;
   selectedTaskId: string | null;
   draftMode: boolean;
+  draftSeedRepos: string[];
   selectedProviderNodeId: string | null;
 
   settings: GlobalSettings;
@@ -60,6 +61,8 @@ interface VaelStoreState {
   openSettings: (tab?: SettingsTab) => void;
   selectTask: (taskId: string | null) => void;
   openNewTaskDraft: () => void;
+  openNewTaskDraftWithRepos: (repoSlugs: string[]) => void;
+  consumeDraftSeedRepos: () => void;
   setSelectedProviderNodeId: (nodeId: string | null) => Promise<void>;
   clearError: () => void;
 
@@ -142,6 +145,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   settingsTab: "providers",
   selectedTaskId: null,
   draftMode: true,
+  draftSeedRepos: [],
   selectedProviderNodeId: null,
 
   settings: {
@@ -195,6 +199,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       selectedTaskId: null,
       draftMode: true,
     });
+  },
+
+  openNewTaskDraftWithRepos(repoSlugs) {
+    set({
+      nav: "tasks",
+      selectedTaskId: null,
+      draftMode: true,
+      draftSeedRepos: repoSlugs,
+    });
+  },
+
+  consumeDraftSeedRepos() {
+    set({ draftSeedRepos: [] });
   },
 
   async setSelectedProviderNodeId(nodeId) {

@@ -6,6 +6,7 @@ import {
   GitBranch,
   Layers,
   Link2,
+  Network,
   Pencil,
   Plus,
   Trash2,
@@ -18,8 +19,9 @@ import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 
-type ReposSubTab = "repos" | "stacks" | "relations";
+type ReposSubTab = "repos" | "map" | "stacks" | "relations";
 
 export function ReposView() {
   const repos = useVaelStore((s) => s.repos);
@@ -27,6 +29,7 @@ export function ReposView() {
   const repoStacks = useVaelStore((s) => s.repoStacks);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
 
   const [subTab, setSubTab] = useState<ReposSubTab>("repos");
   const [scanRoot, setScanRoot] = useState("");
@@ -237,6 +240,15 @@ export function ReposView() {
           <button
             type="button"
             className={ws.subTabBtn}
+            data-active={subTab === "map" ? "true" : "false"}
+            onClick={() => setSubTab("map")}
+          >
+            <Network size={13} />
+            <span>Map</span>
+          </button>
+          <button
+            type="button"
+            className={ws.subTabBtn}
             data-active={subTab === "stacks" ? "true" : "false"}
             onClick={() => setSubTab("stacks")}
           >
@@ -258,6 +270,15 @@ export function ReposView() {
 
         {statusMsg && (
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{statusMsg}</div>
+        )}
+
+        {subTab === "map" && (
+          <div style={{ height: "min(600px, calc(100vh - 240px))", minHeight: 440 }}>
+            <RepoTopologyCanvas
+              mode="global"
+              onStartTaskWithRepo={(slug) => openNewTaskDraftWithRepos([slug])}
+            />
+          </div>
         )}
 
         {subTab === "repos" && (

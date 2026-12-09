@@ -118,7 +118,9 @@ export function ChatComposer({
   activeRunId = null,
   busy = false,
   prefillPrompt,
+  prefillRepos,
   onPrefillConsumed,
+  onPrefillReposConsumed,
   onRequestMountRepo,
   onOpenMountPicker,
   onToggleInspector,
@@ -134,7 +136,9 @@ export function ChatComposer({
   activeRunId?: string | null;
   busy?: boolean;
   prefillPrompt?: string | null;
+  prefillRepos?: string[];
   onPrefillConsumed?: () => void;
+  onPrefillReposConsumed?: () => void;
   onRequestMountRepo?: (repoSlug: string) => Promise<void>;
   onOpenMountPicker?: () => void;
   onToggleInspector?: () => void;
@@ -268,6 +272,14 @@ export function ChatComposer({
       textareaRef.current?.focus();
     }
   }, [prefillPrompt, onPrefillConsumed]);
+
+  useEffect(() => {
+    if (prefillRepos && prefillRepos.length > 0) {
+      setSelectedRepos((prev) => Array.from(new Set([...prev, ...prefillRepos])));
+      onPrefillReposConsumed?.();
+      textareaRef.current?.focus();
+    }
+  }, [prefillRepos, onPrefillReposConsumed]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: prompt triggers height measurement
   useEffect(() => {

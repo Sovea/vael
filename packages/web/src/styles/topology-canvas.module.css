@@ -1,0 +1,465 @@
+/* Phase 3: Interactive Multi-Repo Topology DAG Canvas (Forged Obsidian / Archival Paper) */
+
+.canvasShell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 440px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.canvasShell[data-embedded="true"] {
+  border: 0;
+  border-radius: 0;
+  min-height: 0;
+  flex: 1;
+}
+
+.flowHost {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* Override React Flow default blue selection & controls to Vael Forged Obsidian / Archival Paper */
+.flowHost :global(.react-flow__pane) {
+  cursor: grab;
+}
+
+.flowHost :global(.react-flow__pane:active) {
+  cursor: grabbing;
+}
+
+.flowHost :global(.react-flow__attribution) {
+  display: none;
+}
+
+.flowHost :global(.react-flow__edge-path) {
+  transition:
+    stroke 160ms var(--ease-out),
+    stroke-opacity 160ms var(--ease-out),
+    stroke-width 160ms var(--ease-out);
+}
+
+/* Top Floating Bars */
+.topLeftPanel {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: min(460px, calc(100vw - 180px));
+}
+
+.lensPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.lensPill:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.lensPill[data-active="true"] {
+  background: var(--bg-surface-raised);
+  border-color: color-mix(in srgb, var(--brand-gold) 65%, var(--border-strong));
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.summaryBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.toolCluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.toolBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 25px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.toolBtn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+/* Custom Repo Node Card */
+.repoNode {
+  width: 226px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition:
+    opacity 180ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+.repoNode:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.repoNode[data-kind="mounted"] {
+  border-left: 2.5px solid var(--status-review);
+}
+
+.repoNode[data-kind="ghost"] {
+  background: color-mix(in srgb, var(--bg-surface) 58%, transparent);
+  border: 1.5px dashed var(--border-strong);
+  box-shadow: none;
+}
+
+.repoNode[data-kind="ghost"]:hover {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--brand-gold) 70%, var(--border-strong));
+  background: color-mix(in srgb, var(--bg-surface) 92%, var(--status-decision-bg));
+}
+
+.repoNode[data-selected="true"] {
+  border-color: var(--brand-gold);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--brand-gold) 18%, transparent),
+    var(--shadow-card);
+}
+
+.repoNode[data-dimmed="true"] {
+  opacity: 0.28;
+}
+
+.nodeHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nodeTitleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nodeDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.nodeDot[data-state="mounted"] {
+  background: var(--status-review);
+}
+
+.nodeDot[data-state="ghost"] {
+  background: transparent;
+  border: 1.5px dashed var(--brand-gold);
+}
+
+.nodeSlug {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeMountBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--brand-gold) 55%, var(--border-subtle));
+  background: var(--status-decision-bg);
+  color: var(--brand-gold);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.nodeMountBtn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.nodeMountBtn:hover:not(:disabled) {
+  background: var(--brand-gold);
+  color: var(--vael-iron);
+}
+
+.nodeWorkerPill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--status-decision-bg);
+  color: var(--brand-gold);
+  flex-shrink: 0;
+}
+
+.nodeSummary {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.nodeStackTags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.nodeTag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-rail);
+  color: var(--text-muted);
+}
+
+/* Precision Brass Handles */
+.nodeHandle {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg-surface-raised);
+  border: 1.5px solid var(--border-strong);
+  opacity: 0.45;
+  transition:
+    opacity 120ms var(--ease-out),
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.nodeHandle:hover {
+  background: var(--brand-gold);
+  border-color: var(--brand-gold);
+  transform: scale(1.25);
+}
+
+.repoNode:hover .nodeHandle {
+  opacity: 1;
+  border-color: var(--brand-gold);
+}
+
+/* Custom Edge Pill Label */
+.edgeLabelBtn {
+  position: absolute;
+  pointer-events: all;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: var(--radius-pill);
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+  transition:
+    border-color 130ms var(--ease-out),
+    color 130ms var(--ease-out),
+    opacity 160ms var(--ease-out),
+    background-color 130ms var(--ease-out);
+}
+
+.edgeLabelBtn:hover,
+.edgeLabelBtn[data-highlighted="true"] {
+  border-color: color-mix(in srgb, var(--brand-gold) 72%, var(--border-strong));
+  color: var(--brand-gold);
+  background: var(--bg-surface-raised);
+}
+
+.edgeLabelBtn[data-dimmed="true"] {
+  opacity: 0.22;
+}
+
+.edgeNoteDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand-gold);
+}
+
+/* Bottom Floating Inspector / Drag-to-Connect Card */
+@keyframes inspectorSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.inspectorBar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 20;
+  background: color-mix(in srgb, var(--bg-surface) 96%, transparent);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: inspectorSlideUp 140ms var(--ease-out);
+}
+
+.inspectorHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inspectorCloseBtn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.inspectorCloseBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.emptyCanvas {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.hintBanner {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 10;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .repoNode,
+  .edgeLabelBtn,
+  .inspectorBar {
+    animation: none;
+    transition: none;
+  }
+}

@@ -13,6 +13,8 @@ const STARTER_HINTS = [
 export function DraftTaskView() {
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const draftSeedRepos = useVaelStore((s) => s.draftSeedRepos);
+  const consumeDraftSeedRepos = useVaelStore((s) => s.consumeDraftSeedRepos);
   const [prefill, setPrefill] = useState<string | null>(null);
 
   async function handleStartTask(payload: ChatComposerSubmitPayload) {
@@ -46,7 +48,9 @@ export function DraftTaskView() {
         <ChatComposer
           mode="draft"
           prefillPrompt={prefill}
+          prefillRepos={draftSeedRepos}
           onPrefillConsumed={() => setPrefill(null)}
+          onPrefillReposConsumed={consumeDraftSeedRepos}
           onSubmit={handleStartTask}
         />
 

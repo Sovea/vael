@@ -6,6 +6,7 @@ import {
   FileDiff,
   FolderGit2,
   GitBranch,
+  Network,
   Plus,
   Terminal,
   Trash2,
@@ -18,6 +19,7 @@ import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
 import ui from "../styles/ui.module.css";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
+import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 
 export function TaskInspectorDrawer({
   task,
@@ -32,6 +34,7 @@ export function TaskInspectorDrawer({
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const desktop = getDesktopBridge();
+  const [activeTab, setActiveTab] = useState<string>("diff");
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
 
@@ -57,7 +60,8 @@ export function TaskInspectorDrawer({
   return (
     <aside className={styles.drawer}>
       <Tabs.Root
-        defaultValue="diff"
+        value={activeTab}
+        onValueChange={(val) => setActiveTab(String(val))}
         style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}
       >
         <div
@@ -68,6 +72,11 @@ export function TaskInspectorDrawer({
             <Tabs.Tab className={ui.tabTrigger} value="diff">
               <span className={ui.row} style={{ gap: 5 }}>
                 <FileDiff size={13} /> Diff
+              </span>
+            </Tabs.Tab>
+            <Tabs.Tab className={ui.tabTrigger} value="topology">
+              <span className={ui.row} style={{ gap: 5 }}>
+                <Network size={13} /> Topology
               </span>
             </Tabs.Tab>
             <Tabs.Tab className={ui.tabTrigger} value="workspace">
@@ -98,6 +107,18 @@ export function TaskInspectorDrawer({
           style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
         >
           <DiffInspectorDrawer taskId={task.id} refreshKey={task.updatedAt} embedded={true} />
+        </Tabs.Panel>
+
+        <Tabs.Panel
+          value="topology"
+          style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+        >
+          <RepoTopologyCanvas
+            mode="task"
+            task={task}
+            embedded={true}
+            onSwitchToDiff={() => setActiveTab("diff")}
+          />
         </Tabs.Panel>
 
         <Tabs.Panel value="workspace" className={styles.scroll} style={{ flex: 1, minHeight: 0 }}>
