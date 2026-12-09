@@ -4,6 +4,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Columns2,
   ExternalLink,
   FileDiff,
@@ -15,26 +17,30 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
 import ui from "../styles/ui.module.css";
 
+const AUTO_EXPAND_MAX_FILES = 5;
+
 function FileDiffCard({
   file,
+  expanded,
+  onToggle,
   diffStyle,
   theme,
 }: {
   file: TaskDiffFile;
+  expanded: boolean;
+  onToggle: () => void;
   diffStyle: "unified" | "split";
   theme: "dark" | "light";
 }) {
-  const [expanded, setExpanded] = useState(true);
-
   return (
     <div className={styles.fileBlock}>
-      <button type="button" className={styles.fileToggle} onClick={() => setExpanded((v) => !v)}>
+      <button type="button" className={styles.fileToggle} onClick={onToggle}>
         <div className={ui.row} style={{ minWidth: 0, flex: 1 }}>
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span
@@ -100,6 +106,7 @@ export function DiffInspectorDrawer({
   embedded?: boolean;
 }) {
   const theme = useVaelStore((s) => s.theme);
+  const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const [diffs, setDiffs] = useState<TaskRepoDiff[]>([]);
   const [statusesByMount, setStatusesByMount] = useState<Record<string, MountGitStatus>>({});
@@ -112,7 +119,18 @@ export function DiffInspectorDrawer({
   >({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">("unified");
+  const [diffStyle, setDiffStyle] = useState<"unified" | "split">(uiPreferences.diffDefaultStyle);
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setDiffStyle(uiPreferences.diffDefaultStyle);
+  }, [uiPreferences.diffDefaultStyle]);
+
+  useEffect(() => {
+    if (uiPreferences.diffDefaultExpand) {
+      setExpandedOverrides({});
+    }
+  }, [uiPreferences.diffDefaultExpand]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -181,6 +199,41 @@ export function DiffInspectorDrawer({
   const totalAdd = diffs.reduce((acc, r) => acc + r.totalAdditions, 0);
   const totalDel = diffs.reduce((acc, r) => acc + r.totalDeletions, 0);
 
+  const allFileKeys = useMemo(
+    () => diffs.flatMap((repo) => repo.files.map((file) => `${repo.mountId}:${file.path}`)),
+    [diffs],
+  );
+
+  const defaultExpanded =
+    uiPreferences.diffDefaultExpand === "expanded"
+      ? true
+      : uiPreferences.diffDefaultExpand === "collapsed"
+        ? false
+        : allFileKeys.length <= AUTO_EXPAND_MAX_FILES;
+
+  const isFileExpanded = useCallback(
+    (key: string) => expandedOverrides[key] ?? defaultExpanded,
+    [expandedOverrides, defaultExpanded],
+  );
+
+  const anyExpanded = allFileKeys.some((key) => isFileExpanded(key));
+
+  function toggleAllFiles() {
+    const target = !anyExpanded;
+    const next: Record<string, boolean> = {};
+    for (const key of allFileKeys) {
+      next[key] = target;
+    }
+    setExpandedOverrides(next);
+  }
+
+  function toggleOneFile(key: string) {
+    setExpandedOverrides((prev) => ({
+      ...prev,
+      [key]: !(prev[key] ?? defaultExpanded),
+    }));
+  }
+
   return (
     <aside
       className={styles.drawer}
@@ -199,7 +252,18 @@ export function DiffInspectorDrawer({
           )}
         </div>
 
-        <div className={ui.row}>
+        <div className={ui.row} style={{ gap: 6 }}>
+          {totalFiles > 0 && (
+            <button
+              type="button"
+              className={ui.btn}
+              title={anyExpanded ? "Collapse all files" : "Expand all files"}
+              aria-label={anyExpanded ? "Collapse all files" : "Expand all files"}
+              onClick={toggleAllFiles}
+            >
+              {anyExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
+            </button>
+          )}
           <button
             type="button"
             className={ui.btn}
@@ -392,9 +456,19 @@ export function DiffInspectorDrawer({
                     Working tree clean relative to <code>{repo.baseRef}</code>.
                   </div>
                 ) : (
-                  repo.files.map((file) => (
-                    <FileDiffCard key={file.path} file={file} diffStyle={diffStyle} theme={theme} />
-                  ))
+                  repo.files.map((file) => {
+                    const key = `${repo.mountId}:${file.path}`;
+                    return (
+                      <FileDiffCard
+                        key={file.path}
+                        file={file}
+                        expanded={isFileExpanded(key)}
+                        onToggle={() => toggleOneFile(key)}
+                        diffStyle={diffStyle}
+                        theme={theme}
+                      />
+                    );
+                  })
                 )}
               </div>
             );

@@ -1,13 +1,15 @@
-import { Tabs } from "@base-ui/react/tabs";
+import { Popover } from "@base-ui/react/popover";
 import type { TaskDetail } from "@vael/shared";
 import {
   Activity,
+  Check,
   ExternalLink,
   FileDiff,
   FolderGit2,
   GitBranch,
   Network,
   Plus,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -15,11 +17,55 @@ import {
 import { useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
-import { useVaelStore } from "../store/vael-store.js";
+import { type InspectorToolId, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
+import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
+import { MarkdownView } from "./MarkdownView.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
+
+interface ToolMeta {
+  id: InspectorToolId;
+  label: string;
+  description: string;
+  icon: (accent?: boolean) => React.ReactNode;
+}
+
+const TOOL_CATALOG: ToolMeta[] = [
+  {
+    id: "brief",
+    label: "Brief",
+    description: "Delivery summary, resolved decisions, and published artifacts.",
+    icon: (accent) => <Sparkles size={13} color={accent ? "var(--status-review)" : undefined} />,
+  },
+  {
+    id: "diff",
+    label: "Diff",
+    description: "Inspect cross-repo code changes, commit, push, and open PRs.",
+    icon: () => <FileDiff size={13} />,
+  },
+  {
+    id: "topology",
+    label: "Topology",
+    description: "Interactive multi-repo dependency graph and active mounts.",
+    icon: () => <Network size={13} />,
+  },
+  {
+    id: "workspace",
+    label: "Workspace",
+    description: "Mounted worktrees, projected skills, IDE actions, and port leases.",
+    icon: () => <FolderGit2 size={13} />,
+  },
+  {
+    id: "activity",
+    label: "Activity",
+    description: "Artifacts and live control-plane event timeline for this task.",
+    icon: () => <Activity size={13} />,
+  },
+];
+
+const TOOL_BY_ID = new Map<InspectorToolId, ToolMeta>(TOOL_CATALOG.map((t) => [t.id, t]));
 
 export function TaskInspectorDrawer({
   task,
@@ -33,8 +79,14 @@ export function TaskInspectorDrawer({
   const nodes = useVaelStore((s) => s.nodes);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
+  const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
+  const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
+  const setActiveInspectorTab = useVaelStore((s) => s.setActiveInspectorTab);
   const desktop = getDesktopBridge();
-  const [activeTab, setActiveTab] = useState<string>("diff");
+
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
 
@@ -52,77 +104,304 @@ export function TaskInspectorDrawer({
   }
 
   const isClosed = task.status === "completed" || task.status === "killed";
+  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const resolvedDecisions = task.decisions.filter((d) => d.status !== "pending");
+  const nonBriefArtifacts = task.artifacts.filter((a) => a.kind !== "brief");
   const taskEvents = events
     .filter((e) => e.taskId === task.id && e.type !== "run.delta")
     .slice(-80)
     .reverse();
 
+  const activeTab =
+    inspectorTabs.find((t) => t.id === activeInspectorTabId) ?? inspectorTabs[0] ?? null;
+
+  function renderToolBadge(toolId: InspectorToolId): React.ReactNode {
+    if (toolId === "brief" && task.status === "ready_for_review") {
+      return (
+        <span className={ui.badge} data-tone="review">
+          Ready
+        </span>
+      );
+    }
+    if (toolId === "workspace" && activeMounts.length > 0) {
+      return <span className={ui.countPill}>{activeMounts.length}</span>;
+    }
+    if (toolId === "diff" && activeMounts.length > 0) {
+      return <span className={ui.countPill}>{activeMounts.length}</span>;
+    }
+    if (toolId === "activity" && task.artifacts.length > 0) {
+      return <span className={ui.countPill}>{task.artifacts.length}</span>;
+    }
+    return null;
+  }
+
   return (
     <aside className={styles.drawer}>
-      <Tabs.Root
-        value={activeTab}
-        onValueChange={(val) => setActiveTab(String(val))}
-        style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}
-      >
-        <div
-          className={styles.header}
-          style={{ paddingTop: 8, paddingBottom: 0, alignItems: "flex-end" }}
-        >
-          <Tabs.List className={ui.tabsList} style={{ borderBottom: 0 }}>
-            <Tabs.Tab className={ui.tabTrigger} value="diff">
-              <span className={ui.row} style={{ gap: 5 }}>
-                <FileDiff size={13} /> Diff
-              </span>
-            </Tabs.Tab>
-            <Tabs.Tab className={ui.tabTrigger} value="topology">
-              <span className={ui.row} style={{ gap: 5 }}>
-                <Network size={13} /> Topology
-              </span>
-            </Tabs.Tab>
-            <Tabs.Tab className={ui.tabTrigger} value="workspace">
-              <span className={ui.row} style={{ gap: 5 }}>
-                <FolderGit2 size={13} /> Workspace ({task.mounts.length})
-              </span>
-            </Tabs.Tab>
-            <Tabs.Tab className={ui.tabTrigger} value="activity">
-              <span className={ui.row} style={{ gap: 5 }}>
-                <Activity size={13} /> Activity
-              </span>
-            </Tabs.Tab>
-          </Tabs.List>
+      {/* Dynamic Multi-Tab Tool Bar */}
+      <div className={styles.tabBar}>
+        <div className={styles.tabStrip}>
+          {inspectorTabs.length === 0 ? (
+            <span
+              style={{
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "var(--text-secondary)",
+                padding: "4px 6px 9px",
+              }}
+            >
+              Side tools
+            </span>
+          ) : (
+            inspectorTabs.map((tab) => {
+              const meta = TOOL_BY_ID.get(tab.tool);
+              if (!meta) return null;
+              const isActive = activeTab?.id === tab.id;
+              const accentIcon = tab.tool === "brief" && task.status === "ready_for_review";
+              return (
+                <div key={tab.id} className={styles.tabChip} data-active={isActive}>
+                  <button
+                    type="button"
+                    className={styles.tabChipMain}
+                    onClick={() => setActiveInspectorTab(tab.id)}
+                  >
+                    {meta.icon(accentIcon)}
+                    <span>{meta.label}</span>
+                    {tab.tool === "workspace" && activeMounts.length > 0 && (
+                      <span className={ui.countPill}>{activeMounts.length}</span>
+                    )}
+                    {tab.tool === "brief" && task.status === "ready_for_review" && (
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: "50%",
+                          background: "var(--status-review)",
+                        }}
+                      />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.tabCloseBtn}
+                    title={`Close ${meta.label} tab`}
+                    aria-label={`Close ${meta.label} tab`}
+                    onClick={() => closeInspectorTab(tab.id)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })
+          )}
 
+          {/* Add / Switch Side Tool Popover */}
+          <Popover.Root open={addMenuOpen} onOpenChange={setAddMenuOpen}>
+            <Popover.Trigger
+              className={styles.addTabBtn}
+              title="Open tool tab"
+              aria-label="Open tool tab"
+            >
+              <Plus size={14} />
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Positioner side="bottom" align="start" sideOffset={6}>
+                <Popover.Popup className={prim.menuPopup} style={{ minWidth: 220 }}>
+                  {TOOL_CATALOG.map((tool) => {
+                    const alreadyOpen = inspectorTabs.some((t) => t.tool === tool.id);
+                    const accentIcon = tool.id === "brief" && task.status === "ready_for_review";
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        className={prim.menuItem}
+                        onClick={() => {
+                          openInspectorTab(tool.id);
+                          setAddMenuOpen(false);
+                        }}
+                      >
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          {tool.icon(accentIcon)}
+                          <span>{tool.label}</span>
+                        </span>
+                        <span className={ui.row} style={{ gap: 6 }}>
+                          {renderToolBadge(tool.id)}
+                          {alreadyOpen && <Check size={12} color="var(--brand-gold)" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
+        </div>
+
+        <div className={styles.tabBarRight}>
           <button
             type="button"
-            className={ui.btn}
-            style={{ marginBottom: 6 }}
-            title="Close inspector"
+            className={`${ui.btn} ${ui.btnGhost}`}
+            style={{ padding: "5px 6px" }}
+            title="Close side panel"
+            aria-label="Close side panel"
             onClick={onClose}
           >
             <X size={13} />
           </button>
         </div>
+      </div>
 
-        <Tabs.Panel
-          value="diff"
-          style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
-        >
-          <DiffInspectorDrawer taskId={task.id} refreshKey={task.updatedAt} embedded={true} />
-        </Tabs.Panel>
+      {/* Active Tool Panel or Empty Launcher */}
+      {!activeTab ? (
+        <div className={styles.toolLauncher}>
+          <div className={styles.toolLauncherHeader}>
+            <strong style={{ fontSize: 13.5, letterSpacing: "-0.01em" }}>Choose a tool</strong>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Open one or more tools as tabs in the side panel. Use <strong>+</strong> anytime to
+              add another tool.
+            </span>
+          </div>
 
-        <Tabs.Panel
-          value="topology"
-          style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
-        >
+          <div className={styles.toolLauncherList}>
+            {TOOL_CATALOG.map((tool) => {
+              const accentIcon = tool.id === "brief" && task.status === "ready_for_review";
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  className={styles.toolCard}
+                  onClick={() => openInspectorTab(tool.id)}
+                >
+                  <div className={styles.toolCardLeft}>
+                    <span className={styles.toolCardIcon}>{tool.icon(accentIcon)}</span>
+                    <div className={styles.toolCardText}>
+                      <span className={styles.toolCardTitle}>{tool.label}</span>
+                      <span className={styles.toolCardDesc}>{tool.description}</span>
+                    </div>
+                  </div>
+                  {renderToolBadge(tool.id)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : activeTab.tool === "brief" ? (
+        <div className={styles.scroll}>
+          {task.reviewSummaryMd ? (
+            <div
+              className={styles.briefCard}
+              data-stale={task.status !== "ready_for_review" ? "true" : "false"}
+            >
+              <div className={ui.rowBetween}>
+                <div className={ui.row} style={{ gap: 7 }}>
+                  <Sparkles
+                    size={14}
+                    color={
+                      task.status === "ready_for_review"
+                        ? "var(--status-review)"
+                        : "var(--text-muted)"
+                    }
+                  />
+                  <strong style={{ fontSize: 13.5 }}>Review brief</strong>
+                </div>
+                <span
+                  className={ui.badge}
+                  data-tone={task.status === "ready_for_review" ? "review" : "closed"}
+                >
+                  {task.status === "ready_for_review" ? "Ready for review" : "Previous brief"}
+                </span>
+              </div>
+              <MarkdownView content={task.reviewSummaryMd} />
+            </div>
+          ) : (
+            <div className={ui.emptyState} style={{ padding: "28px 16px" }}>
+              <Sparkles size={20} />
+              <span>
+                No review brief submitted yet. When an agent calls{" "}
+                <code className="mono">vael_mark_ready</code>, its delivery summary will appear
+                here.
+              </span>
+            </div>
+          )}
+
+          {resolvedDecisions.length > 0 && (
+            <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
+              <strong>Resolved Decisions ({resolvedDecisions.length})</strong>
+              {resolvedDecisions.map((d) => (
+                <div
+                  key={d.id}
+                  style={{
+                    borderTop: "1px solid var(--border-subtle)",
+                    paddingTop: 8,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div className={ui.rowBetween}>
+                    <span style={{ fontSize: 12.5, fontWeight: 560 }}>{d.title}</span>
+                    {d.selectedOption && (
+                      <span className={ui.badge} data-tone="review">
+                        {d.selectedOption}
+                      </span>
+                    )}
+                  </div>
+                  {d.answerText && (
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                      {d.answerText}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {nonBriefArtifacts.length > 0 && (
+            <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
+              <strong>Artifacts ({nonBriefArtifacts.length})</strong>
+              {nonBriefArtifacts.map((a) => (
+                <div
+                  key={a.id}
+                  className={ui.rowBetween}
+                  style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}
+                >
+                  <div className={ui.row}>
+                    <span
+                      className={ui.badge}
+                      data-tone={
+                        a.status === "pass" ? "review" : a.status === "fail" ? "failed" : "active"
+                      }
+                    >
+                      {a.kind}
+                    </span>
+                    <span style={{ fontSize: 12.5 }}>{a.title}</span>
+                  </div>
+                  {a.pathOrUrl && <span className={ui.monoChip}>{a.pathOrUrl}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : activeTab.tool === "diff" ? (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <DiffInspectorDrawer
+            key={task.id}
+            taskId={task.id}
+            refreshKey={task.updatedAt}
+            embedded={true}
+          />
+        </div>
+      ) : activeTab.tool === "topology" ? (
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <RepoTopologyCanvas
             mode="task"
             task={task}
             embedded={true}
-            onSwitchToDiff={() => setActiveTab("diff")}
+            onSwitchToDiff={() => openInspectorTab("diff")}
           />
-        </Tabs.Panel>
-
-        <Tabs.Panel value="workspace" className={styles.scroll} style={{ flex: 1, minHeight: 0 }}>
-          <div className={ui.card} style={{ gap: 10 }}>
+        </div>
+      ) : activeTab.tool === "workspace" ? (
+        <div className={styles.scroll}>
+          <div className={ui.card} style={{ gap: 10, flexShrink: 0 }}>
             <div className={ui.rowBetween}>
               <strong>Mounted Worktrees ({task.mounts.length})</strong>
               {!isClosed && (
@@ -262,7 +541,7 @@ export function TaskInspectorDrawer({
             )}
           </div>
 
-          <div className={ui.card} style={{ gap: 8 }}>
+          <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
             <strong>Port Leases & Container</strong>
             <div className={ui.row}>
               <span className={ui.monoChip}>{task.id}</span>
@@ -273,10 +552,10 @@ export function TaskInspectorDrawer({
               ))}
             </div>
           </div>
-        </Tabs.Panel>
-
-        <Tabs.Panel value="activity" className={styles.scroll} style={{ flex: 1, minHeight: 0 }}>
-          <div className={ui.card} style={{ gap: 8 }}>
+        </div>
+      ) : (
+        <div className={styles.scroll}>
+          <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
             <strong>Artifacts ({task.artifacts.length})</strong>
             {task.artifacts.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
@@ -306,7 +585,7 @@ export function TaskInspectorDrawer({
             )}
           </div>
 
-          <div className={ui.card} style={{ gap: 6 }}>
+          <div className={ui.card} style={{ gap: 6, flexShrink: 0 }}>
             <strong>Event Log ({taskEvents.length})</strong>
             {taskEvents.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12 }}>No events yet.</span>
@@ -332,8 +611,8 @@ export function TaskInspectorDrawer({
               ))
             )}
           </div>
-        </Tabs.Panel>
-      </Tabs.Root>
+        </div>
+      )}
     </aside>
   );
 }

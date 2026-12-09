@@ -1,7 +1,8 @@
-import { ArrowLeft, Bot, FolderGit2, Layers, Server } from "lucide-react";
+import { ArrowLeft, Bot, FolderGit2, Layers, Server, SlidersHorizontal } from "lucide-react";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import ui from "../styles/ui.module.css";
 import { NodesView } from "./NodesView.js";
+import { PreferencesView } from "./PreferencesView.js";
 import { ProfilesView } from "./ProfilesView.js";
 import { ProvidersView } from "./ProvidersView.js";
 import { ReposView } from "./ReposView.js";
@@ -19,7 +20,7 @@ export function SettingsView() {
   const enabledProfiles = profiles.filter((p) => p.enabled).length;
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
 
-  const tabs: Array<{ id: SettingsTab; label: string; count: string; icon: React.ReactNode }> = [
+  const tabs: Array<{ id: SettingsTab; label: string; count?: string; icon: React.ReactNode }> = [
     {
       id: "providers",
       label: "Providers",
@@ -43,6 +44,11 @@ export function SettingsView() {
       label: "Machines",
       count: `${onlineNodes}/${nodes.length}`,
       icon: <Server size={14} />,
+    },
+    {
+      id: "preferences",
+      label: "Preferences",
+      icon: <SlidersHorizontal size={14} />,
     },
   ];
 
@@ -93,7 +99,7 @@ export function SettingsView() {
                 >
                   {tab.icon}
                   <span>{tab.label}</span>
-                  <span className={ui.countPill}>{tab.count}</span>
+                  {tab.count !== undefined && <span className={ui.countPill}>{tab.count}</span>}
                 </button>
               );
             })}
@@ -108,6 +114,8 @@ export function SettingsView() {
           <ProfilesView />
         ) : settingsTab === "repos" ? (
           <ReposView />
+        ) : settingsTab === "preferences" ? (
+          <PreferencesView />
         ) : (
           <NodesView />
         )}

@@ -23,8 +23,124 @@ import { create } from "zustand";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 
-export type SettingsTab = "providers" | "profiles" | "repos" | "nodes";
-export type NavSection = "tasks" | "settings" | "providers" | "profiles" | "repos" | "nodes";
+export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "preferences";
+export type NavSection =
+  | "tasks"
+  | "settings"
+  | "providers"
+  | "profiles"
+  | "repos"
+  | "nodes"
+  | "preferences";
+
+export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
+export type DiffDefaultStyle = "unified" | "split";
+
+export interface UiPreferences {
+  diffDefaultExpand: DiffDefaultExpand;
+  diffDefaultStyle: DiffDefaultStyle;
+}
+
+export type InspectorToolId = "brief" | "diff" | "topology" | "workspace" | "activity";
+
+export interface InspectorTabInstance {
+  id: string;
+  tool: InspectorToolId;
+}
+
+const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
+const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
+const VALID_TOOLS = new Set<InspectorToolId>([
+  "brief",
+  "diff",
+  "topology",
+  "workspace",
+  "activity",
+]);
+
+function loadUiPreferences(): UiPreferences {
+  const defaults: UiPreferences = {
+    diffDefaultExpand: "auto",
+    diffDefaultStyle: "unified",
+  };
+  if (typeof window === "undefined") return defaults;
+  try {
+    const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<UiPreferences>;
+    return {
+      diffDefaultExpand:
+        parsed.diffDefaultExpand === "expanded" ||
+        parsed.diffDefaultExpand === "collapsed" ||
+        parsed.diffDefaultExpand === "auto"
+          ? parsed.diffDefaultExpand
+          : defaults.diffDefaultExpand,
+      diffDefaultStyle:
+        parsed.diffDefaultStyle === "split" || parsed.diffDefaultStyle === "unified"
+          ? parsed.diffDefaultStyle
+          : defaults.diffDefaultStyle,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveUiPreferences(prefs: UiPreferences): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadInspectorTabs(): {
+  tabs: InspectorTabInstance[];
+  activeTabId: string | null;
+} {
+  if (typeof window === "undefined") return { tabs: [], activeTabId: null };
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_TABS_STORAGE_KEY);
+    if (!raw) return { tabs: [], activeTabId: null };
+    const parsed = JSON.parse(raw) as {
+      tabs?: Array<{ id?: unknown; tool?: unknown }>;
+      activeTabId?: unknown;
+    };
+    const seen = new Set<InspectorToolId>();
+    const tabs: InspectorTabInstance[] = [];
+    for (const item of parsed.tabs ?? []) {
+      if (
+        typeof item.id === "string" &&
+        typeof item.tool === "string" &&
+        VALID_TOOLS.has(item.tool as InspectorToolId) &&
+        !seen.has(item.tool as InspectorToolId)
+      ) {
+        const tool = item.tool as InspectorToolId;
+        seen.add(tool);
+        tabs.push({ id: item.id, tool });
+      }
+    }
+    const activeTabId =
+      typeof parsed.activeTabId === "string" && tabs.some((t) => t.id === parsed.activeTabId)
+        ? parsed.activeTabId
+        : (tabs[0]?.id ?? null);
+    return { tabs, activeTabId };
+  } catch {
+    return { tabs: [], activeTabId: null };
+  }
+}
+
+function saveInspectorTabs(tabs: InspectorTabInstance[], activeTabId: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(INSPECTOR_TABS_STORAGE_KEY, JSON.stringify({ tabs, activeTabId }));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const initialUiPreferences = loadUiPreferences();
+const initialInspectorState = loadInspectorTabs();
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
 
@@ -38,6 +154,9 @@ interface VaelStoreState {
   draftMode: boolean;
   draftSeedRepos: string[];
   selectedProviderNodeId: string | null;
+  uiPreferences: UiPreferences;
+  inspectorTabs: InspectorTabInstance[];
+  activeInspectorTabId: string | null;
 
   settings: GlobalSettings;
   nodes: NodeRecord[];
@@ -57,6 +176,11 @@ interface VaelStoreState {
   errorBanner: string | null;
 
   setTheme: (theme: "dark" | "light") => void;
+  setUiPreferences: (patch: Partial<UiPreferences>) => void;
+  openInspectorTab: (tool: InspectorToolId) => void;
+  closeInspectorTab: (tabId: string) => void;
+  setActiveInspectorTab: (tabId: string | null) => void;
+  resetInspectorTabs: () => void;
   setNav: (nav: NavSection) => void;
   openSettings: (tab?: SettingsTab) => void;
   selectTask: (taskId: string | null) => void;
@@ -99,6 +223,23 @@ interface VaelStoreState {
   connectWebSocket: () => () => void;
 }
 
+function extractBriefPreview(markdown: unknown, maxLen = 140): string {
+  if (typeof markdown !== "string") return "";
+  const lines = markdown
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^#+\s*/, "")
+        .replace(/^[-*+]\s+/, "")
+        .replace(/[`*_~]/g, "")
+        .trim(),
+    )
+    .filter((line) => line.length > 0);
+  const first = lines[0] ?? "";
+  if (!first) return "";
+  return first.length > maxLen ? `${first.slice(0, maxLen - 1).trimEnd()}…` : first;
+}
+
 function maybeNotifyUser(ev: VaelEvent): void {
   let title: string | null = null;
   let body = "";
@@ -108,7 +249,9 @@ function maybeNotifyUser(ev: VaelEvent): void {
     body = String(ev.payload.title ?? "An agent needs your decision");
   } else if (ev.type === "task.ready_for_review") {
     title = "Vael — Ready for Review";
-    body = String(ev.payload.title ?? "A task is ready for review");
+    const taskTitle = String(ev.payload.title ?? "A task is ready for review");
+    const preview = extractBriefPreview(ev.payload.reviewSummaryMd);
+    body = preview ? `${taskTitle} — ${preview}` : taskTitle;
   } else if (ev.type === "run.failed") {
     title = "Vael — Run Failed";
     body = String(ev.payload.error ?? "An agent run encountered an error");
@@ -147,6 +290,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   draftMode: true,
   draftSeedRepos: [],
   selectedProviderNodeId: null,
+  uiPreferences: initialUiPreferences,
+  inspectorTabs: initialInspectorState.tabs,
+  activeInspectorTabId: initialInspectorState.activeTabId,
 
   settings: {
     defaultLeadAgentId: "mock",
@@ -174,8 +320,59 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ theme });
   },
 
+  setUiPreferences(patch) {
+    const next: UiPreferences = { ...get().uiPreferences, ...patch };
+    saveUiPreferences(next);
+    set({ uiPreferences: next });
+  },
+
+  openInspectorTab(tool) {
+    const { inspectorTabs } = get();
+    const existing = inspectorTabs.find((t) => t.tool === tool);
+    if (existing) {
+      saveInspectorTabs(inspectorTabs, existing.id);
+      set({ activeInspectorTabId: existing.id });
+      return;
+    }
+    const tab: InspectorTabInstance = { id: `tab_${tool}`, tool };
+    const nextTabs = [...inspectorTabs, tab];
+    saveInspectorTabs(nextTabs, tab.id);
+    set({ inspectorTabs: nextTabs, activeInspectorTabId: tab.id });
+  },
+
+  closeInspectorTab(tabId) {
+    const { inspectorTabs, activeInspectorTabId } = get();
+    const idx = inspectorTabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const nextTabs = inspectorTabs.filter((t) => t.id !== tabId);
+    let nextActive = activeInspectorTabId;
+    if (activeInspectorTabId === tabId) {
+      nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)]?.id ?? null;
+    }
+    saveInspectorTabs(nextTabs, nextActive);
+    set({ inspectorTabs: nextTabs, activeInspectorTabId: nextActive });
+  },
+
+  setActiveInspectorTab(tabId) {
+    const { inspectorTabs } = get();
+    const resolved = tabId && inspectorTabs.some((t) => t.id === tabId) ? tabId : null;
+    saveInspectorTabs(inspectorTabs, resolved);
+    set({ activeInspectorTabId: resolved });
+  },
+
+  resetInspectorTabs() {
+    saveInspectorTabs([], null);
+    set({ inspectorTabs: [], activeInspectorTabId: null });
+  },
+
   setNav(nav) {
-    if (nav === "providers" || nav === "profiles" || nav === "repos" || nav === "nodes") {
+    if (
+      nav === "providers" ||
+      nav === "profiles" ||
+      nav === "repos" ||
+      nav === "nodes" ||
+      nav === "preferences"
+    ) {
       set({ nav: "settings", settingsTab: nav });
     } else {
       set({ nav });

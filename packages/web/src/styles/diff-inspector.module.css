@@ -43,6 +43,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .repoHeader {
@@ -54,6 +55,7 @@
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .fileBlock {
@@ -61,6 +63,7 @@
   border-radius: var(--radius-md);
   background: var(--bg-surface);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .fileToggle {
@@ -110,4 +113,230 @@
   border-top: 1px solid var(--border-subtle);
   overflow-x: auto;
   font-size: 12px;
+}
+
+.briefCard {
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--status-review);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.briefCard[data-stale="true"] {
+  border-left-color: var(--border-strong);
+}
+
+.tabBar {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-rail);
+  flex-shrink: 0;
+}
+
+.tabStrip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabStrip::-webkit-scrollbar {
+  display: none;
+}
+
+.tabChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding-bottom: 4px;
+  flex-shrink: 0;
+  transition: border-color 120ms var(--ease-out);
+}
+
+.tabChip[data-active="true"] {
+  border-bottom-color: var(--brand-gold);
+}
+
+.tabChipMain {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 5px 6px 5px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition:
+    color 120ms var(--ease-out),
+    background 120ms var(--ease-out);
+}
+
+.tabChipMain:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.tabChip[data-active="true"] .tabChipMain {
+  color: var(--text-primary);
+  font-weight: 580;
+}
+
+.tabCloseBtn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin-right: 2px;
+  opacity: 0.65;
+  transition:
+    color 120ms var(--ease-out),
+    background 120ms var(--ease-out),
+    opacity 120ms var(--ease-out);
+}
+
+.tabCloseBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.tabChip:hover .tabCloseBtn,
+.tabChip[data-active="true"] .tabCloseBtn {
+  opacity: 1;
+}
+
+.addTabBtn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  width: 26px;
+  height: 26px;
+  margin-bottom: 5px;
+  margin-left: 2px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    color 120ms var(--ease-out),
+    background 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.addTabBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+}
+
+.tabBarRight {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 6px;
+  flex-shrink: 0;
+}
+
+.toolLauncher {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.toolLauncherHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.toolLauncherList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toolCard {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 12px 14px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition:
+    border-color 120ms var(--ease-out),
+    background 120ms var(--ease-out);
+}
+
+.toolCard:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.toolCardLeft {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.toolCardIcon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.toolCardText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.toolCardTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.toolCardDesc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
 }

@@ -1,5 +1,15 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { Bot, FolderGit2, Layers, Moon, Plus, Search, Server, Sun } from "lucide-react";
+import {
+  Bot,
+  FolderGit2,
+  Layers,
+  Moon,
+  Plus,
+  Search,
+  Server,
+  SlidersHorizontal,
+  Sun,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
@@ -81,6 +91,14 @@ export function CommandPalette({
         hint: "Connected nodes",
         icon: <Server size={14} />,
         run: () => openSettings("nodes"),
+      },
+      {
+        id: "act:preferences",
+        group: "Actions",
+        title: "Settings: Preferences",
+        hint: "Diff & UI defaults",
+        icon: <SlidersHorizontal size={14} />,
+        run: () => openSettings("preferences"),
       },
       {
         id: "act:theme",

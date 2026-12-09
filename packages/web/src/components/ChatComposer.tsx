@@ -1844,7 +1844,7 @@ export function ChatComposer({
                 options={[
                   {
                     value: ".",
-                    label: "Workspace (.)",
+                    label: "Workspace root",
                     description: "Cross-repo coordination root with projected skills",
                   },
                   ...mountedRepos.map((m) => ({

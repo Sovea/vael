@@ -16,7 +16,7 @@ import { DraftTaskView } from "./components/DraftTaskView.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
-import { useVaelStore } from "./store/vael-store.js";
+import { type InspectorToolId, useVaelStore } from "./store/vael-store.js";
 import layout from "./styles/layout.module.css";
 import ui from "./styles/ui.module.css";
 
@@ -33,6 +33,19 @@ function SidebarTaskRow({
 }) {
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const isWorking = task.runs.some((r) => r.status === "running" || r.status === "starting");
+  const reviewTooltip =
+    tone === "review" && task.reviewSummaryMd
+      ? task.reviewSummaryMd
+          .split(/\r?\n/)
+          .map((l) =>
+            l
+              .replace(/^#+\s*/, "")
+              .replace(/^[-*+]\s+/, "")
+              .replace(/[`*_~]/g, "")
+              .trim(),
+          )
+          .find((l) => l.length > 0)
+      : undefined;
 
   return (
     <button
@@ -40,6 +53,7 @@ function SidebarTaskRow({
       className={layout.taskRow}
       data-selected={selected}
       data-decision={tone === "decision"}
+      title={reviewTooltip}
       onClick={onSelect}
     >
       <div className={layout.taskRowTop}>
@@ -64,6 +78,7 @@ export function App() {
   const setTheme = useVaelStore((s) => s.setTheme);
   const nav = useVaelStore((s) => s.nav);
   const openSettings = useVaelStore((s) => s.openSettings);
+  const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
   const tasks = useVaelStore((s) => s.tasks);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
@@ -129,7 +144,12 @@ export function App() {
   const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
 
   const isSettingsView =
-    nav === "settings" || nav === "providers" || nav === "repos" || nav === "nodes";
+    nav === "settings" ||
+    nav === "providers" ||
+    nav === "profiles" ||
+    nav === "repos" ||
+    nav === "nodes" ||
+    nav === "preferences";
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
 
@@ -145,6 +165,12 @@ export function App() {
   function closeInspector() {
     setInspectorOpen(false);
     setSidebarCollapsed(false);
+  }
+
+  function openInspectorTool(tool: InspectorToolId) {
+    openInspectorTab(tool);
+    setInspectorOpen(true);
+    setSidebarCollapsed(true);
   }
 
   const nextAttentionTask =
@@ -395,6 +421,7 @@ export function App() {
                   onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
                   inspectorOpen={inspectorOpen}
                   onToggleInspector={toggleInspector}
+                  onOpenInspectorTool={openInspectorTool}
                   mountOpen={mountOpen}
                   setMountOpen={setMountOpen}
                 />

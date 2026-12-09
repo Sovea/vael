@@ -26,7 +26,6 @@ import {
   Search,
   Shield,
   Skull,
-  Sparkles,
   Terminal,
   Trash2,
   Wrench,
@@ -35,7 +34,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
-import { useVaelStore } from "../store/vael-store.js";
+import { type InspectorToolId, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
@@ -967,6 +966,7 @@ export function TaskDetailView({
   onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
+  onOpenInspectorTool,
   mountOpen,
   setMountOpen,
 }: {
@@ -975,6 +975,7 @@ export function TaskDetailView({
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  onOpenInspectorTool: (tool: InspectorToolId) => void;
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
@@ -987,6 +988,7 @@ export function TaskDetailView({
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const repoStacks = useVaelStore((s) => s.repoStacks);
+  const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(task.title);
@@ -1342,19 +1344,31 @@ export function TaskDetailView({
                 disabled={closing}
                 onClick={() => void handleClose("completed")}
               >
-                <CheckCircle2 size={14} /> Approve
+                <CheckCircle2 size={14} /> Approve & clean up
               </button>
             )}
 
             <button
               type="button"
               className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost}`}
+              title={inspectorOpen ? "Hide side panel" : "Show side panel"}
               onClick={onToggleInspector}
             >
               <PanelRight size={14} />
-              <span>Diff</span>
-              {activeMounts.length > 0 && (
-                <span className={ui.countPill}>{activeMounts.length}</span>
+              <span>Panel</span>
+              {inspectorTabs.length > 0 ? (
+                <span className={ui.countPill}>{inspectorTabs.length}</span>
+              ) : (
+                task.status === "ready_for_review" && (
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: "50%",
+                      background: "var(--status-review)",
+                    }}
+                  />
+                )
               )}
             </button>
 
@@ -1382,16 +1396,19 @@ export function TaskDetailView({
                           <Plus size={13} /> Mount repository
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        disabled={closing}
-                        onClick={() => void handleClose("completed")}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <CheckCircle2 size={13} color="var(--status-review)" /> Approve & clean up
-                        </span>
-                      </button>
+                      {task.status !== "ready_for_review" && (
+                        <button
+                          type="button"
+                          className={prim.menuItem}
+                          disabled={closing}
+                          onClick={() => void handleClose("completed")}
+                        >
+                          <span className={ui.row} style={{ gap: 8 }}>
+                            <CheckCircle2 size={13} color="var(--status-review)" /> Approve & clean
+                            up
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={prim.menuItem}
@@ -1479,9 +1496,7 @@ export function TaskDetailView({
                         <button
                           type="button"
                           className={prim.menuItem}
-                          onClick={() => {
-                            if (!inspectorOpen) onToggleInspector();
-                          }}
+                          onClick={() => onOpenInspectorTool("diff")}
                         >
                           <span className={ui.row} style={{ gap: 8 }}>
                             <PanelRight size={12} /> Inspect diff & ship
@@ -1855,18 +1870,16 @@ export function TaskDetailView({
                 {closeWarning}
               </span>
               <div className={ui.row}>
-                {!inspectorOpen && (
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnPrimary}`}
-                    onClick={() => {
-                      setCloseWarning(null);
-                      onToggleInspector();
-                    }}
-                  >
-                    Open Diff & Ship
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  onClick={() => {
+                    setCloseWarning(null);
+                    onOpenInspectorTool("diff");
+                  }}
+                >
+                  Open Diff & Ship
+                </button>
                 <button
                   type="button"
                   className={`${ui.btn} ${ui.btnDanger}`}
@@ -1876,39 +1889,6 @@ export function TaskDetailView({
                   Discard uncommitted & clean up
                 </button>
               </div>
-            </div>
-          )}
-
-          {task.reviewSummaryMd && (
-            <div
-              style={{
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-subtle)",
-                borderLeft: "2.5px solid var(--status-review)",
-                borderRadius: "var(--radius-md)",
-                padding: "16px 18px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
-            >
-              <div className={ui.rowBetween}>
-                <div className={ui.row}>
-                  <Sparkles size={14} color="var(--status-review)" />
-                  <strong>Ready for review</strong>
-                </div>
-                {!isClosed && (
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnPrimary}`}
-                    disabled={closing}
-                    onClick={() => void handleClose("completed")}
-                  >
-                    <CheckCircle2 size={13} /> Approve & clean up
-                  </button>
-                )}
-              </div>
-              <MarkdownView content={task.reviewSummaryMd} />
             </div>
           )}
 

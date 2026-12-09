@@ -1,0 +1,228 @@
+import { Columns2, FileDiff, Moon, PanelRight, RotateCcw, Rows2, Sun } from "lucide-react";
+import {
+  type DiffDefaultExpand,
+  type DiffDefaultStyle,
+  useVaelStore,
+} from "../store/vael-store.js";
+import layout from "../styles/layout.module.css";
+import ui from "../styles/ui.module.css";
+
+const EXPAND_OPTIONS: Array<{
+  value: DiffDefaultExpand;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Expand when 5 or fewer files changed; collapse larger diffs automatically.",
+  },
+  {
+    value: "expanded",
+    label: "Always expanded",
+    description: "Open every file patch inline by default.",
+  },
+  {
+    value: "collapsed",
+    label: "Always collapsed",
+    description: "Start with a compact changed-files list and expand files on demand.",
+  },
+];
+
+const STYLE_OPTIONS: Array<{
+  value: DiffDefaultStyle;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "unified",
+    label: "Unified",
+    description: "Single-column inline additions and deletions.",
+  },
+  {
+    value: "split",
+    label: "Split",
+    description: "Side-by-side comparison of base and updated lines.",
+  },
+];
+
+export function PreferencesView() {
+  const theme = useVaelStore((s) => s.theme);
+  const setTheme = useVaelStore((s) => s.setTheme);
+  const uiPreferences = useVaelStore((s) => s.uiPreferences);
+  const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
+  const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
+
+  return (
+    <div style={{ height: "100%", overflowY: "auto" }}>
+      <div className={layout.fullPage}>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.02em" }}>
+            Preferences
+          </h2>
+          <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
+            Customize diff inspection defaults, side-panel behavior, and interface appearance for
+            this browser.
+          </p>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            borderTop: "1px solid var(--border-hairline)",
+          }}
+        >
+          {/* Diff Default Expansion */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div className={ui.row} style={{ gap: 8 }}>
+              <FileDiff size={14} color="var(--brand-gold)" />
+              <strong style={{ fontSize: 13.5 }}>Diff default file expansion</strong>
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                gap: 8,
+              }}
+            >
+              {EXPAND_OPTIONS.map((opt) => {
+                const selected = uiPreferences.diffDefaultExpand === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={ui.optionBtn}
+                    data-selected={selected}
+                    onClick={() => setUiPreferences({ diffDefaultExpand: opt.value })}
+                  >
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                    <span
+                      style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                    >
+                      {opt.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Diff Default Layout */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <strong style={{ fontSize: 13.5 }}>Default diff layout</strong>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Choose unified or side-by-side patches when opening the Diff tool.
+              </span>
+            </div>
+            <div className={ui.row} style={{ gap: 6 }}>
+              {STYLE_OPTIONS.map((opt) => {
+                const active = uiPreferences.diffDefaultStyle === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={active ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => setUiPreferences({ diffDefaultStyle: opt.value })}
+                  >
+                    {opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />}
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Appearance */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <strong style={{ fontSize: 13.5 }}>Theme</strong>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Switch between Forged Obsidian (dark) and Archival Paper (light).
+              </span>
+            </div>
+            <div className={ui.row} style={{ gap: 6 }}>
+              <button
+                type="button"
+                className={theme === "dark" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                onClick={() => setTheme("dark")}
+              >
+                <Moon size={13} /> Dark
+              </button>
+              <button
+                type="button"
+                className={theme === "light" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                onClick={() => setTheme("light")}
+              >
+                <Sun size={13} /> Light
+              </button>
+            </div>
+          </div>
+
+          {/* Side Panel Tabs */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <div className={ui.row} style={{ gap: 7 }}>
+                <PanelRight size={14} color="var(--text-secondary)" />
+                <strong style={{ fontSize: 13.5 }}>Side panel tabs</strong>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                {inspectorTabs.length === 0
+                  ? "No saved tabs — opening the side panel starts at the tool picker."
+                  : `${inspectorTabs.length} open tool tab${inspectorTabs.length > 1 ? "s" : ""} remembered across sessions.`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className={ui.btn}
+              disabled={inspectorTabs.length === 0}
+              onClick={resetInspectorTabs}
+            >
+              <RotateCcw size={13} /> Reset tabs
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
