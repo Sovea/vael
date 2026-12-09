@@ -79,6 +79,7 @@ export function TaskInspectorDrawer({
   const nodes = useVaelStore((s) => s.nodes);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const preferredEditor = useVaelStore((s) => s.uiPreferences.preferredEditor);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
@@ -501,7 +502,7 @@ export function TaskInspectorDrawer({
                               void desktop.openIde({
                                 worktreePath: m.worktreePath,
                                 sshHost: node?.sshHost ?? null,
-                                editor: "cursor",
+                                editor: preferredEditor,
                               });
                             }}
                           >

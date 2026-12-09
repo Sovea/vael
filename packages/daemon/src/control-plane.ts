@@ -3061,18 +3061,20 @@ export class VaelControlPlane {
   // --- Runs & Dual-Layer ProviderSession Delta Sync ---
 
   private buildDeltaContextMd(taskId: string, syncedUntilSeq: number): string | null {
+    const DELTA_SYNC_EVENT_TYPES = new Set([
+      "task.repo.mounted",
+      "task.repo.unmounted",
+      "task.repo.shipped",
+      "run.completed",
+      "run.failed",
+      "run.cancelled",
+      "decision.requested",
+      "decision.answered",
+      "artifact.published",
+      "task.ready_for_review",
+    ]);
     const missed = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 }).filter((e) =>
-      [
-        "task.repo.mounted",
-        "task.repo.unmounted",
-        "run.completed",
-        "run.failed",
-        "run.cancelled",
-        "decision.requested",
-        "decision.answered",
-        "artifact.published",
-        "task.ready_for_review",
-      ].includes(e.type),
+      DELTA_SYNC_EVENT_TYPES.has(e.type),
     );
     if (missed.length === 0) return null;
 
@@ -3081,6 +3083,8 @@ export class VaelControlPlane {
       switch (ev.type) {
         case "task.repo.mounted":
           return `- [seq=${ev.seq}] Mounted repo \`${String(p.mountSlug)}\` on branch \`${String(p.branchName)}\``;
+        case "task.repo.shipped":
+          return `- [seq=${ev.seq}] Shipped repo \`${String(p.mountSlug ?? p.branchName ?? "repo")}\` (${String(p.action ?? "ship")}): ${String(p.message ?? "done")}`;
         case "run.completed":
           return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` (${String(p.agentId)}/${String(p.model)}) completed: ${String(p.summary ?? "done")}`;
         case "run.failed":

@@ -6,10 +6,7 @@ import styles from "../styles/effort-slider.module.css";
 function isMonochromeRegistrySvg(url: string): boolean {
   try {
     const parsed = new URL(url);
-    return (
-      parsed.hostname === "cdn.agentclientprotocol.com" ||
-      parsed.pathname.toLowerCase().endsWith(".svg")
-    );
+    return parsed.hostname === "cdn.agentclientprotocol.com";
   } catch {
     return false;
   }
@@ -67,9 +64,6 @@ export function AgentIcon({
           draggable={false}
         />
       );
-    }
-    if (agent.id === "mock") {
-      return <Bot size={size} strokeWidth={1.8} />;
     }
     return (
       <span

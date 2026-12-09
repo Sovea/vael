@@ -21,7 +21,14 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-import { execGit, hasGitRef, listWorktrees, resolveBaseRef, tryExecGit } from "./git.js";
+import {
+  detectPrimaryRemote,
+  execGit,
+  hasGitRef,
+  listWorktrees,
+  resolveBaseRef,
+  tryExecGit,
+} from "./git.js";
 import { isProcessGroupAlive, terminateProcessGroup } from "./process-groups.js";
 import { projectWorkspaceContext } from "./workspace-projection.js";
 
@@ -128,8 +135,9 @@ export class WorktreeManager {
         if (!(await pathExists(resolvedBarePath))) {
           await execGit(["clone", "--bare", input.remoteUrl, resolvedBarePath], this.repoPoolDir);
         } else if (input.fetchRemote) {
+          const remote = (await detectPrimaryRemote(resolvedBarePath)) ?? "origin";
           await tryExecGit(
-            ["fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
+            ["fetch", "--prune", remote, "+refs/heads/*:refs/heads/*"],
             resolvedBarePath,
           );
         }
@@ -137,7 +145,10 @@ export class WorktreeManager {
       }
 
       if (input.fetchRemote && input.sourceMode === "local") {
-        await tryExecGit(["fetch", "--prune", "origin"], sourceGitDir);
+        const remote = await detectPrimaryRemote(sourceGitDir);
+        if (remote) {
+          await tryExecGit(["fetch", "--prune", remote], sourceGitDir);
+        }
       }
 
       const resolvedBaseRef = await resolveBaseRef(
@@ -391,8 +402,15 @@ export class WorktreeManager {
         };
       }
 
-      // Push branch to origin
-      await execGit(["push", "-u", "origin", input.branchName], input.worktreePath, 120_000);
+      // Push branch to the repository's primary configured remote
+      const remoteName = await detectPrimaryRemote(input.worktreePath);
+      if (!remoteName) {
+        throw new VaelError(
+          "GIT_ERROR",
+          `Cannot push branch '${input.branchName}': no Git remote is configured for this repository.`,
+        );
+      }
+      await execGit(["push", "-u", remoteName, input.branchName], input.worktreePath, 120_000);
 
       if (input.action === "push") {
         return {
@@ -402,7 +420,7 @@ export class WorktreeManager {
           commitSha,
           pushed: true,
           prUrl: null,
-          message: `Pushed branch ${input.branchName} to origin.`,
+          message: `Pushed branch ${input.branchName} to ${remoteName}.`,
         };
       }
 
@@ -419,8 +437,18 @@ export class WorktreeManager {
           timeout: 60_000,
           env: { ...process.env, GH_PROMPT_DISABLED: "1" },
         });
-        const urlMatch = stdout.match(/https?:\/\/\S+/);
-        const prUrl = urlMatch?.[0] ?? null;
+        const stdoutLines = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        let prUrl: string | null = null;
+        for (let i = stdoutLines.length - 1; i >= 0; i -= 1) {
+          const candidate = stdoutLines[i] ?? "";
+          if (/^https?:\/\/\S+$/i.test(candidate)) {
+            prUrl = candidate;
+            break;
+          }
+        }
         return {
           action: "pr",
           branchName: input.branchName,

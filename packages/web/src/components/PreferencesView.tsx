@@ -1,4 +1,4 @@
-import { Columns2, FileDiff, Moon, PanelRight, RotateCcw, Rows2, Sun } from "lucide-react";
+import { Code2, Columns2, FileDiff, Moon, PanelRight, RotateCcw, Rows2, Sun } from "lucide-react";
 import {
   type DiffDefaultExpand,
   type DiffDefaultStyle,
@@ -44,6 +44,13 @@ const STYLE_OPTIONS: Array<{
     label: "Split",
     description: "Side-by-side comparison of base and updated lines.",
   },
+];
+
+const EDITOR_PRESETS: Array<{ command: string; label: string }> = [
+  { command: "code", label: "VS Code" },
+  { command: "cursor", label: "Cursor" },
+  { command: "zed", label: "Zed" },
+  { command: "windsurf", label: "Windsurf" },
 ];
 
 export function PreferencesView() {
@@ -186,6 +193,50 @@ export function PreferencesView() {
               >
                 <Sun size={13} /> Light
               </button>
+            </div>
+          </div>
+
+          {/* Preferred Editor (Desktop App) */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+              <div className={ui.row} style={{ gap: 7 }}>
+                <Code2 size={14} color="var(--brand-gold)" />
+                <strong style={{ fontSize: 13.5 }}>Preferred editor command</strong>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                CLI command used by the desktop app when opening a mounted worktree in your editor.
+              </span>
+            </div>
+            <div className={ui.row} style={{ gap: 6, flexWrap: "wrap" }}>
+              {EDITOR_PRESETS.map((preset) => {
+                const active = uiPreferences.preferredEditor === preset.command;
+                return (
+                  <button
+                    key={preset.command}
+                    type="button"
+                    className={active ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => setUiPreferences({ preferredEditor: preset.command })}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+              <input
+                className={ui.input}
+                style={{ width: 180, fontSize: 12.5, padding: "5px 9px" }}
+                value={uiPreferences.preferredEditor}
+                placeholder="Custom CLI (e.g. subl, idea)"
+                aria-label="Custom editor command"
+                onChange={(e) => setUiPreferences({ preferredEditor: e.target.value })}
+              />
             </div>
           </div>
 

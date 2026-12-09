@@ -1,6 +1,6 @@
 import { Switch } from "@base-ui/react/switch";
 import type { AgentProfile, PermissionMode, RunRole } from "@vael/shared";
-import { Check, Layers, Plus, Sparkles, Trash2 } from "lucide-react";
+import { Check, Layers, Plus, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
@@ -21,50 +21,6 @@ interface ProfileDraft {
   instructions: string;
   enabled: boolean;
 }
-
-const STARTER_TEMPLATES: Array<{
-  id: string;
-  name: string;
-  role: RunRole;
-  readOnly: boolean;
-  permissionMode: PermissionMode;
-  description: string;
-  instructions: string;
-}> = [
-  {
-    id: "sidekick",
-    name: "Sidekick Implementer",
-    role: "worker",
-    readOnly: false,
-    permissionMode: "full_auto",
-    description:
-      "Fast, cost-effective implementation, test runs, lint fixes, and single-repo edits.",
-    instructions:
-      "Focus strictly on the assigned scope. Run relevant tests before finishing and report a concise summary of changed files and verification results.",
-  },
-  {
-    id: "oracle",
-    name: "Oracle Reviewer",
-    role: "reviewer",
-    readOnly: true,
-    permissionMode: "ask",
-    description:
-      "Read-only deep reasoning specialist for cross-repo diff review, security checks, and tough bug diagnosis.",
-    instructions:
-      "Audit correctness, edge cases, invariants, and architectural trade-offs. Return concrete, prioritized findings with exact file paths.",
-  },
-  {
-    id: "researcher",
-    name: "Codebase Researcher",
-    role: "researcher",
-    readOnly: true,
-    permissionMode: "ask",
-    description:
-      "Read-only exploration across large codebases to map flows, dependencies, and design constraints.",
-    instructions:
-      "Trace code paths thoroughly and return a structured brief with file paths and key symbols so the orchestrator can act without reading raw files.",
-  },
-];
 
 function profileToDraft(p: AgentProfile): ProfileDraft {
   return {
@@ -117,24 +73,24 @@ export function ProfilesView() {
 
   const defaultProvider = enabledProviders[0] ?? null;
 
-  function startNewDraft(template?: (typeof STARTER_TEMPLATES)[number]) {
+  function startNewDraft() {
     const agentId = defaultProvider?.id ?? "";
     const model = defaultProvider?.defaultModel || defaultProvider?.models[0] || "default";
     setSelectedId(null);
     setNotice(null);
     setError(null);
     setDraft({
-      id: template?.id ?? "",
+      id: "",
       isNew: true,
-      name: template?.name ?? "",
-      description: template?.description ?? "",
-      role: template?.role ?? "worker",
+      name: "",
+      description: "",
+      role: "worker",
       agentId,
       model,
-      permissionMode: template?.permissionMode ?? "auto_edits",
-      readOnly: template?.readOnly ?? false,
+      permissionMode: "auto_edits",
+      readOnly: false,
       nodeTagsText: "",
-      instructions: template?.instructions ?? "",
+      instructions: "",
       enabled: true,
     });
   }
@@ -277,33 +233,6 @@ export function ProfilesView() {
             })
           )}
         </div>
-
-        <div className={styles.listFooter}>
-          <span
-            style={{
-              fontSize: 11.5,
-              color: "var(--text-muted)",
-              display: "block",
-              marginBottom: 8,
-            }}
-          >
-            Quick templates
-          </span>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {STARTER_TEMPLATES.map((tpl) => (
-              <button
-                key={tpl.id}
-                type="button"
-                className={ui.btn}
-                style={{ padding: "4px 8px", fontSize: 11.5 }}
-                disabled={enabledProviders.length === 0}
-                onClick={() => startNewDraft(tpl)}
-              >
-                <Sparkles size={11} /> {tpl.id}
-              </button>
-            ))}
-          </div>
-        </div>
       </aside>
 
       <section className={styles.detailCol}>
@@ -334,16 +263,13 @@ export function ProfilesView() {
               <span className="mono">vael_wait_runs</span>.
             </span>
             <div className={ui.row} style={{ marginTop: 4 }}>
-              {STARTER_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  className={tpl.id === "sidekick" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                  onClick={() => startNewDraft(tpl)}
-                >
-                  <Plus size={13} /> Add {tpl.name}
-                </button>
-              ))}
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                onClick={() => startNewDraft()}
+              >
+                <Plus size={13} /> New profile
+              </button>
             </div>
           </div>
         ) : (

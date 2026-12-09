@@ -10,7 +10,7 @@ export function NodesView() {
 
   const hubOrigin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
-  const joinCmd = `pnpm vael node join ${hubOrigin} --name my-laptop --tags local`;
+  const joinCmd = `vael node join ${hubOrigin} --name my-machine`;
 
   async function copyCommand() {
     try {

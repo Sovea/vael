@@ -105,7 +105,7 @@ interface TriggerCandidate {
   badge: string;
   repoSlugs?: string[];
   profile?: AgentProfile;
-  vaelAction?: "model" | "mount" | "diff" | "review" | "research" | "new";
+  vaelAction?: "model" | "mount" | "diff" | "new";
 }
 
 export function ChatComposer({
@@ -722,27 +722,9 @@ export function ChatComposer({
       },
       {
         name: "diff",
-        subtitle: "Open or close the cross-repo Diff & Ship inspector",
+        subtitle: "Toggle the side tool panel",
         action: "diff",
         available: mode === "reply" && Boolean(onToggleInspector),
-      },
-      {
-        name: "review",
-        subtitle:
-          mode === "reply"
-            ? "Switch this turn to Reviewer role"
-            : "Start a code review & contract audit task",
-        action: "review",
-        available: true,
-      },
-      {
-        name: "research",
-        subtitle:
-          mode === "reply"
-            ? "Switch this turn to read-only Researcher role"
-            : "Start a read-only exploration & architecture analysis task",
-        action: "research",
-        available: true,
       },
       {
         name: "new",
@@ -844,26 +826,6 @@ export function ChatComposer({
       if (candidate.vaelAction === "new") {
         setPrompt("");
         openNewTaskDraft();
-        return;
-      }
-      if (candidate.vaelAction === "review") {
-        setRole("reviewer");
-        const nextText =
-          mode === "draft" && !cleanedPrompt
-            ? "Review recent changes, flag regressions, and check cross-repo contracts: "
-            : cleanedPrompt;
-        setPrompt(nextText);
-        requestAnimationFrame(() => textareaRef.current?.focus());
-        return;
-      }
-      if (candidate.vaelAction === "research") {
-        setRole("researcher");
-        const nextText =
-          mode === "draft" && !cleanedPrompt
-            ? "Investigate and summarize the architecture and dependencies for: "
-            : cleanedPrompt;
-        setPrompt(nextText);
-        requestAnimationFrame(() => textareaRef.current?.focus());
         return;
       }
     }

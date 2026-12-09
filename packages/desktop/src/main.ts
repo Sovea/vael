@@ -208,17 +208,29 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "vael:openIde",
     async (_event, payload: OpenIdePayload): Promise<{ ok: boolean; error?: string }> => {
-      const editor = payload.editor ?? "cursor";
+      const editorRaw = (payload.editor ?? "code").trim();
+      const editorCmd = editorRaw === "vscode" ? "code" : editorRaw || "code";
       try {
         if (payload.sshHost) {
-          const scheme = editor === "vscode" ? "vscode" : "cursor";
+          const schemeMap: Record<string, string> = {
+            code: "vscode",
+            vscode: "vscode",
+            cursor: "cursor",
+            windsurf: "windsurf",
+          };
+          const scheme = schemeMap[editorCmd.toLowerCase()];
+          if (!scheme) {
+            return {
+              ok: false,
+              error: `Remote SSH open is not supported for '${editorCmd}'. Use VS Code, Cursor, Windsurf, or open via Terminal.`,
+            };
+          }
           const remoteUri = `${scheme}://vscode-remote/ssh-remote+${encodeURIComponent(payload.sshHost)}${payload.worktreePath}`;
           await shell.openExternal(remoteUri);
           return { ok: true };
         }
-        const cmd = editor === "vscode" ? "code" : "cursor";
         await new Promise<void>((resolve, reject) => {
-          execFile(cmd, [payload.worktreePath], (err) => (err ? reject(err) : resolve()));
+          execFile(editorCmd, [payload.worktreePath], (err) => (err ? reject(err) : resolve()));
         });
         return { ok: true };
       } catch (err) {

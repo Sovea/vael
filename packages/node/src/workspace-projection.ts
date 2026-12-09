@@ -16,13 +16,12 @@ const INSTRUCTION_CANDIDATES = [
   ".github/copilot-instructions.md",
 ];
 
-const SKILL_ROOT_CANDIDATES = [".agents/skills", ".claude/skills"];
+const SKILL_ROOT_CANDIDATES = [".agents/skills", ".claude/skills", ".codex/skills"] as const;
 
-const GLOBAL_SKILL_ROOTS = [
-  { rel: ".agents/skills", label: "~/.agents/skills" },
-  { rel: ".claude/skills", label: "~/.claude/skills" },
-  { rel: ".codex/skills", label: "~/.codex/skills" },
-];
+const GLOBAL_SKILL_ROOTS = SKILL_ROOT_CANDIDATES.map((rel) => ({
+  rel,
+  label: `~/${rel}`,
+}));
 
 export async function discoverGlobalSkills(homeDir = os.homedir()): Promise<GlobalSkillRecord[]> {
   const seen = new Set<string>();
@@ -214,11 +213,8 @@ export async function projectWorkspaceContext(input: {
     discoveries.push(await discoverRepoInstructionsAndSkills(wtPath, slug));
   }
 
-  // Refresh namespaced skill symlinks in workspace/.agents/skills & workspace/.claude/skills
-  const projectionRoots = [
-    path.join(input.workspaceDir, ".agents", "skills"),
-    path.join(input.workspaceDir, ".claude", "skills"),
-  ];
+  // Refresh namespaced skill symlinks across all supported workspace skill roots
+  const projectionRoots = SKILL_ROOT_CANDIDATES.map((rel) => path.join(input.workspaceDir, rel));
 
   const desiredNamespacedNames = new Set<string>();
   for (const d of discoveries) {

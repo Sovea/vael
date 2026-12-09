@@ -15,7 +15,7 @@ export interface DesktopNotifyPayload {
 export interface OpenIdePayload {
   worktreePath: string;
   sshHost?: string | null;
-  editor?: "cursor" | "vscode";
+  editor?: string;
 }
 
 export interface OpenTerminalPayload {

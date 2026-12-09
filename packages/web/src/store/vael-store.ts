@@ -40,6 +40,7 @@ export type DiffDefaultStyle = "unified" | "split";
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
   diffDefaultStyle: DiffDefaultStyle;
+  preferredEditor: string;
 }
 
 export type InspectorToolId = "brief" | "diff" | "topology" | "workspace" | "activity";
@@ -63,6 +64,7 @@ function loadUiPreferences(): UiPreferences {
   const defaults: UiPreferences = {
     diffDefaultExpand: "auto",
     diffDefaultStyle: "unified",
+    preferredEditor: "code",
   };
   if (typeof window === "undefined") return defaults;
   try {
@@ -80,6 +82,10 @@ function loadUiPreferences(): UiPreferences {
         parsed.diffDefaultStyle === "split" || parsed.diffDefaultStyle === "unified"
           ? parsed.diffDefaultStyle
           : defaults.diffDefaultStyle,
+      preferredEditor:
+        typeof parsed.preferredEditor === "string" && parsed.preferredEditor.trim().length > 0
+          ? parsed.preferredEditor.trim()
+          : defaults.preferredEditor,
     };
   } catch {
     return defaults;

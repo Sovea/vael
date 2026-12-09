@@ -43,32 +43,6 @@
   line-height: 1.55;
 }
 
-.starterRow {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  border-top: 1px solid var(--border-hairline);
-  padding-top: 8px;
-}
-
-.starterChip {
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  border-radius: var(--radius-sm);
-  padding: 7px 9px;
-  font-size: 13px;
-  text-align: left;
-  transition:
-    background 110ms var(--ease-out),
-    color 110ms var(--ease-out);
-}
-
-.starterChip:hover {
-  background: var(--bg-surface-hover);
-  color: var(--text-primary);
-}
-
 /* Composer Surface (shared by Draft & Active Thread) */
 .composerSurface {
   background: var(--bg-surface);

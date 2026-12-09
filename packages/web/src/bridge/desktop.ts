@@ -17,7 +17,7 @@ export interface VaelDesktopBridge {
   openIde(payload: {
     worktreePath: string;
     sshHost?: string | null;
-    editor?: "cursor" | "vscode";
+    editor?: string;
   }): Promise<{ ok: boolean; error?: string }>;
   openTerminal(payload: {
     worktreePath: string;

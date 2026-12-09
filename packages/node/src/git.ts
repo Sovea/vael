@@ -48,18 +48,49 @@ export async function tryExecGit(
   }
 }
 
+export async function detectPrimaryRemote(repoDir: string): Promise<string | null> {
+  // 1. Prefer the remote configured for the current branch (if on a branch)
+  const headBranch = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
+  if (headBranch?.stdout) {
+    const branchRemote = await tryExecGit(
+      ["config", "--get", `branch.${headBranch.stdout}.remote`],
+      repoDir,
+    );
+    if (branchRemote?.stdout) {
+      return branchRemote.stdout;
+    }
+  }
+  // 2. Otherwise inspect configured remotes: prefer "origin" if present, else first available remote
+  const remotesRes = await tryExecGit(["remote"], repoDir);
+  if (!remotesRes?.stdout) return null;
+  const remotes = remotesRes.stdout
+    .split(/\r?\n/)
+    .map((r) => r.trim())
+    .filter(Boolean);
+  if (remotes.length === 0) return null;
+  return remotes.includes("origin") ? "origin" : (remotes[0] ?? null);
+}
+
 export async function getRemoteUrl(repoDir: string): Promise<string | null> {
-  const res = await tryExecGit(["remote", "get-url", "origin"], repoDir);
+  const remote = await detectPrimaryRemote(repoDir);
+  if (!remote) return null;
+  const res = await tryExecGit(["remote", "get-url", remote], repoDir);
   return res && res.stdout.length > 0 ? res.stdout : null;
 }
 
 export async function detectDefaultBranch(repoDir: string): Promise<string> {
-  const originHead = await tryExecGit(
-    ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    repoDir,
-  );
-  if (originHead?.stdout) {
-    return originHead.stdout.replace(/^origin\//, "");
+  const remote = await detectPrimaryRemote(repoDir);
+  if (remote) {
+    const remoteHead = await tryExecGit(
+      ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`],
+      repoDir,
+    );
+    if (remoteHead?.stdout) {
+      return remoteHead.stdout.replace(
+        new RegExp(`^${remote.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`),
+        "",
+      );
+    }
   }
 
   const headRef = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
@@ -94,7 +125,8 @@ export async function resolveBaseRef(
     );
   }
 
-  const candidates = [`origin/${defaultBranch}`, defaultBranch, "HEAD"];
+  const remote = await detectPrimaryRemote(repoDir);
+  const candidates = [...(remote ? [`${remote}/${defaultBranch}`] : []), defaultBranch, "HEAD"];
   for (const candidate of candidates) {
     if (await hasGitRef(repoDir, candidate)) {
       return candidate;

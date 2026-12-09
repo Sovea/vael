@@ -3,16 +3,26 @@ import type { AgentCatalogEntry, AgentConfigOption, AgentConfigOptionChoice } fr
 import type { CSSProperties } from "react";
 import styles from "../styles/effort-slider.module.css";
 
+const KNOWN_THINKING_OPTION_IDS = new Set([
+  "thought_level",
+  "reasoning_effort",
+  "thinking_effort",
+  "thinking_level",
+  "effort",
+]);
+
+const KNOWN_MODE_OPTION_IDS = new Set(["mode", "session_mode"]);
+
 export function isThinkingConfigOption(opt: AgentConfigOption): boolean {
   if (opt.options.length < 2) return false;
   if (opt.category === "thought_level" || opt.category === "reasoning_effort") return true;
-  return /thought|reason|effort|thinking/i.test(`${opt.id} ${opt.name}`);
+  return KNOWN_THINKING_OPTION_IDS.has(opt.id.toLowerCase());
 }
 
 export function isModeConfigOption(opt: AgentConfigOption): boolean {
   if (opt.options.length < 2) return false;
   if (opt.category === "mode") return true;
-  return /^(session_)?mode$/i.test(opt.id);
+  return KNOWN_MODE_OPTION_IDS.has(opt.id.toLowerCase());
 }
 
 export function resolveModelDisplayName(
@@ -34,15 +44,8 @@ export function resolveModelDisplayName(
   return modelSlug;
 }
 
-export function formatShortStopLabel(label: string, totalStops: number): string {
-  const trimmed = label.trim();
-  if (totalStops >= 4) {
-    if (/^medium$/i.test(trimmed)) return "Med";
-    if (/^minimal$/i.test(trimmed)) return "Min";
-    if (/^maximum$/i.test(trimmed)) return "Max";
-    if (/^xhigh$/i.test(trimmed) || /^extra high$/i.test(trimmed)) return "XHigh";
-  }
-  return trimmed;
+export function formatShortStopLabel(label: string, _totalStops: number): string {
+  return label.trim();
 }
 
 const SIGNAL_BAR_SLOTS = [0, 1, 2, 3, 4] as const;
