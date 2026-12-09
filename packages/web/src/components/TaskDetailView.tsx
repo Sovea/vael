@@ -42,6 +42,7 @@ import ws from "../styles/workspace-strip.module.css";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { MarkdownView } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
+import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.js";
 
 function DecisionCard({
   decision,
@@ -443,6 +444,53 @@ function isSyntheticSystemResumePrompt(run: RunRecord): boolean {
     trimmed.startsWith("Child runs have completed") ||
     trimmed.startsWith("Child runs finished")
   );
+}
+
+function formatScrubberHeadline(run: RunRecord): string {
+  const trimmed = run.prompt.trim();
+  if (trimmed.startsWith('Human decision for "')) {
+    const match = /^Human decision for "([^"]+)"/.exec(trimmed);
+    return match?.[1] ? `Decision: ${match[1]}` : "Decision resumed";
+  }
+  if (
+    trimmed.startsWith("All awaited child runs have finished") ||
+    trimmed.startsWith("Child runs have completed") ||
+    trimmed.startsWith("Child runs finished")
+  ) {
+    return "Subagents completed";
+  }
+  return trimmed.replace(/\s+/g, " ") || "Untitled turn";
+}
+
+function stripMarkdownPreview(markdown: string, maxLen = 180): string {
+  const cleaned = markdown
+    .replace(/```[\s\S]*?```/g, " [code] ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^[-*+]\s+/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_~>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
+}
+
+function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
+  const liveParts: string[] = [];
+  for (const ev of runEvents) {
+    if (ev.type === "run.delta" && ev.payload.channel !== "thought") {
+      const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
+      if (text) liveParts.push(text);
+    }
+  }
+  const raw = liveParts.join("") || run.transcript?.assistantText || run.summary || "";
+  const preview = stripMarkdownPreview(raw);
+  if (preview) return preview;
+  if (run.status === "running" || run.status === "starting") return "Working…";
+  if (run.errorMessage) return run.errorMessage;
+  if (run.status === "cancelled") return "Run cancelled.";
+  return "";
 }
 
 function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
@@ -1008,9 +1056,47 @@ export function TaskDetailView({
   const [closing, setClosing] = useState(false);
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
+  const timelineViewportRef = useRef<HTMLDivElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleJumpToRun = useCallback((runId: string) => {
+    const scrollEl = timelineScrollRef.current;
+    if (!scrollEl) return;
+    const targets = scrollEl.querySelectorAll<HTMLElement>("[data-timeline-run-id]");
+    let found: HTMLElement | null = null;
+    for (const el of targets) {
+      if (el.dataset.timelineRunId === runId) {
+        found = el;
+        break;
+      }
+    }
+    if (!found) return;
+    found.scrollIntoView({ behavior: "smooth", block: "start" });
+    setHighlightedRunId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    window.requestAnimationFrame(() => {
+      setHighlightedRunId(runId);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedRunId((curr) => (curr === runId ? null : curr));
+        highlightTimerRef.current = null;
+      }, 980);
+    });
+  }, []);
 
   useEffect(() => {
     setTitleDraft(task.title);
@@ -1109,6 +1195,43 @@ export function TaskDetailView({
     }
     return map;
   }, [events, task.id]);
+
+  const scrubberItems = useMemo<TimelineScrubberItem[]>(() => {
+    const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId);
+    return topLevelRuns.map((run, idx) => {
+      const runDecisions = task.decisions.filter((d) => d.runId === run.id);
+      const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
+      const isFailed = run.status === "failed" || run.status === "cancelled";
+      const isActive = run.status === "running" || run.status === "starting";
+      const agentName = agentNameById.get(run.agentId) ?? run.agentId;
+      const profileName = run.profileId
+        ? (profileNameById.get(run.profileId) ?? run.profileId)
+        : null;
+      const metaLabel = profileName
+        ? `${profileName} · ${agentName}`
+        : run.model !== "default"
+          ? `${agentName} · ${run.model}`
+          : agentName;
+
+      return {
+        id: run.id,
+        index: idx + 1,
+        headline: formatScrubberHeadline(run),
+        preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? []),
+        metaLabel,
+        tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
+        badgeLabel: isFailed
+          ? run.status === "cancelled"
+            ? "Cancelled"
+            : "Failed"
+          : hasDecision
+            ? "Decision"
+            : isActive
+              ? "Working"
+              : undefined,
+      };
+    });
+  }, [visibleRuns, task.decisions, agentNameById, profileNameById, eventsByRun]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new turns or decisions
   useEffect(() => {
@@ -1803,96 +1926,112 @@ export function TaskDetailView({
       )}
 
       {/* Editorial Conversation Timeline */}
-      <div className={styles.timelineScroll}>
-        <div className={styles.timelineInner}>
-          {timelineItems.length === 0 ? (
-            <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
-              {task.specMd ? (
-                <MarkdownView content={task.specMd} />
-              ) : (
-                <span>Send a message below to launch the agent in this workspace.</span>
-              )}
-            </div>
-          ) : (
-            timelineItems.map((item) => {
-              if (item.kind === "mount_event") {
-                return <WorkspaceMountEventCard key={`ev-${item.event.seq}`} event={item.event} />;
-              }
-
-              const run = item.run;
-              const idx = item.runIndex;
-              return (
-                <RunTurn
-                  key={run.id}
-                  run={run}
-                  prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
-                  runEvents={eventsByRun.get(run.id) ?? []}
-                  runMountEvents={mountEventsByRunId.get(run.id) ?? []}
-                  decisions={task.decisions.filter((d) => d.runId === run.id)}
-                  primaryPendingDecisionId={primaryPendingDecisionId}
-                  agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
-                  profileDisplayName={
-                    run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
-                  }
-                  canRetry={!isClosed && !activeRun}
-                  onRetryRun={handleRetryRun}
-                />
-              );
-            })
-          )}
-
-          {orphanDecisions.map((d) => (
-            <DecisionCard
-              key={d.id}
-              decision={d}
-              isPrimaryPending={d.id === primaryPendingDecisionId}
-            />
-          ))}
-
-          {taskPermissions.map((perm) => (
-            <PermissionApprovalCard key={perm.requestId} request={perm} />
-          ))}
-
-          {closeWarning && (
-            <div className={ui.decisionCard}>
-              <div className={ui.rowBetween}>
-                <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  style={{ padding: "3px 8px", fontSize: 12 }}
-                  onClick={() => setCloseWarning(null)}
-                >
-                  Dismiss
-                </button>
+      <div ref={timelineViewportRef} className={styles.timelineViewport}>
+        <TimelineScrubber
+          items={scrubberItems}
+          viewportRef={timelineViewportRef}
+          scrollContainerRef={timelineScrollRef}
+          onSelectRun={handleJumpToRun}
+        />
+        <div ref={timelineScrollRef} className={styles.timelineScroll}>
+          <div className={styles.timelineInner}>
+            {timelineItems.length === 0 ? (
+              <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
+                {task.specMd ? (
+                  <MarkdownView content={task.specMd} />
+                ) : (
+                  <span>Send a message below to launch the agent in this workspace.</span>
+                )}
               </div>
-              <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                {closeWarning}
-              </span>
-              <div className={ui.row}>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnPrimary}`}
-                  onClick={() => {
-                    setCloseWarning(null);
-                    onOpenInspectorTool("diff");
-                  }}
-                >
-                  Open Diff & Ship
-                </button>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnDanger}`}
-                  disabled={closing}
-                  onClick={() => void handleClose("completed", true)}
-                >
-                  Discard uncommitted & clean up
-                </button>
-              </div>
-            </div>
-          )}
+            ) : (
+              timelineItems.map((item) => {
+                if (item.kind === "mount_event") {
+                  return (
+                    <WorkspaceMountEventCard key={`ev-${item.event.seq}`} event={item.event} />
+                  );
+                }
 
-          <div ref={bottomRef} />
+                const run = item.run;
+                const idx = item.runIndex;
+                return (
+                  <div
+                    key={run.id}
+                    className={styles.turnAnchor}
+                    data-timeline-run-id={!run.parentRunId ? run.id : undefined}
+                    data-highlighted={highlightedRunId === run.id ? "true" : "false"}
+                  >
+                    <RunTurn
+                      run={run}
+                      prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
+                      runEvents={eventsByRun.get(run.id) ?? []}
+                      runMountEvents={mountEventsByRunId.get(run.id) ?? []}
+                      decisions={task.decisions.filter((d) => d.runId === run.id)}
+                      primaryPendingDecisionId={primaryPendingDecisionId}
+                      agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
+                      profileDisplayName={
+                        run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
+                      }
+                      canRetry={!isClosed && !activeRun}
+                      onRetryRun={handleRetryRun}
+                    />
+                  </div>
+                );
+              })
+            )}
+
+            {orphanDecisions.map((d) => (
+              <DecisionCard
+                key={d.id}
+                decision={d}
+                isPrimaryPending={d.id === primaryPendingDecisionId}
+              />
+            ))}
+
+            {taskPermissions.map((perm) => (
+              <PermissionApprovalCard key={perm.requestId} request={perm} />
+            ))}
+
+            {closeWarning && (
+              <div className={ui.decisionCard}>
+                <div className={ui.rowBetween}>
+                  <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ padding: "3px 8px", fontSize: 12 }}
+                    onClick={() => setCloseWarning(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  {closeWarning}
+                </span>
+                <div className={ui.row}>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    onClick={() => {
+                      setCloseWarning(null);
+                      onOpenInspectorTool("diff");
+                    }}
+                  >
+                    Open Diff & Ship
+                  </button>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnDanger}`}
+                    disabled={closing}
+                    onClick={() => void handleClose("completed", true)}
+                  >
+                    Discard uncommitted & clean up
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div ref={bottomRef} />
+          </div>
         </div>
       </div>
 

@@ -960,6 +960,14 @@
   background: var(--bg-surface-hover);
 }
 
+.timelineViewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .timelineScroll {
   flex: 1;
   min-height: 0;
@@ -976,6 +984,28 @@
   display: flex;
   flex-direction: column;
   gap: 22px;
+}
+
+.turnAnchor {
+  scroll-margin-top: 20px;
+  border-radius: var(--radius-md);
+  transition: box-shadow 220ms var(--ease-out);
+}
+
+.turnAnchor[data-highlighted="true"] {
+  animation: turnJumpPulse 950ms var(--ease-out);
+}
+
+@keyframes turnJumpPulse {
+  0% {
+    box-shadow: -3px 0 0 0 var(--brand-gold);
+  }
+  70% {
+    box-shadow: -3px 0 0 0 var(--brand-gold);
+  }
+  100% {
+    box-shadow: -3px 0 0 0 transparent;
+  }
 }
 
 /* Editorial left-aligned user prompt block (reads cleanly at 70ch) */
