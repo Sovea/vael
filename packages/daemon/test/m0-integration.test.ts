@@ -121,9 +121,9 @@ describe("Vael M0 End-to-End Integration", () => {
     expect(scanned.map((r) => r.slug)).toEqual(["shared-sdk", "web-app"]);
 
     const webRepo = cp.getRepo("web-app");
-    expect(webRepo.stack).toContain("react");
-    expect(webRepo.stack).toContain("ts");
-    expect(webRepo.summary).toBe("Frontend web application");
+    expect(webRepo.defaultBranch).toBe("main");
+    const sdkRepo = cp.getRepo("shared-sdk");
+    expect(sdkRepo.summary).toContain("Shared SDK");
 
     // Configure envCopyPatterns on web-app
     cp.registerRepo({

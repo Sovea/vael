@@ -71,15 +71,20 @@ export class AcpRegistryManager {
   private readonly customFilePath: string;
   private readonly registryUrl: string;
   private readonly cacheTtlMs: number;
+  private readonly enableMockAgent: boolean;
   private memoryCache: { fetchedAt: number; doc: AcpRegistryDocument } | null = null;
 
-  constructor(dataDir: string, options: { registryUrl?: string; cacheTtlMs?: number } = {}) {
+  constructor(
+    dataDir: string,
+    options: { registryUrl?: string; cacheTtlMs?: number; enableMockAgent?: boolean } = {},
+  ) {
     this.agentsDir = path.join(path.resolve(dataDir), "agents");
     this.binDir = path.join(this.agentsDir, "bin");
     this.cacheFilePath = path.join(this.agentsDir, "registry.json");
     this.customFilePath = path.join(this.agentsDir, "custom.json");
     this.registryUrl = options.registryUrl ?? OFFICIAL_ACP_REGISTRY_URL;
     this.cacheTtlMs = options.cacheTtlMs ?? 6 * 60 * 60 * 1000;
+    this.enableMockAgent = Boolean(options.enableMockAgent);
   }
 
   private async loadCustomAgents(): Promise<AcpRegistryAgentRecord[]> {
@@ -170,34 +175,36 @@ export class AcpRegistryManager {
 
     const platKey = currentAcpPlatformKey();
     const entries = new Map<string, AgentCatalogEntry>();
-    entries.set("mock", {
-      id: "mock",
-      name: "Vael Mock Agent",
-      version: "0.1.0",
-      description: "Zero-token deterministic agent runtime for testing & offline development",
-      source: "builtin",
-      distributionKinds: ["builtin"],
-      icon: null,
-      installed: true,
-      installPath: null,
-      configured: false,
-      enabled: false,
-      permissionMode: "auto_edits",
-      defaultModel: "default",
-      models: ["default", "claude-opus-4-6", "gpt-5.3-codex", "gemini-3-pro"],
-      customModels: [],
-      configOptions: [],
-      commands: [],
-      defaultOptions: {},
-      authMethods: [],
-      supportsLogout: false,
-      lastProbeStatus: null,
-      lastProbeError: null,
-      lastProbedAt: null,
-      commandOverride: null,
-      argsOverride: null,
-      envKeys: [],
-    });
+    if (this.enableMockAgent) {
+      entries.set("mock", {
+        id: "mock",
+        name: "Vael Mock Agent",
+        version: "0.1.0",
+        description: "Zero-token deterministic agent runtime for testing & offline development",
+        source: "builtin",
+        distributionKinds: ["builtin"],
+        icon: null,
+        installed: true,
+        installPath: null,
+        configured: false,
+        enabled: false,
+        permissionMode: "auto_edits",
+        defaultModel: "default",
+        models: ["default", "claude-opus-4-6", "gpt-5.3-codex", "gemini-3-pro"],
+        customModels: [],
+        configOptions: [],
+        commands: [],
+        defaultOptions: {},
+        authMethods: [],
+        supportsLogout: false,
+        lastProbeStatus: null,
+        lastProbeError: null,
+        lastProbedAt: null,
+        commandOverride: null,
+        argsOverride: null,
+        envKeys: [],
+      });
+    }
 
     const addRecord = async (agent: AcpRegistryAgentRecord, source: "acp_registry" | "custom") => {
       const dist = agent.distribution ?? {};
@@ -491,7 +498,7 @@ export class AcpRegistryManager {
       throw new VaelError(
         "NOT_FOUND",
         `Agent '${agentId}' binary is not installed yet. Call installAgent('${agentId}') first.`,
-        { agentId, platform: platKey, archive: binEntry.archive },
+        { agentId, platform: platKey, archive: binEntry.archive, reason: "not_installed" },
       );
     }
 

@@ -79,20 +79,37 @@ async function exists(p: string): Promise<boolean> {
 }
 
 function parseSkillDescription(content: string): string {
-  // Check YAML frontmatter description: ...
+  // Parse YAML frontmatter description (including multi-line folded '>' and literal '|' block scalars)
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (fmMatch?.[1]) {
-    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
-    if (descMatch?.[1]) {
-      return descMatch[1]
-        .trim()
-        .replace(/^["']|["']$/g, "")
-        .slice(0, 200);
+    const lines = fmMatch[1].split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? "";
+      const m = line.match(/^description:\s*(.*)$/);
+      if (!m) continue;
+      const inline = (m[1] ?? "").trim();
+      if (inline === ">" || inline === "|-" || inline === ">-" || inline === "|") {
+        const blockLines: string[] = [];
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const next = lines[j] ?? "";
+          if (/^\s+\S/.test(next)) {
+            blockLines.push(next.trim());
+          } else if (next.trim() === "") {
+            if (blockLines.length > 0) blockLines.push("");
+          } else {
+            break;
+          }
+        }
+        const joined = blockLines.join(" ").replace(/\s+/g, " ").trim();
+        if (joined) return joined.slice(0, 200);
+      } else if (inline) {
+        return inline.replace(/^["']|["']$/g, "").slice(0, 200);
+      }
     }
   }
   const firstLine = content
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
-    .split("\n")
+    .split(/\r?\n/)
     .map((l) => l.trim())
     .find((l) => l.length > 0);
   return (firstLine ?? "").replace(/^#+\s*/, "").slice(0, 200);
@@ -299,6 +316,7 @@ export async function projectWorkspaceContext(input: {
     writeFile(path.join(input.workspaceDir, ".vael-context.md"), contextDoc, "utf8"),
     writeFile(path.join(input.workspaceDir, "AGENTS.md"), contextDoc, "utf8"),
     writeFile(path.join(input.workspaceDir, "CLAUDE.md"), contextDoc, "utf8"),
+    writeFile(path.join(input.workspaceDir, "GEMINI.md"), contextDoc, "utf8"),
   ]);
 
   return { repos: discoveries };

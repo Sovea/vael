@@ -73,7 +73,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("discovers static depends_on edges, compounds co-change weights across completed tasks, and projects cross-repo contracts into workspaces", async () => {
+  it("registers local repos via pure git inspection, compounds co-change weights across completed tasks, and projects cross-repo contracts into workspaces", async () => {
     const cp = new VaelControlPlane({
       dataDir,
       localNode: new LocalInProcessNode({
@@ -88,21 +88,17 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
-      // 1) Scan repos -> auto-discover static `orders-web -> depends_on -> orders-sdk`
-      const scanned = await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
-      expect(scanned.map((r) => r.slug)).toEqual(["orders-api", "orders-sdk", "orders-web"]);
-
-      const initialEdges = cp.listRepoEdges();
-      expect(initialEdges).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            sourceSlug: "orders-web",
-            targetSlug: "orders-sdk",
-            relation: "depends_on",
-            origin: "static_scan",
-          }),
-        ]),
-      );
+      // 1) Register local repositories explicitly (no fragile static dependency scraping)
+      for (const name of ["orders-api", "orders-sdk", "orders-web"]) {
+        const regRes = await fetch(`${baseUrl}/api/repos`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ localPath: path.join(reposRoot, name) }),
+        });
+        expect(regRes.status).toBe(201);
+      }
+      expect(cp.listRepos().map((r) => r.slug)).toEqual(["orders-api", "orders-sdk", "orders-web"]);
+      expect(cp.listRepoEdges()).toEqual([]);
 
       // 2) Record an explicit cross-repo API contract via REST API
       const createEdgeRes = await fetch(`${baseUrl}/api/repo-edges`, {
@@ -181,6 +177,15 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
         );
       expect(coChange2?.weight).toBe(2);
       expect(coChange2?.lastSeenTaskId).toBe(task2.id);
+
+      // Record an explicit agent-discovered dependency edge to verify inbound topology traversal
+      cp.upsertRepoEdge({
+        sourceRepoRef: "orders-web",
+        targetRepoRef: "orders-sdk",
+        relation: "depends_on",
+        origin: "agent",
+        note: "Storefront imports @acme/orders-sdk client",
+      });
 
       // 7) Verify enriched topology search returned to MCP `vael_search_repos`
       const topology = cp.searchReposWithTopology();

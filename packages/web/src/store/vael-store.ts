@@ -1,23 +1,24 @@
-import type {
-  AgentCatalogEntry,
-  AgentProbeResult,
-  AgentProfile,
-  AgentSetupProgress,
-  AuthSessionState,
-  GlobalSettings,
-  GlobalSkillRecord,
-  NodeRecord,
-  PendingPermissionRequest,
-  RelayAuthCallbackResult,
-  RepoEdgeRecord,
-  RepoStackRecord,
-  RepoWithLocations,
-  RespondAuthElicitationInput,
-  RespondPermissionInput,
-  StartAgentAuthInput,
-  TaskDetail,
-  UpsertAgentProfileInput,
-  VaelEvent,
+import {
+  type AgentCatalogEntry,
+  type AgentProbeResult,
+  type AgentProfile,
+  type AgentSetupProgress,
+  type AuthSessionState,
+  type GlobalSettings,
+  type GlobalSkillRecord,
+  type NodeRecord,
+  type PendingPermissionRequest,
+  type RelayAuthCallbackResult,
+  type RepoEdgeRecord,
+  type RepoStackRecord,
+  type RepoWithLocations,
+  type RespondAuthElicitationInput,
+  type RespondPermissionInput,
+  type StartAgentAuthInput,
+  stripMarkdownToPlainText,
+  type TaskDetail,
+  type UpsertAgentProfileInput,
+  type VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
@@ -243,19 +244,7 @@ interface VaelStoreState {
 
 function extractBriefPreview(markdown: unknown, maxLen = 140): string {
   if (typeof markdown !== "string") return "";
-  const lines = markdown
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^#+\s*/, "")
-        .replace(/^[-*+]\s+/, "")
-        .replace(/[`*_~]/g, "")
-        .trim(),
-    )
-    .filter((line) => line.length > 0);
-  const first = lines[0] ?? "";
-  if (!first) return "";
-  return first.length > maxLen ? `${first.slice(0, maxLen - 1).trimEnd()}…` : first;
+  return stripMarkdownToPlainText(markdown, maxLen);
 }
 
 function maybeNotifyUser(ev: VaelEvent): void {
@@ -313,7 +302,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   activeInspectorTabId: initialInspectorState.activeTabId,
 
   settings: {
-    defaultLeadAgentId: "mock",
+    defaultLeadAgentId: "",
     defaultLeadModel: "default",
     scanRoots: [],
   },

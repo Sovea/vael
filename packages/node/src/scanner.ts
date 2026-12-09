@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { type DiscoveredRepo, slugify } from "@vael/shared";
+import { type DiscoveredRepo, slugify, stripMarkdownToPlainText, VaelError } from "@vael/shared";
 import { detectDefaultBranch, getRemoteUrl } from "./git.js";
 
 const IGNORED_DIRS = new Set([
@@ -18,116 +18,24 @@ const IGNORED_DIRS = new Set([
   ".vael-node",
 ]);
 
-async function detectStack(repoDir: string): Promise<string[]> {
-  const stack = new Set<string>();
-  let entries: string[];
-  try {
-    entries = await readdir(repoDir);
-  } catch {
-    return [];
-  }
-
-  const names = new Set(entries);
-  if (names.has("package.json")) {
-    stack.add("node");
-    try {
-      const raw = await readFile(path.join(repoDir, "package.json"), "utf8");
-      const pkg = JSON.parse(raw) as {
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-      };
-      const allDeps = {
-        ...(pkg.dependencies ?? {}),
-        ...(pkg.devDependencies ?? {}),
-      };
-      if ("typescript" in allDeps || names.has("tsconfig.json")) stack.add("ts");
-      if ("react" in allDeps) stack.add("react");
-      if ("next" in allDeps) stack.add("nextjs");
-      if ("electron" in allDeps) stack.add("electron");
-    } catch {
-      // Ignore malformed package.json
-    }
-  }
-  if (names.has("pnpm-workspace.yaml") || names.has("pnpm-lock.yaml")) stack.add("pnpm");
-  if (names.has("tsconfig.json")) stack.add("ts");
-  if (names.has("go.mod")) stack.add("go");
-  if (names.has("Cargo.toml")) stack.add("rust");
-  if (names.has("pyproject.toml") || names.has("requirements.txt")) stack.add("python");
-  if (names.has("Dockerfile") || names.has("docker-compose.yml") || names.has("compose.yml")) {
-    stack.add("docker");
-  }
-
-  return Array.from(stack);
-}
-
-async function extractSummary(repoDir: string): Promise<string> {
-  // Prefer package.json description if present
-  try {
-    const raw = await readFile(path.join(repoDir, "package.json"), "utf8");
-    const pkg = JSON.parse(raw) as { description?: unknown };
-    if (typeof pkg.description === "string" && pkg.description.trim().length > 0) {
-      return pkg.description.trim().slice(0, 240);
-    }
-  } catch {
-    // Fall through to README
-  }
-
-  for (const readmeName of ["README.md", "readme.md", "README.MD"]) {
+async function extractReadmeSummary(repoDir: string): Promise<string> {
+  for (const readmeName of ["README.md", "readme.md", "README.MD", "README"]) {
     try {
       const raw = await readFile(path.join(repoDir, readmeName), "utf8");
       const lines = raw
-        .split("\n")
+        .split(/\r?\n/)
         .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith("![") && !l.startsWith("[!["));
+        .filter(
+          (l) => l.length > 0 && !l.startsWith("![") && !l.startsWith("[![") && !l.startsWith("<"),
+        );
       if (lines.length > 0) {
-        return lines
-          .slice(0, 3)
-          .join(" ")
-          .replace(/^#+\s*/, "")
-          .slice(0, 240);
+        return stripMarkdownToPlainText(lines.slice(0, 3).join(" "), 240);
       }
     } catch {
       // Try next candidate
     }
   }
   return "";
-}
-
-async function extractDetectedDeps(repoDir: string): Promise<string[]> {
-  const deps = new Set<string>();
-  try {
-    const raw = await readFile(path.join(repoDir, "package.json"), "utf8");
-    const pkg = JSON.parse(raw) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-      peerDependencies?: Record<string, string>;
-    };
-    const allNames = [
-      ...Object.keys(pkg.dependencies ?? {}),
-      ...Object.keys(pkg.devDependencies ?? {}),
-      ...Object.keys(pkg.peerDependencies ?? {}),
-    ];
-    for (const depName of allNames) {
-      deps.add(depName.toLowerCase());
-      const unscoped = depName.includes("/") ? depName.split("/").pop() : depName;
-      if (unscoped) deps.add(unscoped.toLowerCase());
-    }
-  } catch {
-    // No package.json
-  }
-  try {
-    const goMod = await readFile(path.join(repoDir, "go.mod"), "utf8");
-    for (const line of goMod.split("\n")) {
-      const m = line.trim().match(/^(?:require\s+)?([^\s()]+)\s+v[\d.]/);
-      if (m?.[1]) {
-        const lastSeg = m[1].split("/").pop();
-        if (lastSeg) deps.add(lastSeg.toLowerCase());
-      }
-    }
-  } catch {
-    // No go.mod
-  }
-  return Array.from(deps).slice(0, 120);
 }
 
 async function isPrimaryGitRepo(dir: string): Promise<boolean> {
@@ -138,6 +46,43 @@ async function isPrimaryGitRepo(dir: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function isGitRepo(dir: string): Promise<boolean> {
+  try {
+    const gitStat = await lstat(path.join(dir, ".git"));
+    return gitStat.isDirectory() || gitStat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Inspect a single local Git repository using pure Git metadata (no language/stack heuristics).
+ */
+export async function inspectLocalRepo(localPath: string): Promise<DiscoveredRepo> {
+  const resolved = path.resolve(localPath);
+  if (!(await isGitRepo(resolved))) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `Path '${resolved}' is not a Git repository (missing .git).`,
+    );
+  }
+  const name = path.basename(resolved);
+  const [remoteUrl, defaultBranch, summary] = await Promise.all([
+    getRemoteUrl(resolved),
+    detectDefaultBranch(resolved),
+    extractReadmeSummary(resolved),
+  ]);
+  return {
+    slug: slugify(name),
+    name,
+    localPath: resolved,
+    remoteUrl,
+    defaultBranch,
+    stack: [],
+    summary,
+  };
 }
 
 async function walkForRepos(
@@ -177,24 +122,7 @@ export async function scanLocalRepos(roots: string[], maxDepth = 2): Promise<Dis
 
   const results: DiscoveredRepo[] = [];
   for (const localPath of discoveredDirs) {
-    const name = path.basename(localPath);
-    const [remoteUrl, defaultBranch, stack, summary, detectedDeps] = await Promise.all([
-      getRemoteUrl(localPath),
-      detectDefaultBranch(localPath),
-      detectStack(localPath),
-      extractSummary(localPath),
-      extractDetectedDeps(localPath),
-    ]);
-    results.push({
-      slug: slugify(name),
-      name,
-      localPath,
-      remoteUrl,
-      defaultBranch,
-      stack,
-      summary,
-      detectedDeps,
-    });
+    results.push(await inspectLocalRepo(localPath));
   }
 
   results.sort((a, b) => a.slug.localeCompare(b.slug));

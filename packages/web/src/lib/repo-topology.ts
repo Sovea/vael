@@ -29,9 +29,20 @@ const RELATION_PRIORITY: Record<RepoRelationKind, number> = {
   co_changes_with: 1,
 };
 
+function compareSuggestions(a: SuggestedNeighborRepo, b: SuggestedNeighborRepo): number {
+  // Explicit contracts rank ahead of passive co-change history; within the same tier, higher weight wins.
+  const aExplicit = a.relation !== "co_changes_with" ? 1 : 0;
+  const bExplicit = b.relation !== "co_changes_with" ? 1 : 0;
+  if (aExplicit !== bExplicit) return bExplicit - aExplicit;
+  if (a.weight !== b.weight) return b.weight - a.weight;
+  const prioDiff = RELATION_PRIORITY[b.relation] - RELATION_PRIORITY[a.relation];
+  if (prioDiff !== 0) return prioDiff;
+  return a.repo.slug.localeCompare(b.repo.slug);
+}
+
 /**
  * Given a set of active repo slugs, find unmounted neighbor repos connected via `repo_edges`,
- * ranked by semantic relation priority and historical co-change weight.
+ * ranked by explicit contract vs co-change, then observed weight.
  */
 export function computeRelatedRepoSuggestions(
   activeSlugs: readonly string[],
@@ -66,25 +77,10 @@ export function computeRelatedRepoSuggestions(
     };
 
     const existing = bestByNeighbor.get(neighborSlug);
-    if (!existing) {
+    if (!existing || compareSuggestions(candidate, existing) < 0) {
       bestByNeighbor.set(neighborSlug, candidate);
-    } else {
-      const candScore = RELATION_PRIORITY[candidate.relation] * 100 + candidate.weight;
-      const existScore = RELATION_PRIORITY[existing.relation] * 100 + existing.weight;
-      if (candScore > existScore) {
-        bestByNeighbor.set(neighborSlug, candidate);
-      }
     }
   }
 
-  return Array.from(bestByNeighbor.values())
-    .sort((a, b) => {
-      const scoreDiff =
-        RELATION_PRIORITY[b.relation] * 100 +
-        b.weight -
-        (RELATION_PRIORITY[a.relation] * 100 + a.weight);
-      if (scoreDiff !== 0) return scoreDiff;
-      return a.repo.slug.localeCompare(b.repo.slug);
-    })
-    .slice(0, limit);
+  return Array.from(bestByNeighbor.values()).sort(compareSuggestions).slice(0, limit);
 }

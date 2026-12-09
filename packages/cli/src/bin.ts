@@ -171,25 +171,25 @@ function createProgram(): Command {
     .command("new <title>")
     .description("Delegate a new repo-less task and launch the Lead Agent")
     .option("--spec <md>", "Task specification markdown", "")
-    .option("--agent <agentId>", "Lead ACP agent ID (e.g. claude-acp, codex-acp, mock)", "mock")
+    .option("--agent <agentId>", "Lead ACP agent ID (defaults to configured hub lead agent)")
     .option("--model <model>", "Lead model name", "default")
     .option("--cwd-scope <scope>", "Initial cwd scope ('.' or 'repos/<slug>')", ".")
     .action(
       async (
         title: string,
-        opts: { spec: string; agent: string; model: string; cwdScope: string },
+        opts: { spec: string; agent?: string; model: string; cwdScope: string },
       ) => {
         const res = await getClient().request<{ task: TaskDetail }>("POST", "/api/tasks", {
           title,
           specMd: opts.spec,
-          defaultAgentId: opts.agent,
+          ...(opts.agent ? { defaultAgentId: opts.agent } : {}),
           defaultModel: opts.model,
           cwdScope: opts.cwdScope,
           autoStart: true,
         });
         printOutput(res, () => {
           console.log(
-            `Delegated ${res.task.id} [${res.task.status}] lead=${opts.agent}/${opts.model} — ${res.task.title}`,
+            `Delegated ${res.task.id} [${res.task.status}] lead=${res.task.defaultAgentId ?? "default"}/${opts.model} — ${res.task.title}`,
           );
         });
       },
@@ -578,7 +578,7 @@ function createProgram(): Command {
   runCmd
     .command("start <taskId> <prompt>")
     .description("Start a new agent run inside a task (supports mixing agents/models & cwdScope)")
-    .option("--agent <agentId>", "ACP agent ID", "mock")
+    .option("--agent <agentId>", "ACP agent ID (defaults to task or hub lead agent)")
     .option("--model <model>", "Model name", "default")
     .option("--alias <alias>", "Logical role handle", "worker")
     .option("--role <role>", "Role: lead|worker|reviewer|researcher", "worker")
@@ -587,14 +587,14 @@ function createProgram(): Command {
       async (
         taskId: string,
         prompt: string,
-        opts: { agent: string; model: string; alias: string; role: string; cwdScope: string },
+        opts: { agent?: string; model: string; alias: string; role: string; cwdScope: string },
       ) => {
         const res = await getClient().request<{ run: RunRecord }>(
           "POST",
           `/api/tasks/${encodeURIComponent(taskId)}/runs`,
           {
             prompt,
-            agentId: opts.agent,
+            ...(opts.agent ? { agentId: opts.agent } : {}),
             model: opts.model,
             alias: opts.alias,
             role: opts.role,

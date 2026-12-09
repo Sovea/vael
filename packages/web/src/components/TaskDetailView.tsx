@@ -1,12 +1,14 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
-import type {
-  DecisionRecord,
-  PendingPermissionRequest,
-  RunRecord,
-  RunToolCallRecord,
-  TaskDetail,
-  VaelEvent,
+import {
+  type DecisionRecord,
+  type PendingPermissionRequest,
+  type RunRecord,
+  type RunToolCallRecord,
+  type RunTriggerKind,
+  stripMarkdownToPlainText,
+  type TaskDetail,
+  type VaelEvent,
 } from "@vael/shared";
 import {
   ArrowRightLeft,
@@ -441,48 +443,24 @@ function formatRunTokens(tokenUsage: Record<string, unknown> | null): string | n
   return `${total} tok`;
 }
 
-function isSyntheticSystemResumePrompt(run: RunRecord): boolean {
-  const trimmed = run.prompt.trim();
-  return (
-    trimmed.startsWith('Human decision for "') ||
-    trimmed.startsWith("All awaited child runs have finished") ||
-    trimmed.startsWith("Child runs have completed") ||
-    trimmed.startsWith("Child runs finished")
-  );
+function isSyntheticSystemResumeRun(run: RunRecord): boolean {
+  return run.triggerKind === "decision_resume" || run.triggerKind === "child_wakeup";
 }
 
-function formatScrubberHeadlineFromPrompt(prompt: string): string {
+function formatScrubberHeadlineFromPrompt(prompt: string, triggerKind: RunTriggerKind): string {
   const trimmed = prompt.trim();
-  if (trimmed.startsWith('Human decision for "')) {
+  if (triggerKind === "decision_resume") {
     const match = /^Human decision for "([^"]+)"/.exec(trimmed);
     return match?.[1] ? `Decision: ${match[1]}` : "Decision resumed";
   }
-  if (
-    trimmed.startsWith("All awaited child runs have finished") ||
-    trimmed.startsWith("Child runs have completed") ||
-    trimmed.startsWith("Child runs finished")
-  ) {
+  if (triggerKind === "child_wakeup") {
     return "Subagents completed";
   }
   return trimmed.replace(/\s+/g, " ") || "Untitled turn";
 }
 
 function formatScrubberHeadline(run: RunRecord): string {
-  return formatScrubberHeadlineFromPrompt(run.prompt);
-}
-
-function stripMarkdownPreview(markdown: string, maxLen = 180): string {
-  const cleaned = markdown
-    .replace(/```[\s\S]*?```/g, " [code] ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/^[-*+]\s+/gm, "")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[*_~>]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return "";
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
+  return formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind);
 }
 
 function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
@@ -494,7 +472,7 @@ function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
     }
   }
   const raw = liveParts.join("") || run.transcript?.assistantText || run.summary || "";
-  const preview = stripMarkdownPreview(raw);
+  const preview = stripMarkdownToPlainText(raw, 180);
   if (preview) return preview;
   if (run.status === "running" || run.status === "starting") return "Working…";
   if (run.errorMessage) return run.errorMessage;
@@ -681,7 +659,7 @@ const RunTurn = memo(function RunTurn({
       prevRun.model !== run.model ||
       (prevRun.profileId ?? null) !== (run.profileId ?? null));
   const showHandoffDivider = !isDelegatedChild && brainChanged;
-  const hideSyntheticUserTurn = isSyntheticSystemResumePrompt(run);
+  const hideSyntheticUserTurn = isSyntheticSystemResumeRun(run);
 
   if (isDelegatedChild) {
     return (
@@ -1245,7 +1223,7 @@ export function TaskDetailView({
           index: idx + 1,
           headline: liveRun
             ? formatScrubberHeadline(liveRun)
-            : formatScrubberHeadlineFromPrompt(entry.promptPreview),
+            : formatScrubberHeadlineFromPrompt(entry.promptPreview, entry.triggerKind),
           preview: liveRun
             ? extractRunPreviewText(liveRun, eventsByRun.get(liveRun.id) ?? EMPTY_EVENTS)
             : entry.replyPreview || (isActive ? "Working…" : ""),
@@ -1430,17 +1408,7 @@ export function TaskDetailView({
     const standaloneMounts: VaelEvent[] = [];
 
     for (const ev of mountEvents) {
-      let ownerRun: RunRecord | undefined;
-      if (ev.runId) {
-        ownerRun = visibleRuns.find((r) => r.id === ev.runId);
-      }
-      if (!ownerRun) {
-        ownerRun = visibleRuns.find((r) => {
-          const start = r.createdAt;
-          const end = r.endedAt ?? Number.MAX_SAFE_INTEGER;
-          return ev.createdAt >= start && ev.createdAt <= end;
-        });
-      }
+      const ownerRun = ev.runId ? visibleRuns.find((r) => r.id === ev.runId) : undefined;
       if (ownerRun) {
         const list = byRun.get(ownerRun.id) ?? [];
         list.push(ev);

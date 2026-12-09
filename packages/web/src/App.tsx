@@ -1,4 +1,4 @@
-import type { TaskDetail } from "@vael/shared";
+import { stripMarkdownToPlainText, type TaskDetail } from "@vael/shared";
 import {
   ChevronDown,
   ChevronRight,
@@ -35,16 +35,7 @@ function SidebarTaskRow({
   const isWorking = task.runs.some((r) => r.status === "running" || r.status === "starting");
   const reviewTooltip =
     tone === "review" && task.reviewSummaryMd
-      ? task.reviewSummaryMd
-          .split(/\r?\n/)
-          .map((l) =>
-            l
-              .replace(/^#+\s*/, "")
-              .replace(/^[-*+]\s+/, "")
-              .replace(/[`*_~]/g, "")
-              .trim(),
-          )
-          .find((l) => l.length > 0)
+      ? stripMarkdownToPlainText(task.reviewSummaryMd, 160) || undefined
       : undefined;
 
   return (

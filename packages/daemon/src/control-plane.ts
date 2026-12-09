@@ -65,11 +65,13 @@ import {
   type RunStatus,
   type RunToolCallRecord,
   type RunTranscript,
+  type RunTriggerKind,
   type ScanReposInput,
   type ShipMountInput,
   type StartAgentAuthInput,
   type StartRunInput,
   slugify,
+  stripMarkdownToPlainText,
   type TaskDetail,
   type TaskRecord,
   type TaskRepoDiff,
@@ -130,6 +132,7 @@ export interface ControlPlaneOptions {
   hubUrl?: string;
   mcpBinPath?: string;
   logger?: Logger;
+  enableMockAgent?: boolean;
 }
 
 export interface MountTaskRepoDetailedResult {
@@ -243,6 +246,7 @@ export class VaelControlPlane {
   private readonly localNodeId: string;
   private readonly outboxPollIntervalMs: number;
   private readonly mcpBinPath: string;
+  private readonly enableMockAgent: boolean;
   private hubUrl: string | null;
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -265,7 +269,12 @@ export class VaelControlPlane {
       options.localNode ??
       new LocalInProcessNode({
         dataDir: this.dataDir,
+        enableMockAgent: options.enableMockAgent,
       });
+    this.enableMockAgent =
+      options.enableMockAgent ??
+      (localExecutor.descriptor.agents.includes("mock") ||
+        process.env.VAEL_ENABLE_MOCK_AGENT === "1");
     this.localNodeId = localExecutor.descriptor.id;
     this.registerNodeExecutor(localExecutor);
   }
@@ -1345,57 +1354,6 @@ export class VaelControlPlane {
         touchedIds.add(repoRow.id);
       }
 
-      // Auto-discover static `depends_on` edges between registered repositories
-      const allKnownRepos = this.db.select().from(repos).all();
-      const repoIdByToken = new Map<string, string>();
-      for (const r of allKnownRepos) {
-        repoIdByToken.set(r.slug.toLowerCase(), r.id);
-        repoIdByToken.set(r.name.toLowerCase(), r.id);
-      }
-      for (const item of discovered) {
-        const deps = item.detectedDeps ?? [];
-        if (deps.length === 0) continue;
-        const sourceId = repoIdByToken.get(item.slug.toLowerCase());
-        if (!sourceId) continue;
-        const matchedTargets = new Set<string>();
-        for (const dep of deps) {
-          const targetId = repoIdByToken.get(dep.toLowerCase());
-          if (targetId && targetId !== sourceId) {
-            matchedTargets.add(targetId);
-          }
-        }
-        for (const targetId of matchedTargets) {
-          const existingEdge = this.db
-            .select()
-            .from(repoEdges)
-            .where(
-              and(
-                eq(repoEdges.sourceRepoId, sourceId),
-                eq(repoEdges.targetRepoId, targetId),
-                eq(repoEdges.relation, "depends_on"),
-              ),
-            )
-            .get();
-          if (!existingEdge) {
-            this.db
-              .insert(repoEdges)
-              .values({
-                id: createPrefixedId("redge"),
-                sourceRepoId: sourceId,
-                targetRepoId: targetId,
-                relation: "depends_on",
-                origin: "static_scan",
-                weight: 1,
-                note: "",
-                lastSeenTaskId: null,
-                createdAt: now,
-                updatedAt: now,
-              })
-              .run();
-          }
-        }
-      }
-
       emitted.push(
         this.insertEventInTx({
           nodeId,
@@ -1410,6 +1368,27 @@ export class VaelControlPlane {
     return Array.from(touchedIds).map((id) => this.getRepo(id));
   }
 
+  async registerLocalOrRemoteRepo(input: RegisterRepoInput): Promise<RepoWithLocations> {
+    if (input.localPath) {
+      const nodeId = this.resolveTargetNodeId(input.nodeId);
+      const executor = this.getOnlineExecutor(nodeId);
+      if (executor.inspectLocalRepo) {
+        const inspected = await executor.inspectLocalRepo(input.localPath);
+        return this.registerRepo({
+          ...input,
+          nodeId,
+          localPath: inspected.localPath,
+          name: input.name ?? inspected.name,
+          slug: input.slug ?? inspected.slug,
+          remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
+          defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
+          summary: input.summary ?? inspected.summary,
+        });
+      }
+    }
+    return this.registerRepo(input);
+  }
+
   registerRepo(input: RegisterRepoInput): RepoWithLocations {
     if (!input.localPath && !input.remoteUrl) {
       throw new VaelError(
@@ -1420,11 +1399,23 @@ export class VaelControlPlane {
 
     const nodeId = this.resolveTargetNodeId(input.nodeId);
     const normRemote = normalizeRemoteUrl(input.remoteUrl);
+    const deriveBasename = (raw: string): string | undefined => {
+      const normalized = raw.replace(/[\\/]+$/, "");
+      const colonIdx = normalized.indexOf(":");
+      const tail =
+        colonIdx !== -1 && !normalized.includes("://") && !/^[A-Za-z]:/.test(normalized)
+          ? normalized.slice(colonIdx + 1)
+          : normalized;
+      const segment = tail.split(/[\\/]/).filter(Boolean).pop();
+      return segment ? segment.replace(/\.git$/i, "") : undefined;
+    };
     const derivedName =
       input.name ??
       (input.localPath
-        ? input.localPath.split("/").filter(Boolean).pop()
-        : normRemote?.split("/").filter(Boolean).pop()) ??
+        ? deriveBasename(input.localPath)
+        : normRemote
+          ? deriveBasename(normRemote)
+          : undefined) ??
       "repo";
     const slug = slugify(input.slug ?? derivedName);
     const now = Date.now();
@@ -2378,6 +2369,7 @@ export class VaelControlPlane {
   async mountTaskRepoDetailed(
     taskId: string,
     input: MountTaskRepoInput,
+    refs: { runId?: string | null } = {},
   ): Promise<MountTaskRepoDetailedResult> {
     return this.taskLock.withLock(taskId, async () => {
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -2398,11 +2390,22 @@ export class VaelControlPlane {
           .where(eq(repos.remoteUrl, normalizeRemoteUrl(input.repoRef) ?? ""))
           .get();
 
+      const isRemoteUrlRef = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(input.repoRef);
+      const isLocalPathRef =
+        path.isAbsolute(input.repoRef) ||
+        input.repoRef.startsWith("~/") ||
+        /^[A-Za-z]:[\\/]/.test(input.repoRef);
+
       if (byIdOrSlug) {
         repo = this.getRepo(byIdOrSlug.id);
-      } else if (/^(https?:\/\/|git@|ssh:\/\/|file:\/\/|\/)/i.test(input.repoRef)) {
+      } else if (isRemoteUrlRef) {
         repo = this.registerRepo({
           remoteUrl: input.repoRef,
+          nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
+        });
+      } else if (isLocalPathRef) {
+        repo = await this.registerLocalOrRemoteRepo({
+          localPath: input.repoRef,
           nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
         });
       } else {
@@ -2530,6 +2533,7 @@ export class VaelControlPlane {
         emitted.push(
           this.insertEventInTx({
             taskId,
+            runId: refs.runId ?? null,
             nodeId: targetNodeId,
             type: "task.repo.mounted",
             payload: {
@@ -3125,7 +3129,22 @@ export class VaelControlPlane {
 
     const profile = input.profileId ? this.getProfile(input.profileId) : null;
     const effectiveRole: RunRole = input.role ?? profile?.role ?? "lead";
-    const effectiveAgentId = input.agentId ?? profile?.agentId ?? task.defaultAgentId ?? "mock";
+    const effectiveTriggerKind: RunTriggerKind =
+      input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
+    const settings = this.getSettings();
+    const resolvedAgentId =
+      input.agentId?.trim() ||
+      profile?.agentId?.trim() ||
+      task.defaultAgentId?.trim() ||
+      settings.defaultLeadAgentId.trim() ||
+      (this.enableMockAgent ? "mock" : "");
+    if (!resolvedAgentId) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
+      );
+    }
+    const effectiveAgentId = resolvedAgentId;
     const effectiveModel = input.model ?? profile?.model ?? task.defaultModel ?? "default";
     const nodeId = input.nodeId
       ? this.resolveTargetNodeId(input.nodeId)
@@ -3190,6 +3209,7 @@ export class VaelControlPlane {
           profileId: profile?.id ?? null,
           alias,
           role: effectiveRole,
+          triggerKind: effectiveTriggerKind,
           agentId: effectiveAgentId,
           model: effectiveModel,
           cwdScope: input.cwdScope,
@@ -4121,6 +4141,7 @@ export class VaelControlPlane {
             nodeId: parent.nodeId,
             alias: parent.alias,
             role: parent.role as RunRole,
+            triggerKind: "child_wakeup",
             agentId: parent.agentId,
             model: parent.model,
             cwdScope: parent.cwdScope,
@@ -4321,6 +4342,7 @@ export class VaelControlPlane {
         nodeId: originalRun.nodeId,
         alias: originalRun.alias,
         role: originalRun.role as StartRunInput["role"],
+        triggerKind: "decision_resume",
         agentId: originalRun.agentId,
         model: originalRun.model,
         cwdScope: originalRun.cwdScope,
@@ -4818,12 +4840,16 @@ export class VaelControlPlane {
             this.emitEvents(emitted);
             ackedCount += 1;
           } else {
+            const errMsg = `Unsupported outbox command type '${cmd.commandType}'`;
             this.db
               .update(outboxCommands)
-              .set({ status: "acked", updatedAt: Date.now() })
+              .set({ status: "dead", lastError: errMsg, updatedAt: Date.now() })
               .where(eq(outboxCommands.id, cmd.id))
               .run();
-            ackedCount += 1;
+            this.logger.error(
+              { commandId: cmd.id, commandType: cmd.commandType, nodeId: cmd.nodeId },
+              errMsg,
+            );
           }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -5070,16 +5096,7 @@ export class VaelControlPlane {
       }
     }
     const promptPreview = row.prompt.replace(/\s+/g, " ").trim().slice(0, 180);
-    const replyPreview = replyRaw
-      .replace(/```[\s\S]*?```/g, " [code] ")
-      .replace(/`([^`]+)`/g, "$1")
-      .replace(/^#{1,6}\s+/gm, "")
-      .replace(/^[-*+]\s+/gm, "")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/[*_~>]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 180);
+    const replyPreview = stripMarkdownToPlainText(replyRaw, 180);
 
     return {
       id: row.id,
@@ -5087,6 +5104,7 @@ export class VaelControlPlane {
       profileId: row.profileId ?? null,
       alias: row.alias,
       role: row.role as RunRecord["role"],
+      triggerKind: (row.triggerKind as RunTriggerKind) || "user",
       agentId: row.agentId,
       model: row.model,
       cwdScope: row.cwdScope,
@@ -5115,6 +5133,7 @@ export class VaelControlPlane {
       profileId: row.profileId ?? null,
       alias: row.alias,
       role: row.role as RunRecord["role"],
+      triggerKind: (row.triggerKind as RunTriggerKind) || "user",
       agentId: row.agentId,
       model: row.model,
       cwdScope: row.cwdScope,

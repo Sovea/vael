@@ -235,6 +235,10 @@ export class VaelNodeWsClient {
         const p = params as { roots: string[]; maxDepth?: number };
         return await this.localNode.scanRepos(p.roots, p.maxDepth);
       }
+      case "node.inspectLocalRepo": {
+        const p = params as { localPath: string };
+        return await this.localNode.inspectLocalRepo(p.localPath);
+      }
       case "node.listSkills": {
         return await this.localNode.listSkills();
       }

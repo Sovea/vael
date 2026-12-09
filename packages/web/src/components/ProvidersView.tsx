@@ -1,11 +1,12 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Switch } from "@base-ui/react/switch";
-import type {
-  AgentAuthMethod,
-  AgentCatalogEntry,
-  AgentSetupProgress,
-  AuthSessionState,
-  PermissionMode,
+import {
+  type AgentAuthMethod,
+  type AgentCatalogEntry,
+  type AgentSetupProgress,
+  type AuthSessionState,
+  type PermissionMode,
+  parseShellArgs,
 } from "@vael/shared";
 import {
   ArrowRight,
@@ -471,14 +472,6 @@ function ActiveAuthSessionBox({
   );
 }
 
-function detectRequiredEnvVar(text: string | null | undefined): string | null {
-  if (!text) return null;
-  const match =
-    text.match(/\b([A-Z][A-Z0-9_]{2,})\s+environment variable/i) ??
-    text.match(/\bSet\s+([A-Z][A-Z0-9_]{2,})\b/);
-  return match?.[1] ?? null;
-}
-
 function DynamicAuthPanel({
   agent,
   authMethods,
@@ -508,31 +501,6 @@ function DynamicAuthPanel({
   );
   const [startingId, setStartingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [detectedEnvVal, setDetectedEnvVal] = useState("");
-
-  const requiredEnvVar = detectRequiredEnvVar(
-    authSession?.message ?? authSession?.error ?? probeError,
-  );
-
-  async function handleSaveDetectedEnv(e: React.FormEvent) {
-    e.preventDefault();
-    if (!requiredEnvVar || !detectedEnvVal.trim()) return;
-    setStartingId(`env:${requiredEnvVar}`);
-    setLocalError(null);
-    try {
-      await startAgentAuth(agent.id, {
-        nodeId,
-        methodId: authSession?.methodId ?? "env_var",
-        methodName: authSession?.methodName ?? requiredEnvVar,
-        envVars: { [requiredEnvVar]: detectedEnvVal.trim() },
-      });
-      setDetectedEnvVal("");
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStartingId(null);
-    }
-  }
 
   async function handleMethodClick(method: AgentAuthMethod) {
     setLocalError(null);
@@ -629,36 +597,6 @@ function DynamicAuthPanel({
           }}
           onDismiss={() => clearAuthSession(agent.id)}
         />
-      )}
-
-      {/* Auto-detected missing environment variable (e.g. GEMINI_API_KEY / ANTHROPIC_API_KEY) */}
-      {requiredEnvVar && !selectedEnvMethod && (
-        <form onSubmit={handleSaveDetectedEnv} className={styles.elicitationBox}>
-          <div className={ui.row}>
-            <KeyRound size={14} color="var(--brand-gold)" />
-            <strong style={{ fontSize: 13 }}>Enter {requiredEnvVar}</strong>
-          </div>
-          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Saved on this machine only and never exposed to task workspaces.
-          </span>
-          <div className={ui.row} style={{ flexWrap: "nowrap" }}>
-            <input
-              className={ui.input}
-              type="password"
-              required
-              placeholder={`Paste ${requiredEnvVar}...`}
-              value={detectedEnvVal}
-              onChange={(e) => setDetectedEnvVal(e.target.value)}
-            />
-            <button
-              type="submit"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              disabled={!detectedEnvVal.trim() || startingId !== null}
-            >
-              <Check size={13} /> Save & Verify
-            </button>
-          </div>
-        </form>
       )}
 
       {/* Dynamic env_var form when the selected ACP method declares required env vars */}
@@ -1150,10 +1088,11 @@ function ProviderDetailPane({
 
   async function handleSaveOverrides(e: React.FormEvent) {
     e.preventDefault();
+    const parsedArgs = parseShellArgs(argsText);
     await patchConfig(
       {
         commandOverride: commandOverride.trim() || null,
-        argsOverride: argsText.trim() ? argsText.trim().split(/\s+/) : null,
+        argsOverride: parsedArgs.length > 0 ? parsedArgs : null,
       },
       "Saved command overrides.",
     );
@@ -1567,7 +1506,6 @@ export function ProvidersView() {
   const [authToken, setAuthToken] = useState(getSavedAuthToken());
   const [savingDefaults, setSavingDefaults] = useState(false);
   const [defaultsNotice, setDefaultsNotice] = useState<string | null>(null);
-  const [enablingMock, setEnablingMock] = useState(false);
 
   useEffect(() => {
     setLeadAgent(settings.defaultLeadAgentId);
@@ -1590,17 +1528,6 @@ export function ProvidersView() {
     }
     await setupAgent(agent.id, activeNodeId);
     setSelectedId(agent.id);
-  }
-
-  async function handleQuickEnableMock() {
-    setEnablingMock(true);
-    try {
-      await setupAgent("mock", activeNodeId);
-      await vaelApi.updateSettings({ defaultLeadAgentId: "mock", defaultLeadModel: "default" });
-      setSelectedId("mock");
-    } finally {
-      setEnablingMock(false);
-    }
   }
 
   async function saveDefaults(e: React.FormEvent) {
@@ -1742,14 +1669,6 @@ export function ProvidersView() {
                   onClick={() => setCatalogOpen(true)}
                 >
                   <Plus size={14} /> Browse ACP Registry
-                </button>
-                <button
-                  type="button"
-                  className={ui.btn}
-                  disabled={enablingMock}
-                  onClick={() => void handleQuickEnableMock()}
-                >
-                  {enablingMock ? "Enabling..." : "Enable Mock Agent (Offline)"}
                 </button>
               </div>
             </div>

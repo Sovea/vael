@@ -17,6 +17,7 @@ import {
   PermissionModeSchema,
   RepoSourceModeSchema,
   RunRoleSchema,
+  RunTriggerKindSchema,
   type TaskRepoDiff,
 } from "./domain.js";
 
@@ -155,6 +156,7 @@ export const StartRunInputSchema = z.object({
   nodeId: z.string().optional(),
   alias: z.string().min(1).optional(),
   role: RunRoleSchema.optional(),
+  triggerKind: RunTriggerKindSchema.optional(),
   agentId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   cwdScope: z.string().min(1).default("."),
@@ -256,7 +258,6 @@ export const DiscoveredRepoSchema = z.object({
   defaultBranch: z.string(),
   stack: z.array(z.string()),
   summary: z.string(),
-  detectedDeps: z.array(z.string()).optional(),
 });
 export type DiscoveredRepo = z.infer<typeof DiscoveredRepoSchema>;
 
@@ -489,6 +490,7 @@ export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
+  inspectLocalRepo?(localPath: string): Promise<DiscoveredRepo>;
   listSkills?(): Promise<GlobalSkillRecord[]>;
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
   installAgent(

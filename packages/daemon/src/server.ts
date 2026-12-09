@@ -62,8 +62,14 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
   ".ico": "image/x-icon",
+  ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".wasm": "application/wasm",
 };
 
 function defaultWebDistDir(): string {
@@ -286,7 +292,7 @@ export class VaelServer {
 
     app.post("/api/repos", async (c) => {
       const body = RegisterRepoInputSchema.parse(await c.req.json());
-      const repo = this.controlPlane.registerRepo(body);
+      const repo = await this.controlPlane.registerLocalOrRemoteRepo(body);
       return c.json({ repo }, 201);
     });
 
@@ -509,7 +515,9 @@ export class VaelServer {
     app.post("/api/mcp/mount-repo", async (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"));
       const body = MountTaskRepoInputSchema.parse(await c.req.json());
-      const detailed = await this.controlPlane.mountTaskRepoDetailed(claims.taskId, body);
+      const detailed = await this.controlPlane.mountTaskRepoDetailed(claims.taskId, body, {
+        runId: claims.runId,
+      });
       return c.json(detailed);
     });
 
@@ -518,6 +526,7 @@ export class VaelServer {
       const body = StartRunInputSchema.parse({
         ...(await c.req.json()),
         parentRunId: claims.runId,
+        triggerKind: "delegation",
       });
       const run = await this.controlPlane.startRun(claims.taskId, body);
       return c.json({ run }, 201);

@@ -29,6 +29,14 @@ export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
 export const RunRoleSchema = z.enum(["lead", "worker", "reviewer", "researcher"]);
 export type RunRole = z.infer<typeof RunRoleSchema>;
 
+export const RunTriggerKindSchema = z.enum([
+  "user",
+  "decision_resume",
+  "child_wakeup",
+  "delegation",
+]);
+export type RunTriggerKind = z.infer<typeof RunTriggerKindSchema>;
+
 export const RunStatusSchema = z.enum([
   "queued",
   "starting",
@@ -182,6 +190,7 @@ export const RunRecordSchema = z.object({
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
+  triggerKind: RunTriggerKindSchema.default("user"),
   agentId: z.string(),
   model: z.string(),
   cwdScope: z.string(),
@@ -294,6 +303,7 @@ export const RunIndexItemSchema = z.object({
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
+  triggerKind: RunTriggerKindSchema.default("user"),
   agentId: z.string(),
   model: z.string(),
   cwdScope: z.string(),
@@ -526,7 +536,7 @@ export const AgentInstallResultSchema = z.object({
 export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
 
 export const GlobalSettingsSchema = z.object({
-  defaultLeadAgentId: z.string().default("mock"),
+  defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
   scanRoots: z.array(z.string()).default([]),
 });

@@ -38,7 +38,7 @@ import {
   MockProviderAdapter,
   resolveSafeCwdScope,
 } from "./providers/index.js";
-import { scanLocalRepos } from "./scanner.js";
+import { inspectLocalRepo, scanLocalRepos } from "./scanner.js";
 import { discoverGlobalSkills } from "./workspace-projection.js";
 import { WorktreeManager } from "./worktree.js";
 
@@ -50,6 +50,7 @@ export interface LocalNodeOptions {
   tags?: string[];
   maxConcurrency?: number;
   registryUrl?: string;
+  enableMockAgent?: boolean;
   mockAdapter?: MockProviderAdapter;
 }
 
@@ -58,10 +59,14 @@ export class LocalInProcessNode implements NodeExecutor {
   readonly worktreeManager: WorktreeManager;
   readonly acpRegistry: AcpRegistryManager;
   readonly acpAdapter: AcpAgentAdapter;
-  readonly mockAdapter: MockProviderAdapter;
+  readonly mockAdapter: MockProviderAdapter | null;
+  private readonly enableMockAgent: boolean;
   private readonly adapters: AgentRuntimeAdapter[];
 
   constructor(options: LocalNodeOptions) {
+    this.enableMockAgent =
+      options.enableMockAgent ??
+      (Boolean(options.mockAdapter) || process.env.VAEL_ENABLE_MOCK_AGENT === "1");
     this.descriptor = {
       id: options.nodeId ?? "node_local",
       name: options.name ?? os.hostname(),
@@ -70,20 +75,27 @@ export class LocalInProcessNode implements NodeExecutor {
       arch: process.arch,
       sshHost: options.sshHost ?? null,
       tags: options.tags ?? [process.platform, "local"],
-      agents: ["mock", "acp"],
+      agents: this.enableMockAgent ? ["mock", "acp"] : ["acp"],
       maxConcurrency: options.maxConcurrency ?? 6,
     };
     this.worktreeManager = new WorktreeManager(options.dataDir);
     this.acpRegistry = new AcpRegistryManager(options.dataDir, {
       registryUrl: options.registryUrl,
+      enableMockAgent: this.enableMockAgent,
     });
-    this.mockAdapter = options.mockAdapter ?? new MockProviderAdapter();
+    this.mockAdapter = this.enableMockAgent
+      ? (options.mockAdapter ?? new MockProviderAdapter())
+      : null;
     this.acpAdapter = new AcpAgentAdapter(this.acpRegistry);
-    this.adapters = [this.mockAdapter, this.acpAdapter];
+    this.adapters = this.mockAdapter ? [this.mockAdapter, this.acpAdapter] : [this.acpAdapter];
   }
 
   scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
     return scanLocalRepos(roots, maxDepth);
+  }
+
+  inspectLocalRepo(localPath: string): Promise<DiscoveredRepo> {
+    return inspectLocalRepo(localPath);
   }
 
   listSkills(): Promise<GlobalSkillRecord[]> {
@@ -136,7 +148,7 @@ export class LocalInProcessNode implements NodeExecutor {
       hostEnv?: Record<string, string>;
     },
   ): Promise<void> {
-    if (agentId === "mock" || agentId.startsWith("mock:")) {
+    if (this.enableMockAgent && (agentId === "mock" || agentId.startsWith("mock:"))) {
       return Promise.resolve();
     }
     return this.acpAdapter.logout(agentId, overrides);
@@ -150,7 +162,7 @@ export class LocalInProcessNode implements NodeExecutor {
       hostEnv?: Record<string, string>;
     },
   ): Promise<AgentProbeResult> {
-    if (agentId === "mock" || agentId.startsWith("mock:")) {
+    if (this.enableMockAgent && (agentId === "mock" || agentId.startsWith("mock:"))) {
       return {
         agentId,
         status: "ready",

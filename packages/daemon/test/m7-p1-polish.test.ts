@@ -53,6 +53,7 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
       localNode: new LocalInProcessNode({
         dataDir,
         registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+        enableMockAgent: true,
       }),
       outboxPollIntervalMs: 60_000,
     });
@@ -83,6 +84,7 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
       localNode: new LocalInProcessNode({
         dataDir,
         registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+        enableMockAgent: true,
       }),
       outboxPollIntervalMs: 60_000,
     });
@@ -244,7 +246,7 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
   });
 
   it("supports summary task listing, runLimit detail window with runIndex, and cursor run pagination", async () => {
-    const cp = new VaelControlPlane({ dataDir });
+    const cp = new VaelControlPlane({ dataDir, enableMockAgent: true });
     const server = new VaelServer(cp, { host: "127.0.0.1", port: 0 });
     const listening = await server.start();
     try {
@@ -334,6 +336,51 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
       expect(jumpBody.hasMore).toBe(false);
     } finally {
       await server.stop();
+      cp.stop();
+    }
+  });
+
+  it("excludes mock agent in production mode, rejects unconfigured runs, and marks unknown outbox commands dead", async () => {
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode: new LocalInProcessNode({
+        dataDir,
+        registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      }),
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+    try {
+      const agents = await cp.listAgents();
+      expect(agents.some((a) => a.id === "mock")).toBe(false);
+
+      const task = await cp.createTask({ title: "No agent configured" });
+      await expect(
+        cp.startRun(task.id, {
+          prompt: "Should fail without a configured provider",
+          cwdScope: ".",
+          providerOptions: {},
+          reuseSession: true,
+        }),
+      ).rejects.toThrow(/No agent configured/i);
+
+      // Enqueue an unsupported outbox command and verify flushOutbox marks it dead instead of silently ACKing
+      const now = Date.now();
+      cp.sqlite
+        .prepare(
+          `INSERT INTO outbox_commands (id, node_id, task_id, run_id, dispatch_id, command_type, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, NULL, NULL, ?, '{}', 'pending', 0, ?, NULL, ?, ?)`,
+        )
+        .run("obx_unsupported", "node_local", task.id, "mount_repo", now - 1000, now, now);
+
+      const acked = await cp.flushOutbox();
+      expect(acked).toBe(0);
+      const row = cp.sqlite
+        .prepare("SELECT status, last_error FROM outbox_commands WHERE id = ?")
+        .get("obx_unsupported") as { status: string; last_error: string | null };
+      expect(row.status).toBe("dead");
+      expect(row.last_error).toContain("Unsupported outbox command type");
+    } finally {
       cp.stop();
     }
   });

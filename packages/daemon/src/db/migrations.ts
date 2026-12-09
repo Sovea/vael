@@ -328,6 +328,13 @@ CREATE TABLE IF NOT EXISTS repo_stacks (
 ALTER TABLE node_agent_configs ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]';
 `,
   },
+  {
+    version: 10,
+    name: "010_run_trigger_kind",
+    sql: `
+ALTER TABLE runs ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'user';
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

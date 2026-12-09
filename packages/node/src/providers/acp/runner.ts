@@ -24,13 +24,11 @@ import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
 
-const PARENT_HARNESS_ENV_PREFIXES = ["ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "CLAUDE_CODE_"];
-
-const PARENT_HARNESS_ENV_KEYS = new Set(["GEMINI_HOME", "CLAUDECODE", "CODEX_THREAD_ID"]);
+const NESTED_SESSION_ENV_KEYS = new Set(["CLAUDECODE", "CODEX_THREAD_ID"]);
 
 /**
- * Strip inherited parent-harness / host-IDE isolation variables so child ACP agents
- * spawned by Vael read the user's real credentials instead of an outer harness sandbox.
+ * Strip only nested-session guard variables (never blanket-stripping provider config like
+ * CLAUDE_CODE_USE_BEDROCK or user-defined GEMINI_HOME) while letting explicit overrides win.
  */
 function buildAcpChildEnv(
   ...overrides: Array<Record<string, string> | undefined>
@@ -38,10 +36,7 @@ function buildAcpChildEnv(
   const clean: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (PARENT_HARNESS_ENV_KEYS.has(key)) continue;
-    if (PARENT_HARNESS_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
-    if (key === "BROWSER" && value.includes("__T3_")) continue;
-    if (key === "TMPDIR" && value.includes("/.t3/")) continue;
+    if (NESTED_SESSION_ENV_KEYS.has(key)) continue;
     clean[key] = value;
   }
   for (const layer of overrides) {
@@ -51,6 +46,39 @@ function buildAcpChildEnv(
     }
   }
   return clean;
+}
+
+function getJsonRpcErrorCode(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const rec = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof rec.code === "number") return rec.code;
+  if (typeof rec.cause?.code === "number") return rec.cause.code;
+  return null;
+}
+
+function isJsonRpcMethodNotFound(err: unknown): boolean {
+  const code = getJsonRpcErrorCode(err);
+  if (code === -32601) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("-32601") || /\bmethod not found\b/i.test(msg);
+}
+
+function isAuthRequiredError(err: unknown, hasAuthMethods: boolean): boolean {
+  const code = getJsonRpcErrorCode(err);
+  if (code === -32000 || code === -32001 || code === 401 || code === 403) {
+    return true;
+  }
+  if (err && typeof err === "object") {
+    const data = (err as { data?: Record<string, unknown> }).data;
+    if (data?.authRequired === true || data?.code === "AUTH_REQUIRED") {
+      return true;
+    }
+  }
+  if (!hasAuthMethods) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(unauthenticated|unauthorized|authentication required|auth required|api[_ ]?key)\b/i.test(
+    msg,
+  );
 }
 
 function extractAvailableCommands(payload: unknown): AgentSlashCommand[] {
@@ -172,9 +200,19 @@ function extractElicitationFields(schema: unknown): AuthElicitationField[] {
   return fields;
 }
 
-function extractAuthUrlFromText(text: string): string | null {
-  const match = text.match(/https?:\/\/[^\s"'<>)\]]+/i);
-  return match ? match[0] : null;
+function extractLoopbackOAuthUrlFromText(text: string): {
+  url: string;
+  loopbackTarget: AuthLoopbackTarget;
+} | null {
+  const matches = text.match(/https?:\/\/[^\s"'<>)\]]+/gi);
+  if (!matches) return null;
+  for (const candidate of matches) {
+    const loopbackTarget = extractLoopbackRedirectTarget(candidate);
+    if (loopbackTarget) {
+      return { url: candidate, loopbackTarget };
+    }
+  }
+  return null;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -489,7 +527,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   }
 
   canHandle(agentId: string): boolean {
-    return agentId !== "mock";
+    return agentId !== "mock" && !agentId.startsWith("mock:");
   }
 
   async execute(ctx: AgentRunExecutionContext): Promise<void> {
@@ -618,8 +656,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
 
       if (mode === "auto_edits") {
+        // Fail-closed: empty/unknown toolKind MUST require interactive human approval.
         const isSafeEditOrRead =
-          toolKind === "" ||
           toolKind === "read" ||
           toolKind === "search" ||
           toolKind === "edit" ||
@@ -877,7 +915,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       launch = await this.registry.resolveLaunchSpec(agentId, overrides);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const isNotInstalled = msg.includes("not installed");
+      const isNotInstalled =
+        err instanceof VaelError &&
+        err.code === "NOT_FOUND" &&
+        (err.details as Record<string, unknown> | undefined)?.reason === "not_installed";
       return {
         agentId,
         status: isNotInstalled ? "not_installed" : "error",
@@ -922,6 +963,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     let streamedModels: string[] = [];
     let streamedOptions: AgentConfigOption[] = [];
     let streamedCommands: AgentSlashCommand[] = [];
+    let notifyUpdateArrived: (() => void) | null = null;
 
     // Capture asynchronous config_option_update & available_commands_update emitted right after session/new
     clientApp.onNotification("session/update", async (rawCtx: unknown) => {
@@ -931,16 +973,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       };
       const update = ctxObj?.params?.update ?? ctxObj?.update;
       if (!update) return;
+      let changed = false;
       const caps = extractSessionCapabilities(update);
       if (caps.configOptions.length > 0) {
         streamedOptions = caps.configOptions;
+        changed = true;
       }
       if (caps.models.length > 0) {
         streamedModels = caps.models;
+        changed = true;
       }
       const cmds = extractAvailableCommands(update);
       if (cmds.length > 0) {
         streamedCommands = cmds;
+        changed = true;
+      }
+      if (changed) {
+        notifyUpdateArrived?.();
       }
     });
 
@@ -992,13 +1041,40 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           setTimeout(() => reject(new Error("session/new discovery timeout")), 15_000),
         );
         const sessionRes = await Promise.race([sessionPromise, sessionTimeout]);
-        // Brief settle window to capture any immediate session/update notifications
-        await new Promise((resolve) => setTimeout(resolve, 350));
+        // Event-driven settle: return quickly after immediate session/update notifications finish, capped at 500ms
+        const initialCaps = extractSessionCapabilities(sessionRes);
+        const initialCmds = extractAvailableCommands(sessionRes);
+        const alreadyHaveBoth =
+          (streamedOptions.length > 0 || initialCaps.configOptions.length > 0) &&
+          (streamedCommands.length > 0 || initialCmds.length > 0);
+        if (!alreadyHaveBoth) {
+          await new Promise<void>((resolve) => {
+            let idleTimer: ReturnType<typeof setTimeout> | null = null;
+            const finish = () => {
+              if (idleTimer) clearTimeout(idleTimer);
+              clearTimeout(maxTimer);
+              notifyUpdateArrived = null;
+              resolve();
+            };
+            const maxTimer = setTimeout(finish, 500);
+            notifyUpdateArrived = () => {
+              if (idleTimer) clearTimeout(idleTimer);
+              if (streamedOptions.length > 0 && streamedCommands.length > 0) {
+                finish();
+                return;
+              }
+              idleTimer = setTimeout(finish, 80);
+            };
+            if (streamedOptions.length > 0 || streamedCommands.length > 0) {
+              idleTimer = setTimeout(finish, 80);
+            }
+          });
+        }
 
-        const caps = extractSessionCapabilities(sessionRes);
+        const caps = initialCaps;
         const mergedOptions = streamedOptions.length > 0 ? streamedOptions : caps.configOptions;
         const mergedModels = Array.from(new Set([...models, ...caps.models, ...streamedModels]));
-        const sessionCmds = extractAvailableCommands(sessionRes);
+        const sessionCmds = initialCmds;
         models = mergedModels;
         if (mergedOptions.length > 0) {
           configOptions = mergedOptions;
@@ -1010,7 +1086,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         }
       } catch (sessionErr) {
         const errMsg = sessionErr instanceof Error ? sessionErr.message : String(sessionErr);
-        if (/auth|login|unauthorized|api[_ ]?key|credential|sign in|authenticate/i.test(errMsg)) {
+        if (isAuthRequiredError(sessionErr, authMethods.length > 0)) {
           status = "auth_required";
           probeNote = errMsg;
         } else {
@@ -1110,16 +1186,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const stderrChunks: string[] = [];
     child.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      stderrChunks.push(text);
-      const url = extractAuthUrlFromText(stderrChunks.join(""));
-      if (url && url !== currentState.detectedUrl) {
-        const loopbackTarget = extractLoopbackRedirectTarget(url);
-        activeFlow.loopbackTarget = loopbackTarget;
+      stderrChunks.push(chunk.toString("utf8"));
+      const detected = extractLoopbackOAuthUrlFromText(stderrChunks.join(""));
+      if (detected && detected.url !== currentState.detectedUrl) {
+        activeFlow.loopbackTarget = detected.loopbackTarget;
         emit({
           status: "awaiting_input",
-          detectedUrl: url,
-          loopbackTarget,
+          detectedUrl: detected.url,
+          loopbackTarget: detected.loopbackTarget,
           message: `Open the sign-in link in your browser to finish ${input.methodName}.`,
         });
       }
@@ -1222,8 +1296,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           { methodId: input.methodId } as unknown as Parameters<typeof conn.agent.request>[1],
         );
       } catch (firstErr) {
-        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        if (/method not found|-32601/i.test(msg)) {
+        if (isJsonRpcMethodNotFound(firstErr)) {
           await conn.agent.request(
             fallbackMethod as Parameters<typeof conn.agent.request>[0],
             { methodId: input.methodId } as unknown as Parameters<typeof conn.agent.request>[1],
@@ -1243,11 +1316,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     } catch (err) {
       const stderr = stderrChunks.join("").trim();
       const msg = err instanceof Error ? err.message : String(err);
-      const urlFromErr = extractAuthUrlFromText(`${msg}\n${stderr}`);
       const wasCancelled = currentState.status === "cancelled";
       emit({
         status: wasCancelled ? "cancelled" : "error",
-        detectedUrl: urlFromErr ?? currentState.detectedUrl,
+        detectedUrl: currentState.detectedUrl,
         elicitation: null,
         error: wasCancelled ? null : stderr ? `${msg} | ${stderr.slice(0, 300)}` : msg,
       });

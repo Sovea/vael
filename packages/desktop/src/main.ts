@@ -226,14 +226,24 @@ function registerIpcHandlers(): void {
       }
     },
   );
+  function quotePosixShell(arg: string): string {
+    return `'${arg.replace(/'/g, "'\\''")}'`;
+  }
+
+  function escapeAppleScriptString(value: string): string {
+    return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ");
+  }
+
   ipcMain.handle(
     "vael:openTerminal",
     async (_event, payload: OpenTerminalPayload): Promise<{ ok: boolean; error?: string }> => {
       try {
+        const remoteCmd = `cd -- ${quotePosixShell(payload.worktreePath)} && exec "$SHELL" -l`;
         if (process.platform === "darwin") {
-          const script = payload.sshHost
-            ? `tell application "Terminal" to do script "ssh -t ${payload.sshHost} 'cd ${payload.worktreePath} && exec $SHELL -l'"`
-            : `tell application "Terminal" to do script "cd '${payload.worktreePath.replace(/'/g, "'\\''")}'"`;
+          const shellCmd = payload.sshHost
+            ? `ssh -t -- ${quotePosixShell(payload.sshHost)} ${quotePosixShell(remoteCmd)}`
+            : `cd -- ${quotePosixShell(payload.worktreePath)}`;
+          const script = `tell application "Terminal" to do script "${escapeAppleScriptString(shellCmd)}"`;
           await new Promise<void>((resolve, reject) => {
             execFile("osascript", ["-e", script], (err) => (err ? reject(err) : resolve()));
           });
@@ -241,7 +251,7 @@ function registerIpcHandlers(): void {
         }
         if (process.platform === "win32") {
           const args = payload.sshHost
-            ? ["ssh", "-t", payload.sshHost, `cd ${payload.worktreePath} && exec $SHELL -l`]
+            ? ["ssh", "-t", "--", payload.sshHost, remoteCmd]
             : ["-d", payload.worktreePath];
           await new Promise<void>((resolve, reject) => {
             execFile("wt.exe", args, (err) => (err ? reject(err) : resolve()));
@@ -250,7 +260,7 @@ function registerIpcHandlers(): void {
         }
         // Linux desktop fallback
         const args = payload.sshHost
-          ? ["-e", "ssh", "-t", payload.sshHost, `cd ${payload.worktreePath} && exec $SHELL -l`]
+          ? ["-e", "ssh", "-t", "--", payload.sshHost, remoteCmd]
           : ["--working-directory", payload.worktreePath];
         await new Promise<void>((resolve, reject) => {
           execFile("x-terminal-emulator", args, (err) => (err ? reject(err) : resolve()));

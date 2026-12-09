@@ -24,6 +24,7 @@ describe("Vael M4 Configured Providers Isolation, ACP Options & Conversational T
     const localNode = new LocalInProcessNode({
       dataDir,
       registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      enableMockAgent: true,
     });
     const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
     await cp.start();
@@ -314,6 +315,7 @@ rl.on("line", (line) => {
     const localNode = new LocalInProcessNode({
       dataDir,
       registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      enableMockAgent: true,
     });
     const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
     await cp.start();
@@ -494,6 +496,7 @@ rl.on("line", (line) => {
     const localNode = new LocalInProcessNode({
       dataDir,
       registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      enableMockAgent: true,
     });
     const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
     await cp.start();

@@ -2,7 +2,7 @@ import type { RepoRelationKind, RepoWithLocations } from "@vael/shared";
 import {
   ArrowRight,
   Check,
-  FolderSearch,
+  FolderGit2,
   GitBranch,
   Layers,
   Link2,
@@ -32,7 +32,7 @@ export function ReposView() {
   const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
 
   const [subTab, setSubTab] = useState<ReposSubTab>("repos");
-  const [scanRoot, setScanRoot] = useState("");
+  const [localPath, setLocalPath] = useState("");
   const [remoteUrl, setRemoteUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -98,19 +98,16 @@ export function ReposView() {
     }
   }
 
-  async function handleScan(e: React.FormEvent) {
+  async function handleAddLocal(e: React.FormEvent) {
     e.preventDefault();
-    if (!scanRoot.trim()) return;
+    if (!localPath.trim()) return;
     setBusy(true);
     setStatusMsg(null);
     try {
-      const roots = scanRoot
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const { repos: indexed } = await vaelApi.scanRepos(roots, 2);
+      const { repo } = await vaelApi.registerRepo({ localPath: localPath.trim() });
       await refreshRepos();
-      setStatusMsg(`Indexed ${indexed.length} local repositories.`);
+      setLocalPath("");
+      setStatusMsg(`Added local repository ${repo.slug} (${repo.defaultBranch}).`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -290,7 +287,7 @@ export function ReposView() {
               }}
             >
               <form
-                onSubmit={handleScan}
+                onSubmit={handleAddLocal}
                 style={{
                   padding: "16px 0",
                   borderBottom: "1px solid var(--border-hairline)",
@@ -299,21 +296,21 @@ export function ReposView() {
                   gap: 8,
                 }}
               >
-                <span style={{ fontSize: 13, fontWeight: 600 }}>Scan a local folder</span>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>Add a local repository</span>
                 <div className={ui.row} style={{ flexWrap: "nowrap" }}>
                   <input
                     className={ui.input}
                     style={{ flex: 1 }}
-                    value={scanRoot}
-                    onChange={(e) => setScanRoot(e.target.value)}
-                    placeholder="~/dev or /path/to/projects (comma-separated)"
+                    value={localPath}
+                    onChange={(e) => setLocalPath(e.target.value)}
+                    placeholder="/path/to/your-git-repo"
                   />
                   <button
                     type="submit"
                     className={`${ui.btn} ${ui.btnPrimary}`}
-                    disabled={busy || !scanRoot.trim()}
+                    disabled={busy || !localPath.trim()}
                   >
-                    <FolderSearch size={14} /> Scan
+                    <FolderGit2 size={14} /> Add local
                   </button>
                 </div>
               </form>
@@ -347,7 +344,9 @@ export function ReposView() {
             <div style={{ display: "flex", flexDirection: "column" }}>
               {repos.length === 0 ? (
                 <div className={ui.emptyState}>
-                  <span>No repositories indexed yet. Scan a folder above to get started.</span>
+                  <span>
+                    No repositories registered yet. Add a local Git directory or remote URL above.
+                  </span>
                 </div>
               ) : (
                 repos.map((r) => {

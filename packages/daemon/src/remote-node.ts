@@ -159,6 +159,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.call<DiscoveredRepo[]>("node.scanRepos", { roots, maxDepth });
   }
 
+  inspectLocalRepo(localPath: string): Promise<DiscoveredRepo> {
+    return this.call<DiscoveredRepo>("node.inspectLocalRepo", { localPath });
+  }
+
   listSkills(): Promise<GlobalSkillRecord[]> {
     return this.call<GlobalSkillRecord[]>("node.listSkills", {});
   }

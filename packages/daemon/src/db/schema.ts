@@ -169,6 +169,7 @@ export const runs = sqliteTable("runs", {
   profileId: text("profile_id"),
   alias: text("alias").notNull(),
   role: text("role").notNull(),
+  triggerKind: text("trigger_kind").notNull().default("user"),
   agentId: text("agent_id").notNull(),
   model: text("model").notNull(),
   cwdScope: text("cwd_scope").notNull(),
