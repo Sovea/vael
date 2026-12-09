@@ -436,10 +436,97 @@ function formatRunTokens(tokenUsage: Record<string, unknown> | null): string | n
   return `${total} tok`;
 }
 
+function isSyntheticSystemResumePrompt(run: RunRecord): boolean {
+  const trimmed = run.prompt.trim();
+  return (
+    trimmed.startsWith('Human decision for "') ||
+    trimmed.startsWith("All awaited child runs have finished") ||
+    trimmed.startsWith("Child runs have completed") ||
+    trimmed.startsWith("Child runs finished")
+  );
+}
+
+function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
+  const isUnmounted = event.type === "task.repo.unmounted";
+  const slug = String(event.payload.mountSlug ?? "");
+  const branch = String(event.payload.branchName ?? "");
+  const baseRef = String(event.payload.baseRef ?? "");
+  const skills = Array.isArray(event.payload.discoveredSkills)
+    ? (event.payload.discoveredSkills as string[])
+    : [];
+  const instructions = Array.isArray(event.payload.discoveredInstructions)
+    ? (event.payload.discoveredInstructions as string[])
+    : [];
+  const contracts = Array.isArray(event.payload.injectedContracts)
+    ? (event.payload.injectedContracts as Array<{
+        sourceSlug?: string;
+        targetSlug?: string;
+        relation?: string;
+        note?: string;
+      }>)
+    : [];
+
+  return (
+    <div className={ws.mountEventCard} data-kind={isUnmounted ? "unmounted" : "mounted"}>
+      <div className={ws.mountEventTop}>
+        <span className={ui.row} style={{ gap: 7 }}>
+          <FolderGit2
+            size={13}
+            color={isUnmounted ? "var(--status-closed)" : "var(--status-review)"}
+          />
+          <span style={{ fontWeight: 580 }}>
+            {isUnmounted ? "Unmounted" : "Mounted"} <span className="mono">repos/{slug}</span>
+          </span>
+        </span>
+        {branch && (
+          <span className={ui.monoChip}>
+            <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
+            {branch}
+          </span>
+        )}
+      </div>
+      {!isUnmounted && (
+        <div className={ws.mountEventMeta}>
+          {baseRef && <span>from {baseRef}</span>}
+          {instructions.length > 0 && (
+            <span>
+              {instructions.length} instruction file
+              {instructions.length > 1 ? "s" : ""}
+            </span>
+          )}
+          {skills.length > 0 && (
+            <span>
+              {skills.length} skill{skills.length > 1 ? "s" : ""} projected
+            </span>
+          )}
+        </div>
+      )}
+      {contracts.length > 0 && (
+        <div className={ws.mountContractList}>
+          {contracts.map((ct) => (
+            <div
+              key={`${ct.sourceSlug}-${ct.targetSlug}-${ct.relation}`}
+              className={ws.mountContractRow}
+            >
+              <Link2 size={11} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+              <span className="mono" style={{ fontSize: 11 }}>
+                {ct.sourceSlug} → {ct.targetSlug}
+              </span>
+              <span style={{ color: "var(--text-muted)" }}>({ct.relation})</span>
+              {ct.note && <span>{ct.note}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function RunTurn({
   run,
   prevRun,
   runEvents,
+  runMountEvents,
   decisions,
   primaryPendingDecisionId,
   agentDisplayName,
@@ -450,6 +537,7 @@ function RunTurn({
   run: RunRecord;
   prevRun: RunRecord | null;
   runEvents: VaelEvent[];
+  runMountEvents: VaelEvent[];
   decisions: DecisionRecord[];
   primaryPendingDecisionId: string | null;
   agentDisplayName: string;
@@ -463,6 +551,7 @@ function RunTurn({
     const thoughtParts: string[] = [];
     const toolMap = new Map<string, RunToolCallRecord>();
     let deltaSynced = false;
+    let needsAssistantBreak = false;
 
     for (const ev of runEvents) {
       if (ev.type === "run.started" && ev.payload.hasDeltaContext === true) {
@@ -473,9 +562,19 @@ function RunTurn({
         if (channel === "thought") {
           thoughtParts.push(text);
         } else {
+          if (needsAssistantBreak && text.length > 0) {
+            const prevChunk = assistantParts[assistantParts.length - 1] ?? "";
+            if (!prevChunk.endsWith("\n\n") && !text.startsWith("\n")) {
+              assistantParts.push(prevChunk.endsWith("\n") ? "\n" : "\n\n");
+            }
+            needsAssistantBreak = false;
+          }
           assistantParts.push(text);
         }
       } else if (ev.type === "run.tool_use") {
+        if (assistantParts.length > 0) {
+          needsAssistantBreak = true;
+        }
         const toolCallId = String(ev.payload.toolCallId ?? ev.seq);
         toolMap.set(toolCallId, {
           id: toolCallId,
@@ -522,8 +621,11 @@ function RunTurn({
   const brainChanged =
     !isDelegatedChild &&
     prevRun !== null &&
-    (prevRun.agentId !== run.agentId || prevRun.model !== run.model);
-  const showHandoffDivider = !isDelegatedChild && (brainChanged || hasDeltaContext);
+    (prevRun.agentId !== run.agentId ||
+      prevRun.model !== run.model ||
+      (prevRun.profileId ?? null) !== (run.profileId ?? null));
+  const showHandoffDivider = !isDelegatedChild && brainChanged;
+  const hideSyntheticUserTurn = isSyntheticSystemResumePrompt(run);
 
   if (isDelegatedChild) {
     return (
@@ -604,6 +706,10 @@ function RunTurn({
               </details>
             )}
 
+            {runMountEvents.map((ev) => (
+              <WorkspaceMountEventCard key={`mnt-${ev.seq}`} event={ev} />
+            ))}
+
             {assistantText.trim().length > 0 ? (
               <MarkdownView content={assistantText} />
             ) : isStreaming ? (
@@ -673,36 +779,38 @@ function RunTurn({
         </div>
       )}
 
-      {/* Editorial User Turn */}
-      <div className={styles.userTurn}>
-        <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.58 }}>{run.prompt}</div>
-        <div className={styles.userTurnMeta}>
-          {profileDisplayName && (
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 3,
-                color: "var(--text-secondary)",
-              }}
-            >
-              <Layers size={10} color="var(--brand-gold)" /> {profileDisplayName}
+      {/* Editorial User Turn (hidden for automated decision/child-wakeup resumes) */}
+      {!hideSyntheticUserTurn && (
+        <div className={styles.userTurn}>
+          <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.58 }}>{run.prompt}</div>
+          <div className={styles.userTurnMeta}>
+            {profileDisplayName && (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <Layers size={10} color="var(--brand-gold)" /> {profileDisplayName}
+              </span>
+            )}
+            <span>{agentDisplayName}</span>
+            {run.model !== "default" && <span className="mono">{run.model}</span>}
+            {run.role !== "lead" && <span>{run.role}</span>}
+            {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+              <Shield size={10} /> {PERMISSION_MODE_META[run.permissionMode].shortLabel}
             </span>
-          )}
-          <span>{agentDisplayName}</span>
-          {run.model !== "default" && <span className="mono">{run.model}</span>}
-          {run.role !== "lead" && <span>{run.role}</span>}
-          {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-            <Shield size={10} /> {PERMISSION_MODE_META[run.permissionMode].shortLabel}
-          </span>
-          {optionEntries.map(([k, v]) => (
-            <span key={k} className="mono">
-              {k}={v}
-            </span>
-          ))}
+            {optionEntries.map(([k, v]) => (
+              <span key={k} className="mono">
+                {k}={v}
+              </span>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Borderless Editorial Agent Turn */}
       <div className={styles.agentTurn}>
@@ -781,6 +889,10 @@ function RunTurn({
             </div>
           </details>
         )}
+
+        {runMountEvents.map((ev) => (
+          <WorkspaceMountEventCard key={`mnt-${ev.seq}`} event={ev} />
+        ))}
 
         {assistantText.trim().length > 0 ? (
           <MarkdownView content={assistantText} />
@@ -1114,7 +1226,31 @@ export function TaskDetailView({
     }
   }
 
-  const timelineItems = useMemo(() => {
+  const { timelineItems, mountEventsByRunId } = useMemo(() => {
+    const byRun = new Map<string, VaelEvent[]>();
+    const standaloneMounts: VaelEvent[] = [];
+
+    for (const ev of mountEvents) {
+      let ownerRun: RunRecord | undefined;
+      if (ev.runId) {
+        ownerRun = visibleRuns.find((r) => r.id === ev.runId);
+      }
+      if (!ownerRun) {
+        ownerRun = visibleRuns.find((r) => {
+          const start = r.createdAt;
+          const end = r.endedAt ?? Number.MAX_SAFE_INTEGER;
+          return ev.createdAt >= start && ev.createdAt <= end;
+        });
+      }
+      if (ownerRun) {
+        const list = byRun.get(ownerRun.id) ?? [];
+        list.push(ev);
+        byRun.set(ownerRun.id, list);
+      } else {
+        standaloneMounts.push(ev);
+      }
+    }
+
     const items: Array<
       | { kind: "run"; ts: number; run: RunRecord; runIndex: number }
       | { kind: "mount_event"; ts: number; event: VaelEvent }
@@ -1125,12 +1261,12 @@ export function TaskDetailView({
       items.push({ kind: "run", ts: r.createdAt, run: r, runIndex: i });
     }
     if (selectedSquadKey === "all") {
-      for (const ev of mountEvents) {
+      for (const ev of standaloneMounts) {
         items.push({ kind: "mount_event", ts: ev.createdAt, event: ev });
       }
     }
     items.sort((a, b) => a.ts - b.ts);
-    return items;
+    return { timelineItems: items, mountEventsByRunId: byRun };
   }, [visibleRuns, mountEvents, selectedSquadKey]);
 
   async function handleClose(mode: "completed" | "killed", force = false) {
@@ -1665,88 +1801,7 @@ export function TaskDetailView({
           ) : (
             timelineItems.map((item) => {
               if (item.kind === "mount_event") {
-                const ev = item.event;
-                const isUnmounted = ev.type === "task.repo.unmounted";
-                const slug = String(ev.payload.mountSlug ?? "");
-                const branch = String(ev.payload.branchName ?? "");
-                const baseRef = String(ev.payload.baseRef ?? "");
-                const skills = Array.isArray(ev.payload.discoveredSkills)
-                  ? (ev.payload.discoveredSkills as string[])
-                  : [];
-                const instructions = Array.isArray(ev.payload.discoveredInstructions)
-                  ? (ev.payload.discoveredInstructions as string[])
-                  : [];
-                const contracts = Array.isArray(ev.payload.injectedContracts)
-                  ? (ev.payload.injectedContracts as Array<{
-                      sourceSlug?: string;
-                      targetSlug?: string;
-                      relation?: string;
-                      note?: string;
-                    }>)
-                  : [];
-
-                return (
-                  <div
-                    key={`ev-${ev.seq}`}
-                    className={ws.mountEventCard}
-                    data-kind={isUnmounted ? "unmounted" : "mounted"}
-                  >
-                    <div className={ws.mountEventTop}>
-                      <span className={ui.row} style={{ gap: 7 }}>
-                        <FolderGit2
-                          size={13}
-                          color={isUnmounted ? "var(--status-closed)" : "var(--status-review)"}
-                        />
-                        <span style={{ fontWeight: 580 }}>
-                          {isUnmounted ? "Unmounted" : "Mounted"}{" "}
-                          <span className="mono">repos/{slug}</span>
-                        </span>
-                      </span>
-                      {branch && (
-                        <span className={ui.monoChip}>
-                          <GitBranch
-                            size={10}
-                            style={{ marginRight: 4, verticalAlign: "middle" }}
-                          />
-                          {branch}
-                        </span>
-                      )}
-                    </div>
-                    {!isUnmounted && (
-                      <div className={ws.mountEventMeta}>
-                        {baseRef && <span>from {baseRef}</span>}
-                        {instructions.length > 0 && (
-                          <span>
-                            {instructions.length} instruction file
-                            {instructions.length > 1 ? "s" : ""}
-                          </span>
-                        )}
-                        {skills.length > 0 && (
-                          <span>
-                            {skills.length} skill{skills.length > 1 ? "s" : ""} projected
-                          </span>
-                        )}
-                      </div>
-                    )}
-                    {contracts.length > 0 && (
-                      <div className={ws.mountContractList}>
-                        {contracts.map((ct) => (
-                          <div
-                            key={`${ct.sourceSlug}-${ct.targetSlug}-${ct.relation}`}
-                            className={ws.mountContractRow}
-                          >
-                            <Link2 size={11} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                            <span className="mono" style={{ fontSize: 11 }}>
-                              {ct.sourceSlug} → {ct.targetSlug}
-                            </span>
-                            <span style={{ color: "var(--text-muted)" }}>({ct.relation})</span>
-                            {ct.note && <span>{ct.note}</span>}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
+                return <WorkspaceMountEventCard key={`ev-${item.event.seq}`} event={item.event} />;
               }
 
               const run = item.run;
@@ -1757,6 +1812,7 @@ export function TaskDetailView({
                   run={run}
                   prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
                   runEvents={eventsByRun.get(run.id) ?? []}
+                  runMountEvents={mountEventsByRunId.get(run.id) ?? []}
                   decisions={task.decisions.filter((d) => d.runId === run.id)}
                   primaryPendingDecisionId={primaryPendingDecisionId}
                   agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}

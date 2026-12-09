@@ -24,6 +24,35 @@ import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
 
+const PARENT_HARNESS_ENV_PREFIXES = ["ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "CLAUDE_CODE_"];
+
+const PARENT_HARNESS_ENV_KEYS = new Set(["GEMINI_HOME", "CLAUDECODE", "CODEX_THREAD_ID"]);
+
+/**
+ * Strip inherited parent-harness / host-IDE isolation variables so child ACP agents
+ * spawned by Vael read the user's real credentials instead of an outer harness sandbox.
+ */
+function buildAcpChildEnv(
+  ...overrides: Array<Record<string, string> | undefined>
+): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (PARENT_HARNESS_ENV_KEYS.has(key)) continue;
+    if (PARENT_HARNESS_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    if (key === "BROWSER" && value.includes("__T3_")) continue;
+    if (key === "TMPDIR" && value.includes("/.t3/")) continue;
+    clean[key] = value;
+  }
+  for (const layer of overrides) {
+    if (!layer) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
+
 function extractAvailableCommands(payload: unknown): AgentSlashCommand[] {
   if (!payload || typeof payload !== "object") return [];
   const obj = payload as Record<string, unknown>;
@@ -473,12 +502,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       cwd: ctx.resolvedCwd,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...launch.env,
-        ...ctx.request.hostEnv,
-        ...ctx.request.env,
-      },
+      env: buildAcpChildEnv(launch.env, ctx.request.hostEnv, ctx.request.env),
     });
 
     const pgid = child.pid;
@@ -872,11 +896,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const child = spawn(launch.command, launch.args, {
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...launch.env,
-        ...(overrides?.hostEnv ?? {}),
-      },
+      env: buildAcpChildEnv(launch.env, overrides?.hostEnv),
     });
     const pgid = child.pid;
     if (!pgid || !child.stdin || !child.stdout) {
@@ -1054,11 +1074,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const child = spawn(launch.command, launch.args, {
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...launch.env,
-        ...(input.hostEnv ?? {}),
-      },
+      env: buildAcpChildEnv(launch.env, input.hostEnv),
     });
     const pgid = child.pid;
     if (!pgid || !child.stdin || !child.stdout) {
@@ -1361,11 +1377,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const child = spawn(launch.command, launch.args, {
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...launch.env,
-        ...(overrides?.hostEnv ?? {}),
-      },
+      env: buildAcpChildEnv(launch.env, overrides?.hostEnv),
     });
     const pgid = child.pid;
     if (!pgid || !child.stdin || !child.stdout) {

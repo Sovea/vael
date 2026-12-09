@@ -3339,6 +3339,7 @@ export class VaelControlPlane {
     const assistantParts: string[] = [];
     const thoughtParts: string[] = [];
     const toolMap = new Map<string, RunToolCallRecord>();
+    let needsAssistantBreak = false;
 
     const buildTranscriptJson = (fallbackSummary?: string): string => {
       const assistantText = (assistantParts.join("") || fallbackSummary || "").slice(0, 200_000);
@@ -3437,6 +3438,15 @@ export class VaelControlPlane {
         })();
       } else if (ev.kind === "delta") {
         if (ev.channel === "assistant") {
+          if (needsAssistantBreak && ev.text.length > 0) {
+            const prevChunk = assistantParts[assistantParts.length - 1] ?? "";
+            if (!prevChunk.endsWith("\n\n") && !ev.text.startsWith("\n")) {
+              const sep = prevChunk.endsWith("\n") ? "\n" : "\n\n";
+              assistantParts.push(sep);
+              lastDeltaChunks.push(sep);
+            }
+            needsAssistantBreak = false;
+          }
           assistantParts.push(ev.text);
           lastDeltaChunks.push(ev.text);
           if (lastDeltaChunks.length > 50) lastDeltaChunks = lastDeltaChunks.slice(-50);
@@ -3457,6 +3467,9 @@ export class VaelControlPlane {
         })();
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
         if (ev.kind === "tool_use") {
+          if (assistantParts.length > 0) {
+            needsAssistantBreak = true;
+          }
           const id = ev.toolCallId || `tool_${toolMap.size + 1}`;
           toolMap.set(id, {
             id,
@@ -4160,6 +4173,14 @@ export class VaelControlPlane {
           .update(tasks)
           .set({ status: "active", updatedAt: now })
           .where(eq(tasks.id, existing.taskId))
+          .run();
+      }
+
+      if (originalRun && originalRun.status === "waiting_decision") {
+        this.db
+          .update(runs)
+          .set({ status: "completed", currentDispatchId: null, endedAt: now })
+          .where(eq(runs.id, originalRun.id))
           .run();
       }
 
