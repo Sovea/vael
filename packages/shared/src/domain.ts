@@ -288,12 +288,32 @@ export const TaskRecordSchema = z.object({
 });
 export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 
+export const RunIndexItemSchema = z.object({
+  id: z.string(),
+  parentRunId: z.string().nullable(),
+  profileId: z.string().nullable().default(null),
+  alias: z.string(),
+  role: RunRoleSchema,
+  agentId: z.string(),
+  model: z.string(),
+  cwdScope: z.string(),
+  status: RunStatusSchema,
+  promptPreview: z.string(),
+  replyPreview: z.string(),
+  hasDecision: z.boolean().default(false),
+  createdAt: z.number().int(),
+});
+export type RunIndexItem = z.infer<typeof RunIndexItemSchema>;
+
 export const TaskDetailSchema = TaskRecordSchema.extend({
   mounts: z.array(TaskRepoRecordSchema),
   portLeases: z.array(PortLeaseSchema),
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
+  totalRuns: z.number().int().optional(),
+  hasMoreRuns: z.boolean().optional(),
+  runIndex: z.array(RunIndexItemSchema).optional(),
 });
 export type TaskDetail = z.infer<typeof TaskDetailSchema>;
 

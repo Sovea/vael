@@ -141,6 +141,20 @@ function saveInspectorTabs(tabs: InspectorTabInstance[], activeTabId: string | n
 
 const initialUiPreferences = loadUiPreferences();
 const initialInspectorState = loadInspectorTabs();
+const INITIAL_RUN_PAGE_SIZE = 20;
+const OLDER_RUN_PAGE_SIZE = 20;
+
+function mergeTaskRunsAscending(
+  existing: TaskDetail["runs"],
+  incoming: TaskDetail["runs"],
+): TaskDetail["runs"] {
+  const byId = new Map<string, TaskDetail["runs"][number]>();
+  for (const r of existing) byId.set(r.id, r);
+  for (const r of incoming) byId.set(r.id, r);
+  return [...byId.values()].sort((a, b) =>
+    a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+  );
+}
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
 
@@ -173,6 +187,8 @@ interface VaelStoreState {
   tasks: TaskDetail[];
   events: VaelEvent[];
   loadedTaskEvents: Record<string, boolean>;
+  loadedTaskDetails: Record<string, boolean>;
+  loadingOlderRuns: Record<string, boolean>;
   errorBanner: string | null;
 
   setTheme: (theme: "dark" | "light") => void;
@@ -191,6 +207,8 @@ interface VaelStoreState {
   clearError: () => void;
 
   bootstrap: () => Promise<void>;
+  loadTaskDetail: (taskId: string, options?: { force?: boolean }) => Promise<void>;
+  loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
   respondRunPermission: (
     runId: string,
@@ -313,6 +331,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   tasks: [],
   events: [],
   loadedTaskEvents: {},
+  loadedTaskDetails: {},
+  loadingOlderRuns: {},
   errorBanner: null,
 
   setTheme(theme) {
@@ -386,6 +406,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   selectTask(taskId) {
     set({ nav: "tasks", selectedTaskId: taskId, draftMode: taskId === null });
     if (taskId) {
+      void get().loadTaskDetail(taskId);
       void get().loadTaskEvents(taskId);
     }
   },
@@ -441,7 +462,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
         vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
         vaelApi.listSkills().catch(() => ({ skills: [] })),
-        vaelApi.listTasks(),
+        vaelApi.listTasks({ summary: true }),
         vaelApi.listAgents(false),
         vaelApi.listProfiles(false),
         vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
@@ -480,10 +501,88 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
       syncTrayBadge(tasks);
       if (nextSelected) {
+        void get().loadTaskDetail(nextSelected, { force: true });
         void get().loadTaskEvents(nextSelected);
       }
     } catch (err) {
       set({ errorBanner: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  async loadTaskDetail(taskId, options) {
+    if (!options?.force && get().loadedTaskDetails[taskId]) return;
+    try {
+      const existing = get().tasks.find((t) => t.id === taskId);
+      const runLimit = Math.max(
+        INITIAL_RUN_PAGE_SIZE,
+        get().loadedTaskDetails[taskId] ? (existing?.runs.length ?? 0) : INITIAL_RUN_PAGE_SIZE,
+      );
+      const { task: detailed } = await vaelApi.getTask(taskId, {
+        runLimit,
+        includeRunIndex: true,
+      });
+      set((s) => {
+        const idx = s.tasks.findIndex((t) => t.id === taskId);
+        const prev = idx >= 0 ? s.tasks[idx] : undefined;
+        const mergedRuns =
+          prev && s.loadedTaskDetails[taskId]
+            ? mergeTaskRunsAscending(prev.runs, detailed.runs)
+            : detailed.runs;
+        const totalRuns = detailed.totalRuns ?? mergedRuns.length;
+        const nextTask: TaskDetail = {
+          ...detailed,
+          runs: mergedRuns,
+          totalRuns,
+          hasMoreRuns: totalRuns > mergedRuns.length,
+        };
+        const nextTasks =
+          idx >= 0 ? s.tasks.map((t) => (t.id === taskId ? nextTask : t)) : [nextTask, ...s.tasks];
+        return {
+          tasks: nextTasks,
+          loadedTaskDetails: { ...s.loadedTaskDetails, [taskId]: true },
+        };
+      });
+    } catch {
+      // Non-fatal: keep summary task state if detail fetch fails transiently
+    }
+  },
+
+  async loadOlderRuns(taskId, options) {
+    if (get().loadingOlderRuns[taskId]) return 0;
+    const task = get().tasks.find((t) => t.id === taskId);
+    if (!task) return 0;
+    const oldestRun = task.runs[0];
+    if (!oldestRun) return 0;
+    if (task.hasMoreRuns === false && !options?.upToRunId) return 0;
+    if (options?.upToRunId && task.runs.some((r) => r.id === options.upToRunId)) return 0;
+
+    set((s) => ({ loadingOlderRuns: { ...s.loadingOlderRuns, [taskId]: true } }));
+    try {
+      const page = await vaelApi.listTaskRunsPage(taskId, {
+        beforeRunId: oldestRun.id,
+        upToRunId: options?.upToRunId,
+        limit: OLDER_RUN_PAGE_SIZE,
+      });
+      let prependedCount = 0;
+      set((s) => {
+        const nextTasks = s.tasks.map((t) => {
+          if (t.id !== taskId) return t;
+          const existingIds = new Set(t.runs.map((r) => r.id));
+          const freshOlder = page.runs.filter((r) => !existingIds.has(r.id));
+          prependedCount = freshOlder.length;
+          const mergedRuns = mergeTaskRunsAscending(freshOlder, t.runs);
+          return {
+            ...t,
+            runs: mergedRuns,
+            totalRuns: page.totalRuns,
+            hasMoreRuns: page.hasMore && page.totalRuns > mergedRuns.length,
+          };
+        });
+        return { tasks: nextTasks };
+      });
+      return prependedCount;
+    } finally {
+      set((s) => ({ loadingOlderRuns: { ...s.loadingOlderRuns, [taskId]: false } }));
     }
   },
 
@@ -514,9 +613,64 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async refreshTasks() {
-    const { tasks } = await vaelApi.listTasks();
-    set({ tasks });
-    syncTrayBadge(tasks);
+    const selectedTaskId = get().selectedTaskId;
+    const existingSelected = selectedTaskId
+      ? get().tasks.find((t) => t.id === selectedTaskId)
+      : undefined;
+    const selectedRunLimit = Math.max(
+      INITIAL_RUN_PAGE_SIZE,
+      selectedTaskId && get().loadedTaskDetails[selectedTaskId]
+        ? (existingSelected?.runs.length ?? 0)
+        : INITIAL_RUN_PAGE_SIZE,
+    );
+
+    const [summaryRes, selectedDetailRes] = await Promise.all([
+      vaelApi.listTasks({ summary: true }),
+      selectedTaskId
+        ? vaelApi
+            .getTask(selectedTaskId, { runLimit: selectedRunLimit, includeRunIndex: true })
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    set((s) => {
+      const prevById = new Map(s.tasks.map((t) => [t.id, t]));
+      const nextLoadedDetails = { ...s.loadedTaskDetails };
+
+      const mergedTasks = summaryRes.tasks.map((summaryTask) => {
+        if (selectedDetailRes && summaryTask.id === selectedDetailRes.task.id) {
+          const detailed = selectedDetailRes.task;
+          const prev = prevById.get(detailed.id);
+          const mergedRuns =
+            prev && s.loadedTaskDetails[detailed.id]
+              ? mergeTaskRunsAscending(prev.runs, detailed.runs)
+              : detailed.runs;
+          const totalRuns = detailed.totalRuns ?? mergedRuns.length;
+          nextLoadedDetails[detailed.id] = true;
+          return {
+            ...detailed,
+            runs: mergedRuns,
+            totalRuns,
+            hasMoreRuns: totalRuns > mergedRuns.length,
+          };
+        }
+        const prev = prevById.get(summaryTask.id);
+        if (prev && s.loadedTaskDetails[summaryTask.id]) {
+          if (
+            prev.updatedAt === summaryTask.updatedAt &&
+            prev.totalRuns === summaryTask.totalRuns
+          ) {
+            return prev;
+          }
+          // Mark stale so selecting this task later fetches fresh full detail
+          delete nextLoadedDetails[summaryTask.id];
+        }
+        return summaryTask;
+      });
+
+      return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
+    });
+    syncTrayBadge(get().tasks);
   },
 
   async refreshRepos() {

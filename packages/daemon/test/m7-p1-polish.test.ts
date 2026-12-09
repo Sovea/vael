@@ -242,4 +242,99 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
     await removeDaemonPidFile(dataDir, process.pid);
     expect(await readDaemonPidFile(dataDir)).toBeNull();
   });
+
+  it("supports summary task listing, runLimit detail window with runIndex, and cursor run pagination", async () => {
+    const cp = new VaelControlPlane({ dataDir });
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0 });
+    const listening = await server.start();
+    try {
+      const task = await cp.createTask({ title: "Paginated session" });
+      const createdRunIds: string[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const run = await cp.startRun(task.id, {
+          prompt: `Turn ${i} prompt`,
+          agentId: "mock",
+          model: "default",
+          cwdScope: ".",
+        });
+        createdRunIds.push(run.id);
+        await new Promise<void>((resolve) => {
+          const check = () => {
+            const cur = cp.getRun(run.id);
+            if (cur.status === "completed" || cur.status === "failed") {
+              resolve();
+            } else {
+              setTimeout(check, 20);
+            }
+          };
+          check();
+        });
+      }
+
+      // 1. Summary list strips transcripts and keeps payload lightweight
+      const summaryRes = await fetch(`${listening.url}/api/tasks?summary=true`);
+      expect(summaryRes.status).toBe(200);
+      const summaryBody = (await summaryRes.json()) as {
+        tasks: Array<{
+          id: string;
+          runs: Array<{ id: string; transcript?: unknown }>;
+          totalRuns?: number;
+          hasMoreRuns?: boolean;
+        }>;
+      };
+      const summaryTask = summaryBody.tasks.find((t) => t.id === task.id);
+      expect(summaryTask?.totalRuns).toBe(5);
+      expect(summaryTask?.hasMoreRuns).toBe(true);
+      expect(summaryTask?.runs.length).toBe(1);
+      expect(summaryTask?.runs[0]?.transcript).toBeNull();
+
+      // 2. Detail with runLimit=2 returns latest 2 full runs + complete 5-entry runIndex
+      const detailRes = await fetch(`${listening.url}/api/tasks/${task.id}?runLimit=2`);
+      expect(detailRes.status).toBe(200);
+      const detailBody = (await detailRes.json()) as {
+        task: {
+          runs: Array<{ id: string }>;
+          totalRuns?: number;
+          hasMoreRuns?: boolean;
+          runIndex?: Array<{ id: string; promptPreview: string }>;
+        };
+      };
+      expect(detailBody.task.totalRuns).toBe(5);
+      expect(detailBody.task.hasMoreRuns).toBe(true);
+      expect(detailBody.task.runs.map((r) => r.id)).toEqual(createdRunIds.slice(3, 5));
+      expect(detailBody.task.runIndex?.map((r) => r.id)).toEqual(createdRunIds);
+      expect(detailBody.task.runIndex?.[0]?.promptPreview).toContain("Turn 1 prompt");
+
+      // 3. Cursor pagination loads earlier page before run #4
+      const oldestLoadedId = createdRunIds[3] ?? "";
+      const pageRes = await fetch(
+        `${listening.url}/api/tasks/${task.id}/runs?beforeRunId=${encodeURIComponent(oldestLoadedId)}&limit=2`,
+      );
+      expect(pageRes.status).toBe(200);
+      const pageBody = (await pageRes.json()) as {
+        runs: Array<{ id: string }>;
+        hasMore: boolean;
+        totalRuns: number;
+      };
+      expect(pageBody.runs.map((r) => r.id)).toEqual(createdRunIds.slice(1, 3));
+      expect(pageBody.hasMore).toBe(true);
+      expect(pageBody.totalRuns).toBe(5);
+
+      // 4. Direct jump via upToRunId fetches all the way back to run #1 in one call
+      const firstRunId = createdRunIds[0] ?? "";
+      const jumpRes = await fetch(
+        `${listening.url}/api/tasks/${task.id}/runs?beforeRunId=${encodeURIComponent(oldestLoadedId)}&upToRunId=${encodeURIComponent(firstRunId)}&limit=1`,
+      );
+      expect(jumpRes.status).toBe(200);
+      const jumpBody = (await jumpRes.json()) as {
+        runs: Array<{ id: string }>;
+        hasMore: boolean;
+      };
+      expect(jumpBody.runs.map((r) => r.id)).toEqual(createdRunIds.slice(0, 3));
+      expect(jumpBody.hasMore).toBe(false);
+    } finally {
+      await server.stop();
+      cp.stop();
+    }
+  });
 });

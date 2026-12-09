@@ -14,6 +14,7 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronUp,
   FolderGit2,
   GitBranch,
   Layers,
@@ -31,7 +32,8 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { vaelApi } from "../api/client.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { type InspectorToolId, useVaelStore } from "../store/vael-store.js";
@@ -43,6 +45,9 @@ import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js"
 import { MarkdownView } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
 import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.js";
+
+const EMPTY_EVENTS: VaelEvent[] = [];
+const EMPTY_DECISIONS: DecisionRecord[] = [];
 
 function DecisionCard({
   decision,
@@ -446,8 +451,8 @@ function isSyntheticSystemResumePrompt(run: RunRecord): boolean {
   );
 }
 
-function formatScrubberHeadline(run: RunRecord): string {
-  const trimmed = run.prompt.trim();
+function formatScrubberHeadlineFromPrompt(prompt: string): string {
+  const trimmed = prompt.trim();
   if (trimmed.startsWith('Human decision for "')) {
     const match = /^Human decision for "([^"]+)"/.exec(trimmed);
     return match?.[1] ? `Decision: ${match[1]}` : "Decision resumed";
@@ -460,6 +465,10 @@ function formatScrubberHeadline(run: RunRecord): string {
     return "Subagents completed";
   }
   return trimmed.replace(/\s+/g, " ") || "Untitled turn";
+}
+
+function formatScrubberHeadline(run: RunRecord): string {
+  return formatScrubberHeadlineFromPrompt(run.prompt);
 }
 
 function stripMarkdownPreview(markdown: string, maxLen = 180): string {
@@ -569,7 +578,7 @@ function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
   );
 }
 
-function RunTurn({
+const RunTurn = memo(function RunTurn({
   run,
   prevRun,
   runEvents,
@@ -994,7 +1003,7 @@ function RunTurn({
       ))}
     </div>
   );
-}
+});
 
 interface SquadMember {
   key: string;
@@ -1034,6 +1043,8 @@ export function TaskDetailView({
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
+  const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
+  const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const repoStacks = useVaelStore((s) => s.repoStacks);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -1057,9 +1068,17 @@ export function TaskDetailView({
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
+  const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const virtualizerRef = useRef<VirtualizerHandle | null>(null);
+  const isPrependingRef = useRef(false);
+  const isNearBottomRef = useRef(true);
+  const pendingJumpRunIdRef = useRef<string | null>(null);
+  const prevLastRunIdRef = useRef<string | null>(null);
+  const prevDecisionCountRef = useRef<number>(0);
+  const prevTaskIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
@@ -1072,19 +1091,7 @@ export function TaskDetailView({
     };
   }, []);
 
-  const handleJumpToRun = useCallback((runId: string) => {
-    const scrollEl = timelineScrollRef.current;
-    if (!scrollEl) return;
-    const targets = scrollEl.querySelectorAll<HTMLElement>("[data-timeline-run-id]");
-    let found: HTMLElement | null = null;
-    for (const el of targets) {
-      if (el.dataset.timelineRunId === runId) {
-        found = el;
-        break;
-      }
-    }
-    if (!found) return;
-    found.scrollIntoView({ behavior: "smooth", block: "start" });
+  const triggerRunHighlight = useCallback((runId: string) => {
     setHighlightedRunId(null);
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
@@ -1196,10 +1203,70 @@ export function TaskDetailView({
     return map;
   }, [events, task.id]);
 
+  const decisionsByRun = useMemo(() => {
+    const map = new Map<string, DecisionRecord[]>();
+    for (const d of task.decisions) {
+      const list = map.get(d.runId) ?? [];
+      list.push(d);
+      map.set(d.runId, list);
+    }
+    return map;
+  }, [task.decisions]);
+
+  const loadedRunsById = useMemo(() => {
+    const map = new Map<string, RunRecord>();
+    for (const r of task.runs) map.set(r.id, r);
+    return map;
+  }, [task.runs]);
+
   const scrubberItems = useMemo<TimelineScrubberItem[]>(() => {
+    if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
+      const topLevelIndex = task.runIndex.filter((item) => !item.parentRunId);
+      return topLevelIndex.map((entry, idx) => {
+        const liveRun = loadedRunsById.get(entry.id);
+        const status = liveRun?.status ?? entry.status;
+        const runDecisions = decisionsByRun.get(entry.id) ?? EMPTY_DECISIONS;
+        const hasDecision =
+          entry.hasDecision || runDecisions.length > 0 || status === "waiting_decision";
+        const isFailed = status === "failed" || status === "cancelled";
+        const isActive = status === "running" || status === "starting";
+        const agentName = agentNameById.get(entry.agentId) ?? entry.agentId;
+        const profileName = entry.profileId
+          ? (profileNameById.get(entry.profileId) ?? entry.profileId)
+          : null;
+        const metaLabel = profileName
+          ? `${profileName} · ${agentName}`
+          : entry.model !== "default"
+            ? `${agentName} · ${entry.model}`
+            : agentName;
+
+        return {
+          id: entry.id,
+          index: idx + 1,
+          headline: liveRun
+            ? formatScrubberHeadline(liveRun)
+            : formatScrubberHeadlineFromPrompt(entry.promptPreview),
+          preview: liveRun
+            ? extractRunPreviewText(liveRun, eventsByRun.get(liveRun.id) ?? EMPTY_EVENTS)
+            : entry.replyPreview || (isActive ? "Working…" : ""),
+          metaLabel,
+          tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
+          badgeLabel: isFailed
+            ? status === "cancelled"
+              ? "Cancelled"
+              : "Failed"
+            : hasDecision
+              ? "Decision"
+              : isActive
+                ? "Working"
+                : undefined,
+        };
+      });
+    }
+
     const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId);
     return topLevelRuns.map((run, idx) => {
-      const runDecisions = task.decisions.filter((d) => d.runId === run.id);
+      const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
       const isFailed = run.status === "failed" || run.status === "cancelled";
       const isActive = run.status === "running" || run.status === "starting";
@@ -1217,7 +1284,7 @@ export function TaskDetailView({
         id: run.id,
         index: idx + 1,
         headline: formatScrubberHeadline(run),
-        preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? []),
+        preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? EMPTY_EVENTS),
         metaLabel,
         tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
         badgeLabel: isFailed
@@ -1231,12 +1298,24 @@ export function TaskDetailView({
               : undefined,
       };
     });
-  }, [visibleRuns, task.decisions, agentNameById, profileNameById, eventsByRun]);
+  }, [
+    selectedSquadKey,
+    task.runIndex,
+    loadedRunsById,
+    visibleRuns,
+    decisionsByRun,
+    agentNameById,
+    profileNameById,
+    eventsByRun,
+  ]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on new turns or decisions
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [task.runs.length, task.decisions.length]);
+  const handleRetryRun = useCallback(
+    async (runId: string) => {
+      await vaelApi.retryRun(runId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
 
   async function commitTitle() {
     const trimmed = titleDraft.trim();
@@ -1268,11 +1347,6 @@ export function TaskDetailView({
 
   async function handleCancelRun(runId: string) {
     await vaelApi.cancelRun(runId);
-    await refreshTasks();
-  }
-
-  async function handleRetryRun(runId: string) {
-    await vaelApi.retryRun(runId);
     await refreshTasks();
   }
 
@@ -1393,6 +1467,200 @@ export function TaskDetailView({
     items.sort((a, b) => a.ts - b.ts);
     return { timelineItems: items, mountEventsByRunId: byRun };
   }, [visibleRuns, mountEvents, selectedSquadKey]);
+
+  const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
+  const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
+
+  // Reset virtua prepend shift flag right after layout commits
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clear shift after timelineItems commit
+  useLayoutEffect(() => {
+    isPrependingRef.current = false;
+  }, [timelineItems.length, timelineItems[0]?.kind]);
+
+  const syncVisibleRunIds = useCallback(() => {
+    const v = virtualizerRef.current;
+    if (!v || timelineItems.length === 0) {
+      setVisibleRunIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const startIdx = Math.max(
+      0,
+      Math.min(timelineItems.length - 1, v.findItemIndex(v.scrollOffset)),
+    );
+    const endIdx = Math.max(
+      startIdx,
+      Math.min(timelineItems.length - 1, v.findItemIndex(v.scrollOffset + v.viewportSize)),
+    );
+    const next = new Set<string>();
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      const item = timelineItems[i];
+      if (item?.kind === "run" && !item.run.parentRunId) {
+        next.add(item.run.id);
+      }
+    }
+    setVisibleRunIds((prev) => {
+      if (prev.size === next.size) {
+        let identical = true;
+        for (const id of next) {
+          if (!prev.has(id)) {
+            identical = false;
+            break;
+          }
+        }
+        if (identical) return prev;
+      }
+      return next;
+    });
+  }, [timelineItems]);
+
+  const handleLoadOlder = useCallback(
+    async (upToRunId?: string) => {
+      if (loadingOlderRuns) return 0;
+      isPrependingRef.current = true;
+      const added = await loadOlderRuns(task.id, upToRunId ? { upToRunId } : undefined);
+      if (added === 0) {
+        isPrependingRef.current = false;
+      }
+      return added;
+    },
+    [loadingOlderRuns, loadOlderRuns, task.id],
+  );
+
+  const handleTimelineScroll = useCallback(
+    (offset: number) => {
+      const v = virtualizerRef.current;
+      if (v) {
+        isNearBottomRef.current = v.scrollSize - (offset + v.viewportSize) < 140;
+      }
+      syncVisibleRunIds();
+      if (offset < 120 && hasMoreRuns && !loadingOlderRuns) {
+        void handleLoadOlder();
+      }
+    },
+    [syncVisibleRunIds, hasMoreRuns, loadingOlderRuns, handleLoadOlder],
+  );
+
+  const scrollToTimelineRun = useCallback(
+    (runId: string) => {
+      const idx = timelineItems.findIndex((it) => it.kind === "run" && it.run.id === runId);
+      if (idx === -1) return false;
+      const v = virtualizerRef.current;
+      if (!v) return false;
+      v.scrollToIndex(idx, { align: "start", smooth: false });
+      window.requestAnimationFrame(() => {
+        virtualizerRef.current?.scrollToIndex(idx, { align: "start", smooth: false });
+        syncVisibleRunIds();
+      });
+      triggerRunHighlight(runId);
+      return true;
+    },
+    [timelineItems, syncVisibleRunIds, triggerRunHighlight],
+  );
+
+  const handleJumpToRun = useCallback(
+    (runId: string) => {
+      if (scrollToTimelineRun(runId)) return;
+      pendingJumpRunIdRef.current = runId;
+      void handleLoadOlder(runId);
+    },
+    [scrollToTimelineRun, handleLoadOlder],
+  );
+
+  // Fulfill pending scrubber jump after older runs finish loading
+  useEffect(() => {
+    const pendingId = pendingJumpRunIdRef.current;
+    if (!pendingId) return;
+    if (scrollToTimelineRun(pendingId)) {
+      pendingJumpRunIdRef.current = null;
+    }
+  }, [scrollToTimelineRun]);
+
+  // Keep viewport anchored to latest turn on task switch or newly appended turns/decisions (never on prepend)
+  useEffect(() => {
+    const taskChanged = prevTaskIdRef.current !== task.id;
+    const latestRunId = task.runs[task.runs.length - 1]?.id ?? null;
+    const appendedNewRun =
+      !taskChanged && latestRunId !== null && latestRunId !== prevLastRunIdRef.current;
+    const appendedNewDecision =
+      !taskChanged && task.decisions.length > prevDecisionCountRef.current;
+
+    prevTaskIdRef.current = task.id;
+    prevLastRunIdRef.current = latestRunId;
+    prevDecisionCountRef.current = task.decisions.length;
+
+    if (taskChanged) {
+      isNearBottomRef.current = true;
+      pendingJumpRunIdRef.current = null;
+    }
+
+    if (
+      (taskChanged || appendedNewRun || appendedNewDecision) &&
+      !isPrependingRef.current &&
+      isNearBottomRef.current
+    ) {
+      window.requestAnimationFrame(() => {
+        if (timelineItems.length > 0 && virtualizerRef.current) {
+          virtualizerRef.current.scrollToIndex(timelineItems.length - 1, { align: "end" });
+        } else {
+          bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+        }
+        syncVisibleRunIds();
+      });
+    } else {
+      window.requestAnimationFrame(syncVisibleRunIds);
+    }
+  }, [task.id, task.runs, task.decisions.length, timelineItems.length, syncVisibleRunIds]);
+
+  const renderTimelineItem = useCallback(
+    (item: (typeof timelineItems)[number]) => {
+      if (item.kind === "mount_event") {
+        return (
+          <div key={`ev-${item.event.seq}`} className={styles.virtualItem}>
+            <WorkspaceMountEventCard event={item.event} />
+          </div>
+        );
+      }
+
+      const run = item.run;
+      const idx = item.runIndex;
+      return (
+        <div
+          key={run.id}
+          className={`${styles.virtualItem} ${styles.turnAnchor}`}
+          data-timeline-run-id={!run.parentRunId ? run.id : undefined}
+          data-highlighted={highlightedRunId === run.id ? "true" : "false"}
+        >
+          <RunTurn
+            run={run}
+            prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
+            runEvents={eventsByRun.get(run.id) ?? EMPTY_EVENTS}
+            runMountEvents={mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS}
+            decisions={decisionsByRun.get(run.id) ?? EMPTY_DECISIONS}
+            primaryPendingDecisionId={primaryPendingDecisionId}
+            agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
+            profileDisplayName={
+              run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
+            }
+            canRetry={!isClosed && !activeRun}
+            onRetryRun={handleRetryRun}
+          />
+        </div>
+      );
+    },
+    [
+      highlightedRunId,
+      visibleRuns,
+      eventsByRun,
+      mountEventsByRunId,
+      decisionsByRun,
+      primaryPendingDecisionId,
+      agentNameById,
+      profileNameById,
+      isClosed,
+      activeRun,
+      handleRetryRun,
+    ],
+  );
 
   async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
@@ -1930,11 +2198,29 @@ export function TaskDetailView({
         <TimelineScrubber
           items={scrubberItems}
           viewportRef={timelineViewportRef}
-          scrollContainerRef={timelineScrollRef}
+          visibleRunIds={visibleRunIds}
           onSelectRun={handleJumpToRun}
         />
         <div ref={timelineScrollRef} className={styles.timelineScroll}>
           <div className={styles.timelineInner}>
+            {hasMoreRuns && (
+              <div className={styles.loadEarlierRow}>
+                <button
+                  type="button"
+                  className={styles.loadEarlierBtn}
+                  disabled={loadingOlderRuns}
+                  onClick={() => void handleLoadOlder()}
+                >
+                  <ChevronUp size={13} />
+                  {loadingOlderRuns
+                    ? "Loading earlier turns…"
+                    : remainingOlderCount > 0
+                      ? `Load earlier turns (${remainingOlderCount} more)`
+                      : "Load earlier turns"}
+                </button>
+              </div>
+            )}
+
             {timelineItems.length === 0 ? (
               <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
                 {task.specMd ? (
@@ -1944,93 +2230,75 @@ export function TaskDetailView({
                 )}
               </div>
             ) : (
-              timelineItems.map((item) => {
-                if (item.kind === "mount_event") {
-                  return (
-                    <WorkspaceMountEventCard key={`ev-${item.event.seq}`} event={item.event} />
-                  );
-                }
+              <Virtualizer
+                key={`${task.id}:${selectedSquadKey}`}
+                ref={virtualizerRef}
+                scrollRef={timelineScrollRef}
+                data={timelineItems}
+                shift={isPrependingRef.current}
+                bufferSize={420}
+                startMargin={hasMoreRuns ? 44 : 0}
+                onScroll={handleTimelineScroll}
+                onResize={syncVisibleRunIds}
+              >
+                {renderTimelineItem}
+              </Virtualizer>
+            )}
 
-                const run = item.run;
-                const idx = item.runIndex;
-                return (
-                  <div
-                    key={run.id}
-                    className={styles.turnAnchor}
-                    data-timeline-run-id={!run.parentRunId ? run.id : undefined}
-                    data-highlighted={highlightedRunId === run.id ? "true" : "false"}
-                  >
-                    <RunTurn
-                      run={run}
-                      prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
-                      runEvents={eventsByRun.get(run.id) ?? []}
-                      runMountEvents={mountEventsByRunId.get(run.id) ?? []}
-                      decisions={task.decisions.filter((d) => d.runId === run.id)}
-                      primaryPendingDecisionId={primaryPendingDecisionId}
-                      agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
-                      profileDisplayName={
-                        run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
-                      }
-                      canRetry={!isClosed && !activeRun}
-                      onRetryRun={handleRetryRun}
-                    />
+            <div className={styles.timelineTail}>
+              {orphanDecisions.map((d) => (
+                <DecisionCard
+                  key={d.id}
+                  decision={d}
+                  isPrimaryPending={d.id === primaryPendingDecisionId}
+                />
+              ))}
+
+              {taskPermissions.map((perm) => (
+                <PermissionApprovalCard key={perm.requestId} request={perm} />
+              ))}
+
+              {closeWarning && (
+                <div className={ui.decisionCard}>
+                  <div className={ui.rowBetween}>
+                    <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnGhost}`}
+                      style={{ padding: "3px 8px", fontSize: 12 }}
+                      onClick={() => setCloseWarning(null)}
+                    >
+                      Dismiss
+                    </button>
                   </div>
-                );
-              })
-            )}
-
-            {orphanDecisions.map((d) => (
-              <DecisionCard
-                key={d.id}
-                decision={d}
-                isPrimaryPending={d.id === primaryPendingDecisionId}
-              />
-            ))}
-
-            {taskPermissions.map((perm) => (
-              <PermissionApprovalCard key={perm.requestId} request={perm} />
-            ))}
-
-            {closeWarning && (
-              <div className={ui.decisionCard}>
-                <div className={ui.rowBetween}>
-                  <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    style={{ padding: "3px 8px", fontSize: 12 }}
-                    onClick={() => setCloseWarning(null)}
-                  >
-                    Dismiss
-                  </button>
+                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {closeWarning}
+                  </span>
+                  <div className={ui.row}>
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      onClick={() => {
+                        setCloseWarning(null);
+                        onOpenInspectorTool("diff");
+                      }}
+                    >
+                      Open Diff & Ship
+                    </button>
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnDanger}`}
+                      disabled={closing}
+                      onClick={() => void handleClose("completed", true)}
+                    >
+                      Discard uncommitted & clean up
+                    </button>
+                  </div>
                 </div>
-                <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                  {closeWarning}
-                </span>
-                <div className={ui.row}>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnPrimary}`}
-                    onClick={() => {
-                      setCloseWarning(null);
-                      onOpenInspectorTool("diff");
-                    }}
-                  >
-                    Open Diff & Ship
-                  </button>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnDanger}`}
-                    disabled={closing}
-                    onClick={() => void handleClose("completed", true)}
-                  >
-                    Discard uncommitted & clean up
-                  </button>
-                </div>
-              </div>
-            )}
+              )}
 
-            <div ref={bottomRef} />
+              <div ref={bottomRef} />
+            </div>
           </div>
         </div>
       </div>

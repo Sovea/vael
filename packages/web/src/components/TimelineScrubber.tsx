@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import styles from "../styles/timeline-scrubber.module.css";
 import ui from "../styles/ui.module.css";
 
@@ -26,17 +26,16 @@ function getTickWidth(distance: number): number {
 export function TimelineScrubber({
   items,
   viewportRef,
-  scrollContainerRef,
+  visibleRunIds,
   onSelectRun,
 }: {
   items: TimelineScrubberItem[];
   viewportRef: RefObject<HTMLDivElement | null>;
-  scrollContainerRef: RefObject<HTMLDivElement | null>;
+  visibleRunIds: ReadonlySet<string>;
   onSelectRun: (runId: string) => void;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [hasRoom, setHasRoom] = useState(false);
-  const [visibleIds, setVisibleIds] = useState<Set<string>>(new Set());
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [anchorY, setAnchorY] = useState<number>(0);
 
@@ -59,52 +58,6 @@ export function TimelineScrubber({
     observer.observe(el);
     return () => observer.disconnect();
   }, [viewportRef]);
-
-  const itemIdsKey = useMemo(() => items.map((i) => i.id).join(","), [items]);
-
-  // Track which top-level turns intersect the current scroll viewport
-  useEffect(() => {
-    if (!hasRoom || items.length < 2) return;
-    const scrollEl = scrollContainerRef.current;
-    if (!scrollEl || typeof IntersectionObserver === "undefined") return;
-
-    const idSet = new Set(itemIdsKey ? itemIdsKey.split(",") : []);
-    const targets = Array.from(
-      scrollEl.querySelectorAll<HTMLElement>("[data-timeline-run-id]"),
-    ).filter((node) => {
-      const id = node.dataset.timelineRunId;
-      return Boolean(id && idSet.has(id));
-    });
-
-    if (targets.length === 0) return;
-
-    const visibleMap = new Map<string, boolean>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.timelineRunId;
-          if (id) {
-            visibleMap.set(id, entry.isIntersecting);
-          }
-        }
-        const next = new Set<string>();
-        for (const [id, isVis] of visibleMap) {
-          if (isVis) next.add(id);
-        }
-        setVisibleIds(next);
-      },
-      {
-        root: scrollEl,
-        threshold: 0.05,
-      },
-    );
-
-    for (const target of targets) {
-      observer.observe(target);
-    }
-
-    return () => observer.disconnect();
-  }, [hasRoom, items.length, itemIdsKey, scrollContainerRef]);
 
   if (!hasRoom || items.length < 2) {
     return null;
@@ -142,7 +95,7 @@ export function TimelineScrubber({
           const distance =
             hoveredIdx === null ? Number.POSITIVE_INFINITY : Math.abs(idx - hoveredIdx);
           const width = getTickWidth(distance);
-          const isVisible = visibleIds.has(item.id);
+          const isVisible = visibleRunIds.has(item.id);
           const isHovered = hoveredIdx === idx;
 
           return (

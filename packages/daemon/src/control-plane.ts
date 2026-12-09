@@ -59,6 +59,7 @@ import {
   type RespondAuthElicitationInput,
   type RespondDecisionInput,
   type RespondPermissionInput,
+  type RunIndexItem,
   type RunRecord,
   type RunRole,
   type RunStatus,
@@ -2247,7 +2248,14 @@ export class VaelControlPlane {
     return this.getTask(taskId);
   }
 
-  getTask(taskId: string): TaskDetail {
+  getTask(
+    taskId: string,
+    options?: {
+      runLimit?: number;
+      includeRunIndex?: boolean;
+      summary?: boolean;
+    },
+  ): TaskDetail {
     const row = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!row) {
       throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -2277,9 +2285,52 @@ export class VaelControlPlane {
         };
       });
 
-    const taskRuns = this.listRuns(taskId);
+    const allRunRows = this.db
+      .select()
+      .from(runs)
+      .where(eq(runs.taskId, taskId))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+    const totalRuns = allRunRows.length;
     const taskDecisions = this.listDecisions(taskId);
+
+    if (options?.summary) {
+      const activeOrLatestIds = new Set<string>();
+      for (const r of allRunRows) {
+        if (r.status === "running" || r.status === "starting" || r.status === "waiting_decision") {
+          activeOrLatestIds.add(r.id);
+        }
+      }
+      const lastRow = allRunRows[allRunRows.length - 1];
+      if (lastRow) activeOrLatestIds.add(lastRow.id);
+      const summaryRuns = allRunRows
+        .filter((r) => activeOrLatestIds.has(r.id))
+        .map((r) => this.mapRunRow(r, false));
+
+      return {
+        ...this.mapTaskRow(row),
+        mounts,
+        portLeases: leases,
+        runs: summaryRuns,
+        decisions: taskDecisions.filter((d) => d.status === "pending"),
+        artifacts: [],
+        totalRuns,
+        hasMoreRuns: totalRuns > summaryRuns.length,
+      };
+    }
+
+    const limit =
+      options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
+    const selectedRunRows = limit && totalRuns > limit ? allRunRows.slice(-limit) : allRunRows;
+    const taskRuns = selectedRunRows.map((r) => this.mapRunRow(r, true));
+    const hasMoreRuns = totalRuns > selectedRunRows.length;
     const taskArtifacts = this.listArtifacts(taskId);
+
+    const decisionRunIds = new Set(taskDecisions.map((d) => d.runId));
+    const runIndex =
+      options?.includeRunIndex || limit !== undefined
+        ? allRunRows.map((r) => this.mapRunIndexRow(r, decisionRunIds.has(r.id)))
+        : undefined;
 
     return {
       ...this.mapTaskRow(row),
@@ -2288,10 +2339,13 @@ export class VaelControlPlane {
       runs: taskRuns,
       decisions: taskDecisions,
       artifacts: taskArtifacts,
+      totalRuns,
+      hasMoreRuns,
+      ...(runIndex ? { runIndex } : {}),
     };
   }
 
-  listTasks(status?: TaskStatus): TaskDetail[] {
+  listTasks(status?: TaskStatus, options?: { summary?: boolean }): TaskDetail[] {
     const rows = status
       ? this.db
           .select()
@@ -2301,7 +2355,7 @@ export class VaelControlPlane {
           .all()
       : this.db.select().from(tasks).orderBy(desc(tasks.updatedAt)).all();
 
-    return rows.map((r) => this.getTask(r.id));
+    return rows.map((r) => this.getTask(r.id, options?.summary ? { summary: true } : undefined));
   }
 
   getInbox(): {
@@ -3753,9 +3807,52 @@ export class VaelControlPlane {
       .select()
       .from(runs)
       .where(eq(runs.taskId, taskId))
-      .orderBy(asc(runs.createdAt))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
       .all()
       .map((r) => this.mapRunRow(r));
+  }
+
+  listRunsPage(
+    taskId: string,
+    options: { beforeRunId?: string; upToRunId?: string; limit?: number },
+  ): { runs: RunRecord[]; hasMore: boolean; totalRuns: number } {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    const allRows = this.db
+      .select()
+      .from(runs)
+      .where(eq(runs.taskId, taskId))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+
+    const totalRuns = allRows.length;
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 20)));
+
+    let endIdx = totalRuns;
+    if (options.beforeRunId) {
+      const idx = allRows.findIndex((r) => r.id === options.beforeRunId);
+      if (idx === -1) {
+        return { runs: [], hasMore: false, totalRuns };
+      }
+      endIdx = idx;
+    }
+
+    let startIdx = Math.max(0, endIdx - limit);
+    if (options.upToRunId) {
+      const targetIdx = allRows.findIndex((r) => r.id === options.upToRunId);
+      if (targetIdx !== -1 && targetIdx < endIdx) {
+        startIdx = Math.min(startIdx, targetIdx);
+      }
+    }
+
+    const slice = allRows.slice(startIdx, endIdx).map((r) => this.mapRunRow(r, true));
+    return {
+      runs: slice,
+      hasMore: startIdx > 0,
+      totalRuns,
+    };
   }
 
   async cancelRun(runId: string): Promise<RunRecord> {
@@ -4960,9 +5057,50 @@ export class VaelControlPlane {
     };
   }
 
-  private mapRunRow(row: typeof runs.$inferSelect): RunRecord {
+  private mapRunIndexRow(row: typeof runs.$inferSelect, hasDecision: boolean): RunIndexItem {
+    let replyRaw = row.summary ?? "";
+    if (!replyRaw && row.transcriptJson) {
+      try {
+        const parsed = JSON.parse(row.transcriptJson) as Partial<RunTranscript>;
+        if (typeof parsed.assistantText === "string") {
+          replyRaw = parsed.assistantText;
+        }
+      } catch {
+        // ignore malformed transcript
+      }
+    }
+    const promptPreview = row.prompt.replace(/\s+/g, " ").trim().slice(0, 180);
+    const replyPreview = replyRaw
+      .replace(/```[\s\S]*?```/g, " [code] ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/^[-*+]\s+/gm, "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_~>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 180);
+
+    return {
+      id: row.id,
+      parentRunId: row.parentRunId,
+      profileId: row.profileId ?? null,
+      alias: row.alias,
+      role: row.role as RunRecord["role"],
+      agentId: row.agentId,
+      model: row.model,
+      cwdScope: row.cwdScope,
+      status: row.status as RunStatus,
+      promptPreview,
+      replyPreview,
+      hasDecision: hasDecision || row.status === "waiting_decision",
+      createdAt: row.createdAt,
+    };
+  }
+
+  private mapRunRow(row: typeof runs.$inferSelect, includeTranscript = true): RunRecord {
     let transcript: RunTranscript | null = null;
-    if (row.transcriptJson) {
+    if (includeTranscript && row.transcriptJson) {
       try {
         transcript = JSON.parse(row.transcriptJson) as RunTranscript;
       } catch {

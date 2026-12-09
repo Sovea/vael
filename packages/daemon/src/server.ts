@@ -343,7 +343,8 @@ export class VaelServer {
     app.get("/api/tasks", (c) => {
       const rawStatus = c.req.query("status");
       const status = rawStatus ? TaskStatusSchema.parse(rawStatus) : undefined;
-      return c.json({ tasks: this.controlPlane.listTasks(status) });
+      const summary = c.req.query("summary") === "true";
+      return c.json({ tasks: this.controlPlane.listTasks(status, { summary }) });
     });
 
     app.post("/api/tasks", async (c) => {
@@ -353,7 +354,17 @@ export class VaelServer {
     });
 
     app.get("/api/tasks/:id", (c) => {
-      const task = this.controlPlane.getTask(c.req.param("id"));
+      const rawLimit = c.req.query("runLimit");
+      const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+      const runLimit =
+        parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+          ? parsedLimit
+          : undefined;
+      const includeRunIndex = c.req.query("includeRunIndex") === "true" || runLimit !== undefined;
+      const task = this.controlPlane.getTask(c.req.param("id"), {
+        runLimit,
+        includeRunIndex,
+      });
       return c.json({ task });
     });
 
@@ -418,6 +429,19 @@ export class VaelServer {
 
     // --- Runs, Decisions & Artifacts (Client API) ---
     app.get("/api/tasks/:id/runs", (c) => {
+      const beforeRunId = c.req.query("beforeRunId");
+      const upToRunId = c.req.query("upToRunId");
+      const rawLimit = c.req.query("limit");
+      if (beforeRunId || upToRunId || rawLimit !== undefined) {
+        const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+        const page = this.controlPlane.listRunsPage(c.req.param("id"), {
+          beforeRunId: beforeRunId || undefined,
+          upToRunId: upToRunId || undefined,
+          limit:
+            parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+        });
+        return c.json(page);
+      }
       return c.json({ runs: this.controlPlane.listRuns(c.req.param("id")) });
     });
 

@@ -222,7 +222,35 @@ export const vaelApi = {
       `/api/repos/${encodeURIComponent(repoId)}`,
     ),
 
-  listTasks: () => apiFetch<{ tasks: TaskDetail[] }>("GET", "/api/tasks"),
+  listTasks: (options?: { summary?: boolean }) =>
+    apiFetch<{ tasks: TaskDetail[] }>(
+      "GET",
+      `/api/tasks${options?.summary ? "?summary=true" : ""}`,
+    ),
+  getTask: (taskId: string, options?: { runLimit?: number; includeRunIndex?: boolean }) => {
+    const params = new URLSearchParams();
+    if (options?.runLimit !== undefined) params.set("runLimit", String(options.runLimit));
+    if (options?.includeRunIndex) params.set("includeRunIndex", "true");
+    const qs = params.toString();
+    return apiFetch<{ task: TaskDetail }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ""}`,
+    );
+  },
+  listTaskRunsPage: (
+    taskId: string,
+    options: { beforeRunId?: string; upToRunId?: string; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (options.beforeRunId) params.set("beforeRunId", options.beforeRunId);
+    if (options.upToRunId) params.set("upToRunId", options.upToRunId);
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return apiFetch<{ runs: RunRecord[]; hasMore: boolean; totalRuns: number }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}/runs${qs ? `?${qs}` : ""}`,
+    );
+  },
   getTaskDiff: (taskId: string) =>
     apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
   getTaskShipStatus: (taskId: string) =>
