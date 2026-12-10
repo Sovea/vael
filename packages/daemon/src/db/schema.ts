@@ -20,6 +20,7 @@ export const repos = sqliteTable("repos", {
   id: text("id").primaryKey(),
   slug: text("slug").notNull().unique(),
   name: text("name").notNull(),
+  vcsKind: text("vcs_kind").notNull().default("git"),
   remoteUrl: text("remote_url"),
   defaultBranch: text("default_branch").notNull().default("main"),
   stackJson: text("stack_json").notNull().default("[]"),
@@ -115,6 +116,7 @@ export const taskRepos = sqliteTable(
       .notNull()
       .references(() => repos.id),
     mountSlug: text("mount_slug").notNull(),
+    mountKind: text("mount_kind").notNull().default("worktree"),
     worktreePath: text("worktree_path").notNull(),
     branchName: text("branch_name").notNull(),
     baseRef: text("base_ref").notNull(),

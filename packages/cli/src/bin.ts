@@ -343,41 +343,21 @@ function createProgram(): Command {
 
   // --- repo ---
   const repoCmd = program.command("repo").description("Manage local & remote repository registry");
-  repoCmd
-    .command("scan <roots...>")
-    .description("Scan directories for primary Git repositories")
-    .option("--depth <n>", "Max directory depth", "2")
-    .action(async (roots: string[], opts: { depth: string }) => {
-      const res = await getClient().request<{ repos: RepoWithLocations[] }>(
-        "POST",
-        "/api/repos/scan",
-        {
-          roots: roots.map((r) => path.resolve(r)),
-          maxDepth: Number(opts.depth),
-        },
-      );
-      printOutput(res, () => {
-        console.log(`Indexed ${res.repos.length} repositories:`);
-        for (const r of res.repos) {
-          console.log(`  - ${r.slug} (${r.defaultBranch}) [${r.stack.join(",")}]`);
-        }
-      });
-    });
 
   repoCmd
     .command("add")
-    .description("Manually register a local or remote (bare-pool) repository")
-    .option("--path <dir>", "Local repository path")
+    .description("Register a local directory (Git repo or plain folder) or remote URL")
+    .option("--path <dir>", "Local directory path")
     .option("--remote <url>", "Git remote URL")
     .option("--slug <slug>", "Custom slug")
-    .option("--branch <branch>", "Default branch", "main")
+    .option("--branch <branch>", "Default branch override")
     .option("--env-copy <files...>", "Untracked env files to copy into worktrees")
     .action(
       async (opts: {
         path?: string;
         remote?: string;
         slug?: string;
-        branch: string;
+        branch?: string;
         envCopy?: string[];
       }) => {
         const res = await getClient().request<{ repo: RepoWithLocations }>("POST", "/api/repos", {
@@ -394,6 +374,50 @@ function createProgram(): Command {
     );
 
   repoCmd
+    .command("clone <url>")
+    .description("Clone a Git repository into a local folder and register it")
+    .option("--into <dir>", "Parent directory to clone into", process.cwd())
+    .option("--name <folder>", "Target folder name override")
+    .option("--slug <slug>", "Custom slug")
+    .action(async (url: string, opts: { into: string; name?: string; slug?: string }) => {
+      const res = await getClient().request<{ repo: RepoWithLocations }>(
+        "POST",
+        "/api/repos/clone",
+        {
+          remoteUrl: url,
+          parentDir: path.resolve(opts.into),
+          folderName: opts.name,
+          slug: opts.slug,
+        },
+      );
+      printOutput(res, () => {
+        console.log(`Cloned and registered ${res.repo.slug} (${res.repo.id})`);
+      });
+    });
+
+  repoCmd
+    .command("create <name>")
+    .description("Create a new local folder (with optional Git init) and register it")
+    .option("--into <dir>", "Parent directory to create the folder in", process.cwd())
+    .option("--no-git", "Create a plain directory without initializing Git")
+    .option("--slug <slug>", "Custom slug")
+    .action(async (name: string, opts: { into: string; git: boolean; slug?: string }) => {
+      const res = await getClient().request<{ repo: RepoWithLocations }>(
+        "POST",
+        "/api/repos/create",
+        {
+          parentDir: path.resolve(opts.into),
+          name,
+          initGit: opts.git,
+          slug: opts.slug,
+        },
+      );
+      printOutput(res, () => {
+        console.log(`Created and registered ${res.repo.slug} (${res.repo.id})`);
+      });
+    });
+
+  repoCmd
     .command("list")
     .description("List registered repositories")
     .option("-q, --query <q>", "Filter query")
@@ -405,14 +429,17 @@ function createProgram(): Command {
       );
       printOutput(res, () => {
         if (res.repos.length === 0) {
-          console.log("No repositories registered. Run `vael repo scan <dir>` first.");
+          console.log(
+            "No repositories registered. Run `vael repo add --path <dir>` or `vael repo clone <url>`.",
+          );
           return;
         }
         for (const r of res.repos) {
           const locs = r.locations
             .map((l) => `${l.nodeId}:${l.sourceMode}(${l.localPath ?? l.barePath ?? "remote"})`)
             .join(", ");
-          console.log(`${r.slug}  (${r.defaultBranch})  [${r.stack.join(",")}]  ${locs}`);
+          const vcsLabel = r.vcsKind === "none" ? "no-git" : r.defaultBranch;
+          console.log(`${r.slug}  (${vcsLabel})  ${locs}`);
         }
       });
     });

@@ -117,12 +117,11 @@ describe("Vael M0 End-to-End Integration", () => {
       "README.md": "# Shared SDK\nCore domain utilities\n",
     });
 
-    const scanned = await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
-    expect(scanned.map((r) => r.slug)).toEqual(["shared-sdk", "web-app"]);
+    const webRepo = await cp.registerLocalOrRemoteRepo({ localPath: webDir });
+    const sdkRepo = await cp.registerLocalOrRemoteRepo({ localPath: sdkDir });
+    expect([sdkRepo.slug, webRepo.slug]).toEqual(["shared-sdk", "web-app"]);
 
-    const webRepo = cp.getRepo("web-app");
     expect(webRepo.defaultBranch).toBe("main");
-    const sdkRepo = cp.getRepo("shared-sdk");
     expect(sdkRepo.summary).toContain("Shared SDK");
 
     // Configure envCopyPatterns on web-app
@@ -165,10 +164,6 @@ describe("Vael M0 End-to-End Integration", () => {
     // Verify primary repo remained clean on main
     const headBranch = await execGit(["symbolic-ref", "--short", "HEAD"], webDir);
     expect(headBranch.stdout).toBe("main");
-
-    // Scanning again should NOT treat linked worktrees as primary repos
-    const rescan = await cp.scanRepos({ roots: [tmpRoot], maxDepth: 4 });
-    expect(rescan.map((r) => r.slug)).toEqual(["shared-sdk", "web-app"]);
   });
 
   it("falls back to bare_pool when repo is only known by remoteUrl", async () => {
@@ -195,7 +190,7 @@ describe("Vael M0 End-to-End Integration", () => {
   it("executes burn-after-use GC: kills PGID, removes worktree & branch, releases slot, preserves artifacts", async () => {
     const repoDir = path.join(reposRoot, "api-svc");
     await initTempGitRepo(repoDir, { "README.md": "# API\n" });
-    await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
+    await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
 
     const task = await cp.createTask({ title: "Killable task", specMd: "Will be killed" });
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "api-svc", fetchRemote: false });
@@ -240,7 +235,7 @@ describe("Vael M0 End-to-End Integration", () => {
   it("queues outbox cleanup while node is offline and auto-executes when node rejoins", async () => {
     const repoDir = path.join(reposRoot, "offline-repo");
     await initTempGitRepo(repoDir, { "README.md": "# Offline test\n" });
-    await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
+    await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
 
     const task = await cp.createTask({ title: "Delayed GC test", specMd: "" });
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "offline-repo", fetchRemote: false });
@@ -266,7 +261,7 @@ describe("Vael M0 End-to-End Integration", () => {
   it("recovers orphan PGIDs, worktrees, and slots during crash reconciliation", async () => {
     const repoDir = path.join(reposRoot, "crash-repo");
     await initTempGitRepo(repoDir, { "README.md": "# Crash\n" });
-    await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
+    await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
 
     const task = await cp.createTask({ title: "Crashed task", specMd: "" });
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "crash-repo", fetchRemote: false });

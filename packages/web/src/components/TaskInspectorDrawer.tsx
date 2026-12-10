@@ -443,10 +443,16 @@ export function TaskInspectorDrawer({
                       </span>
                       <strong className="mono">{m.mountSlug}</strong>
                     </div>
-                    <span className={ui.monoChip}>
-                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                      {m.branchName}
-                    </span>
+                    {m.mountKind === "direct" ? (
+                      <span className={ui.badge} data-tone="closed">
+                        Direct · No Git
+                      </span>
+                    ) : (
+                      <span className={ui.monoChip}>
+                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                        {m.branchName}
+                      </span>
+                    )}
                   </div>
                   <span
                     className="mono"

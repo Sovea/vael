@@ -4,11 +4,14 @@ import {
   type AgentProbeResult,
   type AgentSetupProgress,
   type AuthSessionState,
-  type DiscoveredRepo,
+  type BrowseDirectoryResult,
   type GlobalSkillRecord,
+  type InspectedLocalRepo,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
+  type NodeCloneRepoRequest,
+  type NodeCreateRepoRequest,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
@@ -155,12 +158,20 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     });
   }
 
-  scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
-    return this.call<DiscoveredRepo[]>("node.scanRepos", { roots, maxDepth });
+  inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo> {
+    return this.call<InspectedLocalRepo>("node.inspectLocalRepo", { localPath });
   }
 
-  inspectLocalRepo(localPath: string): Promise<DiscoveredRepo> {
-    return this.call<DiscoveredRepo>("node.inspectLocalRepo", { localPath });
+  browseDirectory(input?: { path?: string; showHidden?: boolean }): Promise<BrowseDirectoryResult> {
+    return this.call<BrowseDirectoryResult>("node.browseDirectory", input ?? {});
+  }
+
+  cloneRepo(input: NodeCloneRepoRequest): Promise<InspectedLocalRepo> {
+    return this.call<InspectedLocalRepo>("node.cloneRepo", input, 310_000);
+  }
+
+  createLocalRepo(input: NodeCreateRepoRequest): Promise<InspectedLocalRepo> {
+    return this.call<InspectedLocalRepo>("node.createLocalRepo", input);
   }
 
   listSkills(): Promise<GlobalSkillRecord[]> {

@@ -104,7 +104,8 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
       "go.mod": "module example.com/sdk\n",
     });
 
-    await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
+    await cp.registerLocalOrRemoteRepo({ localPath: webDir });
+    await cp.registerLocalOrRemoteRepo({ localPath: sdkDir });
     const task = await cp.createTask({ title: "Cross-repo feature", specMd: "Update web + sdk" });
 
     const webRes = await cp.mountTaskRepoDetailed(task.id, {
@@ -148,7 +149,7 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
       "CLAUDE.md": "# Web Rules\n",
       "package.json": JSON.stringify({ name: "web-app", description: "Main web app" }),
     });
-    await cp.scanRepos({ roots: [reposRoot], maxDepth: 2 });
+    await cp.registerLocalOrRemoteRepo({ localPath: webDir });
 
     let capturedWorkerCwd = "";
     let spawnedWorkerRunId = "";

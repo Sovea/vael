@@ -89,8 +89,14 @@ describe("Vael M3 Cross-Repo & Multi-Device Diff Inspector", () => {
     await remoteClient.connect();
 
     try {
-      await cp.scanRepos({ roots: [localReposRoot], nodeId: "node_local", maxDepth: 2 });
-      await cp.scanRepos({ roots: [remoteReposRoot], nodeId: "node_remote_diff", maxDepth: 2 });
+      await cp.registerLocalOrRemoteRepo({
+        localPath: path.join(localReposRoot, "web-app"),
+        nodeId: "node_local",
+      });
+      await cp.registerLocalOrRemoteRepo({
+        localPath: path.join(remoteReposRoot, "auth-sdk"),
+        nodeId: "node_remote_diff",
+      });
 
       const task = await cp.createTask({
         title: "Cross-repo auth upgrade",

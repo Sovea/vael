@@ -5,6 +5,7 @@ import type {
   AgentProbeResult,
   AgentProfile,
   AuthSessionState,
+  BrowseDirectoryResult,
   GlobalSettings,
   GlobalSkillRecord,
   MountGitStatus,
@@ -201,15 +202,30 @@ export const vaelApi = {
       "DELETE",
       `/api/repo-stacks/${encodeURIComponent(stackId)}`,
     ),
-  scanRepos: (roots: string[], maxDepth = 2) =>
-    apiFetch<{ repos: RepoWithLocations[] }>("POST", "/api/repos/scan", { roots, maxDepth }),
+  browseDirectory: (input?: { nodeId?: string; path?: string; showHidden?: boolean }) =>
+    apiFetch<BrowseDirectoryResult>("POST", "/api/fs/browse", input ?? {}),
   registerRepo: (input: {
     localPath?: string;
     remoteUrl?: string;
     slug?: string;
     defaultBranch?: string;
     envCopyPatterns?: string[];
+    nodeId?: string;
   }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos", input),
+  cloneRepo: (input: {
+    remoteUrl: string;
+    parentDir: string;
+    folderName?: string;
+    slug?: string;
+    nodeId?: string;
+  }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos/clone", input),
+  createRepo: (input: {
+    parentDir: string;
+    name: string;
+    initGit?: boolean;
+    slug?: string;
+    nodeId?: string;
+  }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos/create", input),
   updateRepo: (repoId: string, input: UpdateRepoInput) =>
     apiFetch<{ repo: RepoWithLocations }>(
       "PATCH",

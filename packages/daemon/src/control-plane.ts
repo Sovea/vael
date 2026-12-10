@@ -15,7 +15,11 @@ import {
   type AgentSlashCommand,
   type ArtifactRecord,
   type AuthSessionState,
+  type BrowseDirectoryInput,
+  type BrowseDirectoryResult,
+  type CloneRepoInput,
   type CloseTaskInput,
+  type CreateRepoInput,
   type CreateTaskInput,
   type CrossRepoContractHint,
   createPrefixedId,
@@ -51,9 +55,11 @@ import {
   type RelayAuthCallbackResult,
   type RepoEdgeOrigin,
   type RepoEdgeRecord,
+  type RepoMountKind,
   type RepoRecord,
   type RepoRelationKind,
   type RepoStackRecord,
+  type RepoVcsKind,
   type RepoWithLocations,
   type RequestDecisionInput,
   type RespondAuthElicitationInput,
@@ -66,7 +72,6 @@ import {
   type RunToolCallRecord,
   type RunTranscript,
   type RunTriggerKind,
-  type ScanReposInput,
   type ShipMountInput,
   type StartAgentAuthInput,
   type StartRunInput,
@@ -1266,125 +1271,73 @@ export class VaelControlPlane {
     }
   }
 
-  // --- Repo Registry ---
+  // --- Repo Registry & Filesystem Browser ---
 
-  async scanRepos(input: ScanReposInput): Promise<RepoWithLocations[]> {
+  async browseNodeDirectory(input: BrowseDirectoryInput): Promise<BrowseDirectoryResult> {
     const nodeId = this.resolveTargetNodeId(input.nodeId);
     const executor = this.getOnlineExecutor(nodeId);
-    const discovered = await executor.scanRepos(input.roots, input.maxDepth);
+    return executor.browseDirectory({
+      path: input.path,
+      showHidden: input.showHidden,
+    });
+  }
 
-    const now = Date.now();
-    const touchedIds = new Set<string>();
-    const emitted: VaelEvent[] = [];
+  async cloneAndRegisterRepo(input: CloneRepoInput): Promise<RepoWithLocations> {
+    const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const inspected = await executor.cloneRepo({
+      remoteUrl: input.remoteUrl,
+      parentDir: input.parentDir,
+      folderName: input.folderName,
+    });
+    return this.registerRepo({
+      nodeId,
+      localPath: inspected.localPath,
+      name: inspected.name,
+      slug: input.slug ?? inspected.slug,
+      vcsKind: inspected.vcsKind,
+      remoteUrl: inspected.remoteUrl ?? input.remoteUrl,
+      defaultBranch: inspected.defaultBranch,
+      summary: inspected.summary,
+    });
+  }
 
-    this.sqlite.transaction(() => {
-      for (const item of discovered) {
-        const normRemote = normalizeRemoteUrl(item.remoteUrl);
-        let repoRow =
-          (normRemote
-            ? this.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
-            : undefined) ?? this.db.select().from(repos).where(eq(repos.slug, item.slug)).get();
-
-        if (!repoRow) {
-          const repoId = createPrefixedId("repo");
-          this.db
-            .insert(repos)
-            .values({
-              id: repoId,
-              slug: item.slug,
-              name: item.name,
-              remoteUrl: normRemote,
-              defaultBranch: item.defaultBranch,
-              stackJson: JSON.stringify(item.stack),
-              summary: item.summary,
-              envCopyPatterns: "[]",
-              createdAt: now,
-              updatedAt: now,
-            })
-            .run();
-          repoRow = this.db.select().from(repos).where(eq(repos.id, repoId)).get();
-          if (!repoRow) {
-            throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted repo '${repoId}'`);
-          }
-        } else {
-          this.db
-            .update(repos)
-            .set({
-              remoteUrl: normRemote ?? repoRow.remoteUrl,
-              defaultBranch: item.defaultBranch,
-              stackJson: JSON.stringify(item.stack),
-              summary: item.summary || repoRow.summary,
-              updatedAt: now,
-            })
-            .where(eq(repos.id, repoRow.id))
-            .run();
-        }
-
-        const existingLoc = this.db
-          .select()
-          .from(nodeRepos)
-          .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoRow.id)))
-          .get();
-
-        if (existingLoc) {
-          this.db
-            .update(nodeRepos)
-            .set({
-              sourceMode: "local",
-              localPath: item.localPath,
-              lastIndexedAt: now,
-            })
-            .where(eq(nodeRepos.id, existingLoc.id))
-            .run();
-        } else {
-          this.db
-            .insert(nodeRepos)
-            .values({
-              id: createPrefixedId("nrepo"),
-              nodeId,
-              repoId: repoRow.id,
-              sourceMode: "local",
-              localPath: item.localPath,
-              barePath: null,
-              lastIndexedAt: now,
-            })
-            .run();
-        }
-
-        touchedIds.add(repoRow.id);
-      }
-
-      emitted.push(
-        this.insertEventInTx({
-          nodeId,
-          type: "repo.scanned",
-          payload: { nodeId, roots: input.roots, count: touchedIds.size },
-          now,
-        }),
-      );
-    })();
-
-    this.emitEvents(emitted);
-    return Array.from(touchedIds).map((id) => this.getRepo(id));
+  async createAndRegisterRepo(input: CreateRepoInput): Promise<RepoWithLocations> {
+    const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    const inspected = await executor.createLocalRepo({
+      parentDir: input.parentDir,
+      name: input.name,
+      initGit: input.initGit,
+    });
+    return this.registerRepo({
+      nodeId,
+      localPath: inspected.localPath,
+      name: inspected.name,
+      slug: input.slug ?? inspected.slug,
+      vcsKind: inspected.vcsKind,
+      remoteUrl: inspected.remoteUrl ?? undefined,
+      defaultBranch: inspected.defaultBranch,
+      summary: inspected.summary,
+    });
   }
 
   async registerLocalOrRemoteRepo(input: RegisterRepoInput): Promise<RepoWithLocations> {
     if (input.localPath) {
       const nodeId = this.resolveTargetNodeId(input.nodeId);
       const executor = this.getOnlineExecutor(nodeId);
-      if (executor.inspectLocalRepo) {
-        const inspected = await executor.inspectLocalRepo(input.localPath);
-        return this.registerRepo({
-          ...input,
-          nodeId,
-          localPath: inspected.localPath,
-          name: input.name ?? inspected.name,
-          slug: input.slug ?? inspected.slug,
-          remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
-          defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
-          summary: input.summary ?? inspected.summary,
-        });
-      }
+      const inspected = await executor.inspectLocalRepo(input.localPath);
+      return this.registerRepo({
+        ...input,
+        nodeId,
+        localPath: inspected.localPath,
+        name: input.name ?? inspected.name,
+        slug: input.slug ?? inspected.slug,
+        vcsKind: input.vcsKind ?? inspected.vcsKind,
+        remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
+        defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
+        summary: input.summary ?? inspected.summary,
+      });
     }
     return this.registerRepo(input);
   }
@@ -1398,6 +1351,7 @@ export class VaelControlPlane {
     }
 
     const nodeId = this.resolveTargetNodeId(input.nodeId);
+    const vcsKind: RepoVcsKind = input.vcsKind ?? "git";
     const normRemote = normalizeRemoteUrl(input.remoteUrl);
     const deriveBasename = (raw: string): string | undefined => {
       const normalized = raw.replace(/[\\/]+$/, "");
@@ -1418,6 +1372,8 @@ export class VaelControlPlane {
           : undefined) ??
       "repo";
     const slug = slugify(input.slug ?? derivedName);
+    const resolvedDefaultBranch =
+      input.defaultBranch !== undefined ? input.defaultBranch : vcsKind === "git" ? "main" : "";
     const now = Date.now();
 
     let repoId!: string;
@@ -1435,8 +1391,10 @@ export class VaelControlPlane {
           .update(repos)
           .set({
             name: input.name ?? existing.name,
+            vcsKind: input.vcsKind ?? existing.vcsKind,
             remoteUrl: normRemote ?? existing.remoteUrl,
-            defaultBranch: input.defaultBranch ?? existing.defaultBranch,
+            defaultBranch:
+              input.defaultBranch !== undefined ? input.defaultBranch : existing.defaultBranch,
             summary: input.summary ?? existing.summary,
             envCopyPatterns: input.envCopyPatterns
               ? JSON.stringify(input.envCopyPatterns)
@@ -1453,8 +1411,9 @@ export class VaelControlPlane {
             id: repoId,
             slug,
             name: derivedName,
+            vcsKind,
             remoteUrl: normRemote,
-            defaultBranch: input.defaultBranch ?? "main",
+            defaultBranch: resolvedDefaultBranch,
             stackJson: "[]",
             summary: input.summary ?? "",
             envCopyPatterns: JSON.stringify(input.envCopyPatterns ?? []),
@@ -2447,6 +2406,7 @@ export class VaelControlPlane {
         repoId: repo.id,
         repoSlug: repo.slug,
         mountSlug,
+        vcsKind: repo.vcsKind,
         sourceMode,
         localPath: nodeLoc?.localPath ?? null,
         barePath: nodeLoc?.barePath ?? null,
@@ -2509,6 +2469,25 @@ export class VaelControlPlane {
           )
           .run();
 
+        const resolvedMountKind: RepoMountKind = mountResult.mountKind ?? "worktree";
+        if (resolvedMountKind === "worktree" && repo.vcsKind === "none") {
+          this.db
+            .update(repos)
+            .set({
+              vcsKind: "git",
+              defaultBranch: mountResult.baseRef || "main",
+              updatedAt: mountedAt,
+            })
+            .where(eq(repos.id, repo.id))
+            .run();
+        } else if (resolvedMountKind === "direct" && repo.vcsKind === "git") {
+          this.db
+            .update(repos)
+            .set({ vcsKind: "none", updatedAt: mountedAt })
+            .where(eq(repos.id, repo.id))
+            .run();
+        }
+
         this.db
           .insert(taskRepos)
           .values({
@@ -2517,6 +2496,7 @@ export class VaelControlPlane {
             nodeId: targetNodeId,
             repoId: repo.id,
             mountSlug,
+            mountKind: resolvedMountKind,
             worktreePath: mountResult.worktreePath,
             branchName: mountResult.branchName,
             baseRef: mountResult.baseRef,
@@ -2540,6 +2520,7 @@ export class VaelControlPlane {
               mountId,
               repoId: repo.id,
               mountSlug,
+              mountKind: resolvedMountKind,
               worktreePath: mountResult.worktreePath,
               branchName: mountResult.branchName,
               baseRef: mountResult.baseRef,
@@ -2586,6 +2567,7 @@ export class VaelControlPlane {
 
     return Promise.all(
       activeMounts.map(async (mount) => {
+        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
         const executor = this.executors.get(mount.nodeId);
         const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
         if (!executor || !nodeRow || nodeRow.status !== "online") {
@@ -2593,6 +2575,7 @@ export class VaelControlPlane {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
+            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             worktreePath: mount.worktreePath,
@@ -2608,6 +2591,7 @@ export class VaelControlPlane {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
+            mountKind,
             worktreePath: mount.worktreePath,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
@@ -2617,6 +2601,7 @@ export class VaelControlPlane {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
+            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             worktreePath: mount.worktreePath,
@@ -2645,6 +2630,7 @@ export class VaelControlPlane {
 
     return Promise.all(
       activeMounts.map(async (mount) => {
+        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
         const executor = this.executors.get(mount.nodeId);
         const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
         if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
@@ -2652,6 +2638,7 @@ export class VaelControlPlane {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
+            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             dirtyFilesCount: 0,
@@ -2667,6 +2654,7 @@ export class VaelControlPlane {
           mountId: mount.id,
           mountSlug: mount.mountSlug,
           nodeId: mount.nodeId,
+          mountKind,
           worktreePath: mount.worktreePath,
           branchName: mount.branchName,
           baseRef: mount.baseRef,
@@ -2700,6 +2688,7 @@ export class VaelControlPlane {
       repoId: mount.repoId,
       mountId: mount.id,
       mountSlug: mount.mountSlug,
+      mountKind: (mount.mountKind as RepoMountKind) || "worktree",
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
       baseRef: mount.baseRef,
@@ -2828,6 +2817,7 @@ export class VaelControlPlane {
       await executor.unmountRepo({
         taskId,
         repoId: mount.repoId,
+        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
         sourceGitDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -4605,6 +4595,7 @@ export class VaelControlPlane {
             .filter((m) => m.nodeId === nodeId)
             .map((m) => ({
               repoId: m.repoId,
+              mountKind: (m.mountKind as RepoMountKind) || "worktree",
               sourceGitDir: this.resolveSourceGitDir(nodeId, m.repoId),
               worktreePath: m.worktreePath,
               branchName: m.branchName,
@@ -5024,6 +5015,7 @@ export class VaelControlPlane {
       id: row.id,
       slug: row.slug,
       name: row.name,
+      vcsKind: (row.vcsKind as RepoVcsKind) || "git",
       remoteUrl: row.remoteUrl,
       defaultBranch: row.defaultBranch,
       stack: parseJsonArray(row.stackJson),
@@ -5076,6 +5068,7 @@ export class VaelControlPlane {
       nodeId: row.nodeId,
       repoId: row.repoId,
       mountSlug: row.mountSlug,
+      mountKind: (row.mountKind as RepoMountKind) || "worktree",
       worktreePath: row.worktreePath,
       branchName: row.branchName,
       baseRef: row.baseRef,

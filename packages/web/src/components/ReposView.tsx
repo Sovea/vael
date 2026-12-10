@@ -2,7 +2,7 @@ import type { RepoRelationKind, RepoWithLocations } from "@vael/shared";
 import {
   ArrowRight,
   Check,
-  FolderGit2,
+  Folder,
   GitBranch,
   Layers,
   Link2,
@@ -19,6 +19,7 @@ import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { AddRepoDialog } from "./AddRepoDialog.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 
 type ReposSubTab = "repos" | "map" | "stacks" | "relations";
@@ -32,8 +33,7 @@ export function ReposView() {
   const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
 
   const [subTab, setSubTab] = useState<ReposSubTab>("repos");
-  const [localPath, setLocalPath] = useState("");
-  const [remoteUrl, setRemoteUrl] = useState("");
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -91,40 +91,6 @@ export function ReposView() {
       await refreshRepos();
       if (editingId === repo.id) setEditingId(null);
       setStatusMsg(`Removed ${repo.slug}.`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleAddLocal(e: React.FormEvent) {
-    e.preventDefault();
-    if (!localPath.trim()) return;
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      const { repo } = await vaelApi.registerRepo({ localPath: localPath.trim() });
-      await refreshRepos();
-      setLocalPath("");
-      setStatusMsg(`Added local repository ${repo.slug} (${repo.defaultBranch}).`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleRegisterRemote(e: React.FormEvent) {
-    e.preventDefault();
-    if (!remoteUrl.trim()) return;
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      const { repo } = await vaelApi.registerRepo({ remoteUrl: remoteUrl.trim() });
-      await refreshRepos();
-      setRemoteUrl("");
-      setStatusMsg(`Added ${repo.slug}.`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -214,14 +180,23 @@ export function ReposView() {
   return (
     <div style={{ height: "100%", overflowY: "auto" }}>
       <div className={layout.fullPage}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.02em" }}>
-            Repositories & Topology
-          </h2>
-          <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-            Manage your repository pool, reusable multi-repo stacks, and cross-repo contracts that
-            compound across tasks.
-          </p>
+        <div className={ui.rowBetween}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.02em" }}>
+              Repositories & Topology
+            </h2>
+            <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
+              Manage your repository pool, reusable multi-repo stacks, and cross-repo contracts that
+              compound across tasks.
+            </p>
+          </div>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnPrimary}`}
+            onClick={() => setAddDialogOpen(true)}
+          >
+            <Plus size={14} /> Add repository
+          </button>
         </div>
 
         <div className={ws.subTabBar}>
@@ -279,94 +254,45 @@ export function ReposView() {
         )}
 
         {subTab === "repos" && (
-          <>
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-              }}
-            >
-              <form
-                onSubmit={handleAddLocal}
-                style={{
-                  padding: "16px 0",
-                  borderBottom: "1px solid var(--border-hairline)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <span style={{ fontSize: 13, fontWeight: 600 }}>Add a local repository</span>
-                <div className={ui.row} style={{ flexWrap: "nowrap" }}>
-                  <input
-                    className={ui.input}
-                    style={{ flex: 1 }}
-                    value={localPath}
-                    onChange={(e) => setLocalPath(e.target.value)}
-                    placeholder="/path/to/your-git-repo"
-                  />
-                  <button
-                    type="submit"
-                    className={`${ui.btn} ${ui.btnPrimary}`}
-                    disabled={busy || !localPath.trim()}
+          <div style={{ display: "flex", flexDirection: "column" }}>
+            {repos.length === 0 ? (
+              <div className={ui.emptyState}>
+                <span>
+                  No repositories registered yet. Open a local folder, clone a Git URL, or create a
+                  new workspace folder.
+                </span>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  onClick={() => setAddDialogOpen(true)}
+                >
+                  <Plus size={14} /> Add repository
+                </button>
+              </div>
+            ) : (
+              repos.map((r) => {
+                const isEditing = editingId === r.id;
+                return (
+                  <div
+                    key={r.id}
+                    style={{
+                      padding: "14px 0",
+                      borderBottom: "1px solid var(--border-hairline)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                    }}
                   >
-                    <FolderGit2 size={14} /> Add local
-                  </button>
-                </div>
-              </form>
-
-              <form
-                onSubmit={handleRegisterRemote}
-                style={{
-                  padding: "16px 0",
-                  borderBottom: "1px solid var(--border-hairline)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <span style={{ fontSize: 13, fontWeight: 600 }}>Add a remote repository</span>
-                <div className={ui.row} style={{ flexWrap: "nowrap" }}>
-                  <input
-                    className={ui.input}
-                    style={{ flex: 1 }}
-                    value={remoteUrl}
-                    onChange={(e) => setRemoteUrl(e.target.value)}
-                    placeholder="https://github.com/org/repo.git"
-                  />
-                  <button type="submit" className={ui.btn} disabled={busy || !remoteUrl.trim()}>
-                    <Plus size={14} /> Add
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column" }}>
-              {repos.length === 0 ? (
-                <div className={ui.emptyState}>
-                  <span>
-                    No repositories registered yet. Add a local Git directory or remote URL above.
-                  </span>
-                </div>
-              ) : (
-                repos.map((r) => {
-                  const isEditing = editingId === r.id;
-                  return (
-                    <div
-                      key={r.id}
-                      style={{
-                        padding: "14px 0",
-                        borderBottom: "1px solid var(--border-hairline)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
-                    >
-                      <div className={ui.rowBetween}>
-                        <div className={ui.row}>
-                          <strong className="mono" style={{ fontSize: 13.5 }}>
-                            {r.slug}
-                          </strong>
+                    <div className={ui.rowBetween}>
+                      <div className={ui.row}>
+                        <strong className="mono" style={{ fontSize: 13.5 }}>
+                          {r.slug}
+                        </strong>
+                        {r.vcsKind === "none" ? (
+                          <span className={ui.badge} data-tone="closed">
+                            <Folder size={10} /> No Git
+                          </span>
+                        ) : (
                           <span
                             className="mono"
                             style={{
@@ -380,129 +306,122 @@ export function ReposView() {
                             <GitBranch size={11} />
                             {r.defaultBranch}
                           </span>
-                          {r.stack.map((tag) => (
-                            <span key={tag} className={ui.badge} data-tone="closed">
-                              {tag}
-                            </span>
-                          ))}
-                        </div>
-
-                        <div className={ui.row} style={{ gap: 6 }}>
-                          <button
-                            type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            style={{ padding: "4px 8px", fontSize: 12 }}
-                            disabled={busy}
-                            onClick={() => (isEditing ? setEditingId(null) : beginEdit(r))}
-                          >
-                            {isEditing ? <X size={12} /> : <Pencil size={12} />}
-                            {isEditing ? "Cancel" : "Edit"}
-                          </button>
-                          <button
-                            type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            style={{
-                              padding: "4px 8px",
-                              fontSize: 12,
-                              color: "var(--status-failed)",
-                            }}
-                            disabled={busy}
-                            title="Remove repository from index"
-                            onClick={() => void handleDeleteRepo(r)}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
+                        )}
                       </div>
 
-                      {isEditing ? (
-                        <form
-                          onSubmit={(e) => void handleSaveEdit(e, r.id)}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 8,
-                            marginTop: 6,
-                            padding: "12px",
-                            borderRadius: "var(--radius-md)",
-                            border: "1px solid var(--border-subtle)",
-                            background: "var(--bg-surface)",
-                          }}
+                      <div className={ui.row} style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          disabled={busy}
+                          onClick={() => (isEditing ? setEditingId(null) : beginEdit(r))}
                         >
-                          <div
-                            style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 10 }}
-                          >
-                            <div className={ui.field}>
-                              <span className={ui.fieldLabel}>Default branch</span>
-                              <input
-                                className={ui.input}
-                                style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
-                                value={editBranch}
-                                onChange={(e) => setEditBranch(e.target.value)}
-                              />
-                            </div>
-                            <div className={ui.field}>
-                              <span className={ui.fieldLabel}>
-                                Env files to copy into worktrees (comma-separated)
-                              </span>
-                              <input
-                                className={ui.input}
-                                style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
-                                placeholder=".env.local, .env.development"
-                                value={editPatterns}
-                                onChange={(e) => setEditPatterns(e.target.value)}
-                              />
-                            </div>
-                          </div>
+                          {isEditing ? <X size={12} /> : <Pencil size={12} />}
+                          {isEditing ? "Cancel" : "Edit"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{
+                            padding: "4px 8px",
+                            fontSize: 12,
+                            color: "var(--status-failed)",
+                          }}
+                          disabled={busy}
+                          title="Remove repository from index"
+                          onClick={() => void handleDeleteRepo(r)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => void handleSaveEdit(e, r.id)}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          marginTop: 6,
+                          padding: "12px",
+                          borderRadius: "var(--radius-md)",
+                          border: "1px solid var(--border-subtle)",
+                          background: "var(--bg-surface)",
+                        }}
+                      >
+                        <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 10 }}>
                           <div className={ui.field}>
-                            <span className={ui.fieldLabel}>Summary</span>
+                            <span className={ui.fieldLabel}>Default branch</span>
                             <input
                               className={ui.input}
-                              style={{ fontSize: 12.5 }}
-                              placeholder="Brief description for repo-less task discovery..."
-                              value={editSummary}
-                              onChange={(e) => setEditSummary(e.target.value)}
+                              style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                              value={editBranch}
+                              onChange={(e) => setEditBranch(e.target.value)}
                             />
                           </div>
-                          <div className={ui.row}>
-                            <button
-                              type="submit"
-                              className={`${ui.btn} ${ui.btnPrimary}`}
-                              style={{ fontSize: 12, padding: "5px 10px" }}
-                              disabled={busy}
-                            >
-                              <Check size={12} /> Save
-                            </button>
+                          <div className={ui.field}>
+                            <span className={ui.fieldLabel}>
+                              Env files to copy into worktrees (comma-separated)
+                            </span>
+                            <input
+                              className={ui.input}
+                              style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                              placeholder=".env.local, .env.development"
+                              value={editPatterns}
+                              onChange={(e) => setEditPatterns(e.target.value)}
+                            />
                           </div>
-                        </form>
-                      ) : (
-                        <>
-                          {r.summary && (
-                            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                              {r.summary}
-                            </div>
-                          )}
-                          <div
-                            className={ui.row}
-                            style={{ gap: 12, fontSize: 12, color: "var(--text-muted)" }}
+                        </div>
+                        <div className={ui.field}>
+                          <span className={ui.fieldLabel}>Summary</span>
+                          <input
+                            className={ui.input}
+                            style={{ fontSize: 12.5 }}
+                            placeholder="Brief description for repo-less task discovery..."
+                            value={editSummary}
+                            onChange={(e) => setEditSummary(e.target.value)}
+                          />
+                        </div>
+                        <div className={ui.row}>
+                          <button
+                            type="submit"
+                            className={`${ui.btn} ${ui.btnPrimary}`}
+                            style={{ fontSize: 12, padding: "5px 10px" }}
+                            disabled={busy}
                           >
-                            {r.locations.map((loc) => (
-                              <span key={loc.id} className="mono">
-                                {loc.localPath ?? loc.barePath ?? "remote"}
-                              </span>
-                            ))}
-                            {r.envCopyPatterns.length > 0 && (
-                              <span className="mono">env: {r.envCopyPatterns.join(", ")}</span>
-                            )}
+                            <Check size={12} /> Save
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        {r.summary && (
+                          <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                            {r.summary}
                           </div>
-                        </>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </>
+                        )}
+                        <div
+                          className={ui.row}
+                          style={{ gap: 12, fontSize: 12, color: "var(--text-muted)" }}
+                        >
+                          {r.locations.map((loc) => (
+                            <span key={loc.id} className="mono">
+                              {loc.localPath ?? loc.barePath ?? "remote"}
+                            </span>
+                          ))}
+                          {r.envCopyPatterns.length > 0 && (
+                            <span className="mono">env: {r.envCopyPatterns.join(", ")}</span>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
         )}
 
         {subTab === "stacks" && (
@@ -751,6 +670,12 @@ export function ReposView() {
           </div>
         )}
       </div>
+
+      <AddRepoDialog
+        open={addDialogOpen}
+        onOpenChange={setAddDialogOpen}
+        onAdded={(_repo, message) => setStatusMsg(message)}
+      />
     </div>
   );
 }

@@ -5,11 +5,14 @@ import {
   type AgentProbeResult,
   type AgentSetupProgress,
   type AuthSessionState,
-  type DiscoveredRepo,
+  type BrowseDirectoryResult,
   type GlobalSkillRecord,
+  type InspectedLocalRepo,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
+  type NodeCloneRepoRequest,
+  type NodeCreateRepoRequest,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
   type NodeExecutor,
@@ -38,7 +41,7 @@ import {
   MockProviderAdapter,
   resolveSafeCwdScope,
 } from "./providers/index.js";
-import { inspectLocalRepo, scanLocalRepos } from "./scanner.js";
+import { browseDirectory, cloneLocalRepo, createLocalRepo, inspectLocalRepo } from "./repo-fs.js";
 import { discoverGlobalSkills } from "./workspace-projection.js";
 import { WorktreeManager } from "./worktree.js";
 
@@ -90,12 +93,20 @@ export class LocalInProcessNode implements NodeExecutor {
     this.adapters = this.mockAdapter ? [this.mockAdapter, this.acpAdapter] : [this.acpAdapter];
   }
 
-  scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]> {
-    return scanLocalRepos(roots, maxDepth);
+  inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo> {
+    return inspectLocalRepo(localPath);
   }
 
-  inspectLocalRepo(localPath: string): Promise<DiscoveredRepo> {
-    return inspectLocalRepo(localPath);
+  browseDirectory(input?: { path?: string; showHidden?: boolean }): Promise<BrowseDirectoryResult> {
+    return browseDirectory(input);
+  }
+
+  cloneRepo(input: NodeCloneRepoRequest): Promise<InspectedLocalRepo> {
+    return cloneLocalRepo(input);
+  }
+
+  createLocalRepo(input: NodeCreateRepoRequest): Promise<InspectedLocalRepo> {
+    return createLocalRepo(input);
   }
 
   listSkills(): Promise<GlobalSkillRecord[]> {

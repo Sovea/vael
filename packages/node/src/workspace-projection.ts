@@ -200,7 +200,7 @@ export async function projectWorkspaceContext(input: {
   try {
     const entries = await readdir(reposDir, { withFileTypes: true });
     mountedSlugs = entries
-      .filter((e) => e.isDirectory())
+      .filter((e) => e.isDirectory() || e.isSymbolicLink())
       .map((e) => e.name)
       .sort();
   } catch {

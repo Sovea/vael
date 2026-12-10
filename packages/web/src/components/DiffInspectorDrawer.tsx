@@ -303,8 +303,9 @@ export function DiffInspectorDrawer({
           </div>
         ) : (
           diffs.map((repo) => {
+            const isDirect = repo.mountKind === "direct";
             const gitStatus = statusesByMount[repo.mountId];
-            const shipOpen = openShipMountId === repo.mountId;
+            const shipOpen = !isDirect && openShipMountId === repo.mountId;
             const shipResult = shipResultByMount[repo.mountId];
             const isShipping = shippingMountId === repo.mountId;
 
@@ -313,40 +314,48 @@ export function DiffInspectorDrawer({
                 <div className={styles.repoHeader}>
                   <div className={ui.row} style={{ minWidth: 0, flexWrap: "wrap" }}>
                     <strong className="mono">{repo.mountSlug}</strong>
-                    <span className={ui.monoChip}>
-                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                      {repo.branchName}
-                    </span>
-                    {gitStatus && gitStatus.dirtyFilesCount > 0 && (
+                    {isDirect ? (
+                      <span className={ui.badge} data-tone="closed">
+                        Direct folder · No Git
+                      </span>
+                    ) : (
+                      <span className={ui.monoChip}>
+                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                        {repo.branchName}
+                      </span>
+                    )}
+                    {!isDirect && gitStatus && gitStatus.dirtyFilesCount > 0 && (
                       <span className={ui.badge} data-tone="decision">
                         {gitStatus.dirtyFilesCount} uncommitted
                       </span>
                     )}
-                    {gitStatus && gitStatus.aheadCount > 0 && (
+                    {!isDirect && gitStatus && gitStatus.aheadCount > 0 && (
                       <span className={ui.badge} data-tone="active">
                         {gitStatus.aheadCount} ahead
                       </span>
                     )}
-                    {gitStatus?.hasUpstream && (
+                    {!isDirect && gitStatus?.hasUpstream && (
                       <span className={ui.badge} data-tone="review">
                         pushed
                       </span>
                     )}
                   </div>
-                  <div className={ui.row} style={{ gap: 8 }}>
-                    <span className={styles.stats}>
-                      <span className={styles.add}>+{repo.totalAdditions}</span>
-                      <span className={styles.del}>-{repo.totalDeletions}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className={shipOpen ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                      style={{ padding: "3px 8px", fontSize: 11.5 }}
-                      onClick={() => setOpenShipMountId(shipOpen ? null : repo.mountId)}
-                    >
-                      <Upload size={11} /> Ship
-                    </button>
-                  </div>
+                  {!isDirect && (
+                    <div className={ui.row} style={{ gap: 8 }}>
+                      <span className={styles.stats}>
+                        <span className={styles.add}>+{repo.totalAdditions}</span>
+                        <span className={styles.del}>-{repo.totalDeletions}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className={shipOpen ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                        style={{ padding: "3px 8px", fontSize: 11.5 }}
+                        onClick={() => setOpenShipMountId(shipOpen ? null : repo.mountId)}
+                      >
+                        <Upload size={11} /> Ship
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {shipOpen && (
@@ -444,7 +453,12 @@ export function DiffInspectorDrawer({
                   </div>
                 )}
 
-                {repo.error ? (
+                {isDirect ? (
+                  <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
+                    Mounted directly as a non-Git folder. Edits are written directly to disk;
+                    initialize Git to enable worktree isolation, diffs, and shipping.
+                  </div>
+                ) : repo.error ? (
                   <div
                     className={ui.card}
                     style={{ padding: 10, fontSize: 12, color: "var(--status-decision)" }}

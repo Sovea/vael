@@ -671,7 +671,7 @@ export function ChatComposer({
           key: `repo:${r.id}`,
           token: `@${r.slug}`,
           title: `@${r.slug}`,
-          subtitle: r.summary || r.stack.join(" · ") || r.defaultBranch,
+          subtitle: r.summary || (r.vcsKind === "none" ? "Local folder (no Git)" : r.defaultBranch),
           badge: "repo",
           repoSlugs: [r.slug],
         }));
@@ -1812,7 +1812,10 @@ export function ChatComposer({
                   ...mountedRepos.map((m) => ({
                     value: `repos/${m.mountSlug}`,
                     label: `repos/${m.mountSlug}`,
-                    description: `Native repo cwd on ${m.branchName}`,
+                    description:
+                      m.mountKind === "direct"
+                        ? "Direct folder cwd (no Git)"
+                        : `Native repo cwd on ${m.branchName}`,
                   })),
                 ]}
               />

@@ -9,6 +9,12 @@ export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 export const RepoSourceModeSchema = z.enum(["local", "bare_pool"]);
 export type RepoSourceMode = z.infer<typeof RepoSourceModeSchema>;
 
+export const RepoVcsKindSchema = z.enum(["git", "none"]);
+export type RepoVcsKind = z.infer<typeof RepoVcsKindSchema>;
+
+export const RepoMountKindSchema = z.enum(["worktree", "direct"]);
+export type RepoMountKind = z.infer<typeof RepoMountKindSchema>;
+
 export const TaskStatusSchema = z.enum([
   "active",
   "needs_decision",
@@ -113,6 +119,7 @@ export const RepoRecordSchema = z.object({
   id: z.string(),
   slug: z.string(),
   name: z.string(),
+  vcsKind: RepoVcsKindSchema.default("git"),
   remoteUrl: z.string().nullable(),
   defaultBranch: z.string(),
   stack: z.array(z.string()),
@@ -145,6 +152,7 @@ export const TaskRepoRecordSchema = z.object({
   nodeId: z.string(),
   repoId: z.string(),
   mountSlug: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -538,7 +546,6 @@ export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
 export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
-  scanRoots: z.array(z.string()).default([]),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 
@@ -613,6 +620,7 @@ export const TaskRepoDiffSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   branchName: z.string(),
   baseRef: z.string(),
   worktreePath: z.string(),
@@ -627,6 +635,7 @@ export const MountGitStatusSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   branchName: z.string(),
   baseRef: z.string(),
   dirtyFilesCount: z.number().int().nonnegative(),

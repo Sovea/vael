@@ -1,0 +1,247 @@
+import type { BrowseDirectoryResult } from "@vael/shared";
+import {
+  ArrowUp,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Folder,
+  FolderGit2,
+  Home,
+  RefreshCw,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { vaelApi } from "../api/client.js";
+import styles from "../styles/folder-browser.module.css";
+import ui from "../styles/ui.module.css";
+
+interface FolderBrowserProps {
+  nodeId?: string;
+  initialPath?: string;
+  compact?: boolean;
+  quickSelectLabel?: string;
+  onDirectoryLoaded?: (result: BrowseDirectoryResult) => void;
+  onQuickSelect?: (entryPath: string, isGitRepo: boolean) => void;
+}
+
+export function FolderBrowser({
+  nodeId,
+  initialPath,
+  compact = false,
+  quickSelectLabel,
+  onDirectoryLoaded,
+  onQuickSelect,
+}: FolderBrowserProps) {
+  const [data, setData] = useState<BrowseDirectoryResult | null>(null);
+  const [pathInput, setPathInput] = useState(initialPath ?? "");
+  const [filterText, setFilterText] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const onDirectoryLoadedRef = useRef(onDirectoryLoaded);
+  onDirectoryLoadedRef.current = onDirectoryLoaded;
+
+  const requestSeqRef = useRef(0);
+
+  const loadPath = useCallback(
+    async (targetPath?: string, hiddenOverride?: boolean, fallbackToHome = false) => {
+      const seq = ++requestSeqRef.current;
+      const hidden = hiddenOverride ?? showHidden;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await vaelApi.browseDirectory({
+          nodeId,
+          path: targetPath?.trim() || undefined,
+          showHidden: hidden,
+        });
+        if (seq !== requestSeqRef.current) return;
+        setData(res);
+        setPathInput(res.currentPath);
+        setFilterText("");
+        onDirectoryLoadedRef.current?.(res);
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        if (fallbackToHome && targetPath) {
+          try {
+            const fallback = await vaelApi.browseDirectory({
+              nodeId,
+              showHidden: hidden,
+            });
+            if (seq !== requestSeqRef.current) return;
+            setData(fallback);
+            setPathInput(fallback.currentPath);
+            setFilterText("");
+            onDirectoryLoadedRef.current?.(fallback);
+            return;
+          } catch (fallbackErr) {
+            setError(fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr));
+            return;
+          }
+        }
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [nodeId, showHidden],
+  );
+
+  useEffect(() => {
+    void loadPath(initialPath, showHidden, true);
+  }, [initialPath, loadPath, showHidden]);
+
+  const filteredEntries = useMemo(() => {
+    const entries = data?.entries ?? [];
+    const q = filterText.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((e) => e.name.toLowerCase().includes(q));
+  }, [data, filterText]);
+
+  function handlePathSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void loadPath(pathInput, showHidden, false);
+  }
+
+  function handleToggleHidden() {
+    const next = !showHidden;
+    setShowHidden(next);
+    void loadPath(data?.currentPath ?? pathInput, next, false);
+  }
+
+  return (
+    <div className={styles.browser}>
+      <div className={styles.toolbar}>
+        <button
+          type="button"
+          className={styles.iconBtn}
+          title="Parent directory"
+          aria-label="Parent directory"
+          disabled={loading || !data?.parentPath}
+          onClick={() => {
+            if (data?.parentPath) void loadPath(data.parentPath);
+          }}
+        >
+          <ArrowUp size={13} />
+        </button>
+        <button
+          type="button"
+          className={styles.iconBtn}
+          title="Home directory"
+          aria-label="Home directory"
+          disabled={loading}
+          onClick={() => void loadPath(data?.homeDir)}
+        >
+          <Home size={13} />
+        </button>
+
+        <form className={styles.pathForm} onSubmit={handlePathSubmit}>
+          <input
+            className={styles.pathInput}
+            value={pathInput}
+            onChange={(e) => setPathInput(e.target.value)}
+            placeholder="~/dev"
+            spellCheck={false}
+            aria-label="Directory path"
+          />
+        </form>
+
+        <button
+          type="button"
+          className={styles.iconBtn}
+          data-active={showHidden ? "true" : "false"}
+          title={showHidden ? "Hide dot-folders" : "Show hidden folders"}
+          aria-label={showHidden ? "Hide dot-folders" : "Show hidden folders"}
+          disabled={loading}
+          onClick={handleToggleHidden}
+        >
+          {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+        </button>
+        <button
+          type="button"
+          className={styles.iconBtn}
+          title="Refresh directory"
+          aria-label="Refresh directory"
+          disabled={loading}
+          onClick={() => void loadPath(data?.currentPath ?? pathInput)}
+        >
+          <RefreshCw size={12} />
+        </button>
+      </div>
+
+      {error && <div className={styles.errorBar}>{error}</div>}
+
+      <div className={styles.metaBar}>
+        <div className={ui.row} style={{ gap: 6 }}>
+          {data?.isGitRepo ? (
+            <span className={ui.badge} data-tone="active">
+              <FolderGit2 size={11} /> Git repository
+            </span>
+          ) : (
+            <span className={ui.badge} data-tone="closed">
+              <Folder size={11} /> Folder
+            </span>
+          )}
+          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            {loading ? "Loading..." : `${data?.entries.length ?? 0} folders`}
+          </span>
+        </div>
+
+        {(data?.entries.length ?? 0) > 6 && (
+          <input
+            className={styles.filterInput}
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Filter folders..."
+            aria-label="Filter folders"
+          />
+        )}
+      </div>
+
+      <div className={styles.list} data-compact={compact ? "true" : "false"}>
+        {loading && !data ? (
+          <div className={styles.emptyRow}>Loading directory...</div>
+        ) : filteredEntries.length === 0 ? (
+          <div className={styles.emptyRow}>
+            {filterText.trim()
+              ? `No folders match "${filterText.trim()}".`
+              : "No subdirectories in this folder."}
+          </div>
+        ) : (
+          filteredEntries.map((entry) => (
+            <div key={entry.path} className={styles.entryRow}>
+              <button
+                type="button"
+                className={styles.entryNavBtn}
+                onClick={() => void loadPath(entry.path)}
+              >
+                {entry.isGitRepo ? (
+                  <FolderGit2 size={14} color="var(--status-active)" style={{ flexShrink: 0 }} />
+                ) : (
+                  <Folder size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                )}
+                <span className={styles.entryName}>{entry.name}</span>
+              </button>
+
+              <div className={styles.entryActions}>
+                {entry.isGitRepo && <span className={styles.gitPill}>git</span>}
+                {onQuickSelect && (
+                  <button
+                    type="button"
+                    className={styles.quickSelectBtn}
+                    onClick={() => onQuickSelect(entry.path, entry.isGitRepo)}
+                  >
+                    {quickSelectLabel ?? "Add"}
+                  </button>
+                )}
+                <ChevronRight size={12} color="var(--text-muted)" />
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

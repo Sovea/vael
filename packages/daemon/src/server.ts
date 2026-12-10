@@ -9,7 +9,10 @@ import {
   AgentConfigInputSchema,
   type AgentSetupProgress,
   type AuthSessionState,
+  BrowseDirectoryInputSchema,
+  CloneRepoInputSchema,
   CloseTaskInputSchema,
+  CreateRepoInputSchema,
   CreateTaskInputSchema,
   GlobalSettingsSchema,
   isVaelError,
@@ -29,7 +32,6 @@ import {
   RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
   RespondPermissionInputSchema,
-  ScanReposInputSchema,
   ShipMountInputSchema,
   StartAgentAuthInputSchema,
   StartRunInputSchema,
@@ -278,21 +280,34 @@ export class VaelServer {
       return c.json({ skills });
     });
 
+    // --- Filesystem Browser ---
+    app.post("/api/fs/browse", async (c) => {
+      const body = BrowseDirectoryInputSchema.parse(await c.req.json().catch(() => ({})));
+      const result = await this.controlPlane.browseNodeDirectory(body);
+      return c.json(result);
+    });
+
     // --- Repos ---
     app.get("/api/repos", (c) => {
       const q = c.req.query("q");
       return c.json({ repos: this.controlPlane.listRepos(q) });
     });
 
-    app.post("/api/repos/scan", async (c) => {
-      const body = ScanReposInputSchema.parse(await c.req.json());
-      const scanned = await this.controlPlane.scanRepos(body);
-      return c.json({ repos: scanned });
-    });
-
     app.post("/api/repos", async (c) => {
       const body = RegisterRepoInputSchema.parse(await c.req.json());
       const repo = await this.controlPlane.registerLocalOrRemoteRepo(body);
+      return c.json({ repo }, 201);
+    });
+
+    app.post("/api/repos/clone", async (c) => {
+      const body = CloneRepoInputSchema.parse(await c.req.json());
+      const repo = await this.controlPlane.cloneAndRegisterRepo(body);
+      return c.json({ repo }, 201);
+    });
+
+    app.post("/api/repos/create", async (c) => {
+      const body = CreateRepoInputSchema.parse(await c.req.json());
+      const repo = await this.controlPlane.createAndRegisterRepo(body);
       return c.json({ repo }, 201);
     });
 
@@ -919,13 +934,21 @@ export class VaelServer {
         if (!p.agentId) throw new VaelError("VALIDATION_ERROR", "agentId is required");
         return { result: this.controlPlane.unconfigureAgent(p.agentId, p.nodeId) };
       }
+      case "fs.browse": {
+        const input = BrowseDirectoryInputSchema.parse(params ?? {});
+        return await this.controlPlane.browseNodeDirectory(input);
+      }
       case "repos.list": {
         const p = (params ?? {}) as { q?: string };
         return { repos: this.controlPlane.listRepos(p.q) };
       }
-      case "repos.scan": {
-        const input = ScanReposInputSchema.parse(params);
-        return { repos: await this.controlPlane.scanRepos(input) };
+      case "repos.clone": {
+        const input = CloneRepoInputSchema.parse(params);
+        return { repo: await this.controlPlane.cloneAndRegisterRepo(input) };
+      }
+      case "repos.create": {
+        const input = CreateRepoInputSchema.parse(params);
+        return { repo: await this.controlPlane.createAndRegisterRepo(input) };
       }
       case "tasks.list": {
         const p = (params ?? {}) as { status?: string };

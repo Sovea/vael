@@ -15,7 +15,9 @@ import {
   type MountGitStatus,
   type PendingPermissionRequest,
   PermissionModeSchema,
+  RepoMountKindSchema,
   RepoSourceModeSchema,
+  RepoVcsKindSchema,
   RunRoleSchema,
   RunTriggerKindSchema,
   type TaskRepoDiff,
@@ -74,19 +76,54 @@ export type JsonRpcMessage = z.infer<typeof JsonRpcMessageSchema>;
 
 // --- Client & MCP Command Input Schemas ---
 
-export const ScanReposInputSchema = z.object({
-  roots: z.array(z.string().min(1)).min(1),
+export const BrowseDirectoryInputSchema = z.object({
   nodeId: z.string().optional(),
-  maxDepth: z.number().int().min(1).max(4).default(2),
+  path: z.string().optional(),
+  showHidden: z.boolean().default(false),
 });
-export type ScanReposInput = z.infer<typeof ScanReposInputSchema>;
+export type BrowseDirectoryInput = z.infer<typeof BrowseDirectoryInputSchema>;
+
+export const DirectoryEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  isGitRepo: z.boolean(),
+});
+export type DirectoryEntry = z.infer<typeof DirectoryEntrySchema>;
+
+export const BrowseDirectoryResultSchema = z.object({
+  currentPath: z.string(),
+  parentPath: z.string().nullable(),
+  homeDir: z.string(),
+  isGitRepo: z.boolean(),
+  entries: z.array(DirectoryEntrySchema),
+});
+export type BrowseDirectoryResult = z.infer<typeof BrowseDirectoryResultSchema>;
+
+export const CloneRepoInputSchema = z.object({
+  remoteUrl: z.string().min(1),
+  parentDir: z.string().min(1),
+  folderName: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  nodeId: z.string().optional(),
+});
+export type CloneRepoInput = z.infer<typeof CloneRepoInputSchema>;
+
+export const CreateRepoInputSchema = z.object({
+  parentDir: z.string().min(1),
+  name: z.string().min(1),
+  initGit: z.boolean().default(true),
+  slug: z.string().min(1).optional(),
+  nodeId: z.string().optional(),
+});
+export type CreateRepoInput = z.infer<typeof CreateRepoInputSchema>;
 
 export const RegisterRepoInputSchema = z.object({
   name: z.string().min(1).optional(),
   slug: z.string().min(1).optional(),
+  vcsKind: RepoVcsKindSchema.optional(),
   localPath: z.string().min(1).optional(),
   remoteUrl: z.string().min(1).optional(),
-  defaultBranch: z.string().min(1).optional(),
+  defaultBranch: z.string().optional(),
   summary: z.string().optional(),
   envCopyPatterns: z.array(z.string()).optional(),
   nodeId: z.string().optional(),
@@ -250,16 +287,30 @@ export type NormalizedRunEvent = z.infer<typeof NormalizedRunEventSchema>;
 
 // --- NodeExecutor RPC Schemas ---
 
-export const DiscoveredRepoSchema = z.object({
+export const InspectedLocalRepoSchema = z.object({
   slug: z.string(),
   name: z.string(),
   localPath: z.string(),
+  vcsKind: RepoVcsKindSchema,
   remoteUrl: z.string().nullable(),
   defaultBranch: z.string(),
-  stack: z.array(z.string()),
   summary: z.string(),
 });
-export type DiscoveredRepo = z.infer<typeof DiscoveredRepoSchema>;
+export type InspectedLocalRepo = z.infer<typeof InspectedLocalRepoSchema>;
+
+export const NodeCloneRepoRequestSchema = z.object({
+  remoteUrl: z.string().min(1),
+  parentDir: z.string().min(1),
+  folderName: z.string().min(1).optional(),
+});
+export type NodeCloneRepoRequest = z.infer<typeof NodeCloneRepoRequestSchema>;
+
+export const NodeCreateRepoRequestSchema = z.object({
+  parentDir: z.string().min(1),
+  name: z.string().min(1),
+  initGit: z.boolean().default(true),
+});
+export type NodeCreateRepoRequest = z.infer<typeof NodeCreateRepoRequestSchema>;
 
 export const NodeMountRepoRequestSchema = z.object({
   taskId: z.string(),
@@ -267,6 +318,7 @@ export const NodeMountRepoRequestSchema = z.object({
   repoId: z.string(),
   repoSlug: z.string(),
   mountSlug: z.string(),
+  vcsKind: RepoVcsKindSchema.default("git"),
   sourceMode: RepoSourceModeSchema,
   localPath: z.string().nullable(),
   barePath: z.string().nullable(),
@@ -285,6 +337,7 @@ export const NodeMountRepoRequestSchema = z.object({
 export type NodeMountRepoRequest = z.infer<typeof NodeMountRepoRequestSchema>;
 
 export const NodeMountRepoResultSchema = z.object({
+  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -299,6 +352,7 @@ export type NodeMountRepoResult = z.infer<typeof NodeMountRepoResultSchema>;
 export const NodeUnmountRepoRequestSchema = z.object({
   taskId: z.string(),
   repoId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   sourceGitDir: z.string(),
   worktreePath: z.string(),
   branchName: z.string(),
@@ -313,6 +367,7 @@ export const NodeCleanupTaskRequestSchema = z.object({
   mounts: z.array(
     z.object({
       repoId: z.string(),
+      mountKind: RepoMountKindSchema.default("worktree"),
       sourceGitDir: z.string(),
       worktreePath: z.string(),
       branchName: z.string(),
@@ -389,6 +444,7 @@ export const NodeGetRepoDiffRequestSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -455,6 +511,7 @@ export const NodeGetMountGitStatusRequestSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -465,6 +522,7 @@ export const NodeShipMountRequestSchema = z.object({
   repoId: z.string(),
   mountId: z.string(),
   mountSlug: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -489,8 +547,10 @@ export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
 
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
-  scanRepos(roots: string[], maxDepth?: number): Promise<DiscoveredRepo[]>;
-  inspectLocalRepo?(localPath: string): Promise<DiscoveredRepo>;
+  inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo>;
+  browseDirectory(input?: { path?: string; showHidden?: boolean }): Promise<BrowseDirectoryResult>;
+  cloneRepo(input: NodeCloneRepoRequest): Promise<InspectedLocalRepo>;
+  createLocalRepo(input: NodeCreateRepoRequest): Promise<InspectedLocalRepo>;
   listSkills?(): Promise<GlobalSkillRecord[]>;
   listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
   installAgent(

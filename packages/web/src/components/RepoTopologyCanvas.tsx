@@ -119,8 +119,14 @@ function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
 
       {data.kind === "mounted" && data.mount ? (
         <div className={styles.nodeSummary}>
-          <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
-          <span className="mono">{data.mount.branchName}</span>
+          {data.mount.mountKind === "direct" ? (
+            <span className="mono">direct (no Git)</span>
+          ) : (
+            <>
+              <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
+              <span className="mono">{data.mount.branchName}</span>
+            </>
+          )}
         </div>
       ) : data.kind === "ghost" && data.ghostRelationLabel ? (
         <div className={styles.nodeSummary}>{data.ghostRelationLabel}</div>
@@ -922,7 +928,9 @@ function TopologyCanvasInner({
               <strong className="mono" style={{ fontSize: 13 }}>
                 {selectedRepo.slug}
               </strong>
-              <span className={ui.monoChip}>{selectedRepo.defaultBranch}</span>
+              <span className={ui.monoChip}>
+                {selectedRepo.vcsKind === "none" ? "no Git" : selectedRepo.defaultBranch}
+              </span>
             </div>
             <div className={ui.row} style={{ gap: 6 }}>
               {mode === "global" && onStartTaskWithRepo && (

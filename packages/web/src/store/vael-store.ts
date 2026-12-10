@@ -310,7 +310,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   settings: {
     defaultLeadAgentId: "",
     defaultLeadModel: "default",
-    scanRoots: [],
   },
   nodes: [],
   agents: [],

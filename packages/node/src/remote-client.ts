@@ -231,13 +231,21 @@ export class VaelNodeWsClient {
 
   private async dispatchHubCommand(method: string, params: unknown): Promise<unknown> {
     switch (method) {
-      case "node.scanRepos": {
-        const p = params as { roots: string[]; maxDepth?: number };
-        return await this.localNode.scanRepos(p.roots, p.maxDepth);
-      }
       case "node.inspectLocalRepo": {
         const p = params as { localPath: string };
         return await this.localNode.inspectLocalRepo(p.localPath);
+      }
+      case "node.browseDirectory": {
+        const p = (params ?? {}) as { path?: string; showHidden?: boolean };
+        return await this.localNode.browseDirectory(p);
+      }
+      case "node.cloneRepo": {
+        const p = params as import("@vael/shared").NodeCloneRepoRequest;
+        return await this.localNode.cloneRepo(p);
+      }
+      case "node.createLocalRepo": {
+        const p = params as import("@vael/shared").NodeCreateRepoRequest;
+        return await this.localNode.createLocalRepo(p);
       }
       case "node.listSkills": {
         return await this.localNode.listSkills();

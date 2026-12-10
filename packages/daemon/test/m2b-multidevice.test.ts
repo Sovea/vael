@@ -143,13 +143,19 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       expect(cp.getNode("node_macbook").status).toBe("online");
       expect(cp.getNode("node_macbook").sshHost).toBe("macbook.tailnet");
 
-      // 2. Scan repo on the remote MacBook node over WS JSON-RPC
-      const scanned = await cp.scanRepos({
-        roots: [remoteReposRoot],
+      // 2. Browse & register repo on the remote MacBook node over WS JSON-RPC
+      const browsed = await cp.browseNodeDirectory({
+        path: remoteReposRoot,
         nodeId: "node_macbook",
-        maxDepth: 2,
       });
-      expect(scanned.map((r) => r.slug)).toEqual(["ios-app"]);
+      expect(browsed.entries.map((e) => ({ name: e.name, isGitRepo: e.isGitRepo }))).toEqual([
+        { name: "ios-app", isGitRepo: true },
+      ]);
+      const registered = await cp.registerLocalOrRemoteRepo({
+        localPath: path.join(remoteReposRoot, "ios-app"),
+        nodeId: "node_macbook",
+      });
+      expect(registered.slug).toBe("ios-app");
 
       // 3. Create task on hub, dynamically mount ios-app on node_macbook (affinity auto-routes!)
       const task = await cp.createTask({

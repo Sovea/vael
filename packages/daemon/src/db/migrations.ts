@@ -335,6 +335,14 @@ ALTER TABLE node_agent_configs ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[
 ALTER TABLE runs ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'user';
 `,
   },
+  {
+    version: 11,
+    name: "011_repo_vcs_and_mount_kind",
+    sql: `
+ALTER TABLE repos ADD COLUMN vcs_kind TEXT NOT NULL DEFAULT 'git';
+ALTER TABLE task_repos ADD COLUMN mount_kind TEXT NOT NULL DEFAULT 'worktree';
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

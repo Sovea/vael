@@ -1800,7 +1800,11 @@ export function TaskDetailView({
                 <Popover.Root key={m.id}>
                   <Popover.Trigger
                     className={ws.mountChip}
-                    title={`${m.branchName} (${m.baseRef})`}
+                    title={
+                      m.mountKind === "direct"
+                        ? "Direct folder mount (no Git)"
+                        : `${m.branchName} (${m.baseRef})`
+                    }
                   >
                     <span className={ws.mountLiveDot} aria-hidden="true" />
                     <span className="mono">{m.mountSlug}</span>
@@ -1828,11 +1832,17 @@ export function TaskDetailView({
                             className="mono"
                             style={{ fontSize: 10.5, color: "var(--text-muted)" }}
                           >
-                            <GitBranch
-                              size={10}
-                              style={{ marginRight: 4, verticalAlign: "middle" }}
-                            />
-                            {m.branchName}
+                            {m.mountKind === "direct" ? (
+                              "Direct folder (no Git)"
+                            ) : (
+                              <>
+                                <GitBranch
+                                  size={10}
+                                  style={{ marginRight: 4, verticalAlign: "middle" }}
+                                />
+                                {m.branchName}
+                              </>
+                            )}
                           </span>
                           {m.discoveredSkills.length > 0 && (
                             <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
