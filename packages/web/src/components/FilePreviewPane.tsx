@@ -2,7 +2,6 @@ import { File as PierreFile } from "@pierre/diffs/react";
 import type { NodeReadTaskFileResult, TaskDetail, TaskRepoDiff } from "@vael/shared";
 import {
   Check,
-  Code2,
   Copy,
   ExternalLink,
   FileCode2,
@@ -31,48 +30,16 @@ function isMarkdownPath(p: string): boolean {
   return lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx");
 }
 
-function extensionForLanguage(lang: string): string {
-  const clean = lang.trim().toLowerCase();
-  const map: Record<string, string> = {
-    typescript: "ts",
-    ts: "ts",
-    tsx: "tsx",
-    javascript: "js",
-    js: "js",
-    jsx: "jsx",
-    python: "py",
-    py: "py",
-    rust: "rs",
-    go: "go",
-    json: "json",
-    yaml: "yaml",
-    yml: "yml",
-    bash: "sh",
-    sh: "sh",
-    shell: "sh",
-    zsh: "sh",
-    sql: "sql",
-    html: "html",
-    css: "css",
-    markdown: "md",
-    md: "md",
-    toml: "toml",
-  };
-  return map[clean] ?? (clean || "txt");
-}
-
 export function FilePreviewPane({
   task,
   payload,
   taskDiffs,
   onOpenFile,
-  onOpenSnippet,
 }: {
   task: TaskDetail;
   payload: InspectorPreviewPayload;
   taskDiffs: TaskRepoDiff[];
   onOpenFile?: (ref: { path: string; startLine?: number; endLine?: number }) => void;
-  onOpenSnippet?: (snippet: { content: string; language: string; title: string }) => void;
 }) {
   const theme = useVaelStore((s) => s.theme);
   const nodes = useVaelStore((s) => s.nodes);
@@ -153,6 +120,31 @@ export function FilePreviewPane({
     [filePayload?.startLine, scrollTargetKey],
   );
 
+  const scrollToHighlightedLineRef = useRef(scrollToHighlightedLine);
+  scrollToHighlightedLineRef.current = scrollToHighlightedLine;
+
+  const pierreFile = useMemo(
+    () =>
+      fileData
+        ? {
+            name: fileData.displayPath,
+            contents: fileData.content ?? "",
+          }
+        : null,
+    [fileData],
+  );
+
+  const pierreOptions = useMemo(
+    () => ({
+      preferredHighlighter: "highlights" as const,
+      themeType: theme,
+      disableFileHeader: true,
+      overflow: "scroll" as const,
+      onPostRender: (node: HTMLElement) => scrollToHighlightedLineRef.current(node),
+    }),
+    [theme],
+  );
+
   async function handleCopyText(text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -161,51 +153,6 @@ export function FilePreviewPane({
     } catch {
       // Ignore clipboard failure
     }
-  }
-
-  // --- Snippet Preview ---
-  if (payload.kind === "snippet") {
-    const ext = extensionForLanguage(payload.language);
-    const virtualName = payload.title.includes(".") ? payload.title : `snippet.${ext}`;
-    return (
-      <div className={styles.pane}>
-        <div className={styles.header}>
-          <div className={styles.pathMeta}>
-            <Code2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-            <span className={styles.breadcrumb}>{payload.title}</span>
-            {payload.language && (
-              <span className={ui.monoChip} style={{ fontSize: 10.5 }}>
-                {payload.language}
-              </span>
-            )}
-          </div>
-          <div className={styles.headerActions}>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "4px 8px", fontSize: 11.5 }}
-              onClick={() => void handleCopyText(payload.content)}
-            >
-              {copied ? <Check size={12} /> : <Copy size={12} />}
-              {copied ? "Copied" : "Copy"}
-            </button>
-          </div>
-        </div>
-        <div className={styles.scroll}>
-          <div className={styles.codeFrame}>
-            <PierreFile
-              file={{ name: virtualName, contents: payload.content }}
-              disableWorkerPool={true}
-              options={{
-                themeType: theme,
-                disableFileHeader: true,
-                overflow: "scroll",
-              }}
-            />
-          </div>
-        </div>
-      </div>
-    );
   }
 
   // --- Tool Output Preview ---
@@ -434,31 +381,19 @@ export function FilePreviewPane({
           </div>
         ) : showMarkdownToggle && mdViewMode === "preview" ? (
           <div className={styles.markdownFrame}>
-            <MarkdownView
-              content={fileData.content ?? ""}
-              onOpenFile={onOpenFile}
-              onOpenSnippet={onOpenSnippet}
-            />
+            <MarkdownView content={fileData.content ?? ""} onOpenFile={onOpenFile} />
           </div>
-        ) : (
+        ) : pierreFile ? (
           <div className={styles.codeFrame}>
             <PierreFile
               key={`${fileData.displayPath}:${theme}`}
-              file={{
-                name: fileData.displayPath,
-                contents: fileData.content ?? "",
-              }}
+              file={pierreFile}
               selectedLines={selectedLines}
               disableWorkerPool={true}
-              options={{
-                themeType: theme,
-                disableFileHeader: true,
-                overflow: "scroll",
-                onPostRender: (node) => scrollToHighlightedLine(node),
-              }}
+              options={pierreOptions}
             />
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );

@@ -3,7 +3,6 @@ import type { TaskDetail, TaskRepoDiff } from "@vael/shared";
 import {
   Activity,
   Check,
-  Code2,
   ExternalLink,
   FileCode2,
   FileDiff,
@@ -148,16 +147,6 @@ export function TaskInspectorDrawer({
     );
   }
 
-  function openSnippetInPreview(snippet: { content: string; language: string; title: string }) {
-    openPreviewTab({
-      kind: "snippet",
-      taskId: task.id,
-      title: snippet.title,
-      language: snippet.language,
-      content: snippet.content,
-    });
-  }
-
   const visibleTabs = useMemo(
     () =>
       inspectorTabs.filter(
@@ -192,7 +181,6 @@ export function TaskInspectorDrawer({
     visibleTabs.find((t) => t.id === activeInspectorTabId) ?? visibleTabs[0] ?? null;
 
   function renderPreviewTabIcon(preview: InspectorPreviewPayload): React.ReactNode {
-    if (preview.kind === "snippet") return <Code2 size={12} />;
     if (preview.kind === "tool_output") return <Wrench size={12} />;
     return <FileCode2 size={12} />;
   }
@@ -203,7 +191,6 @@ export function TaskInspectorDrawer({
     if (p.kind === "file") {
       return p.startLine ? `${p.label}:${p.startLine}` : p.label;
     }
-    if (p.kind === "snippet") return p.title;
     return p.toolName;
   }
 
@@ -455,7 +442,6 @@ export function TaskInspectorDrawer({
               <MarkdownView
                 content={task.reviewSummaryMd}
                 onOpenFile={(ref) => openFileInPreview(ref)}
-                onOpenSnippet={openSnippetInPreview}
               />
             </div>
           ) : (
@@ -555,7 +541,6 @@ export function TaskInspectorDrawer({
           payload={activeTab.preview}
           taskDiffs={taskDiffs}
           onOpenFile={(ref) => openFileInPreview(ref)}
-          onOpenSnippet={openSnippetInPreview}
         />
       ) : activeTab.tool === "files" ? (
         <TaskFilesPane

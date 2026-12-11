@@ -73,27 +73,129 @@
   font-size: 12.5px;
 }
 
-.composerTextarea {
+.composerEditorShell {
+  position: relative;
   width: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 14px;
-  line-height: 1.58;
-  padding: 14px 16px 8px;
-  resize: none;
-  outline: none;
+}
+
+.composerEditable {
+  width: 100%;
   min-height: 54px;
   max-height: 220px;
-}
-
-.composerTextarea::placeholder {
-  color: var(--text-muted);
-}
-
-.composerTextarea:focus,
-.composerTextarea:focus-visible {
+  overflow-y: auto;
+  padding: 14px 16px 8px;
+  color: var(--text-primary);
+  caret-color: var(--text-primary);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.6;
   outline: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.composerEditable[data-rows="3"] {
+  min-height: 76px;
+}
+
+.composerEditable:focus,
+.composerEditable:focus-visible {
+  outline: none;
+}
+
+.composerParagraph {
+  margin: 0;
+}
+
+.composerPlaceholder {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  right: 16px;
+  pointer-events: none;
+  user-select: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vrefDecoratorHost {
+  display: inline;
+}
+
+/* Unified inline reference token (identical in Composer & Sent User Bubbles) */
+.vref {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  font-weight: 540;
+  border-radius: 5px;
+  padding: 0 3px;
+  margin: 0 1px;
+  vertical-align: -1px;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  transition: background 140ms var(--ease-out);
+}
+
+.vrefIcon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.vrefSlash {
+  opacity: 0.48;
+  margin-right: -2px;
+}
+
+.vref[data-kind="skill"] {
+  color: var(--ref-skill-fg);
+}
+
+.vref[data-kind="skill"]:hover {
+  background: var(--ref-skill-hover);
+}
+
+.vref[data-kind="repo"] {
+  color: var(--ref-repo-fg);
+}
+
+.vref[data-kind="repo"]:hover {
+  background: var(--ref-repo-hover);
+}
+
+.vref[data-kind="stack"] {
+  color: var(--ref-stack-fg);
+}
+
+.vref[data-kind="stack"]:hover {
+  background: var(--ref-stack-hover);
+}
+
+.vref[data-kind="command"] {
+  color: var(--ref-cmd-fg);
+  background: var(--ref-cmd-bg);
+  border: 1px solid var(--ref-cmd-border);
+  padding: 0 6px 0 5px;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-weight: 500;
+  line-height: 1.5;
+  vertical-align: 0;
+}
+
+.vrefClickable {
+  cursor: pointer;
 }
 
 .composerFooter {

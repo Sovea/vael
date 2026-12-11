@@ -44,6 +44,7 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { vaelApi } from "../api/client.js";
+import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import {
   type InspectorPreviewPayload,
@@ -57,6 +58,7 @@ import ws from "../styles/workspace-strip.module.css";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
+import { PromptRichText } from "./PromptRichText.js";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
 import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.js";
 
@@ -923,10 +925,10 @@ const RunTurn = memo(function RunTurn({
   skillPathByNamespacedName,
   knownFileRefs,
   mountedSlugs,
+  promptCatalog,
   canRetry,
   onRetryRun,
   onOpenFile,
-  onOpenSnippet,
   onOpenToolOutput,
   onOpenInspectorTool,
 }: {
@@ -942,10 +944,10 @@ const RunTurn = memo(function RunTurn({
   skillPathByNamespacedName: Map<string, string>;
   knownFileRefs: ReadonlySet<string>;
   mountedSlugs: readonly string[];
+  promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   onRetryRun: (runId: string) => Promise<void>;
   onOpenFile: (ref: ParsedFileReference) => void;
-  onOpenSnippet: (snippet: { content: string; language: string; title: string }) => void;
   onOpenToolOutput: (payload: {
     toolName: string;
     status: "running" | "completed" | "failed";
@@ -1119,7 +1121,15 @@ const RunTurn = memo(function RunTurn({
           </summary>
 
           <div className={styles.delegationBody}>
-            <div className={styles.delegationBrief}>{run.prompt}</div>
+            <div className={styles.delegationBrief}>
+              <PromptRichText
+                text={run.prompt}
+                catalog={promptCatalog}
+                onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                onOpenTopology={() => onOpenInspectorTool("topology")}
+              />
+            </div>
 
             {thoughtText.trim().length > 0 && (
               <details className={styles.activityDetails}>
@@ -1130,7 +1140,6 @@ const RunTurn = memo(function RunTurn({
                   <MarkdownView
                     content={thoughtText}
                     onOpenFile={onOpenFile}
-                    onOpenSnippet={onOpenSnippet}
                     knownFileRefs={knownFileRefs}
                     mountedSlugs={mountedSlugs}
                   />
@@ -1170,7 +1179,6 @@ const RunTurn = memo(function RunTurn({
               <MarkdownView
                 content={assistantText}
                 onOpenFile={onOpenFile}
-                onOpenSnippet={onOpenSnippet}
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
               />
@@ -1216,7 +1224,15 @@ const RunTurn = memo(function RunTurn({
       {/* Editorial User Turn (hidden for automated decision/child-wakeup resumes) */}
       {!hideSyntheticUserTurn && (
         <div className={styles.userTurn}>
-          <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.58 }}>{run.prompt}</div>
+          <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+            <PromptRichText
+              text={run.prompt}
+              catalog={promptCatalog}
+              onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+              onOpenRepoFiles={() => onOpenInspectorTool("files")}
+              onOpenTopology={() => onOpenInspectorTool("topology")}
+            />
+          </div>
           {run.cwdScope !== "." && (
             <div className={styles.userTurnMeta}>
               <span className="mono">{run.cwdScope}</span>
@@ -1305,7 +1321,6 @@ const RunTurn = memo(function RunTurn({
               <MarkdownView
                 content={thoughtText}
                 onOpenFile={onOpenFile}
-                onOpenSnippet={onOpenSnippet}
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
               />
@@ -1345,7 +1360,6 @@ const RunTurn = memo(function RunTurn({
           <MarkdownView
             content={assistantText}
             onOpenFile={onOpenFile}
-            onOpenSnippet={onOpenSnippet}
             knownFileRefs={knownFileRefs}
             mountedSlugs={mountedSlugs}
           />
@@ -1413,7 +1427,19 @@ export function TaskDetailView({
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const repoStacks = useVaelStore((s) => s.repoStacks);
+  const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+
+  const promptCatalog = useMemo<PromptReferenceCatalog>(() => {
+    const slashCommands = agents.flatMap((a) => a.commands ?? []);
+    return {
+      mountedRepos: task.mounts,
+      repos,
+      repoStacks,
+      globalSkills,
+      slashCommands,
+    };
+  }, [task.mounts, repos, repoStacks, globalSkills, agents]);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(task.title);
@@ -1550,19 +1576,6 @@ export function TaskDetailView({
         label,
         startLine: ref.startLine,
         endLine: ref.endLine,
-      });
-    },
-    [onOpenPreview, task.id],
-  );
-
-  const handleOpenSnippetPreview = useCallback(
-    (snippet: { content: string; language: string; title: string }) => {
-      onOpenPreview({
-        kind: "snippet",
-        taskId: task.id,
-        title: snippet.title,
-        language: snippet.language,
-        content: snippet.content,
       });
     },
     [onOpenPreview, task.id],
@@ -2142,10 +2155,10 @@ export function TaskDetailView({
             skillPathByNamespacedName={skillPathByNamespacedName}
             knownFileRefs={knownFileRefs}
             mountedSlugs={activeMountSlugs}
+            promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
             onRetryRun={handleRetryRun}
             onOpenFile={handleOpenFilePreview}
-            onOpenSnippet={handleOpenSnippetPreview}
             onOpenToolOutput={handleOpenToolOutputPreview}
             onOpenInspectorTool={onOpenInspectorTool}
           />
@@ -2164,11 +2177,11 @@ export function TaskDetailView({
       skillPathByNamespacedName,
       knownFileRefs,
       activeMountSlugs,
+      promptCatalog,
       isClosed,
       activeRun,
       handleRetryRun,
       handleOpenFilePreview,
-      handleOpenSnippetPreview,
       handleOpenToolOutputPreview,
       onOpenInspectorTool,
     ],
@@ -2190,8 +2203,19 @@ export function TaskDetailView({
 
   const taskPermissions = pendingPermissions.filter((p) => p.taskId === task.id);
 
-  const runIds = new Set(task.runs.map((r) => r.id));
-  const orphanDecisions = task.decisions.filter((d) => !runIds.has(d.runId));
+  const renderedRunIds = new Set(visibleRuns.map((r) => r.id));
+  const knownRunIds = new Set([
+    ...task.runs.map((r) => r.id),
+    ...(task.runIndex ?? []).map((r) => r.id),
+  ]);
+  // Surface a decision in the timeline tail only when it is still pending on an off-screen run,
+  // or when it truly has no owning run anywhere in the task history. Resolved decisions from
+  // earlier unloaded turns stay attached to their historical turn once paged in.
+  const tailDecisions = task.decisions.filter((d) => {
+    if (renderedRunIds.has(d.runId)) return false;
+    if (d.status === "pending") return true;
+    return !knownRunIds.has(d.runId) && !task.hasMoreRuns;
+  });
 
   return (
     <div className={styles.threadShell}>
@@ -2749,7 +2773,6 @@ export function TaskDetailView({
                   <MarkdownView
                     content={task.specMd}
                     onOpenFile={handleOpenFilePreview}
-                    onOpenSnippet={handleOpenSnippetPreview}
                     knownFileRefs={knownFileRefs}
                     mountedSlugs={activeMountSlugs}
                   />
@@ -2774,7 +2797,7 @@ export function TaskDetailView({
             )}
 
             <div className={styles.timelineTail}>
-              {orphanDecisions.map((d) => (
+              {tailDecisions.map((d) => (
                 <DecisionCard
                   key={d.id}
                   decision={d}

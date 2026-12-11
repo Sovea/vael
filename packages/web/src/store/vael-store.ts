@@ -57,13 +57,6 @@ export type InspectorPreviewPayload =
       endLine?: number;
     }
   | {
-      kind: "snippet";
-      taskId: string;
-      title: string;
-      language: string;
-      content: string;
-    }
-  | {
       kind: "tool_output";
       taskId: string;
       toolName: string;
@@ -203,8 +196,6 @@ function previewIdentityKey(payload: InspectorPreviewPayload): string {
   switch (payload.kind) {
     case "file":
       return `file:${payload.taskId}:${payload.filePath}`;
-    case "snippet":
-      return `snippet:${payload.taskId}:${payload.title}:${payload.content.length}`;
     case "tool_output":
       return `tool:${payload.taskId}:${payload.toolName}:${(payload.inputText ?? "").slice(0, 64)}`;
   }

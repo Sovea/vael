@@ -106,6 +106,7 @@ function FileDiffCard({
               patch={file.patch}
               disableWorkerPool={true}
               options={{
+                preferredHighlighter: "highlights",
                 diffStyle,
                 themeType: theme,
                 diffIndicators: "classic",

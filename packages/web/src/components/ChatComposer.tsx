@@ -24,7 +24,8 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
@@ -32,6 +33,11 @@ import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
+import {
+  ComposerEditor,
+  type ComposerEditorHandle,
+  type ComposerTriggerMatch,
+} from "./ComposerEditor.js";
 import { PERMISSION_MODE_META, VaelSelect } from "./Primitives.js";
 import {
   EffortSignalMeter,
@@ -94,8 +100,6 @@ export interface ChatComposerSubmitPayload {
   nodeId?: string;
   initialRepos: string[];
 }
-
-type TriggerPrefix = "@" | "/" | "$";
 
 interface TriggerCandidate {
   section: string;
@@ -184,23 +188,18 @@ export function ChatComposer({
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [addRepoDialogOpen, setAddRepoDialogOpen] = useState(false);
   const [repoSearch, setRepoSearch] = useState("");
-  const [triggerState, setTriggerState] = useState<{
-    trigger: TriggerPrefix;
-    start: number;
-    end: number;
-    query: string;
-  } | null>(null);
+  const [triggerState, setTriggerState] = useState<ComposerTriggerMatch | null>(null);
   const [triggerIdx, setTriggerIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<ComposerEditorHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (preferredCwdScope) {
       setCwdScope(preferredCwdScope);
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
     }
   }, [preferredCwdScope]);
 
@@ -264,15 +263,16 @@ export function ChatComposer({
 
   useEffect(() => {
     if (mode === "draft") {
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
     }
   }, [mode]);
 
   useEffect(() => {
     if (prefillPrompt) {
       setPrompt(prefillPrompt);
+      editorRef.current?.setText(prefillPrompt);
       onPrefillConsumed?.();
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
     }
   }, [prefillPrompt, onPrefillConsumed]);
 
@@ -280,21 +280,24 @@ export function ChatComposer({
     if (prefillRepos && prefillRepos.length > 0) {
       setSelectedRepos((prev) => Array.from(new Set([...prev, ...prefillRepos])));
       onPrefillReposConsumed?.();
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
     }
   }, [prefillRepos, onPrefillReposConsumed]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: prompt triggers height measurement
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
-  }, [prompt]);
 
   const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
   const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
+
+  const promptCatalog = useMemo<PromptReferenceCatalog>(
+    () => ({
+      mountedRepos,
+      repos,
+      repoStacks,
+      globalSkills,
+      slashCommands: activeProvider?.commands ?? [],
+    }),
+    [mountedRepos, repos, repoStacks, globalSkills, activeProvider?.commands],
+  );
 
   // Sync rail tab & focus search when popover opens
   useEffect(() => {
@@ -785,35 +788,40 @@ export function ChatComposer({
     onToggleInspector,
   ]);
 
-  function detectTriggerAtCursor(text: string, cursor: number) {
-    const before = text.slice(0, cursor);
-    const match = before.match(/(?:^|\s)([@/$])([a-zA-Z0-9._-]*)$/);
-    if (!match?.[1]) {
-      setTriggerState(null);
-      return;
+  const handleTriggerChange = useCallback((match: ComposerTriggerMatch | null) => {
+    setTriggerState((prev) => {
+      if (!match && !prev) return prev;
+      if (
+        match &&
+        prev &&
+        match.trigger === prev.trigger &&
+        match.query === prev.query &&
+        match.nodeKey === prev.nodeKey &&
+        match.startOffset === prev.startOffset &&
+        match.endOffset === prev.endOffset
+      ) {
+        return prev;
+      }
+      return match;
+    });
+    if (match) {
+      setTriggerIdx(0);
     }
-    const trigger = match[1] as TriggerPrefix;
-    const query = match[2] ?? "";
-    const start = cursor - query.length - 1;
-    setTriggerState({ trigger, start, end: cursor, query });
-    setTriggerIdx(0);
-  }
+  }, []);
 
   function applyTriggerCandidate(candidate: TriggerCandidate) {
     if (!triggerState) return;
-    const prefix = prompt.slice(0, triggerState.start);
-    const suffix = prompt.slice(triggerState.end);
+    const currentMatch = triggerState;
     setTriggerState(null);
 
     if (candidate.kind === "vael_cmd" && candidate.vaelAction) {
-      const cleanedPrompt = `${prefix}${suffix}`.replace(/^\s+/, "");
       if (candidate.vaelAction === "model") {
-        setPrompt(cleanedPrompt);
+        editorRef.current?.removeTrigger(currentMatch);
         setPickerOpen(true);
         return;
       }
       if (candidate.vaelAction === "mount") {
-        setPrompt(cleanedPrompt);
+        editorRef.current?.removeTrigger(currentMatch);
         if (mode === "draft") {
           setRepoPickerOpen(true);
         } else {
@@ -822,11 +830,12 @@ export function ChatComposer({
         return;
       }
       if (candidate.vaelAction === "diff") {
-        setPrompt(cleanedPrompt);
+        editorRef.current?.removeTrigger(currentMatch);
         onToggleInspector?.();
         return;
       }
       if (candidate.vaelAction === "new") {
+        editorRef.current?.clear();
         setPrompt("");
         openNewTaskDraft();
         return;
@@ -834,17 +843,30 @@ export function ChatComposer({
     }
 
     if (candidate.kind === "profile" && candidate.profile) {
-      const cleanedPrompt = `${prefix}${suffix}`;
-      setPrompt(cleanedPrompt);
+      editorRef.current?.removeTrigger(currentMatch);
       handleSelectProfile(candidate.profile);
-      requestAnimationFrame(() => textareaRef.current?.focus());
+      requestAnimationFrame(() => editorRef.current?.focus());
       return;
     }
 
-    const insertion = `${candidate.token} `;
-    const nextPrompt = `${prefix}${insertion}${suffix}`;
-    const nextCursor = prefix.length + insertion.length;
-    setPrompt(nextPrompt);
+    const refKind: PromptReferenceKind =
+      candidate.kind === "repo_skill" || candidate.kind === "global_skill"
+        ? "skill"
+        : candidate.kind === "stack"
+          ? "stack"
+          : candidate.kind === "repo"
+            ? "repo"
+            : "command";
+    const sigil = (candidate.token[0] ?? "$") as "$" | "@" | "/";
+    const name = candidate.token.slice(1);
+
+    editorRef.current?.insertReference(currentMatch, {
+      kind: refKind,
+      raw: candidate.token,
+      sigil,
+      name,
+      tooltip: candidate.subtitle,
+    });
 
     if ((candidate.kind === "stack" || candidate.kind === "repo") && candidate.repoSlugs) {
       if (mode === "draft") {
@@ -867,14 +889,6 @@ export function ChatComposer({
         }
       }
     }
-
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCursor, nextCursor);
-      }
-    });
   }
 
   async function submitMessage() {
@@ -896,6 +910,7 @@ export function ChatComposer({
         nodeId: selectedNodeId || undefined,
         initialRepos: selectedRepos,
       });
+      editorRef.current?.clear();
       setPrompt("");
       if (mode === "draft") {
         setSelectedRepos([]);
@@ -907,40 +922,52 @@ export function ChatComposer({
     }
   }
 
-  function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (triggerState) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setTriggerState(null);
-        return;
-      }
-      if (triggerCandidates.length > 0) {
-        if (e.key === "ArrowDown") {
-          e.preventDefault();
-          setTriggerIdx((prev) => (prev + 1) % triggerCandidates.length);
-          return;
-        }
-        if (e.key === "ArrowUp") {
-          e.preventDefault();
-          setTriggerIdx((prev) => (prev - 1 + triggerCandidates.length) % triggerCandidates.length);
-          return;
-        }
-        if ((e.key === "Enter" || e.key === "Tab") && !e.nativeEvent.isComposing) {
-          const chosen = triggerCandidates[triggerIdx];
-          if (chosen) {
-            e.preventDefault();
-            applyTriggerCandidate(chosen);
-            return;
-          }
-        }
-      }
-    }
+  const latestNavHandlersRef = useRef({
+    triggerCandidates,
+    triggerIdx,
+    applyTriggerCandidate,
+    submitMessage,
+  });
+  latestNavHandlersRef.current = {
+    triggerCandidates,
+    triggerIdx,
+    applyTriggerCandidate,
+    submitMessage,
+  };
 
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void submitMessage();
+  const handleTriggerNav = useCallback((action: "up" | "down" | "confirm" | "close") => {
+    const {
+      triggerCandidates: cands,
+      triggerIdx: idx,
+      applyTriggerCandidate: apply,
+    } = latestNavHandlersRef.current;
+    if (action === "close") {
+      setTriggerState(null);
+      return;
     }
-  }
+    if (cands.length === 0) return;
+    if (action === "down") {
+      setTriggerIdx((prev) => (prev + 1) % cands.length);
+      return;
+    }
+    if (action === "up") {
+      setTriggerIdx((prev) => (prev - 1 + cands.length) % cands.length);
+      return;
+    }
+    if (action === "confirm") {
+      const chosen = cands[idx];
+      if (chosen) apply(chosen);
+    }
+  }, []);
+
+  const handleEditorSubmit = useCallback(() => {
+    void latestNavHandlersRef.current.submitMessage();
+  }, []);
+
+  const handleEditorBlur = useCallback(() => {
+    // Delay close slightly so pointer click on a palette row succeeds
+    setTimeout(() => setTriggerState(null), 120);
+  }, []);
 
   const normalizedRepoSearch = repoSearch.trim().toLowerCase();
   const filteredRepoStacks = useMemo(
@@ -1049,22 +1076,15 @@ export function ChatComposer({
                     >
                       <span className={ws.mentionRowMain}>
                         {cand.kind === "stack" ? (
-                          <Layers size={14} color="var(--brand-gold)" />
+                          <Layers size={14} color="var(--ref-stack-fg)" />
                         ) : cand.kind === "repo" ? (
-                          <FolderGit2 size={14} color="var(--text-secondary)" />
+                          <FolderGit2 size={14} color="var(--ref-repo-fg)" />
                         ) : cand.kind === "profile" ||
                           cand.kind === "repo_skill" ||
                           cand.kind === "global_skill" ? (
-                          <Sparkles
-                            size={14}
-                            color={
-                              cand.kind === "repo_skill"
-                                ? "var(--status-review)"
-                                : "var(--brand-gold)"
-                            }
-                          />
+                          <Sparkles size={14} color="var(--ref-skill-fg)" />
                         ) : (
-                          <Terminal size={13} color="var(--text-secondary)" />
+                          <Terminal size={13} color="var(--ref-cmd-fg)" />
                         )}
                         <span className={ws.mentionRowText}>
                           <span className={`${ws.mentionRowTitle} mono`}>{cand.title}</span>
@@ -1108,25 +1128,16 @@ export function ChatComposer({
           </div>
         )}
 
-        <textarea
-          ref={textareaRef}
-          className={styles.composerTextarea}
-          rows={mode === "draft" ? 3 : 2}
-          value={prompt}
-          onChange={(e) => {
-            const val = e.target.value;
-            setPrompt(val);
-            detectTriggerAtCursor(val, e.target.selectionStart ?? val.length);
-          }}
-          onClick={(e) => {
-            const el = e.currentTarget;
-            detectTriggerAtCursor(el.value, el.selectionStart ?? el.value.length);
-          }}
-          onBlur={() => {
-            // Delay close slightly so pointer click on a palette row succeeds
-            setTimeout(() => setTriggerState(null), 120);
-          }}
-          onKeyDown={handleKeyDown}
+        <ComposerEditor
+          ref={editorRef}
+          minRows={mode === "draft" ? 3 : 2}
+          catalog={promptCatalog}
+          triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
+          onChange={setPrompt}
+          onTriggerChange={handleTriggerChange}
+          onTriggerNav={handleTriggerNav}
+          onSubmit={handleEditorSubmit}
+          onBlur={handleEditorBlur}
           placeholder={
             mode === "draft"
               ? "Describe what to ship — @ repos & stacks, / commands, $ skills"
@@ -1138,7 +1149,7 @@ export function ChatComposer({
           <div className={ws.stagedRibbon}>
             {selectedRepos.map((slug) => (
               <span key={slug} className={ws.stagedChip}>
-                <FolderGit2 size={11} color="var(--status-review)" />
+                <FolderGit2 size={11} color="var(--ref-repo-fg)" />
                 <span className="mono">{slug}</span>
                 <button
                   type="button"

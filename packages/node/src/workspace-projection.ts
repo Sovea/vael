@@ -1,4 +1,14 @@
-import { access, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -16,15 +26,24 @@ const INSTRUCTION_CANDIDATES = [
   ".github/copilot-instructions.md",
 ];
 
-const SKILL_ROOT_CANDIDATES = [".agents/skills", ".claude/skills", ".codex/skills"] as const;
+const SKILL_ROOT_CANDIDATES = [
+  ".agents/skills",
+  ".claude/skills",
+  ".codex/skills",
+  ".gemini/skills",
+] as const;
 
-const GLOBAL_SKILL_ROOTS = SKILL_ROOT_CANDIDATES.map((rel) => ({
-  rel,
-  label: `~/${rel}`,
-}));
+const GLOBAL_SKILL_ROOTS = [
+  { rel: ".agents/skills", label: "~/.agents/skills" },
+  { rel: ".claude/skills", label: "~/.claude/skills" },
+  { rel: ".codex/skills", label: "~/.codex/skills" },
+  { rel: ".gemini/config/skills", label: "~/.gemini/config/skills" },
+  { rel: ".gemini/skills", label: "~/.gemini/skills" },
+] as const;
 
 export async function discoverGlobalSkills(homeDir = os.homedir()): Promise<GlobalSkillRecord[]> {
-  const seen = new Set<string>();
+  const seenNames = new Set<string>();
+  const seenCanonicalPaths = new Set<string>();
   const skills: GlobalSkillRecord[] = [];
 
   for (const rootSpec of GLOBAL_SKILL_ROOTS) {
@@ -40,10 +59,13 @@ export async function discoverGlobalSkills(homeDir = os.homedir()): Promise<Glob
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       if (entry.name.startsWith(".")) continue;
-      if (seen.has(entry.name)) continue;
+      if (seenNames.has(entry.name)) continue;
 
       const skillFile = path.join(absRoot, entry.name, "SKILL.md");
       if (!(await exists(skillFile))) continue;
+
+      const canonicalFile = await realpath(skillFile).catch(() => path.resolve(skillFile));
+      if (seenCanonicalPaths.has(canonicalFile)) continue;
 
       let description = "";
       try {
@@ -53,7 +75,8 @@ export async function discoverGlobalSkills(homeDir = os.homedir()): Promise<Glob
         description = "";
       }
 
-      seen.add(entry.name);
+      seenNames.add(entry.name);
+      seenCanonicalPaths.add(canonicalFile);
       skills.push({
         name: entry.name,
         description,

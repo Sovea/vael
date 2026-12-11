@@ -11,11 +11,13 @@
   "dependencies": {
     "@base-ui/react": "^1.9.0",
     "@dagrejs/dagre": "^3.1.4",
+    "@lexical/react": "^0.54.0",
     "@pierre/diffs": "^1.7.2",
     "@pierre/highlights": "^0.6.0",
     "@pierre/words": "^0.3.0",
     "@vael/shared": "workspace:*",
     "@xyflow/react": "^13.0.3",
+    "lexical": "^0.54.0",
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

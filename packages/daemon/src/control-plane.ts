@@ -3426,6 +3426,125 @@ export class VaelControlPlane {
     return lines.join("\n");
   }
 
+  /**
+   * Resolves explicit `$skill` references in a user prompt against mounted workspace skills
+   * and the target node's global skills, returning a concise path-reference header so any
+   * ACP agent (Antigravity, Claude Code, Codex, OpenCode, etc.) can read the exact SKILL.md
+   * regardless of provider-specific `$` / `/` syntax or skill-root conventions.
+   */
+  private async buildReferencedSkillsBlock(
+    taskId: string,
+    nodeId: string,
+    cwdScope: string,
+    prompt: string,
+  ): Promise<string | null> {
+    if (!prompt.includes("$")) return null;
+
+    const tokenRegex = /(?<![a-zA-Z0-9_\\])\$([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+    const referencedTokens: string[] = [];
+    const seenTokens = new Set<string>();
+    for (const match of prompt.matchAll(tokenRegex)) {
+      const token = match[1];
+      if (!token) continue;
+      // Trim trailing punctuation like "." that may end a sentence ("Use $frontend-design.")
+      const cleaned = token.replace(/[._-]+$/, "");
+      if (!cleaned || seenTokens.has(cleaned)) continue;
+      seenTokens.add(cleaned);
+      referencedTokens.push(cleaned);
+    }
+    if (referencedTokens.length === 0) return null;
+
+    const mountRows = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const repoSkills: Array<{ mountSlug: string; skill: DiscoveredSkill }> = [];
+    for (const m of mountRows) {
+      let parsed: DiscoveredSkill[] = [];
+      try {
+        const raw = JSON.parse(m.discoveredSkillsJson) as unknown;
+        if (Array.isArray(raw)) parsed = raw as DiscoveredSkill[];
+      } catch {
+        parsed = [];
+      }
+      for (const skill of parsed) {
+        repoSkills.push({ mountSlug: m.mountSlug, skill });
+      }
+    }
+
+    const globalSkills = await this.listGlobalSkills(nodeId);
+    const scopedRepoSlug = cwdScope.startsWith("repos/")
+      ? cwdScope.slice("repos/".length).split("/")[0] || null
+      : null;
+
+    const formatRepoSkillPath = (mountSlug: string, skill: DiscoveredSkill): string => {
+      const expectedPrefix = `repos/${mountSlug}/`;
+      if (scopedRepoSlug === mountSlug && skill.skillFilePath.startsWith(expectedPrefix)) {
+        return skill.skillFilePath.slice(expectedPrefix.length);
+      }
+      if (cwdScope === "." || cwdScope === "") {
+        return skill.skillFilePath;
+      }
+      return path.join(skill.sourceDir, "SKILL.md");
+    };
+
+    const resolvedLines: string[] = [];
+    const seenPaths = new Set<string>();
+
+    for (const token of referencedTokens) {
+      const lower = token.toLowerCase();
+
+      // 1. Exact namespaced repo skill match (e.g. $zustron--release)
+      const byNamespaced = repoSkills.find(
+        (item) => item.skill.namespacedName.toLowerCase() === lower,
+      );
+      if (byNamespaced) {
+        const filePath = formatRepoSkillPath(byNamespaced.mountSlug, byNamespaced.skill);
+        if (!seenPaths.has(filePath)) {
+          seenPaths.add(filePath);
+          resolvedLines.push(`- \`$${byNamespaced.skill.namespacedName}\`: \`${filePath}\``);
+        }
+        continue;
+      }
+
+      // 2. Bare repo skill match (prefer current cwdScope repo, otherwise unique mounted match)
+      const bareRepoMatches = repoSkills.filter((item) => item.skill.name.toLowerCase() === lower);
+      const scopedMatch = scopedRepoSlug
+        ? bareRepoMatches.find((item) => item.mountSlug === scopedRepoSlug)
+        : undefined;
+      const chosenRepoMatch =
+        scopedMatch ?? (bareRepoMatches.length === 1 ? bareRepoMatches[0] : undefined);
+      if (chosenRepoMatch) {
+        const filePath = formatRepoSkillPath(chosenRepoMatch.mountSlug, chosenRepoMatch.skill);
+        if (!seenPaths.has(filePath)) {
+          seenPaths.add(filePath);
+          resolvedLines.push(`- \`$${token}\`: \`${filePath}\``);
+        }
+        continue;
+      }
+
+      // 3. Exact global skill match on the target execution node
+      const byGlobal = globalSkills.find((gs) => gs.name.toLowerCase() === lower);
+      if (byGlobal) {
+        const filePath = byGlobal.skillFilePath;
+        if (!seenPaths.has(filePath)) {
+          seenPaths.add(filePath);
+          resolvedLines.push(`- \`$${byGlobal.name}\`: \`${filePath}\``);
+        }
+      }
+    }
+
+    if (resolvedLines.length === 0) return null;
+
+    return [
+      "[Vael Referenced Skills]",
+      "The user explicitly referenced the following skill(s). Read each `SKILL.md` file before proceeding:",
+      ...resolvedLines,
+    ].join("\n");
+  }
+
   listProviderSessions(taskId: string): ProviderSessionRecord[] {
     return this.db
       .select()
@@ -3648,10 +3767,10 @@ export class VaelControlPlane {
       ? parseJsonArray(agentCfg.argsOverrideJson)
       : null;
 
-    // Compose profile guardrails & orchestration roster on fresh sessions without bloating resumed cache
-    let effectivePrompt = input.prompt;
+    // Compose profile guardrails & orchestration roster on fresh sessions without bloating resumed cache,
+    // and always resolve explicit `$skill` references into concrete SKILL.md paths for any ACP agent.
+    const prefixBlocks: string[] = [];
     if (!resumeProviderSessionId) {
-      const prefixBlocks: string[] = [];
       if (profile && (profile.readOnly || profile.instructions.trim().length > 0)) {
         const lines = [`[Vael Profile: ${profile.name} (${profile.id})]`];
         if (profile.readOnly) {
@@ -3686,10 +3805,22 @@ export class VaelControlPlane {
           );
         }
       }
-      if (prefixBlocks.length > 0) {
-        effectivePrompt = `${prefixBlocks.join("\n\n")}\n\n---\n\n${input.prompt}`;
-      }
     }
+
+    const referencedSkillsBlock = await this.buildReferencedSkillsBlock(
+      taskId,
+      nodeId,
+      input.cwdScope ?? ".",
+      input.prompt,
+    );
+    if (referencedSkillsBlock) {
+      prefixBlocks.push(referencedSkillsBlock);
+    }
+
+    const effectivePrompt =
+      prefixBlocks.length > 0
+        ? `${prefixBlocks.join("\n\n")}\n\n---\n\n${input.prompt}`
+        : input.prompt;
 
     const runRequest = {
       taskId,

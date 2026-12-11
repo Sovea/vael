@@ -1,0 +1,634 @@
+import { LexicalComposer } from "@lexical/react/LexicalComposer";
+import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
+import { ContentEditable } from "@lexical/react/LexicalContentEditable";
+import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
+import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
+import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
+import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
+import {
+  $createParagraphNode,
+  $createTextNode,
+  $getNodeByKey,
+  $getRoot,
+  $getSelection,
+  $isRangeSelection,
+  $isTextNode,
+  COMMAND_PRIORITY_HIGH,
+  DecoratorNode,
+  KEY_ARROW_DOWN_COMMAND,
+  KEY_ARROW_UP_COMMAND,
+  KEY_ENTER_COMMAND,
+  KEY_ESCAPE_COMMAND,
+  KEY_TAB_COMMAND,
+  type LexicalEditor,
+  type LexicalNode,
+  type NodeKey,
+  SELECTION_CHANGE_COMMAND,
+  type SerializedLexicalNode,
+  type Spread,
+  TextNode,
+} from "lexical";
+import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import {
+  type PromptReferenceCatalog,
+  type PromptReferenceKind,
+  tokenizePromptReferences,
+} from "../lib/prompt-tokens.js";
+import styles from "../styles/composer.module.css";
+import { ReferenceToken } from "./ReferenceToken.js";
+
+export type ComposerTriggerPrefix = "@" | "/" | "$";
+
+export interface ComposerTriggerMatch {
+  trigger: ComposerTriggerPrefix;
+  query: string;
+  nodeKey: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+export interface ComposerReferencePayload {
+  kind: PromptReferenceKind;
+  raw: string;
+  sigil: "$" | "@" | "/";
+  name: string;
+  tooltip?: string;
+}
+
+export interface ComposerEditorHandle {
+  focus: () => void;
+  clear: () => void;
+  setText: (text: string) => void;
+  removeTrigger: (match: ComposerTriggerMatch) => void;
+  insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
+}
+
+type SerializedReferenceNode = Spread<
+  {
+    refKind: PromptReferenceKind;
+    raw: string;
+    sigil: "$" | "@" | "/";
+    name: string;
+    tooltip: string;
+  },
+  SerializedLexicalNode
+>;
+
+export class ReferenceNode extends DecoratorNode<ReactNode> {
+  __refKind: PromptReferenceKind;
+  __raw: string;
+  __sigil: "$" | "@" | "/";
+  __name: string;
+  __tooltip: string;
+
+  static getType(): string {
+    return "vael-reference";
+  }
+
+  static clone(node: ReferenceNode): ReferenceNode {
+    return new ReferenceNode(
+      node.__refKind,
+      node.__raw,
+      node.__sigil,
+      node.__name,
+      node.__tooltip,
+      node.__key,
+    );
+  }
+
+  static importJSON(serialized: SerializedReferenceNode): ReferenceNode {
+    return new ReferenceNode(
+      serialized.refKind,
+      serialized.raw,
+      serialized.sigil,
+      serialized.name,
+      serialized.tooltip,
+    );
+  }
+
+  constructor(
+    refKind: PromptReferenceKind,
+    raw: string,
+    sigil: "$" | "@" | "/",
+    name: string,
+    tooltip = "",
+    key?: NodeKey,
+  ) {
+    super(key);
+    this.__refKind = refKind;
+    this.__raw = raw;
+    this.__sigil = sigil;
+    this.__name = name;
+    this.__tooltip = tooltip;
+  }
+
+  exportJSON(): SerializedReferenceNode {
+    return {
+      type: "vael-reference",
+      version: 1,
+      refKind: this.__refKind,
+      raw: this.__raw,
+      sigil: this.__sigil,
+      name: this.__name,
+      tooltip: this.__tooltip,
+    };
+  }
+
+  createDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = styles.vrefDecoratorHost ?? "";
+    return span;
+  }
+
+  updateDOM(): boolean {
+    return false;
+  }
+
+  isInline(): boolean {
+    return true;
+  }
+
+  isKeyboardSelectable(): boolean {
+    return true;
+  }
+
+  getTextContent(): string {
+    return this.__raw;
+  }
+
+  decorate(): ReactNode {
+    return <ReferenceToken kind={this.__refKind} name={this.__name} tooltip={this.__tooltip} />;
+  }
+}
+
+function $createReferenceNode(payload: ComposerReferencePayload): ReferenceNode {
+  return new ReferenceNode(
+    payload.kind,
+    payload.raw,
+    payload.sigil,
+    payload.name,
+    payload.tooltip ?? "",
+  );
+}
+
+function serializeRootToPrompt(): string {
+  const root = $getRoot();
+  const paragraphs = root.getChildren();
+  return paragraphs.map((p) => p.getTextContent()).join("\n");
+}
+
+function hydrateRootFromPrompt(text: string, catalog: PromptReferenceCatalog): void {
+  const root = $getRoot();
+  root.clear();
+  const lines = text.split("\n");
+  for (const line of lines) {
+    const p = $createParagraphNode();
+    const segments = tokenizePromptReferences(line, catalog);
+    for (const seg of segments) {
+      if (seg.kind === "text") {
+        if (seg.raw.length > 0) {
+          p.append($createTextNode(seg.raw));
+        }
+      } else {
+        p.append(
+          $createReferenceNode({
+            kind: seg.kind,
+            raw: seg.raw,
+            sigil: seg.sigil,
+            name: seg.name,
+            tooltip: seg.tooltip,
+          }),
+        );
+      }
+    }
+    root.append(p);
+  }
+  root.selectEnd();
+}
+
+function detectTriggerInSelection(): ComposerTriggerMatch | null {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || !selection.isCollapsed()) return null;
+
+  const anchorNode = selection.anchor.getNode();
+  if (!$isTextNode(anchorNode)) return null;
+
+  const offset = selection.anchor.offset;
+  const textBefore = anchorNode.getTextContent().slice(0, offset);
+  const match = textBefore.match(/(?:^|[\s([{"'])([@/$])([a-zA-Z0-9._-]*)$/);
+  if (!match?.[1]) return null;
+
+  const trigger = match[1] as ComposerTriggerPrefix;
+  const query = match[2] ?? "";
+  const startOffset = offset - query.length - 1;
+
+  // Slash commands only trigger at the very beginning of a line/paragraph
+  if (trigger === "/") {
+    const beforeTrigger = textBefore.slice(0, startOffset);
+    if (beforeTrigger.trim().length > 0) return null;
+    let prevSibling: LexicalNode | null = anchorNode.getPreviousSibling();
+    while (prevSibling) {
+      if (prevSibling.getTextContent().trim().length > 0) return null;
+      prevSibling = prevSibling.getPreviousSibling();
+    }
+  }
+
+  return {
+    trigger,
+    query,
+    nodeKey: anchorNode.getKey(),
+    startOffset,
+    endOffset: offset,
+  };
+}
+
+interface BridgePluginProps {
+  editorHandleRef: React.MutableRefObject<ComposerEditorHandle | null>;
+  catalogRef: React.MutableRefObject<PromptReferenceCatalog>;
+  triggerOpenRef: React.MutableRefObject<boolean>;
+  onTriggerChange: (match: ComposerTriggerMatch | null) => void;
+  onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
+  onSubmit: () => void;
+  onBlur: () => void;
+}
+
+function ComposerBridgePlugin({
+  editorHandleRef,
+  catalogRef,
+  triggerOpenRef,
+  onTriggerChange,
+  onTriggerNav,
+  onSubmit,
+  onBlur,
+}: BridgePluginProps) {
+  const [editor] = useLexicalComposerContext();
+
+  // Keep imperative handle bound to this LexicalEditor instance
+  useEffect(() => {
+    editorHandleRef.current = {
+      focus: () => {
+        editor.focus();
+      },
+      clear: () => {
+        editor.update(() => {
+          const root = $getRoot();
+          root.clear();
+          const p = $createParagraphNode();
+          root.append(p);
+          p.selectStart();
+        });
+      },
+      setText: (text: string) => {
+        editor.update(() => {
+          hydrateRootFromPrompt(text, catalogRef.current);
+        });
+      },
+      removeTrigger: (match: ComposerTriggerMatch) => {
+        editor.update(() => {
+          const node = $getNodeByKey(match.nodeKey);
+          if (!$isTextNode(node)) return;
+          const content = node.getTextContent();
+          const before = content.slice(0, match.startOffset);
+          const after = content.slice(match.endOffset);
+          const next = `${before}${after}`;
+          if (next.length === 0) {
+            node.remove();
+          } else {
+            node.setTextContent(next);
+            node.select(before.length, before.length);
+          }
+        });
+      },
+      insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) => {
+        editor.update(() => {
+          const node = $getNodeByKey(match.nodeKey);
+          if (!$isTextNode(node)) return;
+          const content = node.getTextContent();
+          const before = content.slice(0, match.startOffset);
+          const after = content.slice(match.endOffset);
+
+          const refNode = $createReferenceNode(refPayload);
+          const trailingText = after.startsWith(" ") ? after : ` ${after}`;
+          const afterNode = $createTextNode(trailingText);
+
+          if (before.length > 0) {
+            node.setTextContent(before);
+            node.insertAfter(refNode);
+            refNode.insertAfter(afterNode);
+          } else {
+            node.replace(refNode);
+            refNode.insertAfter(afterNode);
+          }
+          afterNode.select(1, 1);
+        });
+        editor.focus();
+      },
+    };
+    return () => {
+      editorHandleRef.current = null;
+    };
+  }, [editor, editorHandleRef, catalogRef]);
+
+  // Auto-convert completed reference tokens (e.g. typed with trailing space/punctuation or pasted)
+  useEffect(() => {
+    return editor.registerNodeTransform(TextNode, (textNode) => {
+      if (editor.isComposing()) return;
+      const text = textNode.getTextContent();
+      if (!text.includes("$") && !text.includes("@") && !text.includes("/")) return;
+
+      const selection = $getSelection();
+      const caretInThisNode =
+        $isRangeSelection(selection) &&
+        selection.isCollapsed() &&
+        selection.anchor.getNode().getKey() === textNode.getKey()
+          ? selection.anchor.offset
+          : null;
+
+      const segments = tokenizePromptReferences(text, catalogRef.current);
+      // Find first matched reference that is NOT currently being actively edited at its end
+      let hasConvertible = false;
+      for (const seg of segments) {
+        if (seg.kind === "text") continue;
+        const segEnd = seg.start + seg.raw.length;
+        // For slash commands, verify no previous non-empty sibling exists on this paragraph
+        if (seg.kind === "command") {
+          let prev: LexicalNode | null = textNode.getPreviousSibling();
+          let blocked = false;
+          while (prev) {
+            if (prev.getTextContent().trim().length > 0) {
+              blocked = true;
+              break;
+            }
+            prev = prev.getPreviousSibling();
+          }
+          if (blocked) continue;
+        }
+        // Only auto-convert if caret is NOT sitting right at the end of the token without a delimiter
+        const delimiterAfter = text.slice(segEnd);
+        const isStillTypingAtEnd = caretInThisNode === segEnd && delimiterAfter.length === 0;
+        if (!isStillTypingAtEnd) {
+          hasConvertible = true;
+          break;
+        }
+      }
+      if (!hasConvertible) return;
+
+      // Replace textNode with mixed TextNode + ReferenceNode sequence while preserving caret
+      const replacementNodes: LexicalNode[] = [];
+      let targetNode: TextNode | null = null;
+      let targetOffset = 0;
+
+      for (const seg of segments) {
+        const segEnd = seg.start + seg.raw.length;
+        if (seg.kind === "text") {
+          const tn = $createTextNode(seg.raw);
+          replacementNodes.push(tn);
+          if (
+            caretInThisNode !== null &&
+            caretInThisNode >= seg.start &&
+            caretInThisNode <= segEnd
+          ) {
+            targetNode = tn;
+            targetOffset = caretInThisNode - seg.start;
+          }
+        } else {
+          const delimiterAfter = text.slice(segEnd);
+          const isStillTypingAtEnd = caretInThisNode === segEnd && delimiterAfter.length === 0;
+          if (isStillTypingAtEnd) {
+            const tn = $createTextNode(seg.raw);
+            replacementNodes.push(tn);
+            targetNode = tn;
+            targetOffset = seg.raw.length;
+          } else {
+            replacementNodes.push(
+              $createReferenceNode({
+                kind: seg.kind,
+                raw: seg.raw,
+                sigil: seg.sigil,
+                name: seg.name,
+                tooltip: seg.tooltip,
+              }),
+            );
+          }
+        }
+      }
+
+      if (replacementNodes.length === 0) return;
+      const first = replacementNodes[0];
+      if (!first) return;
+      textNode.replace(first);
+      let cursorNode: LexicalNode = first;
+      for (let i = 1; i < replacementNodes.length; i += 1) {
+        const next = replacementNodes[i];
+        if (!next) continue;
+        cursorNode.insertAfter(next);
+        cursorNode = next;
+      }
+
+      if (targetNode) {
+        targetNode.select(targetOffset, targetOffset);
+      } else if (caretInThisNode !== null) {
+        const last = replacementNodes[replacementNodes.length - 1];
+        if ($isTextNode(last)) {
+          last.selectEnd();
+        } else if (last) {
+          last.selectNext(0, 0);
+        }
+      }
+    });
+  }, [editor, catalogRef]);
+
+  // Trigger detection on selection changes & blur
+  useEffect(() => {
+    const unregisterSelection = editor.registerCommand(
+      SELECTION_CHANGE_COMMAND,
+      () => {
+        onTriggerChange(detectTriggerInSelection());
+        return false;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const unregisterDown = editor.registerCommand(
+      KEY_ARROW_DOWN_COMMAND,
+      (event) => {
+        if (!triggerOpenRef.current) return false;
+        event?.preventDefault();
+        onTriggerNav("down");
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const unregisterUp = editor.registerCommand(
+      KEY_ARROW_UP_COMMAND,
+      (event) => {
+        if (!triggerOpenRef.current) return false;
+        event?.preventDefault();
+        onTriggerNav("up");
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const unregisterTab = editor.registerCommand(
+      KEY_TAB_COMMAND,
+      (event) => {
+        if (!triggerOpenRef.current) return false;
+        event?.preventDefault();
+        onTriggerNav("confirm");
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const unregisterEscape = editor.registerCommand(
+      KEY_ESCAPE_COMMAND,
+      (event) => {
+        if (!triggerOpenRef.current) return false;
+        event?.preventDefault();
+        onTriggerNav("close");
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const unregisterEnter = editor.registerCommand(
+      KEY_ENTER_COMMAND,
+      (event: KeyboardEvent | null) => {
+        if (event?.isComposing || editor.isComposing()) return false;
+        if (triggerOpenRef.current) {
+          event?.preventDefault();
+          onTriggerNav("confirm");
+          return true;
+        }
+        if (event && !event.shiftKey) {
+          event.preventDefault();
+          onSubmit();
+          return true;
+        }
+        return false;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
+    const rootEl = editor.getRootElement();
+    const handleBlur = () => onBlur();
+    rootEl?.addEventListener("blur", handleBlur);
+
+    return () => {
+      unregisterSelection();
+      unregisterDown();
+      unregisterUp();
+      unregisterTab();
+      unregisterEscape();
+      unregisterEnter();
+      rootEl?.removeEventListener("blur", handleBlur);
+    };
+  }, [editor, triggerOpenRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
+
+  return null;
+}
+
+export interface ComposerEditorProps {
+  placeholder: string;
+  minRows?: 2 | 3;
+  catalog: PromptReferenceCatalog;
+  triggerOpen: boolean;
+  onChange: (plainText: string) => void;
+  onTriggerChange: (match: ComposerTriggerMatch | null) => void;
+  onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
+  onSubmit: () => void;
+  onBlur: () => void;
+}
+
+export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorProps>(
+  function ComposerEditor(
+    {
+      placeholder,
+      minRows = 2,
+      catalog,
+      triggerOpen,
+      onChange,
+      onTriggerChange,
+      onTriggerNav,
+      onSubmit,
+      onBlur,
+    },
+    ref,
+  ) {
+    const editorHandleRef = useRef<ComposerEditorHandle | null>(null);
+    const catalogRef = useRef<PromptReferenceCatalog>(catalog);
+    catalogRef.current = catalog;
+    const triggerOpenRef = useRef(triggerOpen);
+    triggerOpenRef.current = triggerOpen;
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => editorHandleRef.current?.focus(),
+        clear: () => editorHandleRef.current?.clear(),
+        setText: (text: string) => editorHandleRef.current?.setText(text),
+        removeTrigger: (match: ComposerTriggerMatch) =>
+          editorHandleRef.current?.removeTrigger(match),
+        insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) =>
+          editorHandleRef.current?.insertReference(match, refPayload),
+      }),
+      [],
+    );
+
+    const initialConfig = useMemo(
+      () => ({
+        namespace: "VaelComposer",
+        nodes: [ReferenceNode],
+        onError: (err: Error) => {
+          console.error("[VaelComposer]", err);
+        },
+        theme: {
+          paragraph: styles.composerParagraph,
+        },
+      }),
+      [],
+    );
+
+    const handleLexicalChange = (
+      editorState: Parameters<Parameters<typeof OnChangePlugin>[0]["onChange"]>[0],
+      _editor: LexicalEditor,
+    ) => {
+      editorState.read(() => {
+        const text = serializeRootToPrompt();
+        onChange(text);
+        onTriggerChange(detectTriggerInSelection());
+      });
+    };
+
+    return (
+      <LexicalComposer initialConfig={initialConfig}>
+        <div className={styles.composerEditorShell}>
+          <PlainTextPlugin
+            contentEditable={
+              <ContentEditable
+                className={styles.composerEditable}
+                data-rows={String(minRows)}
+                aria-placeholder={placeholder}
+                placeholder={<div className={styles.composerPlaceholder}>{placeholder}</div>}
+              />
+            }
+            ErrorBoundary={LexicalErrorBoundary}
+          />
+          <HistoryPlugin />
+          <OnChangePlugin onChange={handleLexicalChange} ignoreSelectionChange />
+          <ComposerBridgePlugin
+            editorHandleRef={editorHandleRef}
+            catalogRef={catalogRef}
+            triggerOpenRef={triggerOpenRef}
+            onTriggerChange={onTriggerChange}
+            onTriggerNav={onTriggerNav}
+            onSubmit={onSubmit}
+            onBlur={onBlur}
+          />
+        </div>
+      </LexicalComposer>
+    );
+  },
+);

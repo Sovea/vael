@@ -17,7 +17,6 @@ export interface MarkdownViewProps {
   mode?: "static" | "streaming";
   className?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenSnippet?: (snippet: { content: string; language: string; title: string }) => void;
   /** Exact known workspace/diff/instruction/skill file paths that inline code spans may link to */
   knownFileRefs?: ReadonlySet<string>;
   /** Active mount slugs for explicit `repos/<slug>/...` inline code references */
@@ -114,39 +113,23 @@ function isVerifiedInlineFileRef(
   return null;
 }
 
-function extractCodeBlockInfo(blockEl: HTMLElement): { content: string; language: string } {
-  const codeEl = blockEl.querySelector("code");
-  const content = (codeEl?.textContent ?? blockEl.textContent ?? "").replace(/\n$/, "");
-  const dataLang =
-    blockEl.getAttribute("data-language") ?? codeEl?.getAttribute("data-language") ?? "";
-  if (dataLang.trim()) {
-    return { content, language: dataLang.trim() };
-  }
-  const className = codeEl?.className ?? blockEl.className ?? "";
-  const match = /language-([a-z0-9_+-]+)/i.exec(className);
-  return { content, language: match?.[1] ?? "text" };
-}
-
 /**
  * Isolated Markdown renderer wrapping @pierre/words (WASM incremental parser)
  * with native CJK support, shared @pierre/highlights syntax highlighting,
- * and optional Side Panel linkage for file links, verified file refs, and code blocks.
+ * and optional Side Panel linkage for file links and verified inline file refs.
  */
 export function MarkdownView({
   content,
   mode = "static",
   className,
   onOpenFile,
-  onOpenSnippet,
   knownFileRefs,
   mountedSlugs,
 }: MarkdownViewProps) {
   const theme = useVaelStore((s) => s.theme);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onOpenFileRef = useRef(onOpenFile);
-  const onOpenSnippetRef = useRef(onOpenSnippet);
   onOpenFileRef.current = onOpenFile;
-  onOpenSnippetRef.current = onOpenSnippet;
 
   const plugins = useMemo(
     () => ({
@@ -157,14 +140,13 @@ export function MarkdownView({
     [theme],
   );
 
-  // Enhance rendered DOM: mark file links, verified inline file refs, and code block hover actions
+  // Enhance rendered DOM: mark file links and verified inline file refs
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-enhance rendered DOM whenever markdown content or known refs change
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
 
     const canOpenFile = Boolean(onOpenFileRef.current);
-    const canOpenSnippet = Boolean(onOpenSnippetRef.current);
 
     // 1. Tag file links vs external links
     const links = root.querySelectorAll<HTMLAnchorElement>('a[data-markdown="a"], a[href]');
@@ -198,52 +180,6 @@ export function MarkdownView({
         el.removeAttribute("data-vael-file-ref");
         el.removeAttribute("role");
         el.removeAttribute("tabindex");
-      }
-    }
-
-    // 3. Inject subtle hover action buttons (Copy + Open in panel) onto fenced code blocks
-    if (canOpenSnippet) {
-      const blocks = root.querySelectorAll<HTMLElement>('[data-markdown="code-block"]');
-      let blockIdx = 0;
-      for (const block of blocks) {
-        blockIdx += 1;
-        if (block.querySelector(".vael-code-actions")) continue;
-        const idxSnapshot = blockIdx;
-        const bar = document.createElement("div");
-        bar.className = "vael-code-actions";
-
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "vael-code-action-btn";
-        copyBtn.textContent = "Copy";
-        copyBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const { content: codeText } = extractCodeBlockInfo(block);
-          void navigator.clipboard.writeText(codeText).then(() => {
-            copyBtn.textContent = "Copied";
-            window.setTimeout(() => {
-              copyBtn.textContent = "Copy";
-            }, 1400);
-          });
-        });
-
-        const openBtn = document.createElement("button");
-        openBtn.type = "button";
-        openBtn.className = "vael-code-action-btn";
-        openBtn.textContent = "Open in panel";
-        openBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const { content: codeText, language } = extractCodeBlockInfo(block);
-          onOpenSnippetRef.current?.({
-            content: codeText,
-            language,
-            title: language !== "text" ? `Snippet (${language})` : `Snippet #${idxSnapshot}`,
-          });
-        });
-
-        bar.appendChild(copyBtn);
-        bar.appendChild(openBtn);
-        block.appendChild(bar);
       }
     }
   }, [content, knownFileRefs, mountedSlugs, mode]);
@@ -309,7 +245,13 @@ export function MarkdownView({
       ref={containerRef}
       className={className ? `${styles.markdown} ${className}` : styles.markdown}
     >
-      <Markdown mode={mode} cjk={true} plugins={plugins} urlTransform={safeMarkdownUrlTransform}>
+      <Markdown
+        mode={mode}
+        cjk={true}
+        plugins={plugins}
+        controls={{ code: { copy: true, download: false } }}
+        urlTransform={safeMarkdownUrlTransform}
+      >
         {content}
       </Markdown>
     </div>
