@@ -343,6 +343,13 @@ ALTER TABLE repos ADD COLUMN vcs_kind TEXT NOT NULL DEFAULT 'git';
 ALTER TABLE task_repos ADD COLUMN mount_kind TEXT NOT NULL DEFAULT 'worktree';
 `,
   },
+  {
+    version: 12,
+    name: "012_run_retry_chain",
+    sql: `
+ALTER TABLE runs ADD COLUMN retried_from_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

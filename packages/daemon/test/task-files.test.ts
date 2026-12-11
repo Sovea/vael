@@ -1,0 +1,176 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { execGit, LocalInProcessNode, VaelNodeWsClient } from "@vael/node";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openVaelDatabase, VaelControlPlane, VaelServer } from "../src/index.js";
+
+async function initTempGitRepo(dir: string, files: Record<string, string>): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await execGit(["init", "-b", "main"], dir);
+  await execGit(["config", "user.email", "test@vael.dev"], dir);
+  await execGit(["config", "user.name", "Vael Test"], dir);
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(dir, rel);
+    await mkdir(path.dirname(full), { recursive: true });
+    await writeFile(full, content, "utf8");
+  }
+  await execGit(["add", "."], dir);
+  await execGit(["commit", "-m", "initial commit"], dir);
+}
+
+describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
+  let tmpRoot: string;
+  let dataDir: string;
+  let sqlite: ReturnType<typeof openVaelDatabase>["sqlite"];
+  let cp: VaelControlPlane;
+
+  beforeEach(async () => {
+    tmpRoot = await mkdtemp(path.join(os.tmpdir(), "vael-task-files-"));
+    dataDir = path.join(tmpRoot, "data");
+    await mkdir(dataDir, { recursive: true });
+
+    const opened = openVaelDatabase(path.join(dataDir, "vael.db"));
+    sqlite = opened.sqlite;
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+      enableMockAgent: true,
+    });
+    cp = new VaelControlPlane({ db: opened.db, sqlite, localNode });
+  });
+
+  afterEach(async () => {
+    sqlite.close();
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("lists workspace/repo/artifact files, reads text & image previews, and enforces strict sandbox boundaries", async () => {
+    const repoDir = path.join(tmpRoot, "repos", "sample-lib");
+    await initTempGitRepo(repoDir, {
+      "src/index.ts": "export const answer = 42;\n",
+      ".hidden-config": "secret=false\n",
+      "README.md": "# Sample Lib\n",
+    });
+
+    await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
+    const task = await cp.createTask({ title: "Inspect sample-lib", specMd: "# Task Spec\n" });
+    const mount = await cp.mountTaskRepo(task.id, {
+      repoRef: "sample-lib",
+      fetchRemote: false,
+    });
+
+    // Write a tiny valid PNG header in artifacts/ to test image preview
+    const artifactPngPath = path.join(dataDir, "tasks", task.id, "artifacts", "preview.png");
+    await writeFile(artifactPngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    // 1. Root listing exposes repos, artifacts, AGENTS.md, spec.md (and never .git / .env.task)
+    const rootListing = await cp.listTaskFiles(task.id, { relativeDir: "", showHidden: false });
+    const rootNames = rootListing.entries.map((e) => e.name);
+    expect(rootNames).toContain("repos");
+    expect(rootNames).toContain("artifacts");
+    expect(rootNames).toContain("AGENTS.md");
+    expect(rootNames).not.toContain(".env.task");
+    expect(rootNames).not.toContain(".git");
+
+    // 2. Repo listing respects showHidden and always skips .git
+    const repoListing = await cp.listTaskFiles(task.id, {
+      relativeDir: "repos/sample-lib",
+      showHidden: false,
+    });
+    expect(repoListing.entries.map((e) => e.name)).toEqual(["src", "README.md"]);
+
+    const repoListingHidden = await cp.listTaskFiles(task.id, {
+      relativeDir: "repos/sample-lib",
+      showHidden: true,
+    });
+    expect(repoListingHidden.entries.map((e) => e.name)).toContain(".hidden-config");
+    expect(repoListingHidden.entries.map((e) => e.name)).not.toContain(".git");
+
+    // 3. Reads by workspace-relative path, bare repo-relative path, and file:// URL
+    const byWorkspaceRel = await cp.readTaskFile(task.id, {
+      filePath: "repos/sample-lib/src/index.ts",
+    });
+    expect(byWorkspaceRel.kind).toBe("text");
+    expect(byWorkspaceRel.mountSlug).toBe("sample-lib");
+    expect(byWorkspaceRel.repoRelativePath).toBe("src/index.ts");
+    expect(byWorkspaceRel.content).toContain("answer = 42");
+
+    const byBareRepoRel = await cp.readTaskFile(task.id, {
+      filePath: "src/index.ts",
+    });
+    expect(byBareRepoRel.displayPath).toBe("repos/sample-lib/src/index.ts");
+    expect(byBareRepoRel.content).toContain("answer = 42");
+
+    const byFileUrl = await cp.readTaskFile(task.id, {
+      filePath: `file://${path.join(mount.worktreePath, "src/index.ts")}#L1`,
+    });
+    expect(byFileUrl.displayPath).toBe("repos/sample-lib/src/index.ts");
+
+    // 4. Image artifact returns base64 data URL
+    const imgRes = await cp.readTaskFile(task.id, { filePath: "artifacts/preview.png" });
+    expect(imgRes.kind).toBe("image");
+    expect(imgRes.mimeType).toBe("image/png");
+    expect(imgRes.content?.startsWith("data:image/png;base64,")).toBe(true);
+
+    // 5. Security invariants: reject traversal, .env.task, and outside host files
+    const outsideFile = path.join(tmpRoot, "outside-secret.txt");
+    await writeFile(outsideFile, "TOP_SECRET\n", "utf8");
+
+    await expect(cp.readTaskFile(task.id, { filePath: "../.env.task" })).rejects.toThrow(
+      /restricted|not allowed|outside/i,
+    );
+    await expect(
+      cp.readTaskFile(task.id, { filePath: path.join(dataDir, "tasks", task.id, ".env.task") }),
+    ).rejects.toThrow(/restricted|outside/i);
+    await expect(cp.readTaskFile(task.id, { filePath: outsideFile })).rejects.toThrow(/outside/i);
+    await expect(
+      cp.listTaskFiles(task.id, { relativeDir: "../..", showHidden: false }),
+    ).rejects.toThrow(/not allowed|outside/i);
+  });
+
+  it("routes task file browsing and reading transparently to remote WS nodes", async () => {
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const listening = await server.start();
+    const remoteDataDir = path.join(tmpRoot, "remote-data");
+    const remoteRepoDir = path.join(tmpRoot, "remote-repos", "ios-client");
+    await initTempGitRepo(remoteRepoDir, {
+      "App.swift": "import SwiftUI\nstruct AppView {}\n",
+    });
+
+    const remoteClient = new VaelNodeWsClient({
+      nodeId: "node_remote_files",
+      name: "remote-mac",
+      dataDir: remoteDataDir,
+      hubWsUrl: `ws://${listening.host}:${listening.port}/ws/node`,
+      autoReconnect: false,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    await remoteClient.connect();
+
+    try {
+      await cp.registerLocalOrRemoteRepo({
+        localPath: remoteRepoDir,
+        nodeId: "node_remote_files",
+      });
+      const task = await cp.createTask({ title: "Inspect remote iOS client", specMd: "" });
+      await cp.mountTaskRepo(task.id, { repoRef: "ios-client", fetchRemote: false });
+
+      const listed = await cp.listTaskFiles(task.id, {
+        relativeDir: "repos/ios-client",
+        showHidden: false,
+      });
+      expect(listed.entries.map((e) => e.name)).toEqual(["App.swift"]);
+
+      const readRes = await cp.readTaskFile(task.id, {
+        filePath: "repos/ios-client/App.swift",
+      });
+      expect(readRes.kind).toBe("text");
+      expect(readRes.mountSlug).toBe("ios-client");
+      expect(readRes.content).toContain("import SwiftUI");
+    } finally {
+      await remoteClient.disconnect();
+      await server.stop();
+    }
+  });
+});

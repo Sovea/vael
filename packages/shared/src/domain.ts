@@ -195,6 +195,7 @@ export const RunRecordSchema = z.object({
   taskId: z.string(),
   nodeId: z.string(),
   parentRunId: z.string().nullable(),
+  retriedFromRunId: z.string().nullable().default(null),
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
@@ -308,6 +309,7 @@ export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 export const RunIndexItemSchema = z.object({
   id: z.string(),
   parentRunId: z.string().nullable(),
+  retriedFromRunId: z.string().nullable().default(null),
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,

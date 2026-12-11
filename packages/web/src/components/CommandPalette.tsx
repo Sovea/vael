@@ -2,6 +2,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import {
   Bot,
   FolderGit2,
+  FolderPlus,
   Layers,
   Moon,
   Plus,
@@ -27,9 +28,11 @@ interface PaletteItem {
 export function CommandPalette({
   open,
   onOpenChange,
+  onOpenAddRepo,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenAddRepo?: () => void;
 }) {
   const tasks = useVaelStore((s) => s.tasks);
   const theme = useVaelStore((s) => s.theme);
@@ -60,6 +63,18 @@ export function CommandPalette({
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
+      ...(onOpenAddRepo
+        ? [
+            {
+              id: "act:add-repo",
+              group: "Actions" as const,
+              title: "Add repository",
+              hint: "Local, clone, or new",
+              icon: <FolderPlus size={14} />,
+              run: () => onOpenAddRepo(),
+            },
+          ]
+        : []),
       {
         id: "act:providers",
         group: "Actions",
@@ -146,7 +161,7 @@ export function CommandPalette({
       (item) =>
         item.title.toLowerCase().includes(q) || (item.hint?.toLowerCase().includes(q) ?? false),
     );
-  }, [tasks, theme, query, openNewTaskDraft, openSettings, setTheme, selectTask]);
+  }, [tasks, theme, query, openNewTaskDraft, openSettings, setTheme, selectTask, onOpenAddRepo]);
 
   const clampedIndex = items.length === 0 ? 0 : Math.min(activeIndex, items.length - 1);
 

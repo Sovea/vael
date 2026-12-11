@@ -36,18 +36,55 @@ export type NavSection =
 
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
+export type SidebarGroupBy = "status" | "repo";
 
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
   diffDefaultStyle: DiffDefaultStyle;
   preferredEditor: string;
+  sidebarGroupBy: SidebarGroupBy;
 }
 
-export type InspectorToolId = "brief" | "diff" | "topology" | "workspace" | "activity";
+export type InspectorToolId = "brief" | "diff" | "files" | "topology" | "workspace" | "activity";
+
+export type InspectorPreviewPayload =
+  | {
+      kind: "file";
+      taskId: string;
+      filePath: string;
+      label: string;
+      startLine?: number;
+      endLine?: number;
+    }
+  | {
+      kind: "snippet";
+      taskId: string;
+      title: string;
+      language: string;
+      content: string;
+    }
+  | {
+      kind: "tool_output";
+      taskId: string;
+      toolName: string;
+      status: "running" | "completed" | "failed";
+      inputText: string | null;
+      outputText: string | null;
+    };
 
 export interface InspectorTabInstance {
   id: string;
-  tool: InspectorToolId;
+  tool: InspectorToolId | "preview";
+  preview?: InspectorPreviewPayload;
+  /** VS Code-style transient preview tab reused on single-click until pinned */
+  isPreviewSlot?: boolean;
+}
+
+export interface DiffFocusTarget {
+  taskId: string;
+  mountSlug: string | null;
+  filePath: string;
+  seq: number;
 }
 
 const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
@@ -55,6 +92,7 @@ const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const VALID_TOOLS = new Set<InspectorToolId>([
   "brief",
   "diff",
+  "files",
   "topology",
   "workspace",
   "activity",
@@ -65,6 +103,7 @@ function loadUiPreferences(): UiPreferences {
     diffDefaultExpand: "auto",
     diffDefaultStyle: "unified",
     preferredEditor: "code",
+    sidebarGroupBy: "status",
   };
   if (typeof window === "undefined") return defaults;
   try {
@@ -86,6 +125,10 @@ function loadUiPreferences(): UiPreferences {
         typeof parsed.preferredEditor === "string" && parsed.preferredEditor.trim().length > 0
           ? parsed.preferredEditor.trim()
           : defaults.preferredEditor,
+      sidebarGroupBy:
+        parsed.sidebarGroupBy === "repo" || parsed.sidebarGroupBy === "status"
+          ? parsed.sidebarGroupBy
+          : defaults.sidebarGroupBy,
     };
   } catch {
     return defaults;
@@ -140,9 +183,30 @@ function loadInspectorTabs(): {
 function saveInspectorTabs(tabs: InspectorTabInstance[], activeTabId: string | null): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(INSPECTOR_TABS_STORAGE_KEY, JSON.stringify({ tabs, activeTabId }));
+    const persistentTabs = tabs
+      .filter((t) => t.tool !== "preview")
+      .map((t) => ({ id: t.id, tool: t.tool }));
+    const persistentActive =
+      activeTabId && persistentTabs.some((t) => t.id === activeTabId)
+        ? activeTabId
+        : (persistentTabs[0]?.id ?? null);
+    window.localStorage.setItem(
+      INSPECTOR_TABS_STORAGE_KEY,
+      JSON.stringify({ tabs: persistentTabs, activeTabId: persistentActive }),
+    );
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+function previewIdentityKey(payload: InspectorPreviewPayload): string {
+  switch (payload.kind) {
+    case "file":
+      return `file:${payload.taskId}:${payload.filePath}`;
+    case "snippet":
+      return `snippet:${payload.taskId}:${payload.title}:${payload.content.length}`;
+    case "tool_output":
+      return `tool:${payload.taskId}:${payload.toolName}:${(payload.inputText ?? "").slice(0, 64)}`;
   }
 }
 
@@ -178,6 +242,7 @@ interface VaelStoreState {
   uiPreferences: UiPreferences;
   inspectorTabs: InspectorTabInstance[];
   activeInspectorTabId: string | null;
+  diffFocusTarget: DiffFocusTarget | null;
 
   settings: GlobalSettings;
   nodes: NodeRecord[];
@@ -201,6 +266,10 @@ interface VaelStoreState {
   setTheme: (theme: "dark" | "light") => void;
   setUiPreferences: (patch: Partial<UiPreferences>) => void;
   openInspectorTab: (tool: InspectorToolId) => void;
+  openPreviewTab: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
+  pinInspectorTab: (tabId: string) => void;
+  openDiffForFile: (taskId: string, filePath: string, mountSlug?: string | null) => void;
+  clearDiffFocusTarget: () => void;
   closeInspectorTab: (tabId: string) => void;
   setActiveInspectorTab: (tabId: string | null) => void;
   resetInspectorTabs: () => void;
@@ -306,6 +375,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   uiPreferences: initialUiPreferences,
   inspectorTabs: initialInspectorState.tabs,
   activeInspectorTabId: initialInspectorState.activeTabId,
+  diffFocusTarget: null,
 
   settings: {
     defaultLeadAgentId: "",
@@ -352,6 +422,74 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     const nextTabs = [...inspectorTabs, tab];
     saveInspectorTabs(nextTabs, tab.id);
     set({ inspectorTabs: nextTabs, activeInspectorTabId: tab.id });
+  },
+
+  openPreviewTab(payload, options) {
+    const { inspectorTabs } = get();
+    const targetKey = previewIdentityKey(payload);
+    const existing = inspectorTabs.find(
+      (t) => t.tool === "preview" && t.preview && previewIdentityKey(t.preview) === targetKey,
+    );
+    if (existing) {
+      const nextTabs = inspectorTabs.map((t) =>
+        t.id === existing.id
+          ? {
+              ...t,
+              preview: payload,
+              isPreviewSlot: options?.pinned ? false : t.isPreviewSlot,
+            }
+          : t,
+      );
+      set({ inspectorTabs: nextTabs, activeInspectorTabId: existing.id });
+      return;
+    }
+
+    if (!options?.pinned) {
+      const previewSlot = inspectorTabs.find(
+        (t) => t.tool === "preview" && t.isPreviewSlot && t.preview?.taskId === payload.taskId,
+      );
+      if (previewSlot) {
+        const nextTabs = inspectorTabs.map((t) =>
+          t.id === previewSlot.id ? { ...t, preview: payload, isPreviewSlot: true } : t,
+        );
+        set({ inspectorTabs: nextTabs, activeInspectorTabId: previewSlot.id });
+        return;
+      }
+    }
+
+    const newId = `tab_prev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const newTab: InspectorTabInstance = {
+      id: newId,
+      tool: "preview",
+      preview: payload,
+      isPreviewSlot: !options?.pinned,
+    };
+    set({ inspectorTabs: [...inspectorTabs, newTab], activeInspectorTabId: newId });
+  },
+
+  pinInspectorTab(tabId) {
+    const { inspectorTabs } = get();
+    set({
+      inspectorTabs: inspectorTabs.map((t) =>
+        t.id === tabId ? { ...t, isPreviewSlot: false } : t,
+      ),
+    });
+  },
+
+  openDiffForFile(taskId, filePath, mountSlug = null) {
+    get().openInspectorTab("diff");
+    set((s) => ({
+      diffFocusTarget: {
+        taskId,
+        mountSlug,
+        filePath,
+        seq: (s.diffFocusTarget?.seq ?? 0) + 1,
+      },
+    }));
+  },
+
+  clearDiffFocusTarget() {
+    set({ diffFocusTarget: null });
   },
 
   closeInspectorTab(tabId) {

@@ -9,6 +9,8 @@ import type {
   GlobalSettings,
   GlobalSkillRecord,
   MountGitStatus,
+  NodeListTaskFilesResult,
+  NodeReadTaskFileResult,
   NodeRecord,
   NodeShipMountResult,
   PendingPermissionRequest,
@@ -269,6 +271,21 @@ export const vaelApi = {
   },
   getTaskDiff: (taskId: string) =>
     apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
+  listTaskFiles: (
+    taskId: string,
+    input?: { relativeDir?: string; showHidden?: boolean; nodeId?: string },
+  ) =>
+    apiFetch<NodeListTaskFilesResult>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/files/list`,
+      input ?? {},
+    ),
+  readTaskFile: (taskId: string, input: { filePath: string; maxBytes?: number; nodeId?: string }) =>
+    apiFetch<{ file: NodeReadTaskFileResult }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/files/read`,
+      input,
+    ),
   getTaskShipStatus: (taskId: string) =>
     apiFetch<{ statuses: MountGitStatus[] }>(
       "GET",

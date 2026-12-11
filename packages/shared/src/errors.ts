@@ -3,6 +3,7 @@ export type VaelErrorCode =
   | "NOT_FOUND"
   | "CONFLICT"
   | "UNAUTHORIZED"
+  | "FORBIDDEN"
   | "NODE_OFFLINE"
   | "SLOT_EXHAUSTED"
   | "STALE_DISPATCH"
@@ -12,6 +13,7 @@ export type VaelErrorCode =
 const HTTP_STATUS_MAP: Record<VaelErrorCode, number> = {
   VALIDATION_ERROR: 400,
   UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
   NOT_FOUND: 404,
   CONFLICT: 409,
   STALE_DISPATCH: 409,
@@ -24,6 +26,7 @@ const HTTP_STATUS_MAP: Record<VaelErrorCode, number> = {
 const JSONRPC_CODE_MAP: Record<VaelErrorCode, number> = {
   VALIDATION_ERROR: -32602,
   UNAUTHORIZED: -32001,
+  FORBIDDEN: -32003,
   NOT_FOUND: -32004,
   CONFLICT: -32009,
   STALE_DISPATCH: -32010,

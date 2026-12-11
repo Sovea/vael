@@ -32,12 +32,15 @@ import {
   GlobalSettingsSchema,
   type GlobalSkillRecord,
   KeyedAsyncLock,
+  type ListTaskFilesInput,
   type MarkTaskReadyInput,
   type MountGitStatus,
   type MountTaskRepoInput,
   type NodeCleanupTaskRequest,
   type NodeExecutor,
+  type NodeListTaskFilesResult,
   type NodeMcpServerSpec,
+  type NodeReadTaskFileResult,
   type NodeRecord,
   type NodeRepoRecord,
   type NodeShipMountResult,
@@ -50,6 +53,7 @@ import {
   type ProviderSessionRecord,
   type PublishArtifactInput,
   portRangeForSlot,
+  type ReadTaskFileInput,
   type RegisterRepoInput,
   type RelayAuthCallbackInput,
   type RelayAuthCallbackResult,
@@ -2547,6 +2551,99 @@ export class VaelControlPlane {
     });
   }
 
+  private resolveTaskFileNodeIds(
+    taskId: string,
+    pathHint: string,
+    explicitNodeId?: string,
+  ): string[] {
+    if (explicitNodeId) return [explicitNodeId];
+
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
+    const activeMounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const ordered: string[] = [];
+    const pushUnique = (id: string | null | undefined) => {
+      if (id && !ordered.includes(id)) ordered.push(id);
+    };
+
+    const normalizedHint = pathHint.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const repoPrefixMatch = /^repos\/([^/]+)(?:\/|$)/.exec(normalizedHint);
+    if (repoPrefixMatch?.[1]) {
+      const matchedMount = activeMounts.find((m) => m.mountSlug === repoPrefixMatch[1]);
+      if (matchedMount) pushUnique(matchedMount.nodeId);
+    }
+
+    pushUnique(task.preferredNodeId);
+    for (const m of activeMounts) {
+      pushUnique(m.nodeId);
+    }
+    pushUnique(this.resolveTargetNodeId(undefined));
+    return ordered;
+  }
+
+  async listTaskFiles(taskId: string, input: ListTaskFilesInput): Promise<NodeListTaskFilesResult> {
+    const candidateNodes = this.resolveTaskFileNodeIds(
+      taskId,
+      input.relativeDir ?? "",
+      input.nodeId,
+    );
+    const targetNodeId = candidateNodes.find((id) => this.executors.has(id)) ?? candidateNodes[0];
+    if (!targetNodeId) {
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `No online execution node available for task '${taskId}'`,
+      );
+    }
+    const executor = this.getOnlineExecutor(targetNodeId);
+    if (!executor.listTaskFiles) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${targetNodeId}' does not support task file browsing`,
+      );
+    }
+    return executor.listTaskFiles({
+      taskId,
+      relativeDir: input.relativeDir ?? "",
+      showHidden: Boolean(input.showHidden),
+    });
+  }
+
+  async readTaskFile(taskId: string, input: ReadTaskFileInput): Promise<NodeReadTaskFileResult> {
+    const candidateNodes = this.resolveTaskFileNodeIds(taskId, input.filePath, input.nodeId);
+    let lastNotFoundErr: unknown = null;
+
+    for (const nodeId of candidateNodes) {
+      const executor = this.executors.get(nodeId);
+      if (!executor?.readTaskFile) continue;
+      try {
+        return await executor.readTaskFile({
+          taskId,
+          filePath: input.filePath,
+          maxBytes: input.maxBytes,
+        });
+      } catch (err) {
+        if (err instanceof VaelError && err.code === "NOT_FOUND") {
+          lastNotFoundErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (lastNotFoundErr) {
+      throw lastNotFoundErr;
+    }
+    throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+  }
+
   async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
     const detailed = await this.mountTaskRepoDetailed(taskId, input);
     return detailed.mount;
@@ -3200,6 +3297,7 @@ export class VaelControlPlane {
           taskId,
           nodeId,
           parentRunId: input.parentRunId ?? null,
+          retriedFromRunId: input.retriedFromRunId ?? null,
           profileId: profile?.id ?? null,
           alias,
           role: effectiveRole,
@@ -3923,6 +4021,7 @@ export class VaelControlPlane {
     }
     return this.startRun(original.taskId, {
       parentRunId: original.parentRunId ?? undefined,
+      retriedFromRunId: original.id,
       profileId: original.profileId ?? undefined,
       nodeId: original.nodeId,
       alias: original.alias,
@@ -5098,6 +5197,7 @@ export class VaelControlPlane {
     return {
       id: row.id,
       parentRunId: row.parentRunId,
+      retriedFromRunId: row.retriedFromRunId ?? null,
       profileId: row.profileId ?? null,
       alias: row.alias,
       role: row.role as RunRecord["role"],
@@ -5127,6 +5227,7 @@ export class VaelControlPlane {
       taskId: row.taskId,
       nodeId: row.nodeId,
       parentRunId: row.parentRunId,
+      retriedFromRunId: row.retriedFromRunId ?? null,
       profileId: row.profileId ?? null,
       alias: row.alias,
       role: row.role as RunRecord["role"],

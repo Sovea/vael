@@ -17,8 +17,12 @@ import {
   type NodeExecutor,
   type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
+  type NodeListTaskFilesRequest,
+  type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodeReadTaskFileRequest,
+  type NodeReadTaskFileResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeShipMountRequest,
@@ -282,6 +286,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
     return this.call<NodeShipMountResult>("node.shipMount", input, 120_000);
+  }
+
+  listTaskFiles(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult> {
+    return this.call<NodeListTaskFilesResult>("node.listTaskFiles", input, 30_000);
+  }
+
+  readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
+    return this.call<NodeReadTaskFileResult>("node.readTaskFile", input, 30_000);
   }
 
   async executeRun(

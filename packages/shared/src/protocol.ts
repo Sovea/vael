@@ -189,6 +189,7 @@ export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
 
 export const StartRunInputSchema = z.object({
   parentRunId: z.string().optional(),
+  retriedFromRunId: z.string().optional(),
   profileId: z.string().min(1).optional(),
   nodeId: z.string().optional(),
   alias: z.string().min(1).optional(),
@@ -545,6 +546,64 @@ export const NodeShipMountResultSchema = z.object({
 });
 export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
 
+export const TaskFileEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  kind: z.enum(["file", "dir"]),
+  sizeBytes: z.number().int().nonnegative().nullable(),
+});
+export type TaskFileEntry = z.infer<typeof TaskFileEntrySchema>;
+
+export const ListTaskFilesInputSchema = z.object({
+  relativeDir: z.string().default(""),
+  showHidden: z.boolean().default(false),
+  nodeId: z.string().optional(),
+});
+export type ListTaskFilesInput = z.infer<typeof ListTaskFilesInputSchema>;
+
+export const NodeListTaskFilesRequestSchema = z.object({
+  taskId: z.string(),
+  relativeDir: z.string().default(""),
+  showHidden: z.boolean().default(false),
+});
+export type NodeListTaskFilesRequest = z.infer<typeof NodeListTaskFilesRequestSchema>;
+
+export const NodeListTaskFilesResultSchema = z.object({
+  taskId: z.string(),
+  currentDir: z.string(),
+  parentDir: z.string().nullable(),
+  entries: z.array(TaskFileEntrySchema),
+});
+export type NodeListTaskFilesResult = z.infer<typeof NodeListTaskFilesResultSchema>;
+
+export const ReadTaskFileInputSchema = z.object({
+  filePath: z.string().min(1),
+  maxBytes: z.number().int().positive().max(2_000_000).optional(),
+  nodeId: z.string().optional(),
+});
+export type ReadTaskFileInput = z.infer<typeof ReadTaskFileInputSchema>;
+
+export const NodeReadTaskFileRequestSchema = z.object({
+  taskId: z.string(),
+  filePath: z.string().min(1),
+  maxBytes: z.number().int().positive().max(2_000_000).optional(),
+});
+export type NodeReadTaskFileRequest = z.infer<typeof NodeReadTaskFileRequestSchema>;
+
+export const NodeReadTaskFileResultSchema = z.object({
+  taskId: z.string(),
+  displayPath: z.string(),
+  absolutePath: z.string(),
+  mountSlug: z.string().nullable(),
+  repoRelativePath: z.string().nullable(),
+  kind: z.enum(["text", "image", "binary"]),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  content: z.string().nullable(),
+});
+export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema>;
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo>;
@@ -598,6 +657,8 @@ export interface NodeExecutor {
   getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff>;
   getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;
   shipMount?(input: NodeShipMountRequest): Promise<NodeShipMountResult>;
+  listTaskFiles?(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult>;
+  readTaskFile?(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult>;
   executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,

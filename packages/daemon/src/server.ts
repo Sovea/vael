@@ -19,6 +19,7 @@ import {
   type JsonRpcErrorResponse,
   JsonRpcRequestSchema,
   type JsonRpcSuccessResponse,
+  ListTaskFilesInputSchema,
   MarkTaskReadyInputSchema,
   MountTaskRepoInputSchema,
   type NodeDescriptor,
@@ -26,6 +27,7 @@ import {
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
   PublishArtifactInputSchema,
+  ReadTaskFileInputSchema,
   RegisterRepoInputSchema,
   RelayAuthCallbackInputSchema,
   RequestDecisionInputSchema,
@@ -446,6 +448,18 @@ export class VaelServer {
       const body = CloseTaskInputSchema.parse(await c.req.json());
       const task = await this.controlPlane.closeTask(c.req.param("id"), body);
       return c.json({ task });
+    });
+
+    app.post("/api/tasks/:id/files/list", async (c) => {
+      const body = ListTaskFilesInputSchema.parse(await c.req.json().catch(() => ({})));
+      const result = await this.controlPlane.listTaskFiles(c.req.param("id"), body);
+      return c.json(result);
+    });
+
+    app.post("/api/tasks/:id/files/read", async (c) => {
+      const body = ReadTaskFileInputSchema.parse(await c.req.json());
+      const file = await this.controlPlane.readTaskFile(c.req.param("id"), body);
+      return c.json({ file });
     });
 
     // --- Runs, Decisions & Artifacts (Client API) ---
@@ -975,6 +989,18 @@ export class VaelServer {
         const p = (params ?? {}) as { taskId?: string };
         if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
         return { diffs: await this.controlPlane.getTaskDiff(p.taskId) };
+      }
+      case "tasks.listFiles": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = ListTaskFilesInputSchema.parse(params);
+        return await this.controlPlane.listTaskFiles(p.taskId, input);
+      }
+      case "tasks.readFile": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = ReadTaskFileInputSchema.parse(params);
+        return { file: await this.controlPlane.readTaskFile(p.taskId, input) };
       }
       case "tasks.startRun": {
         const p = (params ?? {}) as { taskId?: string };

@@ -12,6 +12,7 @@ import {
   Check,
   ChevronDown,
   FolderGit2,
+  FolderPlus,
   Layers,
   Plus,
   Search,
@@ -29,6 +30,7 @@ import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { PERMISSION_MODE_META, VaelSelect } from "./Primitives.js";
 import {
@@ -180,6 +182,7 @@ export function ChatComposer({
   const [modelSearch, setModelSearch] = useState("");
   const [highlightedIdx, setHighlightedIdx] = useState(0);
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
+  const [addRepoDialogOpen, setAddRepoDialogOpen] = useState(false);
   const [repoSearch, setRepoSearch] = useState("");
   const [triggerState, setTriggerState] = useState<{
     trigger: TriggerPrefix;
@@ -1642,6 +1645,17 @@ export function ChatComposer({
             </Popover.Root>
 
             {/* Quiet Task Context Trigger: Auto repos / Repo Stacks (draft) or CWD scope (reply) */}
+            {mode === "draft" && repos.length === 0 && (
+              <button
+                type="button"
+                className={styles.contextTrigger}
+                onClick={() => setAddRepoDialogOpen(true)}
+              >
+                <FolderPlus size={12} />
+                <span>Add repo</span>
+              </button>
+            )}
+
             {mode === "draft" && repos.length > 0 && (
               <Popover.Root
                 open={repoPickerOpen}
@@ -1789,6 +1803,26 @@ export function ChatComposer({
                             Reset to Auto (mount on demand)
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          className={ws.repoPickerItem}
+                          style={{
+                            borderTop: "1px solid var(--border-hairline)",
+                            marginTop: selectedRepos.length > 0 ? 0 : 4,
+                            color: "var(--text-secondary)",
+                            fontSize: 11.5,
+                          }}
+                          onClick={() => {
+                            setRepoPickerOpen(false);
+                            setAddRepoDialogOpen(true);
+                          }}
+                        >
+                          <span className={ui.row} style={{ gap: 6 }}>
+                            <FolderPlus size={12} />
+                            <span>Add repository...</span>
+                          </span>
+                        </button>
                       </div>
                     </Popover.Popup>
                   </Popover.Positioner>
@@ -1845,6 +1879,14 @@ export function ChatComposer({
           </div>
         </div>
       </div>
+
+      {mode === "draft" && (
+        <AddRepoDialog
+          open={addRepoDialogOpen}
+          onOpenChange={setAddRepoDialogOpen}
+          onAdded={(repo) => addInitialRepos([repo.slug])}
+        />
+      )}
     </div>
   );
 }

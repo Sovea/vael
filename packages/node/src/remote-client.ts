@@ -336,6 +336,14 @@ export class VaelNodeWsClient {
         return await this.localNode.getMountGitStatus(params as NodeGetMountGitStatusRequest);
       case "node.shipMount":
         return await this.localNode.shipMount(params as NodeShipMountRequest);
+      case "node.listTaskFiles":
+        return await this.localNode.listTaskFiles(
+          params as import("@vael/shared").NodeListTaskFilesRequest,
+        );
+      case "node.readTaskFile":
+        return await this.localNode.readTaskFile(
+          params as import("@vael/shared").NodeReadTaskFileRequest,
+        );
       case "node.executeRun": {
         const input = params as NodeExecuteRunRequest;
         await this.localNode.executeRun(

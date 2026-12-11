@@ -8,6 +8,7 @@ import {
   ChevronsUpDown,
   Columns2,
   ExternalLink,
+  FileCode2,
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
@@ -27,43 +28,66 @@ const AUTO_EXPAND_MAX_FILES = 5;
 
 function FileDiffCard({
   file,
+  fileDomId,
   expanded,
   onToggle,
+  onOpenFile,
   diffStyle,
   theme,
 }: {
   file: TaskDiffFile;
+  fileDomId: string;
   expanded: boolean;
   onToggle: () => void;
+  onOpenFile?: () => void;
   diffStyle: "unified" | "split";
   theme: "dark" | "light";
 }) {
   return (
-    <div className={styles.fileBlock}>
-      <button type="button" className={styles.fileToggle} onClick={onToggle}>
-        <div className={ui.row} style={{ minWidth: 0, flex: 1 }}>
-          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span
-            className={ui.badge}
-            data-tone={
-              file.status === "added" || file.status === "untracked"
-                ? "review"
-                : file.status === "deleted"
-                  ? "failed"
-                  : "decision"
-            }
+    <div id={fileDomId} className={styles.fileBlock}>
+      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <button
+          type="button"
+          className={styles.fileToggle}
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={onToggle}
+        >
+          <div className={ui.row} style={{ minWidth: 0, flex: 1 }}>
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span
+              className={ui.badge}
+              data-tone={
+                file.status === "added" || file.status === "untracked"
+                  ? "review"
+                  : file.status === "deleted"
+                    ? "failed"
+                    : "decision"
+              }
+            >
+              {file.status}
+            </span>
+            <span className={styles.filePath} title={file.path}>
+              {file.path}
+            </span>
+          </div>
+          <span className={styles.stats}>
+            {file.additions > 0 && <span className={styles.add}>+{file.additions}</span>}
+            {file.deletions > 0 && <span className={styles.del}>-{file.deletions}</span>}
+          </span>
+        </button>
+        {onOpenFile && file.status !== "deleted" && (
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnGhost}`}
+            style={{ padding: "4px 6px", marginRight: 6, flexShrink: 0 }}
+            title={`Open ${file.path}`}
+            aria-label={`Open ${file.path}`}
+            onClick={onOpenFile}
           >
-            {file.status}
-          </span>
-          <span className={styles.filePath} title={file.path}>
-            {file.path}
-          </span>
-        </div>
-        <span className={styles.stats}>
-          {file.additions > 0 && <span className={styles.add}>+{file.additions}</span>}
-          {file.deletions > 0 && <span className={styles.del}>-{file.deletions}</span>}
-        </span>
-      </button>
+            <FileCode2 size={12} />
+          </button>
+        )}
+      </div>
 
       {expanded && (
         <div className={styles.patchContainer}>
@@ -98,16 +122,20 @@ export function DiffInspectorDrawer({
   taskId,
   refreshKey,
   onClose,
+  onOpenFile,
   embedded = false,
 }: {
   taskId: string;
   refreshKey: number;
   onClose?: () => void;
+  onOpenFile?: (filePath: string) => void;
   embedded?: boolean;
 }) {
   const theme = useVaelStore((s) => s.theme);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const diffFocusTarget = useVaelStore((s) => s.diffFocusTarget);
+  const clearDiffFocusTarget = useVaelStore((s) => s.clearDiffFocusTarget);
   const [diffs, setDiffs] = useState<TaskRepoDiff[]>([]);
   const [statusesByMount, setStatusesByMount] = useState<Record<string, MountGitStatus>>({});
   const [openShipMountId, setOpenShipMountId] = useState<string | null>(null);
@@ -194,6 +222,24 @@ export function DiffInspectorDrawer({
       void load();
     }
   }, [load, refreshKey]);
+
+  // Honor View Diff focus requests coming from FilePreviewPane
+  useEffect(() => {
+    if (!diffFocusTarget || diffFocusTarget.taskId !== taskId || diffs.length === 0) return;
+    const matchedRepo = diffs.find(
+      (r) =>
+        (!diffFocusTarget.mountSlug || r.mountSlug === diffFocusTarget.mountSlug) &&
+        r.files.some((f) => f.path === diffFocusTarget.filePath),
+    );
+    if (!matchedRepo) return;
+    const key = `${matchedRepo.mountId}:${diffFocusTarget.filePath}`;
+    setExpandedOverrides((prev) => ({ ...prev, [key]: true }));
+    const domId = `diff-file-${encodeURIComponent(key)}`;
+    window.requestAnimationFrame(() => {
+      document.getElementById(domId)?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    clearDiffFocusTarget();
+  }, [diffFocusTarget, taskId, diffs, clearDiffFocusTarget]);
 
   const totalFiles = diffs.reduce((acc, r) => acc + r.files.length, 0);
   const totalAdd = diffs.reduce((acc, r) => acc + r.totalAdditions, 0);
@@ -476,8 +522,14 @@ export function DiffInspectorDrawer({
                       <FileDiffCard
                         key={file.path}
                         file={file}
+                        fileDomId={`diff-file-${encodeURIComponent(key)}`}
                         expanded={isFileExpanded(key)}
                         onToggle={() => toggleOneFile(key)}
+                        onOpenFile={
+                          onOpenFile
+                            ? () => onOpenFile(`repos/${repo.mountSlug}/${file.path}`)
+                            : undefined
+                        }
                         diffStyle={diffStyle}
                         theme={theme}
                       />

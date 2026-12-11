@@ -168,6 +168,7 @@ export const runs = sqliteTable("runs", {
     .notNull()
     .references(() => nodes.id),
   parentRunId: text("parent_run_id"),
+  retriedFromRunId: text("retried_from_run_id"),
   profileId: text("profile_id"),
   alias: text("alias").notNull(),
   role: text("role").notNull(),

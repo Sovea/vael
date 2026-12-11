@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
+import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acpV1 from "@agentclientprotocol/sdk";
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2";
@@ -24,19 +25,57 @@ import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
 
-const NESTED_SESSION_ENV_KEYS = new Set(["CLAUDECODE", "CODEX_THREAD_ID"]);
+const NESTED_HARNESS_ENV_KEYS = new Set([
+  "CLAUDECODE",
+  "CODEX_THREAD_ID",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_AGENTAPI_EXE",
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "ANTIGRAVITY_CSRF_TOKEN",
+  "ANTIGRAVITY_LS_ADDRESS",
+  "ANTIGRAVITY_LS_VERSION",
+  "ANTIGRAVITY_SOURCE_METADATA",
+  "ANTIGRAVITY_TRAJECTORY_ID",
+  "AGY_ACP_FORCE_FILE_STORAGE",
+  "T3_ACP_MCP_ENDPOINT",
+  "T3_ACP_MCP_AUTHORIZATION",
+  "T3_ACP_MCP_NODE",
+  "T3CODE_THREAD_ID",
+]);
+
+function isHarnessRedirectedGeminiHome(env: NodeJS.ProcessEnv): boolean {
+  const geminiHome = env.GEMINI_HOME;
+  if (!geminiHome) return false;
+  const resolvedGemini = path.resolve(geminiHome);
+  const appDataDir = env.ANTIGRAVITY_APP_DATA_DIR;
+  if (appDataDir && path.dirname(path.resolve(appDataDir)) === resolvedGemini) {
+    return true;
+  }
+  const t3Home = env.T3CODE_HOME;
+  if (t3Home) {
+    const resolvedT3 = path.resolve(t3Home);
+    if (resolvedGemini === resolvedT3 || resolvedGemini.startsWith(`${resolvedT3}${path.sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
- * Strip only nested-session guard variables (never blanket-stripping provider config like
- * CLAUDE_CODE_USE_BEDROCK or user-defined GEMINI_HOME) while letting explicit overrides win.
+ * Strip nested parent-harness session/isolation variables (such as Claude Code, Codex,
+ * Antigravity, or T3 Code host session bindings) without stripping genuine user-configured
+ * provider settings (e.g. CLAUDE_CODE_USE_BEDROCK or a user's own GEMINI_HOME).
  */
-function buildAcpChildEnv(
+export function buildAcpChildEnv(
   ...overrides: Array<Record<string, string> | undefined>
 ): Record<string, string> {
+  const stripHarnessGeminiHome = isHarnessRedirectedGeminiHome(process.env);
   const clean: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (NESTED_SESSION_ENV_KEYS.has(key)) continue;
+    if (NESTED_HARNESS_ENV_KEYS.has(key)) continue;
+    if (key === "GEMINI_HOME" && stripHarnessGeminiHome) continue;
     clean[key] = value;
   }
   for (const layer of overrides) {

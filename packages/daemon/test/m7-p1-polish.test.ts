@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { LocalInProcessNode } from "@vael/node";
+import { buildAcpChildEnv, LocalInProcessNode } from "@vael/node";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -382,6 +382,80 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
       expect(row.last_error).toContain("Unsupported outbox command type");
     } finally {
       cp.stop();
+    }
+  });
+
+  it("links retried runs via retriedFromRunId and strips nested harness env without losing user GEMINI_HOME", async () => {
+    const cp = new VaelControlPlane({ dataDir, enableMockAgent: true });
+    try {
+      const task = await cp.createTask({ title: "Retry chain check" });
+      const first = await cp.startRun(task.id, {
+        prompt: "Initial attempt",
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          const cur = cp.getRun(first.id);
+          if (cur.status === "completed" || cur.status === "failed") resolve();
+          else setTimeout(check, 20);
+        };
+        check();
+      });
+
+      const second = await cp.retryRun(first.id);
+      expect(second.retriedFromRunId).toBe(first.id);
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          const cur = cp.getRun(second.id);
+          if (cur.status === "completed" || cur.status === "failed") resolve();
+          else setTimeout(check, 20);
+        };
+        check();
+      });
+
+      const third = await cp.retryRun(second.id);
+      expect(third.retriedFromRunId).toBe(second.id);
+
+      const detail = cp.getTask(task.id, { includeRunIndex: true });
+      const idxMap = new Map((detail.runIndex ?? []).map((item) => [item.id, item]));
+      expect(idxMap.get(first.id)?.retriedFromRunId).toBeNull();
+      expect(idxMap.get(second.id)?.retriedFromRunId).toBe(first.id);
+      expect(idxMap.get(third.id)?.retriedFromRunId).toBe(second.id);
+    } finally {
+      cp.stop();
+    }
+
+    // Verify buildAcpChildEnv strips harness-redirected GEMINI_HOME + session keys, but keeps user GEMINI_HOME
+    const prevEnv = {
+      ANTIGRAVITY_AGENT: process.env.ANTIGRAVITY_AGENT,
+      ANTIGRAVITY_APP_DATA_DIR: process.env.ANTIGRAVITY_APP_DATA_DIR,
+      GEMINI_HOME: process.env.GEMINI_HOME,
+      T3CODE_HOME: process.env.T3CODE_HOME,
+    };
+    try {
+      process.env.ANTIGRAVITY_AGENT = "1";
+      process.env.T3CODE_HOME = "/tmp/fake-t3";
+      process.env.GEMINI_HOME = "/tmp/fake-t3/userdata/providers/antigravity/abc";
+      process.env.ANTIGRAVITY_APP_DATA_DIR =
+        "/tmp/fake-t3/userdata/providers/antigravity/abc/antigravity-acp";
+      const stripped = buildAcpChildEnv();
+      expect(stripped.ANTIGRAVITY_AGENT).toBeUndefined();
+      expect(stripped.ANTIGRAVITY_APP_DATA_DIR).toBeUndefined();
+      expect(stripped.GEMINI_HOME).toBeUndefined();
+
+      process.env.GEMINI_HOME = "/custom/user/gemini-home";
+      delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+      const preserved = buildAcpChildEnv();
+      expect(preserved.GEMINI_HOME).toBe("/custom/user/gemini-home");
+    } finally {
+      for (const [key, val] of Object.entries(prevEnv)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
     }
   });
 });

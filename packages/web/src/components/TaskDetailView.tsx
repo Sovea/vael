@@ -1,6 +1,7 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
+  type AgentCatalogEntry,
   type DecisionRecord,
   type PendingPermissionRequest,
   type RunRecord,
@@ -11,12 +12,17 @@ import {
   type VaelEvent,
 } from "@vael/shared";
 import {
+  AlertCircle,
   ArrowRightLeft,
   BookmarkPlus,
   Brain,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  Copy,
+  FileCode2,
   FolderGit2,
   GitBranch,
   Layers,
@@ -24,6 +30,7 @@ import {
   MoreHorizontal,
   PanelLeft,
   PanelRight,
+  PanelRightOpen,
   Plus,
   RotateCcw,
   Search,
@@ -38,14 +45,19 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { vaelApi } from "../api/client.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
-import { type InspectorToolId, useVaelStore } from "../store/vael-store.js";
+import {
+  type InspectorPreviewPayload,
+  type InspectorToolId,
+  useVaelStore,
+} from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
-import { MarkdownView } from "./MarkdownView.js";
+import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
+import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
 import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.js";
 
 const EMPTY_EVENTS: VaelEvent[] = [];
@@ -330,15 +342,86 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
   );
 }
 
-function ToolCallItem({ tool }: { tool: RunToolCallRecord }) {
+const EXPLICIT_TOOL_PATH_KEYS = [
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "TargetFile",
+  "target_file",
+  "AbsolutePath",
+  "absolute_path",
+] as const;
+
+function extractToolFilePath(input: unknown): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const rec = input as Record<string, unknown>;
+  for (const key of EXPLICIT_TOOL_PATH_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function fileBasename(rawPath: string): string {
+  const clean = rawPath.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? clean;
+}
+
+function ToolCallItem({
+  tool,
+  onOpenFile,
+  onOpenToolOutput,
+}: {
+  tool: RunToolCallRecord;
+  onOpenFile?: (ref: ParsedFileReference) => void;
+  onOpenToolOutput?: (payload: {
+    toolName: string;
+    status: "running" | "completed" | "failed";
+    inputText: string | null;
+    outputText: string | null;
+  }) => void;
+}) {
   const inputText = formatToolPayload(tool.input);
   const outputText = formatToolPayload(tool.output);
   const hasDetails = Boolean(inputText || outputText);
+  const toolFilePath = extractToolFilePath(tool.input);
+
+  const fileChip =
+    toolFilePath && onOpenFile ? (
+      <button
+        type="button"
+        className={ui.monoChip}
+        style={{
+          cursor: "pointer",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 4,
+          fontSize: 11,
+          padding: "1px 6px",
+        }}
+        title={`Open ${toolFilePath} in side panel`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenFile({ path: toolFilePath });
+        }}
+      >
+        <FileCode2 size={10} />
+        {fileBasename(toolFilePath)}
+      </button>
+    ) : null;
 
   if (!hasDetails) {
     return (
       <div className={styles.toolRow}>
-        <span className="mono">{tool.name}</span>
+        <span className={ui.row} style={{ gap: 6 }}>
+          <span className="mono">{tool.name}</span>
+          {fileChip}
+        </span>
         <span
           className={ui.badge}
           data-tone={
@@ -364,16 +447,46 @@ function ToolCallItem({ tool }: { tool: RunToolCallRecord }) {
           listStyle: "none",
         }}
       >
-        <span className="mono" style={{ color: "var(--text-primary)" }}>
-          {tool.name}
+        <span className={ui.row} style={{ gap: 6, minWidth: 0 }}>
+          <span className="mono" style={{ color: "var(--text-primary)" }}>
+            {tool.name}
+          </span>
+          {fileChip}
         </span>
-        <span
-          className={ui.badge}
-          data-tone={
-            tool.status === "completed" ? "review" : tool.status === "failed" ? "failed" : "active"
-          }
-        >
-          {tool.status}
+        <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+          {onOpenToolOutput && (
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost}`}
+              style={{ padding: "2px 5px", fontSize: 11 }}
+              title="Inspect tool output in side panel"
+              aria-label="Inspect tool output in side panel"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenToolOutput({
+                  toolName: tool.name,
+                  status: tool.status,
+                  inputText,
+                  outputText,
+                });
+              }}
+            >
+              <PanelRightOpen size={11} />
+            </button>
+          )}
+          <span
+            className={ui.badge}
+            data-tone={
+              tool.status === "completed"
+                ? "review"
+                : tool.status === "failed"
+                  ? "failed"
+                  : "active"
+            }
+          >
+            {tool.status}
+          </span>
         </span>
       </summary>
       <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
@@ -480,7 +593,17 @@ function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
   return "";
 }
 
-function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
+function WorkspaceMountEventCard({
+  event,
+  skillPathByNamespacedName,
+  onOpenFile,
+  onOpenInspectorTool,
+}: {
+  event: VaelEvent;
+  skillPathByNamespacedName?: Map<string, string>;
+  onOpenFile?: (ref: ParsedFileReference) => void;
+  onOpenInspectorTool?: (tool: InspectorToolId) => void;
+}) {
   const isUnmounted = event.type === "task.repo.unmounted";
   const slug = String(event.payload.mountSlug ?? "");
   const branch = String(event.payload.branchName ?? "");
@@ -509,7 +632,30 @@ function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
             color={isUnmounted ? "var(--status-closed)" : "var(--status-review)"}
           />
           <span style={{ fontWeight: 580 }}>
-            {isUnmounted ? "Unmounted" : "Mounted"} <span className="mono">repos/{slug}</span>
+            {isUnmounted ? "Unmounted" : "Mounted"}{" "}
+            {!isUnmounted && onOpenInspectorTool ? (
+              <button
+                type="button"
+                className="mono"
+                style={{
+                  border: 0,
+                  background: "transparent",
+                  color: "inherit",
+                  padding: 0,
+                  fontWeight: 580,
+                  cursor: "pointer",
+                  textDecoration: "underline",
+                  textDecorationColor: "var(--border-strong)",
+                  textUnderlineOffset: 2,
+                }}
+                title={`Browse files in repos/${slug}`}
+                onClick={() => onOpenInspectorTool("files")}
+              >
+                repos/{slug}
+              </button>
+            ) : (
+              <span className="mono">repos/{slug}</span>
+            )}
           </span>
         </span>
         {branch && (
@@ -522,25 +668,62 @@ function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
       {!isUnmounted && (
         <div className={ws.mountEventMeta}>
           {baseRef && <span>from {baseRef}</span>}
-          {instructions.length > 0 && (
-            <span>
-              {instructions.length} instruction file
-              {instructions.length > 1 ? "s" : ""}
-            </span>
+          {instructions.map((inst) =>
+            onOpenFile ? (
+              <button
+                key={inst}
+                type="button"
+                className={ui.monoChip}
+                style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
+                title={`Preview ${inst}`}
+                onClick={() => onOpenFile({ path: inst })}
+              >
+                {fileBasename(inst)}
+              </button>
+            ) : (
+              <span key={inst} className="mono">
+                {fileBasename(inst)}
+              </span>
+            ),
           )}
-          {skills.length > 0 && (
-            <span>
-              {skills.length} skill{skills.length > 1 ? "s" : ""} projected
-            </span>
-          )}
+          {skills.map((skillName) => {
+            const skillPath = skillPathByNamespacedName?.get(skillName);
+            return skillPath && onOpenFile ? (
+              <button
+                key={skillName}
+                type="button"
+                className={ui.monoChip}
+                style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
+                title={`Preview skill ${skillName}`}
+                onClick={() => onOpenFile({ path: skillPath })}
+              >
+                ${skillName}
+              </button>
+            ) : (
+              <span key={skillName} className="mono">
+                ${skillName}
+              </span>
+            );
+          })}
         </div>
       )}
       {contracts.length > 0 && (
         <div className={ws.mountContractList}>
           {contracts.map((ct) => (
-            <div
+            <button
               key={`${ct.sourceSlug}-${ct.targetSlug}-${ct.relation}`}
+              type="button"
               className={ws.mountContractRow}
+              style={{
+                border: 0,
+                background: "transparent",
+                padding: 0,
+                textAlign: "left",
+                cursor: onOpenInspectorTool ? "pointer" : "default",
+                color: "inherit",
+              }}
+              title="Open repository topology"
+              onClick={() => onOpenInspectorTool?.("topology")}
             >
               <Link2 size={11} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
               <span className="mono" style={{ fontSize: 11 }}>
@@ -548,7 +731,7 @@ function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
               </span>
               <span style={{ color: "var(--text-muted)" }}>({ct.relation})</span>
               {ct.note && <span>{ct.note}</span>}
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -556,30 +739,219 @@ function WorkspaceMountEventCard({ event }: { event: VaelEvent }) {
   );
 }
 
-const RunTurn = memo(function RunTurn({
+function parseRunErrorMessage(
+  rawMessage: string | null,
+  status: RunRecord["status"],
+): { title: string; summary: string; details: string | null; rawText: string } {
+  const isCancelled = status === "cancelled";
+  const title = isCancelled ? "Run cancelled" : "Run failed";
+  const trimmed = (rawMessage ?? "").trim();
+  if (!trimmed) {
+    const fallback = isCancelled
+      ? "This run was stopped before completion."
+      : "The agent run exited unexpectedly.";
+    return { title, summary: fallback, details: null, rawText: fallback };
+  }
+
+  const stderrMarker = " | stderr: ";
+  const stderrIdx = trimmed.indexOf(stderrMarker);
+  if (stderrIdx !== -1) {
+    const summary = trimmed.slice(0, stderrIdx).trim() || trimmed;
+    const stderrBody = trimmed.slice(stderrIdx + stderrMarker.length).trim();
+    return {
+      title,
+      summary,
+      details: stderrBody || null,
+      rawText: trimmed,
+    };
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length > 1 || trimmed.length > 240) {
+    const firstLine = lines[0] ?? trimmed;
+    const summary = firstLine.length > 220 ? `${firstLine.slice(0, 217)}…` : firstLine;
+    return {
+      title,
+      summary,
+      details: trimmed,
+      rawText: trimmed,
+    };
+  }
+
+  return { title, summary: trimmed, details: null, rawText: trimmed };
+}
+
+function RunErrorCard({
   run,
-  prevRun,
-  runEvents,
-  runMountEvents,
-  decisions,
-  primaryPendingDecisionId,
-  agentDisplayName,
-  profileDisplayName,
   canRetry,
   onRetryRun,
 }: {
   run: RunRecord;
-  prevRun: RunRecord | null;
-  runEvents: VaelEvent[];
-  runMountEvents: VaelEvent[];
-  decisions: DecisionRecord[];
-  primaryPendingDecisionId: string | null;
-  agentDisplayName: string;
-  profileDisplayName: string | null;
   canRetry: boolean;
   onRetryRun: (runId: string) => Promise<void>;
 }) {
   const [retrying, setRetrying] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const parsed = useMemo(
+    () => parseRunErrorMessage(run.errorMessage, run.status),
+    [run.errorMessage, run.status],
+  );
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(parsed.rawText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
+
+  return (
+    <div className={styles.errorCard}>
+      <div className={styles.errorCardHeader}>
+        <span className={styles.errorCardTitle}>
+          <AlertCircle size={14} color="var(--status-failed)" />
+          <span>{parsed.title}</span>
+        </span>
+        <div className={ui.row} style={{ gap: 6 }}>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnGhost}`}
+            style={{ fontSize: 11.5, padding: "3px 7px" }}
+            onClick={() => void handleCopy()}
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+          {canRetry && (run.status === "failed" || run.status === "cancelled") && (
+            <button
+              type="button"
+              className={ui.btn}
+              style={{ fontSize: 11.5, padding: "3px 9px" }}
+              disabled={retrying}
+              onClick={async () => {
+                setRetrying(true);
+                try {
+                  await onRetryRun(run.id);
+                } finally {
+                  setRetrying(false);
+                }
+              }}
+            >
+              <RotateCcw size={11} /> {retrying ? "Retrying..." : "Retry"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <p className={styles.errorCardSummary}>{parsed.summary}</p>
+
+      {parsed.details && (
+        <details className={styles.errorDetails}>
+          <summary className={styles.errorDetailsSummary}>Technical details</summary>
+          <pre className={styles.errorDetailsPre}>{parsed.details}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function groupRetryChains(runs: RunRecord[]): Array<[RunRecord, ...RunRecord[]]> {
+  const byId = new Map<string, RunRecord>();
+  for (const r of runs) byId.set(r.id, r);
+
+  const rootOf = (r: RunRecord): string => {
+    let curr = r;
+    const seen = new Set<string>([curr.id]);
+    while (curr.retriedFromRunId && byId.has(curr.retriedFromRunId)) {
+      const parent = byId.get(curr.retriedFromRunId);
+      if (!parent || seen.has(parent.id)) break;
+      seen.add(parent.id);
+      curr = parent;
+    }
+    return curr.id;
+  };
+
+  const groups = new Map<string, [RunRecord, ...RunRecord[]]>();
+  for (const r of runs) {
+    const key = rootOf(r);
+    const existing = groups.get(key);
+    if (existing) {
+      existing.push(r);
+    } else {
+      groups.set(key, [r]);
+    }
+  }
+  return Array.from(groups.values());
+}
+
+const RunTurn = memo(function RunTurn({
+  attempts,
+  prevRun,
+  eventsByRun,
+  mountEventsByRunId,
+  decisionsByRun,
+  primaryPendingDecisionId,
+  agentById,
+  agentNameById,
+  profileNameById,
+  skillPathByNamespacedName,
+  knownFileRefs,
+  mountedSlugs,
+  canRetry,
+  onRetryRun,
+  onOpenFile,
+  onOpenSnippet,
+  onOpenToolOutput,
+  onOpenInspectorTool,
+}: {
+  attempts: [RunRecord, ...RunRecord[]];
+  prevRun: RunRecord | null;
+  eventsByRun: Map<string, VaelEvent[]>;
+  mountEventsByRunId: Map<string, VaelEvent[]>;
+  decisionsByRun: Map<string, DecisionRecord[]>;
+  primaryPendingDecisionId: string | null;
+  agentById: Map<string, AgentCatalogEntry>;
+  agentNameById: Map<string, string>;
+  profileNameById: Map<string, string>;
+  skillPathByNamespacedName: Map<string, string>;
+  knownFileRefs: ReadonlySet<string>;
+  mountedSlugs: readonly string[];
+  canRetry: boolean;
+  onRetryRun: (runId: string) => Promise<void>;
+  onOpenFile: (ref: ParsedFileReference) => void;
+  onOpenSnippet: (snippet: { content: string; language: string; title: string }) => void;
+  onOpenToolOutput: (payload: {
+    toolName: string;
+    status: "running" | "completed" | "failed";
+    inputText: string | null;
+    outputText: string | null;
+  }) => void;
+  onOpenInspectorTool: (tool: InspectorToolId) => void;
+}) {
+  const latestIndex = attempts.length - 1;
+  const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
+
+  useEffect(() => {
+    setSelectedAttemptIdx(latestIndex);
+  }, [latestIndex]);
+
+  const safeIdx = Math.min(selectedAttemptIdx, latestIndex);
+  const run = attempts[safeIdx] ?? attempts[0];
+  const isLatestAttempt = safeIdx === latestIndex;
+  const runEvents = eventsByRun.get(run.id) ?? EMPTY_EVENTS;
+  const runMountEvents = mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS;
+  const decisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
+  const agentDisplayName = agentNameById.get(run.agentId) ?? run.agentId;
+  const modelDisplayName =
+    run.model !== "default" ? resolveModelDisplayName(agentById.get(run.agentId), run.model) : null;
+  const profileDisplayName = run.profileId
+    ? (profileNameById.get(run.profileId) ?? run.profileId)
+    : null;
   const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
     const assistantParts: string[] = [];
     const thoughtParts: string[] = [];
@@ -652,6 +1024,18 @@ const RunTurn = memo(function RunTurn({
   const durationLabel = formatRunDuration(run);
   const tokenLabel = formatRunTokens(run.tokenUsage);
   const optionEntries = Object.entries(run.providerOptions ?? {});
+  const primarySpeakerLabel = profileDisplayName ?? modelDisplayName ?? agentDisplayName;
+  const runConfigTooltip = [
+    profileDisplayName ? `Profile: ${profileDisplayName}` : null,
+    agentDisplayName,
+    run.model !== "default" ? run.model : null,
+    run.role !== "lead" ? run.role : null,
+    run.cwdScope !== "." ? run.cwdScope : null,
+    PERMISSION_MODE_META[run.permissionMode].shortLabel,
+    ...optionEntries.map(([k, v]) => `${k}=${v}`),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const brainChanged =
     !isDelegatedChild &&
     prevRun !== null &&
@@ -722,7 +1106,13 @@ const RunTurn = memo(function RunTurn({
                   <Brain size={13} /> Reasoning
                 </summary>
                 <div style={{ marginTop: 8, color: "var(--text-secondary)", fontSize: 13 }}>
-                  <MarkdownView content={thoughtText} />
+                  <MarkdownView
+                    content={thoughtText}
+                    onOpenFile={onOpenFile}
+                    onOpenSnippet={onOpenSnippet}
+                    knownFileRefs={knownFileRefs}
+                    mountedSlugs={mountedSlugs}
+                  />
                 </div>
               </details>
             )}
@@ -734,57 +1124,45 @@ const RunTurn = memo(function RunTurn({
                 </summary>
                 <div style={{ marginTop: 6 }}>
                   {tools.map((t) => (
-                    <ToolCallItem key={t.id} tool={t} />
+                    <ToolCallItem
+                      key={t.id}
+                      tool={t}
+                      onOpenFile={onOpenFile}
+                      onOpenToolOutput={onOpenToolOutput}
+                    />
                   ))}
                 </div>
               </details>
             )}
 
             {runMountEvents.map((ev) => (
-              <WorkspaceMountEventCard key={`mnt-${ev.seq}`} event={ev} />
+              <WorkspaceMountEventCard
+                key={`mnt-${ev.seq}`}
+                event={ev}
+                skillPathByNamespacedName={skillPathByNamespacedName}
+                onOpenFile={onOpenFile}
+                onOpenInspectorTool={onOpenInspectorTool}
+              />
             ))}
 
             {assistantText.trim().length > 0 ? (
-              <MarkdownView content={assistantText} />
+              <MarkdownView
+                content={assistantText}
+                onOpenFile={onOpenFile}
+                onOpenSnippet={onOpenSnippet}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={mountedSlugs}
+              />
             ) : isStreaming ? (
               <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Working...</span>
             ) : null}
 
             {(run.errorMessage || run.status === "cancelled") && (
-              <div
-                style={{
-                  padding: "10px 14px",
-                  borderLeft: "2px solid var(--status-failed)",
-                  background: "var(--status-failed-bg)",
-                  borderRadius: "var(--radius-sm)",
-                  color: "var(--status-failed)",
-                  fontSize: 12.5,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                }}
-              >
-                <span>{run.errorMessage ?? "Run was cancelled."}</span>
-                {canRetry && (run.status === "failed" || run.status === "cancelled") && (
-                  <button
-                    type="button"
-                    className={ui.btn}
-                    style={{ fontSize: 12, padding: "4px 10px", flexShrink: 0 }}
-                    disabled={retrying}
-                    onClick={async () => {
-                      setRetrying(true);
-                      try {
-                        await onRetryRun(run.id);
-                      } finally {
-                        setRetrying(false);
-                      }
-                    }}
-                  >
-                    <RotateCcw size={12} /> {retrying ? "Retrying..." : "Retry"}
-                  </button>
-                )}
-              </div>
+              <RunErrorCard
+                run={run}
+                canRetry={canRetry && isLatestAttempt}
+                onRetryRun={onRetryRun}
+              />
             )}
           </div>
         </details>
@@ -807,8 +1185,9 @@ const RunTurn = memo(function RunTurn({
           <span className={styles.handoffBadge}>
             <ArrowRightLeft size={11} color="var(--brand-gold)" />
             {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
-            {profileDisplayName ? `${profileDisplayName} · ${agentDisplayName}` : agentDisplayName}
-            {run.model !== "default" ? ` (${run.model})` : ""}
+            {profileDisplayName
+              ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+              : (modelDisplayName ?? agentDisplayName)}
           </span>
         </div>
       )}
@@ -817,32 +1196,11 @@ const RunTurn = memo(function RunTurn({
       {!hideSyntheticUserTurn && (
         <div className={styles.userTurn}>
           <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.58 }}>{run.prompt}</div>
-          <div className={styles.userTurnMeta}>
-            {profileDisplayName && (
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  color: "var(--text-secondary)",
-                }}
-              >
-                <Layers size={10} color="var(--brand-gold)" /> {profileDisplayName}
-              </span>
-            )}
-            <span>{agentDisplayName}</span>
-            {run.model !== "default" && <span className="mono">{run.model}</span>}
-            {run.role !== "lead" && <span>{run.role}</span>}
-            {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-              <Shield size={10} /> {PERMISSION_MODE_META[run.permissionMode].shortLabel}
-            </span>
-            {optionEntries.map(([k, v]) => (
-              <span key={k} className="mono">
-                {k}={v}
-              </span>
-            ))}
-          </div>
+          {run.cwdScope !== "." && (
+            <div className={styles.userTurnMeta}>
+              <span className="mono">{run.cwdScope}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -850,17 +1208,9 @@ const RunTurn = memo(function RunTurn({
       <div className={styles.agentTurn}>
         <div className={styles.agentTurnHeader}>
           <div className={ui.row} style={{ gap: 8 }}>
-            <strong style={{ color: "var(--text-primary)", fontSize: 13 }}>
-              {profileDisplayName ?? agentDisplayName}
+            <strong style={{ color: "var(--text-primary)", fontSize: 13 }} title={runConfigTooltip}>
+              {primarySpeakerLabel}
             </strong>
-            {profileDisplayName && (
-              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{agentDisplayName}</span>
-            )}
-            {run.model !== "default" && (
-              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                {run.model}
-              </span>
-            )}
             {run.status !== "completed" && (
               <span
                 className={ui.badge}
@@ -881,6 +1231,31 @@ const RunTurn = memo(function RunTurn({
             )}
           </div>
           <div className={ui.row} style={{ gap: 8 }}>
+            {attempts.length > 1 && (
+              <span className={styles.attemptPager} title="Switch between retry attempts">
+                <button
+                  type="button"
+                  className={styles.attemptPagerBtn}
+                  disabled={safeIdx === 0}
+                  aria-label="Previous attempt"
+                  onClick={() => setSelectedAttemptIdx((i) => Math.max(0, i - 1))}
+                >
+                  <ChevronLeft size={11} />
+                </button>
+                <span>
+                  {safeIdx + 1}/{attempts.length}
+                </span>
+                <button
+                  type="button"
+                  className={styles.attemptPagerBtn}
+                  disabled={safeIdx >= latestIndex}
+                  aria-label="Next attempt"
+                  onClick={() => setSelectedAttemptIdx((i) => Math.min(latestIndex, i + 1))}
+                >
+                  <ChevronRight size={11} />
+                </button>
+              </span>
+            )}
             {tokenLabel && (
               <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                 {tokenLabel}
@@ -906,7 +1281,13 @@ const RunTurn = memo(function RunTurn({
               <Brain size={13} /> Reasoning
             </summary>
             <div style={{ marginTop: 8, color: "var(--text-secondary)", fontSize: 13 }}>
-              <MarkdownView content={thoughtText} />
+              <MarkdownView
+                content={thoughtText}
+                onOpenFile={onOpenFile}
+                onOpenSnippet={onOpenSnippet}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={mountedSlugs}
+              />
             </div>
           </details>
         )}
@@ -918,57 +1299,41 @@ const RunTurn = memo(function RunTurn({
             </summary>
             <div style={{ marginTop: 6 }}>
               {tools.map((t) => (
-                <ToolCallItem key={t.id} tool={t} />
+                <ToolCallItem
+                  key={t.id}
+                  tool={t}
+                  onOpenFile={onOpenFile}
+                  onOpenToolOutput={onOpenToolOutput}
+                />
               ))}
             </div>
           </details>
         )}
 
         {runMountEvents.map((ev) => (
-          <WorkspaceMountEventCard key={`mnt-${ev.seq}`} event={ev} />
+          <WorkspaceMountEventCard
+            key={`mnt-${ev.seq}`}
+            event={ev}
+            skillPathByNamespacedName={skillPathByNamespacedName}
+            onOpenFile={onOpenFile}
+            onOpenInspectorTool={onOpenInspectorTool}
+          />
         ))}
 
         {assistantText.trim().length > 0 ? (
-          <MarkdownView content={assistantText} />
+          <MarkdownView
+            content={assistantText}
+            onOpenFile={onOpenFile}
+            onOpenSnippet={onOpenSnippet}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={mountedSlugs}
+          />
         ) : isStreaming ? (
           <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Thinking...</span>
         ) : null}
 
         {(run.errorMessage || run.status === "cancelled") && (
-          <div
-            style={{
-              padding: "10px 14px",
-              borderLeft: "2px solid var(--status-failed)",
-              background: "var(--status-failed-bg)",
-              borderRadius: "var(--radius-sm)",
-              color: "var(--status-failed)",
-              fontSize: 12.5,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span>{run.errorMessage ?? "Run was cancelled."}</span>
-            {canRetry && (run.status === "failed" || run.status === "cancelled") && (
-              <button
-                type="button"
-                className={ui.btn}
-                style={{ fontSize: 12, padding: "4px 10px", flexShrink: 0 }}
-                disabled={retrying}
-                onClick={async () => {
-                  setRetrying(true);
-                  try {
-                    await onRetryRun(run.id);
-                  } finally {
-                    setRetrying(false);
-                  }
-                }}
-              >
-                <RotateCcw size={12} /> {retrying ? "Retrying..." : "Retry"}
-              </button>
-            )}
-          </div>
+          <RunErrorCard run={run} canRetry={canRetry && isLatestAttempt} onRetryRun={onRetryRun} />
         )}
       </div>
 
@@ -1002,6 +1367,7 @@ export function TaskDetailView({
   inspectorOpen,
   onToggleInspector,
   onOpenInspectorTool,
+  onOpenPreview,
   mountOpen,
   setMountOpen,
 }: {
@@ -1011,6 +1377,7 @@ export function TaskDetailView({
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
+  onOpenPreview: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
@@ -1096,6 +1463,105 @@ export function TaskDetailView({
 
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const activeMountSlugs = useMemo(() => activeMounts.map((m) => m.mountSlug), [activeMounts]);
+  const [diffKnownPaths, setDiffKnownPaths] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (activeMounts.length === 0 || task.updatedAt < 0) {
+      setDiffKnownPaths([]);
+      return;
+    }
+    let active = true;
+    void vaelApi
+      .getTaskDiff(task.id)
+      .then((res) => {
+        if (!active) return;
+        const paths: string[] = [];
+        for (const repo of res.diffs) {
+          for (const f of repo.files) {
+            paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
+          }
+        }
+        setDiffKnownPaths(paths);
+      })
+      .catch(() => {
+        if (active) setDiffKnownPaths([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [task.id, task.updatedAt, activeMounts.length]);
+
+  const skillPathByNamespacedName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of task.mounts) {
+      for (const sk of m.discoveredSkills) {
+        map.set(sk.namespacedName, sk.skillFilePath);
+      }
+    }
+    return map;
+  }, [task.mounts]);
+
+  const knownFileRefs = useMemo(() => {
+    const set = new Set<string>(diffKnownPaths);
+    for (const m of task.mounts) {
+      for (const inst of m.discoveredInstructions) {
+        set.add(inst);
+      }
+      for (const sk of m.discoveredSkills) {
+        set.add(sk.skillFilePath);
+      }
+    }
+    for (const art of task.artifacts) {
+      if (art.pathOrUrl && !/^https?:\/\//i.test(art.pathOrUrl)) {
+        set.add(art.pathOrUrl);
+      }
+    }
+    return set;
+  }, [diffKnownPaths, task.mounts, task.artifacts]);
+
+  const handleOpenFilePreview = useCallback(
+    (ref: ParsedFileReference) => {
+      const label = fileBasename(ref.path) || ref.path;
+      onOpenPreview({
+        kind: "file",
+        taskId: task.id,
+        filePath: ref.path,
+        label,
+        startLine: ref.startLine,
+        endLine: ref.endLine,
+      });
+    },
+    [onOpenPreview, task.id],
+  );
+
+  const handleOpenSnippetPreview = useCallback(
+    (snippet: { content: string; language: string; title: string }) => {
+      onOpenPreview({
+        kind: "snippet",
+        taskId: task.id,
+        title: snippet.title,
+        language: snippet.language,
+        content: snippet.content,
+      });
+    },
+    [onOpenPreview, task.id],
+  );
+
+  const handleOpenToolOutputPreview = useCallback(
+    (payload: {
+      toolName: string;
+      status: "running" | "completed" | "failed";
+      inputText: string | null;
+      outputText: string | null;
+    }) => {
+      onOpenPreview({
+        kind: "tool_output",
+        taskId: task.id,
+        ...payload,
+      });
+    },
+    [onOpenPreview, task.id],
+  );
   const relatedSuggestions = useMemo(
     () => computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3),
     [activeMountSlugs, repos, repoEdges],
@@ -1114,6 +1580,14 @@ export function TaskDetailView({
     task.runs.find((r) => r.status === "running" || r.status === "starting") ?? null;
   const lastRun = task.runs[task.runs.length - 1] ?? null;
   const primaryPendingDecisionId = task.decisions.find((d) => d.status === "pending")?.id ?? null;
+
+  const agentById = useMemo(() => {
+    const map = new Map<string, AgentCatalogEntry>();
+    for (const a of agents) {
+      map.set(a.id, a);
+    }
+    return map;
+  }, [agents]);
 
   const agentNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1199,7 +1673,13 @@ export function TaskDetailView({
 
   const scrubberItems = useMemo<TimelineScrubberItem[]>(() => {
     if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
-      const topLevelIndex = task.runIndex.filter((item) => !item.parentRunId);
+      const supersededIds = new Set<string>();
+      for (const item of task.runIndex) {
+        if (item.retriedFromRunId) supersededIds.add(item.retriedFromRunId);
+      }
+      const topLevelIndex = task.runIndex.filter(
+        (item) => !item.parentRunId && !supersededIds.has(item.id),
+      );
       return topLevelIndex.map((entry, idx) => {
         const liveRun = loadedRunsById.get(entry.id);
         const status = liveRun?.status ?? entry.status;
@@ -1242,7 +1722,11 @@ export function TaskDetailView({
       });
     }
 
-    const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId);
+    const supersededIds = new Set<string>();
+    for (const r of visibleRuns) {
+      if (r.retriedFromRunId) supersededIds.add(r.retriedFromRunId);
+    }
+    const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
     return topLevelRuns.map((run, idx) => {
       const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
@@ -1418,14 +1902,32 @@ export function TaskDetailView({
       }
     }
 
+    const groupedChains = groupRetryChains(visibleRuns);
     const items: Array<
-      | { kind: "run"; ts: number; run: RunRecord; runIndex: number }
+      | {
+          kind: "run";
+          ts: number;
+          rootRunId: string;
+          run: RunRecord;
+          attempts: [RunRecord, ...RunRecord[]];
+          prevRun: RunRecord | null;
+        }
       | { kind: "mount_event"; ts: number; event: VaelEvent }
     > = [];
-    for (let i = 0; i < visibleRuns.length; i++) {
-      const r = visibleRuns[i];
-      if (!r) continue;
-      items.push({ kind: "run", ts: r.createdAt, run: r, runIndex: i });
+    for (let i = 0; i < groupedChains.length; i++) {
+      const chain = groupedChains[i];
+      if (!chain) continue;
+      const latest = chain[chain.length - 1] ?? chain[0];
+      const prevChain = i > 0 ? groupedChains[i - 1] : undefined;
+      const prevRun = prevChain ? (prevChain[prevChain.length - 1] ?? prevChain[0]) : null;
+      items.push({
+        kind: "run",
+        ts: chain[0].createdAt,
+        rootRunId: chain[0].id,
+        run: latest,
+        attempts: chain,
+        prevRun,
+      });
     }
     if (selectedSquadKey === "all") {
       for (const ev of standaloneMounts) {
@@ -1510,8 +2012,12 @@ export function TaskDetailView({
 
   const scrollToTimelineRun = useCallback(
     (runId: string) => {
-      const idx = timelineItems.findIndex((it) => it.kind === "run" && it.run.id === runId);
+      const idx = timelineItems.findIndex(
+        (it) => it.kind === "run" && it.attempts.some((a) => a.id === runId),
+      );
       if (idx === -1) return false;
+      const matched = timelineItems[idx];
+      const highlightTarget = matched?.kind === "run" ? matched.run.id : runId;
       const v = virtualizerRef.current;
       if (!v) return false;
       v.scrollToIndex(idx, { align: "start", smooth: false });
@@ -1519,7 +2025,7 @@ export function TaskDetailView({
         virtualizerRef.current?.scrollToIndex(idx, { align: "start", smooth: false });
         syncVisibleRunIds();
       });
-      triggerRunHighlight(runId);
+      triggerRunHighlight(highlightTarget);
       return true;
     },
     [timelineItems, syncVisibleRunIds, triggerRunHighlight],
@@ -1584,49 +2090,66 @@ export function TaskDetailView({
       if (item.kind === "mount_event") {
         return (
           <div key={`ev-${item.event.seq}`} className={styles.virtualItem}>
-            <WorkspaceMountEventCard event={item.event} />
+            <WorkspaceMountEventCard
+              event={item.event}
+              skillPathByNamespacedName={skillPathByNamespacedName}
+              onOpenFile={handleOpenFilePreview}
+              onOpenInspectorTool={onOpenInspectorTool}
+            />
           </div>
         );
       }
 
       const run = item.run;
-      const idx = item.runIndex;
       return (
         <div
-          key={run.id}
+          key={item.rootRunId}
           className={`${styles.virtualItem} ${styles.turnAnchor}`}
           data-timeline-run-id={!run.parentRunId ? run.id : undefined}
           data-highlighted={highlightedRunId === run.id ? "true" : "false"}
         >
           <RunTurn
-            run={run}
-            prevRun={idx > 0 ? (visibleRuns[idx - 1] ?? null) : null}
-            runEvents={eventsByRun.get(run.id) ?? EMPTY_EVENTS}
-            runMountEvents={mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS}
-            decisions={decisionsByRun.get(run.id) ?? EMPTY_DECISIONS}
+            attempts={item.attempts}
+            prevRun={item.prevRun}
+            eventsByRun={eventsByRun}
+            mountEventsByRunId={mountEventsByRunId}
+            decisionsByRun={decisionsByRun}
             primaryPendingDecisionId={primaryPendingDecisionId}
-            agentDisplayName={agentNameById.get(run.agentId) ?? run.agentId}
-            profileDisplayName={
-              run.profileId ? (profileNameById.get(run.profileId) ?? run.profileId) : null
-            }
+            agentById={agentById}
+            agentNameById={agentNameById}
+            profileNameById={profileNameById}
+            skillPathByNamespacedName={skillPathByNamespacedName}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={activeMountSlugs}
             canRetry={!isClosed && !activeRun}
             onRetryRun={handleRetryRun}
+            onOpenFile={handleOpenFilePreview}
+            onOpenSnippet={handleOpenSnippetPreview}
+            onOpenToolOutput={handleOpenToolOutputPreview}
+            onOpenInspectorTool={onOpenInspectorTool}
           />
         </div>
       );
     },
     [
       highlightedRunId,
-      visibleRuns,
       eventsByRun,
       mountEventsByRunId,
       decisionsByRun,
       primaryPendingDecisionId,
+      agentById,
       agentNameById,
       profileNameById,
+      skillPathByNamespacedName,
+      knownFileRefs,
+      activeMountSlugs,
       isClosed,
       activeRun,
       handleRetryRun,
+      handleOpenFilePreview,
+      handleOpenSnippetPreview,
+      handleOpenToolOutputPreview,
+      onOpenInspectorTool,
     ],
   );
 
@@ -2202,7 +2725,13 @@ export function TaskDetailView({
             {timelineItems.length === 0 ? (
               <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
                 {task.specMd ? (
-                  <MarkdownView content={task.specMd} />
+                  <MarkdownView
+                    content={task.specMd}
+                    onOpenFile={handleOpenFilePreview}
+                    onOpenSnippet={handleOpenSnippetPreview}
+                    knownFileRefs={knownFileRefs}
+                    mountedSlugs={activeMountSlugs}
+                  />
                 ) : (
                   <span>Send a message below to launch the agent in this workspace.</span>
                 )}

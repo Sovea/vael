@@ -1,29 +1,42 @@
 import { Popover } from "@base-ui/react/popover";
-import type { TaskDetail } from "@vael/shared";
+import type { TaskDetail, TaskRepoDiff } from "@vael/shared";
 import {
   Activity,
   Check,
+  Code2,
   ExternalLink,
+  FileCode2,
   FileDiff,
   FolderGit2,
+  FolderTree,
   GitBranch,
   Network,
+  Pin,
   Plus,
   Sparkles,
   Terminal,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
-import { type InspectorToolId, useVaelStore } from "../store/vael-store.js";
+import {
+  type InspectorPreviewPayload,
+  type InspectorTabInstance,
+  type InspectorToolId,
+  useVaelStore,
+} from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
+import previewStyles from "../styles/file-preview.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
+import { FilePreviewPane } from "./FilePreviewPane.js";
 import { MarkdownView } from "./MarkdownView.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
+import { TaskFilesPane } from "./TaskFilesPane.js";
 
 interface ToolMeta {
   id: InspectorToolId;
@@ -44,6 +57,12 @@ const TOOL_CATALOG: ToolMeta[] = [
     label: "Diff",
     description: "Inspect cross-repo code changes, commit, push, and open PRs.",
     icon: () => <FileDiff size={13} />,
+  },
+  {
+    id: "files",
+    label: "Files",
+    description: "Browse workspace files, mounted repos, and artifacts in read-only tree.",
+    icon: () => <FolderTree size={13} />,
   },
   {
     id: "topology",
@@ -83,6 +102,8 @@ export function TaskInspectorDrawer({
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
+  const openPreviewTab = useVaelStore((s) => s.openPreviewTab);
+  const pinInspectorTab = useVaelStore((s) => s.pinInspectorTab);
   const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
   const setActiveInspectorTab = useVaelStore((s) => s.setActiveInspectorTab);
   const desktop = getDesktopBridge();
@@ -90,6 +111,60 @@ export function TaskInspectorDrawer({
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
+  const [taskDiffs, setTaskDiffs] = useState<TaskRepoDiff[]>([]);
+
+  useEffect(() => {
+    if (task.updatedAt < 0) return;
+    let active = true;
+    void vaelApi
+      .getTaskDiff(task.id)
+      .then((res) => {
+        if (active) setTaskDiffs(res.diffs);
+      })
+      .catch(() => {
+        if (active) setTaskDiffs([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [task.id, task.updatedAt]);
+
+  function openFileInPreview(
+    ref: { path: string; startLine?: number; endLine?: number },
+    options?: { pinned?: boolean },
+  ) {
+    const clean = ref.path.trim().replace(/[\\/]+$/, "");
+    const seg = clean.split(/[\\/]/).filter(Boolean).pop() ?? clean;
+    openPreviewTab(
+      {
+        kind: "file",
+        taskId: task.id,
+        filePath: ref.path,
+        label: seg || "file",
+        startLine: ref.startLine,
+        endLine: ref.endLine,
+      },
+      options,
+    );
+  }
+
+  function openSnippetInPreview(snippet: { content: string; language: string; title: string }) {
+    openPreviewTab({
+      kind: "snippet",
+      taskId: task.id,
+      title: snippet.title,
+      language: snippet.language,
+      content: snippet.content,
+    });
+  }
+
+  const visibleTabs = useMemo(
+    () =>
+      inspectorTabs.filter(
+        (t) => t.tool !== "preview" || (t.preview && t.preview.taskId === task.id),
+      ),
+    [inspectorTabs, task.id],
+  );
 
   async function handleUnmount(mountSlug: string) {
     setUnmountingSlug(mountSlug);
@@ -114,7 +189,23 @@ export function TaskInspectorDrawer({
     .reverse();
 
   const activeTab =
-    inspectorTabs.find((t) => t.id === activeInspectorTabId) ?? inspectorTabs[0] ?? null;
+    visibleTabs.find((t) => t.id === activeInspectorTabId) ?? visibleTabs[0] ?? null;
+
+  function renderPreviewTabIcon(preview: InspectorPreviewPayload): React.ReactNode {
+    if (preview.kind === "snippet") return <Code2 size={12} />;
+    if (preview.kind === "tool_output") return <Wrench size={12} />;
+    return <FileCode2 size={12} />;
+  }
+
+  function getPreviewTabLabel(tab: InspectorTabInstance): string {
+    const p = tab.preview;
+    if (!p) return "Preview";
+    if (p.kind === "file") {
+      return p.startLine ? `${p.label}:${p.startLine}` : p.label;
+    }
+    if (p.kind === "snippet") return p.title;
+    return p.toolName;
+  }
 
   function renderToolBadge(toolId: InspectorToolId): React.ReactNode {
     if (toolId === "brief" && task.status === "ready_for_review") {
@@ -141,7 +232,7 @@ export function TaskInspectorDrawer({
       {/* Dynamic Multi-Tab Tool Bar */}
       <div className={styles.tabBar}>
         <div className={styles.tabStrip}>
-          {inspectorTabs.length === 0 ? (
+          {visibleTabs.length === 0 ? (
             <span
               style={{
                 fontSize: 12.5,
@@ -153,10 +244,60 @@ export function TaskInspectorDrawer({
               Side tools
             </span>
           ) : (
-            inspectorTabs.map((tab) => {
-              const meta = TOOL_BY_ID.get(tab.tool);
-              if (!meta) return null;
+            visibleTabs.map((tab) => {
               const isActive = activeTab?.id === tab.id;
+              if (tab.tool === "preview" && tab.preview) {
+                const label = getPreviewTabLabel(tab);
+                const fullTitle = tab.preview.kind === "file" ? tab.preview.filePath : label;
+                return (
+                  <div key={tab.id} className={styles.tabChip} data-active={isActive}>
+                    <button
+                      type="button"
+                      className={styles.tabChipMain}
+                      title={
+                        tab.isPreviewSlot
+                          ? `${fullTitle} (Preview — double-click to pin)`
+                          : fullTitle
+                      }
+                      onClick={() => setActiveInspectorTab(tab.id)}
+                      onDoubleClick={() => {
+                        if (tab.isPreviewSlot) pinInspectorTab(tab.id);
+                      }}
+                    >
+                      {renderPreviewTabIcon(tab.preview)}
+                      <span
+                        className={tab.isPreviewSlot ? previewStyles.previewTabItalic : undefined}
+                        style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
+                      >
+                        {label}
+                      </span>
+                    </button>
+                    {tab.isPreviewSlot && (
+                      <button
+                        type="button"
+                        className={previewStyles.tabPinBtn}
+                        title="Pin tab"
+                        aria-label="Pin tab"
+                        onClick={() => pinInspectorTab(tab.id)}
+                      >
+                        <Pin size={10} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={styles.tabCloseBtn}
+                      title={`Close ${label}`}
+                      aria-label={`Close ${label}`}
+                      onClick={() => closeInspectorTab(tab.id)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              }
+
+              const meta = TOOL_BY_ID.get(tab.tool as InspectorToolId);
+              if (!meta) return null;
               const accentIcon = tab.tool === "brief" && task.status === "ready_for_review";
               return (
                 <div key={tab.id} className={styles.tabChip} data-active={isActive}>
@@ -311,7 +452,11 @@ export function TaskInspectorDrawer({
                   {task.status === "ready_for_review" ? "Ready for review" : "Previous brief"}
                 </span>
               </div>
-              <MarkdownView content={task.reviewSummaryMd} />
+              <MarkdownView
+                content={task.reviewSummaryMd}
+                onOpenFile={(ref) => openFileInPreview(ref)}
+                onOpenSnippet={openSnippetInPreview}
+              />
             </div>
           ) : (
             <div className={ui.emptyState} style={{ padding: "28px 16px" }}>
@@ -376,18 +521,55 @@ export function TaskInspectorDrawer({
                     </span>
                     <span style={{ fontSize: 12.5 }}>{a.title}</span>
                   </div>
-                  {a.pathOrUrl && <span className={ui.monoChip}>{a.pathOrUrl}</span>}
+                  {a.pathOrUrl &&
+                    (/^https?:\/\//i.test(a.pathOrUrl) ? (
+                      <a
+                        href={a.pathOrUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className={ui.monoChip}
+                        style={{ textDecoration: "none", color: "var(--brand-gold)" }}
+                      >
+                        {a.pathOrUrl}
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className={ui.monoChip}
+                        style={{ cursor: "pointer" }}
+                        onClick={() => {
+                          if (a.pathOrUrl) openFileInPreview({ path: a.pathOrUrl });
+                        }}
+                      >
+                        {a.pathOrUrl}
+                      </button>
+                    ))}
                 </div>
               ))}
             </div>
           )}
         </div>
+      ) : activeTab.tool === "preview" && activeTab.preview ? (
+        <FilePreviewPane
+          task={task}
+          payload={activeTab.preview}
+          taskDiffs={taskDiffs}
+          onOpenFile={(ref) => openFileInPreview(ref)}
+          onOpenSnippet={openSnippetInPreview}
+        />
+      ) : activeTab.tool === "files" ? (
+        <TaskFilesPane
+          task={task}
+          taskDiffs={taskDiffs}
+          onSelectFile={(filePath, opts) => openFileInPreview({ path: filePath }, opts)}
+        />
       ) : activeTab.tool === "diff" ? (
         <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <DiffInspectorDrawer
             key={task.id}
             taskId={task.id}
             refreshKey={task.updatedAt}
+            onOpenFile={(filePath) => openFileInPreview({ path: filePath })}
             embedded={true}
           />
         </div>
@@ -472,9 +654,16 @@ export function TaskInspectorDrawer({
                             Instructions:
                           </span>
                           {m.discoveredInstructions.map((inst) => (
-                            <span key={inst} className={ui.monoChip}>
+                            <button
+                              key={inst}
+                              type="button"
+                              className={ui.monoChip}
+                              style={{ cursor: "pointer" }}
+                              title={`Open ${inst}`}
+                              onClick={() => openFileInPreview({ path: inst })}
+                            >
                               {inst}
-                            </span>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -484,13 +673,16 @@ export function TaskInspectorDrawer({
                             Projected skills:
                           </span>
                           {m.discoveredSkills.map((sk) => (
-                            <span
+                            <button
                               key={sk.namespacedName}
+                              type="button"
                               className={ui.monoChip}
-                              title={sk.description}
+                              style={{ cursor: "pointer" }}
+                              title={sk.description || `Open ${sk.skillFilePath}`}
+                              onClick={() => openFileInPreview({ path: sk.skillFilePath })}
                             >
                               {sk.namespacedName}
-                            </span>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -586,7 +778,29 @@ export function TaskInspectorDrawer({
                     </span>
                     <span style={{ fontSize: 12.5 }}>{a.title}</span>
                   </div>
-                  {a.pathOrUrl && <span className={ui.monoChip}>{a.pathOrUrl}</span>}
+                  {a.pathOrUrl &&
+                    (/^https?:\/\//i.test(a.pathOrUrl) ? (
+                      <a
+                        href={a.pathOrUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className={ui.monoChip}
+                        style={{ textDecoration: "none", color: "var(--brand-gold)" }}
+                      >
+                        {a.pathOrUrl}
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        className={ui.monoChip}
+                        style={{ cursor: "pointer" }}
+                        onClick={() => {
+                          if (a.pathOrUrl) openFileInPreview({ path: a.pathOrUrl });
+                        }}
+                      >
+                        {a.pathOrUrl}
+                      </button>
+                    ))}
                 </div>
               ))
             )}

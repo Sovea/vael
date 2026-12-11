@@ -35,12 +35,68 @@
   border: 1px solid var(--border-subtle);
 }
 
+.markdown :global([data-markdown="code"][data-vael-file-ref]) {
+  cursor: pointer;
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  transition:
+    background 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.markdown :global([data-markdown="code"][data-vael-file-ref]:hover) {
+  background: var(--bg-surface-hover);
+  border-color: var(--brand-gold);
+}
+
 .markdown :global([data-markdown="code-block"]) {
+  position: relative;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   overflow-x: auto;
   font-size: 12px;
+}
+
+.markdown :global(.vael-code-actions) {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out);
+}
+
+.markdown :global([data-markdown="code-block"]:hover .vael-code-actions),
+.markdown :global(.vael-code-actions:focus-within) {
+  opacity: 1;
+}
+
+.markdown :global(.vael-code-action-btn) {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.5;
+  cursor: pointer;
+  transition:
+    background 100ms var(--ease-out),
+    color 100ms var(--ease-out),
+    border-color 100ms var(--ease-out);
+}
+
+.markdown :global(.vael-code-action-btn:hover) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
 }
 
 .markdown :global([data-markdown="blockquote"]) {
@@ -54,6 +110,25 @@
   color: var(--brand-gold);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.markdown :global([data-markdown="a"][data-vael-file-link="true"]) {
+  color: var(--text-primary);
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 0.1em 0.42em;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  transition:
+    background 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover) {
+  background: var(--bg-surface-hover);
+  border-color: var(--brand-gold);
 }
 
 .markdown :global([data-markdown="table"]) {

@@ -18,8 +18,12 @@ import {
   type NodeExecutor,
   type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
+  type NodeListTaskFilesRequest,
+  type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodeReadTaskFileRequest,
+  type NodeReadTaskFileResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeShipMountRequest,
@@ -42,6 +46,10 @@ import {
   resolveSafeCwdScope,
 } from "./providers/index.js";
 import { browseDirectory, cloneLocalRepo, createLocalRepo, inspectLocalRepo } from "./repo-fs.js";
+import {
+  listTaskFiles as listNodeTaskFiles,
+  readTaskFile as readNodeTaskFile,
+} from "./task-files.js";
 import { discoverGlobalSkills } from "./workspace-projection.js";
 import { WorktreeManager } from "./worktree.js";
 
@@ -241,6 +249,14 @@ export class LocalInProcessNode implements NodeExecutor {
 
   shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
     return this.worktreeManager.shipMount(input);
+  }
+
+  listTaskFiles(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult> {
+    return listNodeTaskFiles(this.worktreeManager.dataDir, input);
+  }
+
+  readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
+    return readNodeTaskFile(this.worktreeManager.dataDir, input);
   }
 
   async executeRun(
