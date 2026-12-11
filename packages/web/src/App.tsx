@@ -143,6 +143,7 @@ function SidebarTaskRow({
 
 export function App() {
   const connection = useVaelStore((s) => s.connection);
+  const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const theme = useVaelStore((s) => s.theme);
   const setTheme = useVaelStore((s) => s.setTheme);
   const nav = useVaelStore((s) => s.nav);
@@ -586,7 +587,7 @@ export function App() {
                 onClick={() => openSettingsAndCloseDrawer("nodes")}
               >
                 <span className={layout.connDot} data-state={connection} />
-                <span>{onlineNodeCount} online</span>
+                <span>{bootstrapped ? `${onlineNodeCount} online` : "Connecting"}</span>
               </button>
               <button
                 type="button"
@@ -851,7 +852,14 @@ export function App() {
 
           {/* Task List (Status Triage or Repository Grouped) */}
           <div className={layout.sidebarScroll}>
-            {hasActiveFilter && filteredTasks.length === 0 ? (
+            {!bootstrapped ? (
+              <div className={layout.sidebarSkeleton} aria-hidden="true">
+                <div className={layout.skelLine} style={{ width: "36%", height: 10 }} />
+                <div className={layout.skelRow} />
+                <div className={layout.skelRow} style={{ opacity: 0.7 }} />
+                <div className={layout.skelRow} style={{ opacity: 0.45 }} />
+              </div>
+            ) : hasActiveFilter && filteredTasks.length === 0 ? (
               <div className={layout.emptyFilterState}>
                 <span>No matching tasks</span>
                 <button
@@ -1125,7 +1133,7 @@ export function App() {
             >
               <Settings size={13} />
               <span>Settings</span>
-              {configuredProviderCount === 0 && (
+              {bootstrapped && configuredProviderCount === 0 && (
                 <span
                   style={{
                     width: 6,
@@ -1217,6 +1225,34 @@ export function App() {
                   mountOpen={mountOpen}
                   setMountOpen={setMountOpen}
                 />
+              ) : !bootstrapped ? (
+                <div className={layout.stageSkeleton} aria-hidden="true">
+                  {effectiveSidebarCollapsed && (
+                    <div className={layout.draftTopBar}>
+                      <button
+                        type="button"
+                        className={layout.sidebarToggleBtn}
+                        title="Show sidebar (⌘B)"
+                        aria-label="Show sidebar"
+                        onClick={toggleSidebar}
+                      >
+                        <PanelLeft size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <div className={layout.stageSkeletonInner}>
+                    <div className={layout.skelLine} style={{ width: "42%", height: 18 }} />
+                    <div
+                      className={layout.skelLine}
+                      style={{ width: "26%", height: 12, opacity: 0.65 }}
+                    />
+                    <div className={layout.skelBlock} style={{ height: 120, marginTop: 18 }} />
+                    <div
+                      className={layout.skelBlock}
+                      style={{ height: 84, opacity: 0.65, marginTop: 10 }}
+                    />
+                  </div>
+                </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
                   {effectiveSidebarCollapsed && (

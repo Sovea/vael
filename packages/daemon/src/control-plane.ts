@@ -4757,11 +4757,18 @@ export class VaelControlPlane {
     this.revokeTokensForRun(runId);
     const now = Date.now();
     const emitted: VaelEvent[] = [];
+    const existingCtx =
+      this.runContexts.get(runId) ??
+      (!run.transcriptJson && (run.status === "running" || run.status === "starting")
+        ? this.getOrRehydrateRunContext(run)
+        : null);
+    const transcriptJson = existingCtx ? this.buildTranscriptJson(existingCtx) : run.transcriptJson;
     this.sqlite.transaction(() => {
       this.db
         .update(runs)
         .set({
           status: "cancelled",
+          transcriptJson,
           currentDispatchId: null,
           runTokenHash: null,
           endedAt: now,
@@ -5435,16 +5442,24 @@ export class VaelControlPlane {
           .run();
 
         if (liveRuns.length > 0) {
-          this.db
-            .update(runs)
-            .set({ status: "cancelled", currentDispatchId: null, endedAt: now })
-            .where(
-              inArray(
-                runs.id,
-                liveRuns.map((r) => r.id),
-              ),
-            )
-            .run();
+          for (const liveRun of liveRuns) {
+            const existingCtx = this.runContexts.get(liveRun.id);
+            const transcriptJson = existingCtx
+              ? this.buildTranscriptJson(existingCtx)
+              : liveRun.transcriptJson;
+            this.db
+              .update(runs)
+              .set({
+                status: "cancelled",
+                transcriptJson,
+                currentDispatchId: null,
+                runTokenHash: null,
+                endedAt: now,
+              })
+              .where(eq(runs.id, liveRun.id))
+              .run();
+            this.runContexts.delete(liveRun.id);
+          }
         }
 
         const mounts = this.db
@@ -5838,30 +5853,47 @@ export class VaelControlPlane {
 
   // --- Event Log Query ---
 
-  listEvents(opts: { sinceSeq?: number; taskId?: string; limit?: number } = {}): VaelEvent[] {
+  listEvents(
+    opts: {
+      sinceSeq?: number;
+      taskId?: string;
+      runId?: string;
+      tail?: boolean;
+      limit?: number;
+    } = {},
+  ): VaelEvent[] {
     const sinceSeq = opts.sinceSeq ?? 0;
-    const limit = Math.min(opts.limit ?? 200, 1000);
+    const maxLimit = opts.runId ? 2000 : 1000;
+    const limit = Math.max(1, Math.min(opts.limit ?? 200, maxLimit));
     const conditions = [gt(events.seq, sinceSeq)];
     if (opts.taskId) {
       conditions.push(eq(events.taskId, opts.taskId));
     }
+    if (opts.runId) {
+      conditions.push(eq(events.runId, opts.runId));
+    }
 
-    return this.db
+    const rows = this.db
       .select()
       .from(events)
       .where(and(...conditions))
-      .orderBy(asc(events.seq))
+      .orderBy(opts.tail ? desc(events.seq) : asc(events.seq))
       .limit(limit)
-      .all()
-      .map((row) => ({
-        seq: row.seq,
-        taskId: row.taskId,
-        runId: row.runId,
-        nodeId: row.nodeId,
-        type: row.type,
-        payload: parseJsonRecord(row.payloadJson),
-        createdAt: row.createdAt,
-      }));
+      .all();
+
+    if (opts.tail) {
+      rows.reverse();
+    }
+
+    return rows.map((row) => ({
+      seq: row.seq,
+      taskId: row.taskId,
+      runId: row.runId,
+      nodeId: row.nodeId,
+      type: row.type,
+      payload: parseJsonRecord(row.payloadJson),
+      createdAt: row.createdAt,
+    }));
   }
 
   // --- Internal Mappers ---

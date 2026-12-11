@@ -581,14 +581,19 @@ function formatScrubberHeadline(run: RunRecord): string {
 }
 
 function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
-  const liveParts: string[] = [];
-  for (const ev of runEvents) {
-    if (ev.type === "run.delta" && ev.payload.channel !== "thought") {
-      const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
-      if (text) liveParts.push(text);
+  let raw = "";
+  if (run.transcript) {
+    raw = run.transcript.assistantText || run.summary || "";
+  } else {
+    const liveParts: string[] = [];
+    for (const ev of runEvents) {
+      if (ev.type === "run.delta" && ev.payload.channel !== "thought") {
+        const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
+        if (text) liveParts.push(text);
+      }
     }
+    raw = liveParts.join("") || run.summary || "";
   }
-  const raw = liveParts.join("") || run.transcript?.assistantText || run.summary || "";
   const preview = stripMarkdownToPlainText(raw, 180);
   if (preview) return preview;
   if (run.status === "running" || run.status === "starting") return "Working…";
@@ -978,16 +983,26 @@ const RunTurn = memo(function RunTurn({
     ? (profileNameById.get(run.profileId) ?? run.profileId)
     : null;
   const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
+    const deltaSynced = runEvents.some(
+      (ev) => ev.type === "run.started" && ev.payload.hasDeltaContext === true,
+    );
+    const persisted = run.transcript ?? null;
+    if (persisted) {
+      return {
+        assistantText: persisted.assistantText || run.summary || "",
+        thoughtText: persisted.thoughtText || "",
+        tools: persisted.tools,
+        hasDeltaContext: deltaSynced,
+      };
+    }
+
     const assistantParts: string[] = [];
     const thoughtParts: string[] = [];
     const toolMap = new Map<string, RunToolCallRecord>();
-    let deltaSynced = false;
     let needsAssistantBreak = false;
 
     for (const ev of runEvents) {
-      if (ev.type === "run.started" && ev.payload.hasDeltaContext === true) {
-        deltaSynced = true;
-      } else if (ev.type === "run.delta") {
+      if (ev.type === "run.delta") {
         const channel = ev.payload.channel === "thought" ? "thought" : "assistant";
         const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
         if (channel === "thought") {
@@ -1031,15 +1046,10 @@ const RunTurn = memo(function RunTurn({
       }
     }
 
-    const liveAssistant = assistantParts.join("");
-    const liveThought = thoughtParts.join("");
-    const liveTools = Array.from(toolMap.values());
-    const persisted = run.transcript ?? null;
-
     return {
-      assistantText: liveAssistant || persisted?.assistantText || run.summary || "",
-      thoughtText: liveThought || persisted?.thoughtText || "",
-      tools: liveTools.length > 0 ? liveTools : (persisted?.tools ?? []),
+      assistantText: assistantParts.join("") || run.summary || "",
+      thoughtText: thoughtParts.join(""),
+      tools: Array.from(toolMap.values()),
       hasDeltaContext: deltaSynced,
     };
   }, [runEvents, run.summary, run.transcript]);

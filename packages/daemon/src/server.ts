@@ -629,12 +629,17 @@ export class VaelServer {
     app.get("/api/events", (c) => {
       const sinceSeq = Number(c.req.query("sinceSeq") ?? "0");
       const limit = Number(c.req.query("limit") ?? "200");
-      const taskId = c.req.query("taskId");
+      const taskId = c.req.query("taskId") || undefined;
+      const runId = c.req.query("runId") || undefined;
+      const tailParam = c.req.query("tail");
+      const tail = tailParam === "true" || tailParam === "1";
       return c.json({
         events: this.controlPlane.listEvents({
           sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
           limit: Number.isFinite(limit) ? limit : 200,
           taskId,
+          runId,
+          tail,
         }),
       });
     });

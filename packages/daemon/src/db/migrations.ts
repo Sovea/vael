@@ -360,6 +360,13 @@ ALTER TABLE runs ADD COLUMN interrupted_reason TEXT;
 CREATE INDEX IF NOT EXISTS idx_runs_token_hash ON runs(run_token_hash) WHERE run_token_hash IS NOT NULL;
 `,
   },
+  {
+    version: 14,
+    name: "014_events_run_seq_idx",
+    sql: `
+CREATE INDEX IF NOT EXISTS events_run_seq_idx ON events(run_id, seq) WHERE run_id IS NOT NULL;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

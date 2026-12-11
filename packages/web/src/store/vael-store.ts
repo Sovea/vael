@@ -83,6 +83,14 @@ export interface DiffFocusTarget {
 
 const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
+const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
+const VALID_SETTINGS_TABS = new Set<SettingsTab>([
+  "providers",
+  "profiles",
+  "repos",
+  "nodes",
+  "preferences",
+]);
 const VALID_TOOLS = new Set<InspectorToolId>([
   "brief",
   "diff",
@@ -207,10 +215,118 @@ function previewIdentityKey(payload: InspectorPreviewPayload): string {
   }
 }
 
+interface PersistedRoute {
+  nav: "tasks" | "settings";
+  settingsTab: SettingsTab;
+  selectedTaskId: string | null;
+  draftMode: boolean;
+}
+
+function loadInitialRoute(): PersistedRoute {
+  const fallback: PersistedRoute = {
+    nav: "tasks",
+    settingsTab: "providers",
+    selectedTaskId: null,
+    draftMode: false,
+  };
+  if (typeof window === "undefined") return fallback;
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const view = params.get("view");
+    const taskParam = params.get("task");
+    const tabParam = params.get("tab");
+
+    if (view === "settings") {
+      const settingsTab: SettingsTab =
+        tabParam && VALID_SETTINGS_TABS.has(tabParam as SettingsTab)
+          ? (tabParam as SettingsTab)
+          : "providers";
+      return { nav: "settings", settingsTab, selectedTaskId: taskParam || null, draftMode: false };
+    }
+    if (view === "new") {
+      return { nav: "tasks", settingsTab: "providers", selectedTaskId: null, draftMode: true };
+    }
+    if (taskParam && taskParam.trim().length > 0) {
+      return {
+        nav: "tasks",
+        settingsTab: "providers",
+        selectedTaskId: taskParam.trim(),
+        draftMode: false,
+      };
+    }
+
+    const raw = window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedRoute>;
+    const nav = parsed.nav === "settings" ? "settings" : "tasks";
+    const settingsTab: SettingsTab =
+      parsed.settingsTab && VALID_SETTINGS_TABS.has(parsed.settingsTab)
+        ? parsed.settingsTab
+        : "providers";
+    const selectedTaskId =
+      typeof parsed.selectedTaskId === "string" && parsed.selectedTaskId.trim().length > 0
+        ? parsed.selectedTaskId.trim()
+        : null;
+    const draftMode = nav === "tasks" && !selectedTaskId && Boolean(parsed.draftMode);
+    return { nav, settingsTab, selectedTaskId, draftMode };
+  } catch {
+    return fallback;
+  }
+}
+
+function syncRoute(route: PersistedRoute): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(route));
+  } catch {
+    // Ignore storage quota errors
+  }
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("task");
+    url.searchParams.delete("view");
+    url.searchParams.delete("tab");
+    if (route.nav === "settings") {
+      url.searchParams.set("view", "settings");
+      if (route.settingsTab !== "providers") {
+        url.searchParams.set("tab", route.settingsTab);
+      }
+      if (route.selectedTaskId) {
+        url.searchParams.set("task", route.selectedTaskId);
+      }
+    } else if (route.draftMode || !route.selectedTaskId) {
+      url.searchParams.set("view", "new");
+    } else {
+      url.searchParams.set("task", route.selectedTaskId);
+    }
+    const nextSearch = url.searchParams.toString();
+    const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
+    window.history.replaceState(null, "", nextUrl);
+  } catch {
+    // Ignore history restrictions in embedded environments
+  }
+}
+
 const initialUiPreferences = loadUiPreferences();
 const initialInspectorState = loadInspectorTabs();
+const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
 const OLDER_RUN_PAGE_SIZE = 20;
+const MAX_STORED_EVENTS = 6000;
+const TASK_TAIL_EVENTS_LIMIT = 500;
+const RUN_EVENTS_PAGE_SIZE = 2000;
+const RUN_EVENTS_MAX_PAGES = 5;
+
+const inFlightRunEventLoads = new Set<string>();
+
+function mergeEventsBySeq(existing: VaelEvent[], incoming: VaelEvent[]): VaelEvent[] {
+  if (incoming.length === 0) return existing;
+  const bySeq = new Map<number, VaelEvent>();
+  for (const ev of existing) bySeq.set(ev.seq, ev);
+  for (const ev of incoming) bySeq.set(ev.seq, ev);
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_STORED_EVENTS);
+}
 
 function mergeTaskRunsAscending(
   existing: TaskDetail["runs"],
@@ -228,6 +344,7 @@ export type ConnectionState = "connecting" | "connected" | "reconnecting" | "off
 
 interface VaelStoreState {
   connection: ConnectionState;
+  bootstrapped: boolean;
   lastSeq: number;
   theme: "dark" | "light";
   nav: NavSection;
@@ -256,6 +373,7 @@ interface VaelStoreState {
   tasks: TaskDetail[];
   events: VaelEvent[];
   loadedTaskEvents: Record<string, boolean>;
+  loadedRunEvents: Record<string, boolean>;
   loadedTaskDetails: Record<string, boolean>;
   loadingOlderRuns: Record<string, boolean>;
   errorBanner: string | null;
@@ -283,6 +401,7 @@ interface VaelStoreState {
   loadTaskDetail: (taskId: string, options?: { force?: boolean }) => Promise<void>;
   loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
+  loadRunEvents: (taskId: string, runId: string, options?: { force?: boolean }) => Promise<void>;
   respondRunPermission: (
     runId: string,
     requestId: string,
@@ -361,12 +480,13 @@ function syncTrayBadge(tasks: TaskDetail[]): void {
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
+  bootstrapped: false,
   lastSeq: 0,
   theme: "dark",
-  nav: "tasks",
-  settingsTab: "providers",
-  selectedTaskId: null,
-  draftMode: true,
+  nav: initialRoute.nav,
+  settingsTab: initialRoute.settingsTab,
+  selectedTaskId: initialRoute.selectedTaskId,
+  draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
   selectedProviderNodeId: null,
   uiPreferences: initialUiPreferences,
@@ -393,6 +513,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   tasks: [],
   events: [],
   loadedTaskEvents: {},
+  loadedRunEvents: {},
   loadedTaskDetails: {},
   loadingOlderRuns: {},
   errorBanner: null,
@@ -523,17 +644,44 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       nav === "nodes" ||
       nav === "preferences"
     ) {
+      const next: PersistedRoute = {
+        nav: "settings",
+        settingsTab: nav,
+        selectedTaskId: get().selectedTaskId,
+        draftMode: false,
+      };
+      syncRoute(next);
       set({ nav: "settings", settingsTab: nav });
     } else {
+      const curr = get();
+      const next: PersistedRoute = {
+        nav: nav === "settings" ? "settings" : "tasks",
+        settingsTab: curr.settingsTab,
+        selectedTaskId: curr.selectedTaskId,
+        draftMode: nav === "tasks" ? curr.draftMode : false,
+      };
+      syncRoute(next);
       set({ nav });
     }
   },
 
   openSettings(tab = "providers") {
+    syncRoute({
+      nav: "settings",
+      settingsTab: tab,
+      selectedTaskId: get().selectedTaskId,
+      draftMode: false,
+    });
     set({ nav: "settings", settingsTab: tab });
   },
 
   selectTask(taskId) {
+    syncRoute({
+      nav: "tasks",
+      settingsTab: get().settingsTab,
+      selectedTaskId: taskId,
+      draftMode: taskId === null,
+    });
     set({ nav: "tasks", selectedTaskId: taskId, draftMode: taskId === null });
     if (taskId) {
       void get().loadTaskDetail(taskId);
@@ -542,6 +690,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   openNewTaskDraft() {
+    syncRoute({
+      nav: "tasks",
+      settingsTab: get().settingsTab,
+      selectedTaskId: null,
+      draftMode: true,
+    });
     set({
       nav: "tasks",
       selectedTaskId: null,
@@ -550,6 +704,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   openNewTaskDraftWithRepos(repoSlugs) {
+    syncRoute({
+      nav: "tasks",
+      settingsTab: get().settingsTab,
+      selectedTaskId: null,
+      draftMode: true,
+    });
     set({
       nav: "tasks",
       selectedTaskId: null,
@@ -573,69 +733,111 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async bootstrap() {
     try {
-      const [
-        settingsRes,
-        nodesRes,
-        reposRes,
-        edgesRes,
-        stacksRes,
-        skillsRes,
-        tasksRes,
-        agentsRes,
-        profilesRes,
-        permsRes,
-        eventsRes,
-      ] = await Promise.all([
-        vaelApi.getSettings(),
+      const requestedTaskId = get().selectedTaskId;
+      const requestedDraft = get().draftMode;
+      const requestedNav = get().nav;
+      const requestedSettingsTab = get().settingsTab;
+
+      // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump)
+      const [tasksRes, agentsRes, nodesRes, preloadedDetailRes] = await Promise.all([
+        vaelApi.listTasks({ summary: true }),
+        vaelApi.listAgents(false),
         vaelApi.listNodes(),
-        vaelApi.listRepos(),
+        requestedTaskId
+          ? vaelApi
+              .getTask(requestedTaskId, {
+                runLimit: INITIAL_RUN_PAGE_SIZE,
+                includeRunIndex: true,
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      const summaryTasks = tasksRes.tasks;
+      const priorityTask =
+        summaryTasks.find((t) => t.status === "needs_decision") ??
+        summaryTasks.find((t) => t.status === "ready_for_review") ??
+        summaryTasks.find((t) => t.status === "active") ??
+        summaryTasks[0] ??
+        null;
+
+      const requestedStillExists = Boolean(
+        requestedTaskId && summaryTasks.some((t) => t.id === requestedTaskId),
+      );
+      const nextSelected = requestedDraft
+        ? null
+        : requestedStillExists
+          ? requestedTaskId
+          : (priorityTask?.id ?? null);
+      const nextDraftMode = requestedNav === "tasks" && nextSelected === null;
+
+      const preloadedTask = preloadedDetailRes?.task ?? null;
+      const loadedTaskDetails: Record<string, boolean> = {};
+      const mergedTasks = summaryTasks.map((t) => {
+        if (preloadedTask && t.id === preloadedTask.id) {
+          loadedTaskDetails[preloadedTask.id] = true;
+          const totalRuns = preloadedTask.totalRuns ?? preloadedTask.runs.length;
+          return {
+            ...preloadedTask,
+            totalRuns,
+            hasMoreRuns: totalRuns > preloadedTask.runs.length,
+          };
+        }
+        return t;
+      });
+
+      syncRoute({
+        nav: requestedNav === "settings" ? "settings" : "tasks",
+        settingsTab: requestedSettingsTab,
+        selectedTaskId: nextSelected,
+        draftMode: nextDraftMode,
+      });
+
+      set({
+        tasks: mergedTasks,
+        agents: agentsRes.agents,
+        nodes: nodesRes.nodes,
+        selectedTaskId: nextSelected,
+        draftMode: nextDraftMode,
+        loadedTaskDetails,
+        bootstrapped: true,
+        errorBanner: null,
+      });
+      syncTrayBadge(mergedTasks);
+
+      // Load active task detail if not already preloaded in critical batch, plus active task events
+      if (nextSelected) {
+        if (!loadedTaskDetails[nextSelected]) {
+          void get().loadTaskDetail(nextSelected, { force: true });
+        }
+        void get().loadTaskEvents(nextSelected);
+      }
+
+      // Secondary workspace metadata hydrates silently in the background without blocking first paint
+      void Promise.all([
+        vaelApi.getSettings().catch(() => null),
+        vaelApi.listRepos().catch(() => null),
         vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
         vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
         vaelApi.listSkills().catch(() => ({ skills: [] })),
-        vaelApi.listTasks({ summary: true }),
-        vaelApi.listAgents(false),
-        vaelApi.listProfiles(false),
+        vaelApi.listProfiles(false).catch(() => null),
         vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
-        vaelApi.listEvents(0, undefined, 1000),
-      ]);
-
-      const maxSeq = eventsRes.events[eventsRes.events.length - 1]?.seq ?? 0;
-      const tasks = tasksRes.tasks;
-
-      const priorityTask =
-        tasks.find((t) => t.status === "needs_decision") ??
-        tasks.find((t) => t.status === "ready_for_review") ??
-        tasks.find((t) => t.status === "active") ??
-        tasks[0] ??
-        null;
-
-      const existingSelected = get().selectedTaskId;
-      const nextSelected = existingSelected ?? priorityTask?.id ?? null;
-
-      set({
-        settings: settingsRes.settings,
-        nodes: nodesRes.nodes,
-        repos: reposRes.repos,
-        repoEdges: edgesRes.edges,
-        repoStacks: stacksRes.stacks,
-        globalSkills: skillsRes.skills,
-        tasks,
-        agents: agentsRes.agents,
-        profiles: profilesRes.profiles,
-        pendingPermissions: permsRes.permissions,
-        events: eventsRes.events,
-        lastSeq: Math.max(get().lastSeq, maxSeq),
-        selectedTaskId: nextSelected,
-        draftMode: nextSelected === null,
-        errorBanner: null,
+      ]).then(([settingsRes, reposRes, edgesRes, stacksRes, skillsRes, profilesRes, permsRes]) => {
+        set((s) => ({
+          settings: settingsRes?.settings ?? s.settings,
+          repos: reposRes?.repos ?? s.repos,
+          repoEdges: edgesRes.edges,
+          repoStacks: stacksRes.stacks,
+          globalSkills: skillsRes.skills,
+          profiles: profilesRes?.profiles ?? s.profiles,
+          pendingPermissions: permsRes.permissions,
+        }));
       });
-      syncTrayBadge(tasks);
-      if (nextSelected) {
-        void get().loadTaskDetail(nextSelected, { force: true });
-        void get().loadTaskEvents(nextSelected);
-      }
     } catch (err) {
-      set({ errorBanner: err instanceof Error ? err.message : String(err) });
+      set({
+        bootstrapped: true,
+        errorBanner: err instanceof Error ? err.message : String(err),
+      });
     }
   },
 
@@ -672,6 +874,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           loadedTaskDetails: { ...s.loadedTaskDetails, [taskId]: true },
         };
       });
+      const updatedTask = get().tasks.find((t) => t.id === taskId);
+      if (updatedTask) {
+        for (const run of updatedTask.runs) {
+          if (!run.transcript) {
+            void get().loadRunEvents(taskId, run.id);
+          }
+        }
+      }
     } catch {
       // Non-fatal: keep summary task state if detail fetch fails transiently
     }
@@ -716,17 +926,58 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  async loadRunEvents(taskId, runId, options) {
+    if (!options?.force && (get().loadedRunEvents[runId] || inFlightRunEventLoads.has(runId))) {
+      return;
+    }
+    inFlightRunEventLoads.add(runId);
+    try {
+      const collected: VaelEvent[] = [];
+      let sinceSeq = 0;
+      for (let page = 0; page < RUN_EVENTS_MAX_PAGES; page++) {
+        const { events: chunk } = await vaelApi.listEvents(sinceSeq, taskId, RUN_EVENTS_PAGE_SIZE, {
+          runId,
+        });
+        if (chunk.length === 0) break;
+        collected.push(...chunk);
+        const lastInChunk = chunk[chunk.length - 1];
+        if (!lastInChunk || chunk.length < RUN_EVENTS_PAGE_SIZE) break;
+        sinceSeq = lastInChunk.seq;
+      }
+      set((s) => {
+        const maxSeq = collected[collected.length - 1]?.seq ?? 0;
+        return {
+          events: mergeEventsBySeq(s.events, collected),
+          lastSeq: Math.max(s.lastSeq, maxSeq),
+          loadedRunEvents: { ...s.loadedRunEvents, [runId]: true },
+        };
+      });
+    } catch {
+      // Non-fatal: live WS frames continue arriving
+    } finally {
+      inFlightRunEventLoads.delete(runId);
+    }
+  },
+
   async loadTaskEvents(taskId) {
+    const task = get().tasks.find((t) => t.id === taskId);
+    if (task) {
+      for (const run of task.runs) {
+        if (!run.transcript) {
+          void get().loadRunEvents(taskId, run.id);
+        }
+      }
+    }
     if (get().loadedTaskEvents[taskId]) return;
     try {
-      const { events: taskEvents } = await vaelApi.listEvents(0, taskId, 2000);
+      const { events: taskEvents } = await vaelApi.listEvents(0, taskId, TASK_TAIL_EVENTS_LIMIT, {
+        tail: true,
+      });
       set((s) => {
-        const bySeq = new Map<number, VaelEvent>();
-        for (const ev of s.events) bySeq.set(ev.seq, ev);
-        for (const ev of taskEvents) bySeq.set(ev.seq, ev);
-        const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-4000);
+        const maxTaskSeq = taskEvents[taskEvents.length - 1]?.seq ?? 0;
         return {
-          events: merged,
+          events: mergeEventsBySeq(s.events, taskEvents),
+          lastSeq: Math.max(s.lastSeq, maxTaskSeq),
           loadedTaskEvents: { ...s.loadedTaskEvents, [taskId]: true },
         };
       });
@@ -956,17 +1207,28 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       socket.addEventListener("open", () => {
         const wasReconnect = get().lastSeq > 0;
         set({ connection: "connected", errorBanner: null });
-        socket?.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "hello",
-            params: { lastSeq: get().lastSeq },
-          }),
-        );
         if (wasReconnect) {
+          socket?.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "hello",
+              params: { lastSeq: get().lastSeq },
+            }),
+          );
           void get().refreshNodes();
-          void get().refreshTasks();
+          void get()
+            .refreshTasks()
+            .then(() => {
+              const activeId = get().selectedTaskId;
+              const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
+              if (!activeTask) return;
+              for (const run of activeTask.runs) {
+                if (!run.transcript && (run.status === "running" || run.status === "starting")) {
+                  void get().loadRunEvents(activeTask.id, run.id, { force: true });
+                }
+              }
+            });
           void vaelApi
             .listPendingPermissions()
             .then((res) => set({ pendingPermissions: res.permissions }))
@@ -1044,7 +1306,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
             set((s) => ({
               lastSeq: ev.seq,
-              events: [...s.events.slice(-1499), ev],
+              events: [...s.events.slice(-(MAX_STORED_EVENTS - 1)), ev],
             }));
 
             maybeNotifyUser(ev);

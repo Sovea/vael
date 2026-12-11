@@ -151,6 +151,7 @@ export function ChatComposer({
   onSubmit: (payload: ChatComposerSubmitPayload) => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
+  const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
@@ -1102,7 +1103,7 @@ export function ChatComposer({
       )}
 
       <div className={styles.composerSurface}>
-        {enabledProviders.length === 0 && (
+        {bootstrapped && enabledProviders.length === 0 && (
           <div className={styles.composerBanner}>
             <span className={ui.row} style={{ gap: 6 }}>
               <AlertCircle size={14} />

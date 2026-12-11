@@ -380,9 +380,16 @@ export const vaelApi = {
       force,
     }),
 
-  listEvents: (sinceSeq = 0, taskId?: string, limit = 1000) => {
+  listEvents: (
+    sinceSeq = 0,
+    taskId?: string,
+    limit = 1000,
+    opts?: { runId?: string; tail?: boolean },
+  ) => {
     const params = new URLSearchParams({ sinceSeq: String(sinceSeq), limit: String(limit) });
     if (taskId) params.set("taskId", taskId);
+    if (opts?.runId) params.set("runId", opts.runId);
+    if (opts?.tail) params.set("tail", "true");
     return apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?${params.toString()}`);
   },
 };
