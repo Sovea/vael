@@ -25,6 +25,78 @@
   display: none;
 }
 
+.edgeActionBtn {
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    color 130ms var(--ease-out),
+    opacity 130ms var(--ease-out);
+}
+
+.edgeActionBtn[data-edge="top"] {
+  margin-bottom: 3px;
+}
+
+.edgeActionBtn[data-edge="bottom"] {
+  margin-top: 3px;
+}
+
+.edgeChevron {
+  display: block;
+  transition: transform 140ms var(--ease-out);
+}
+
+.edgeActionBtn:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.edgeActionBtn:focus-visible {
+  outline: none;
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.edgeActionBtn:hover:not(:disabled),
+.edgeActionBtn[data-hovered="true"]:not(:disabled) {
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.edgeActionBtn[data-edge="top"]:hover:not(:disabled) .edgeChevron,
+.edgeActionBtn[data-edge="top"][data-hovered="true"]:not(:disabled) .edgeChevron {
+  transform: translateY(-1.5px);
+}
+
+.edgeActionBtn[data-edge="bottom"]:hover:not(:disabled) .edgeChevron,
+.edgeActionBtn[data-edge="bottom"][data-hovered="true"]:not(:disabled) .edgeChevron {
+  transform: translateY(1.5px);
+}
+
+.edgeSpinner {
+  color: var(--text-secondary);
+  animation: edgeSpin 800ms linear infinite;
+}
+
+@keyframes edgeSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .tickBtn {
   border: 0;
   background: transparent;

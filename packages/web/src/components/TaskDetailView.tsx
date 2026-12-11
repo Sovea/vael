@@ -1746,63 +1746,37 @@ export function TaskDetailView({
     return map;
   }, [task.runs]);
 
-  const scrubberItems = useMemo<TimelineScrubberItem[]>(() => {
-    if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
-      const supersededIds = new Set<string>();
-      for (const item of task.runIndex) {
-        if (item.retriedFromRunId) supersededIds.add(item.retriedFromRunId);
-      }
-      const topLevelIndex = task.runIndex.filter(
-        (item) => !item.parentRunId && !supersededIds.has(item.id),
-      );
-      return topLevelIndex.map((entry, idx) => {
-        const liveRun = loadedRunsById.get(entry.id);
-        const status = liveRun?.status ?? entry.status;
-        const runDecisions = decisionsByRun.get(entry.id) ?? EMPTY_DECISIONS;
-        const hasDecision =
-          entry.hasDecision || runDecisions.length > 0 || status === "waiting_decision";
-        const isFailed = status === "failed" || status === "cancelled";
-        const isActive = status === "running" || status === "starting";
-        const agentName = agentNameById.get(entry.agentId) ?? entry.agentId;
-        const profileName = entry.profileId
-          ? (profileNameById.get(entry.profileId) ?? entry.profileId)
-          : null;
-        const metaLabel = profileName
-          ? `${profileName} · ${agentName}`
-          : entry.model !== "default"
-            ? `${agentName} · ${entry.model}`
-            : agentName;
+  const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
+  const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
 
-        return {
-          id: entry.id,
-          index: idx + 1,
-          headline: liveRun
-            ? formatScrubberHeadline(liveRun)
-            : formatScrubberHeadlineFromPrompt(entry.promptPreview, entry.triggerKind),
-          preview: liveRun
-            ? extractRunPreviewText(liveRun, eventsByRun.get(liveRun.id) ?? EMPTY_EVENTS)
-            : entry.replyPreview || (isActive ? "Working…" : ""),
-          metaLabel,
-          tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
-          badgeLabel: isFailed
-            ? status === "cancelled"
-              ? "Cancelled"
-              : "Failed"
-            : hasDecision
-              ? "Decision"
-              : isActive
-                ? "Working"
-                : undefined,
-        };
-      });
-    }
-
+  const { scrubberItems, earlierTopLevelCount } = useMemo<{
+    scrubberItems: TimelineScrubberItem[];
+    earlierTopLevelCount: number;
+  }>(() => {
     const supersededIds = new Set<string>();
+    for (const item of task.runIndex ?? []) {
+      if (item.retriedFromRunId) supersededIds.add(item.retriedFromRunId);
+    }
     for (const r of visibleRuns) {
       if (r.retriedFromRunId) supersededIds.add(r.retriedFromRunId);
     }
+
     const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
-    return topLevelRuns.map((run, idx) => {
+
+    let earlierCount = 0;
+    if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
+      let unloadedTopLevel = 0;
+      for (const entry of task.runIndex) {
+        if (!entry.parentRunId && !supersededIds.has(entry.id) && !loadedRunsById.has(entry.id)) {
+          unloadedTopLevel += 1;
+        }
+      }
+      earlierCount = unloadedTopLevel;
+    } else if (hasMoreRuns) {
+      earlierCount = remainingOlderCount;
+    }
+
+    const items: TimelineScrubberItem[] = topLevelRuns.map((run, idx) => {
       const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
       const isFailed = run.status === "failed" || run.status === "cancelled";
@@ -1819,7 +1793,7 @@ export function TaskDetailView({
 
       return {
         id: run.id,
-        index: idx + 1,
+        index: earlierCount + idx + 1,
         headline: formatScrubberHeadline(run),
         preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? EMPTY_EVENTS),
         metaLabel,
@@ -1835,11 +1809,15 @@ export function TaskDetailView({
               : undefined,
       };
     });
+
+    return { scrubberItems: items, earlierTopLevelCount: earlierCount };
   }, [
     selectedSquadKey,
     task.runIndex,
     loadedRunsById,
     visibleRuns,
+    hasMoreRuns,
+    remainingOlderCount,
     decisionsByRun,
     agentNameById,
     profileNameById,
@@ -2018,9 +1996,6 @@ export function TaskDetailView({
     items.sort((a, b) => a.ts - b.ts);
     return { timelineItems: items, mountEventsByRunId: byRun };
   }, [visibleRuns, mountEvents, selectedSquadKey]);
-
-  const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
-  const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
 
   // Deterministically detect a true head-prepend render so Virtua receives shift={true}
   // ONLY on the exact commit where older turns are inserted at index 0 (never during fetch/loading).
@@ -3119,6 +3094,12 @@ export function TaskDetailView({
           viewportRef={timelineViewportRef}
           visibleRunIds={visibleRunIds}
           onSelectRun={handleJumpToRun}
+          hasMoreEarlier={hasMoreRuns}
+          earlierCount={earlierTopLevelCount}
+          loadingEarlier={loadingOlderRuns}
+          onLoadEarlier={() => {
+            void handleLoadOlder();
+          }}
         />
         <div ref={timelineScrollRef} className={styles.timelineScroll}>
           <div ref={timelineInnerRef} className={styles.timelineInner}>
