@@ -5,6 +5,7 @@ import {
   FolderPlus,
   Layers,
   Moon,
+  PanelLeft,
   Plus,
   Search,
   Server,
@@ -29,10 +30,14 @@ export function CommandPalette({
   open,
   onOpenChange,
   onOpenAddRepo,
+  sidebarCollapsed = false,
+  onToggleSidebar,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenAddRepo?: () => void;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
 }) {
   const tasks = useVaelStore((s) => s.tasks);
   const theme = useVaelStore((s) => s.theme);
@@ -63,6 +68,18 @@ export function CommandPalette({
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
+      ...(onToggleSidebar
+        ? [
+            {
+              id: "act:toggle-sidebar",
+              group: "Actions" as const,
+              title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
+              hint: "⌘B",
+              icon: <PanelLeft size={14} />,
+              run: () => onToggleSidebar(),
+            },
+          ]
+        : []),
       ...(onOpenAddRepo
         ? [
             {
@@ -161,7 +178,18 @@ export function CommandPalette({
       (item) =>
         item.title.toLowerCase().includes(q) || (item.hint?.toLowerCase().includes(q) ?? false),
     );
-  }, [tasks, theme, query, openNewTaskDraft, openSettings, setTheme, selectTask, onOpenAddRepo]);
+  }, [
+    tasks,
+    theme,
+    query,
+    openNewTaskDraft,
+    openSettings,
+    setTheme,
+    selectTask,
+    onOpenAddRepo,
+    sidebarCollapsed,
+    onToggleSidebar,
+  ]);
 
   const clampedIndex = items.length === 0 ? 0 : Math.min(activeIndex, items.length - 1);
 

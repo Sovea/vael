@@ -53,6 +53,7 @@ import {
   useVaelStore,
 } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
+import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
@@ -1399,6 +1400,7 @@ interface SquadMember {
 export function TaskDetailView({
   task,
   sidebarCollapsed,
+  hasSidebarAlert = false,
   onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
@@ -1409,6 +1411,7 @@ export function TaskDetailView({
 }: {
   task: TaskDetail;
   sidebarCollapsed: boolean;
+  hasSidebarAlert?: boolean;
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -1464,18 +1467,26 @@ export function TaskDetailView({
   const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const [timelineStartMargin, setTimelineStartMargin] = useState(24);
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineInnerRef = useRef<HTMLDivElement | null>(null);
+  const timelineTopRef = useRef<HTMLDivElement | null>(null);
   const virtualizerRef = useRef<VirtualizerHandle | null>(null);
-  const isPrependingRef = useRef(false);
+  const prevTimelineTaskIdRef = useRef<string | null>(null);
+  const prevTimelineCountRef = useRef<number>(0);
+  const prevFirstItemKeyRef = useRef<string | null>(null);
+  const prevLastItemKeyRef = useRef<string | null>(null);
+  const prependSettlingUntilRef = useRef(0);
   const isFollowingBottomRef = useRef(true);
   const prevScrollTopRef = useRef(0);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<number | null>(null);
+  const lastUserDownwardGestureAtRef = useRef(0);
   const followRafRef = useRef<number | null>(null);
   const followSecondRafRef = useRef<number | null>(null);
+  const scrollToBottomRef = useRef<(options?: { twoPass?: boolean }) => void>(() => {});
   const detailsToggleSuppressedUntilRef = useRef(0);
   const activeRunRef = useRef<boolean>(false);
   const pendingJumpRunIdRef = useRef<string | null>(null);
@@ -2001,11 +2012,57 @@ export function TaskDetailView({
   const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
   const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
 
-  // Reset virtua prepend shift flag right after layout commits
-  // biome-ignore lint/correctness/useExhaustiveDependencies: clear shift after timelineItems commit
+  // Deterministically detect a true head-prepend render so Virtua receives shift={true}
+  // ONLY on the exact commit where older turns are inserted at index 0 (never during fetch/loading).
+  const firstTimelineItem = timelineItems[0];
+  const lastTimelineItem =
+    timelineItems.length > 0 ? timelineItems[timelineItems.length - 1] : undefined;
+  const firstItemKey =
+    firstTimelineItem?.kind === "run"
+      ? `run:${firstTimelineItem.rootRunId}`
+      : firstTimelineItem?.kind === "mount_event"
+        ? `ev:${firstTimelineItem.event.seq}`
+        : null;
+  const lastItemKey =
+    lastTimelineItem?.kind === "run"
+      ? `run:${lastTimelineItem.rootRunId}`
+      : lastTimelineItem?.kind === "mount_event"
+        ? `ev:${lastTimelineItem.event.seq}`
+        : null;
+  const isPrependRender =
+    prevTimelineTaskIdRef.current === task.id &&
+    timelineItems.length > prevTimelineCountRef.current &&
+    firstItemKey !== null &&
+    firstItemKey !== prevFirstItemKeyRef.current &&
+    lastItemKey !== null &&
+    lastItemKey === prevLastItemKeyRef.current;
+
   useLayoutEffect(() => {
-    isPrependingRef.current = false;
-  }, [timelineItems.length, timelineItems[0]?.kind]);
+    if (isPrependRender) {
+      prependSettlingUntilRef.current = performance.now() + 360;
+    }
+    prevTimelineTaskIdRef.current = task.id;
+    prevTimelineCountRef.current = timelineItems.length;
+    prevFirstItemKeyRef.current = firstItemKey;
+    prevLastItemKeyRef.current = lastItemKey;
+  }, [isPrependRender, task.id, timelineItems.length, firstItemKey, lastItemKey]);
+
+  // Measure exact top chrome height (24px top spacing + optional Load earlier button)
+  // so Virtua's startMargin matches DOM scrollTop to the pixel.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure when hasMoreRuns toggles top button
+  useLayoutEffect(() => {
+    const topEl = timelineTopRef.current;
+    if (!topEl) return;
+    const measure = () => {
+      const h = Math.round(topEl.getBoundingClientRect().height);
+      setTimelineStartMargin((prev) => (prev === h ? prev : h));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(topEl);
+    return () => ro.disconnect();
+  }, [hasMoreRuns]);
 
   const syncVisibleRunIds = useCallback(() => {
     const v = virtualizerRef.current;
@@ -2046,12 +2103,7 @@ export function TaskDetailView({
   const handleLoadOlder = useCallback(
     async (upToRunId?: string) => {
       if (loadingOlderRuns) return 0;
-      isPrependingRef.current = true;
-      const added = await loadOlderRuns(task.id, upToRunId ? { upToRunId } : undefined);
-      if (added === 0) {
-        isPrependingRef.current = false;
-      }
-      return added;
+      return await loadOlderRuns(task.id, upToRunId ? { upToRunId } : undefined);
     },
     [loadingOlderRuns, loadOlderRuns, task.id],
   );
@@ -2059,6 +2111,7 @@ export function TaskDetailView({
   const REATTACH_BOTTOM_THRESHOLD_PX = 28;
   const SHOW_JUMP_BOTTOM_THRESHOLD_PX = 120;
   const UPWARD_DETACH_IGNORE_BOTTOM_PX = 20;
+  const USER_GESTURE_REATTACH_WINDOW_MS = 400;
 
   activeRunRef.current = Boolean(activeRun);
 
@@ -2066,6 +2119,17 @@ export function TaskDetailView({
     const el = timelineScrollRef.current;
     if (!el) return 0;
     return Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight));
+  }, []);
+
+  const cancelPendingFollowFrames = useCallback(() => {
+    if (followRafRef.current !== null) {
+      window.cancelAnimationFrame(followRafRef.current);
+      followRafRef.current = null;
+    }
+    if (followSecondRafRef.current !== null) {
+      window.cancelAnimationFrame(followSecondRafRef.current);
+      followSecondRafRef.current = null;
+    }
   }, []);
 
   const markProgrammaticScroll = useCallback(() => {
@@ -2081,13 +2145,7 @@ export function TaskDetailView({
 
   const scrollToBottomImmediate = useCallback(
     (options?: { twoPass?: boolean }) => {
-      if (followRafRef.current !== null) {
-        window.cancelAnimationFrame(followRafRef.current);
-      }
-      if (followSecondRafRef.current !== null) {
-        window.cancelAnimationFrame(followSecondRafRef.current);
-        followSecondRafRef.current = null;
-      }
+      cancelPendingFollowFrames();
 
       const twoPass = options?.twoPass ?? false;
       followRafRef.current = window.requestAnimationFrame(() => {
@@ -2095,7 +2153,16 @@ export function TaskDetailView({
         if (!isFollowingBottomRef.current) return;
         const el = timelineScrollRef.current;
         markProgrammaticScroll();
-        if (twoPass && timelineItems.length > 0 && virtualizerRef.current) {
+        // Only invoke Virtua's scrollToIndex when jumping from far above so its internal
+        // 150ms resize-retry watcher does not interfere with normal tail streaming or manual scroll.
+        const distBefore = el ? Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight)) : 0;
+        if (
+          twoPass &&
+          el &&
+          distBefore > el.clientHeight * 1.5 &&
+          timelineItems.length > 0 &&
+          virtualizerRef.current
+        ) {
           virtualizerRef.current.scrollToIndex(timelineItems.length - 1, {
             align: "end",
             smooth: false,
@@ -2126,8 +2193,10 @@ export function TaskDetailView({
         }
       });
     },
-    [timelineItems.length, markProgrammaticScroll, syncVisibleRunIds],
+    [timelineItems.length, cancelPendingFollowFrames, markProgrammaticScroll, syncVisibleRunIds],
   );
+
+  scrollToBottomRef.current = scrollToBottomImmediate;
 
   const enterFollowing = useCallback(
     (options?: { twoPass?: boolean }) => {
@@ -2140,23 +2209,30 @@ export function TaskDetailView({
   );
 
   const detachFromBottom = useCallback(() => {
-    if (isFollowingBottomRef.current) {
-      isFollowingBottomRef.current = false;
-    }
+    isFollowingBottomRef.current = false;
+    cancelPendingFollowFrames();
     const dist = getDistanceFromBottom();
     setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
-  }, [getDistanceFromBottom]);
+  }, [cancelPendingFollowFrames, getDistanceFromBottom]);
 
-  // Explicit user-intent listeners (wheel up, touch drag up, keyboard nav up, and <details> toggle)
+  // Explicit user-intent listeners (wheel, touch, scrollbar pointer drag, keyboard nav, <details> toggle)
   useEffect(() => {
     const scrollEl = timelineScrollRef.current;
     if (!scrollEl) return;
 
     let touchStartY: number | null = null;
 
+    const detachImmediately = () => {
+      isFollowingBottomRef.current = false;
+      isProgrammaticScrollRef.current = false;
+      cancelPendingFollowFrames();
+    };
+
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0 && !isPrependingRef.current) {
-        isFollowingBottomRef.current = false;
+      if (e.deltaY < 0) {
+        detachImmediately();
+      } else if (e.deltaY > 0) {
+        lastUserDownwardGestureAtRef.current = performance.now();
       }
     };
 
@@ -2167,9 +2243,11 @@ export function TaskDetailView({
     const onTouchMove = (e: TouchEvent) => {
       if (touchStartY === null) return;
       const currentY = e.touches[0]?.clientY ?? touchStartY;
-      // Finger dragging down scrolls the viewport upward toward earlier messages
-      if (currentY - touchStartY > 6 && !isPrependingRef.current) {
-        isFollowingBottomRef.current = false;
+      // Finger dragging down scrolls viewport upward toward earlier messages
+      if (currentY - touchStartY > 6) {
+        detachImmediately();
+      } else if (touchStartY - currentY > 6) {
+        lastUserDownwardGestureAtRef.current = performance.now();
       }
     };
 
@@ -2177,9 +2255,21 @@ export function TaskDetailView({
       touchStartY = null;
     };
 
+    const onPointerDown = () => {
+      // Covers native scrollbar thumb dragging in either direction
+      lastUserDownwardGestureAtRef.current = performance.now();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "PageUp" || e.key === "Home" || e.key === "ArrowUp") {
-        isFollowingBottomRef.current = false;
+        detachImmediately();
+      } else if (
+        e.key === "PageDown" ||
+        e.key === "End" ||
+        e.key === "ArrowDown" ||
+        e.key === " "
+      ) {
+        lastUserDownwardGestureAtRef.current = performance.now();
       }
     };
 
@@ -2199,6 +2289,7 @@ export function TaskDetailView({
     scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
     scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
     scrollEl.addEventListener("touchend", onTouchEnd, { passive: true });
+    scrollEl.addEventListener("pointerdown", onPointerDown, { passive: true });
     scrollEl.addEventListener("keydown", onKeyDown);
     scrollEl.addEventListener("toggle", onDetailsToggleCapture, true);
 
@@ -2207,12 +2298,13 @@ export function TaskDetailView({
       scrollEl.removeEventListener("touchstart", onTouchStart);
       scrollEl.removeEventListener("touchmove", onTouchMove);
       scrollEl.removeEventListener("touchend", onTouchEnd);
+      scrollEl.removeEventListener("pointerdown", onPointerDown);
       scrollEl.removeEventListener("keydown", onKeyDown);
       scrollEl.removeEventListener("toggle", onDetailsToggleCapture, true);
     };
-  }, []);
+  }, [cancelPendingFollowFrames]);
 
-  // Follow tail growth (streaming tokens, code blocks, tool cards, composer dock height change)
+  // Single persistent ResizeObserver (never torn down/re-attached on task updates)
   useEffect(() => {
     const scrollEl = timelineScrollRef.current;
     const innerEl = timelineInnerRef.current;
@@ -2224,13 +2316,14 @@ export function TaskDetailView({
       const contentGrew = nextInnerHeight > prevInnerHeight + 1;
       prevInnerHeight = nextInnerHeight;
 
-      if (isPrependingRef.current) return;
-      if (performance.now() < detailsToggleSuppressedUntilRef.current) return;
+      const now = performance.now();
+      if (now < prependSettlingUntilRef.current) return;
+      if (now < detailsToggleSuppressedUntilRef.current) return;
 
       const dist = getDistanceFromBottom();
       if (isFollowingBottomRef.current) {
         if (dist > 1) {
-          scrollToBottomImmediate({ twoPass: false });
+          scrollToBottomRef.current({ twoPass: false });
         }
       } else {
         setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
@@ -2243,7 +2336,7 @@ export function TaskDetailView({
     ro.observe(innerEl);
     ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [getDistanceFromBottom, scrollToBottomImmediate]);
+  }, [getDistanceFromBottom]);
 
   const handleTimelineScroll = useCallback(
     (offset: number) => {
@@ -2253,10 +2346,17 @@ export function TaskDetailView({
       const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
       prevScrollTopRef.current = currentTop;
 
-      if (!isProgrammaticScrollRef.current && !isPrependingRef.current) {
+      const now = performance.now();
+      const isSettlingPrepend = now < prependSettlingUntilRef.current;
+
+      if (!isProgrammaticScrollRef.current && !isSettlingPrepend) {
         if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
           isFollowingBottomRef.current = false;
-        } else if (!wasScrollingUp && dist <= REATTACH_BOTTOM_THRESHOLD_PX) {
+        } else if (
+          !wasScrollingUp &&
+          dist <= REATTACH_BOTTOM_THRESHOLD_PX &&
+          now - lastUserDownwardGestureAtRef.current < USER_GESTURE_REATTACH_WINDOW_MS
+        ) {
           isFollowingBottomRef.current = true;
           setHasUnreadBelow(false);
         }
@@ -2264,7 +2364,15 @@ export function TaskDetailView({
 
       setShowScrollToBottom(!isFollowingBottomRef.current && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
       syncVisibleRunIds();
-      if (currentTop < 120 && hasMoreRuns && !loadingOlderRuns) {
+      if (
+        currentTop <= 48 &&
+        wasScrollingUp &&
+        !isFollowingBottomRef.current &&
+        !isProgrammaticScrollRef.current &&
+        !isSettlingPrepend &&
+        hasMoreRuns &&
+        !loadingOlderRuns
+      ) {
         void handleLoadOlder();
       }
     },
@@ -2273,8 +2381,9 @@ export function TaskDetailView({
 
   const handleVirtualizerResize = useCallback(() => {
     syncVisibleRunIds();
-    if (isPrependingRef.current) return;
-    if (performance.now() < detailsToggleSuppressedUntilRef.current) return;
+    const now = performance.now();
+    if (now < prependSettlingUntilRef.current) return;
+    if (now < detailsToggleSuppressedUntilRef.current) return;
     if (isFollowingBottomRef.current && getDistanceFromBottom() > 1) {
       scrollToBottomImmediate({ twoPass: false });
     }
@@ -2294,8 +2403,6 @@ export function TaskDetailView({
       markProgrammaticScroll();
       v.scrollToIndex(idx, { align: "start", smooth: false });
       window.requestAnimationFrame(() => {
-        markProgrammaticScroll();
-        virtualizerRef.current?.scrollToIndex(idx, { align: "start", smooth: false });
         const el = timelineScrollRef.current;
         if (el) prevScrollTopRef.current = el.scrollTop;
         setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
@@ -2352,7 +2459,7 @@ export function TaskDetailView({
       return;
     }
 
-    if ((appendedNewRun || appendedNewDecision) && !isPrependingRef.current) {
+    if ((appendedNewRun || appendedNewDecision) && !isPrependRender) {
       if (isFollowingBottomRef.current) {
         scrollToBottomImmediate({ twoPass: true });
       } else {
@@ -2367,6 +2474,7 @@ export function TaskDetailView({
     task.id,
     task.runs,
     task.decisions.length,
+    isPrependRender,
     enterFollowing,
     scrollToBottomImmediate,
     getDistanceFromBottom,
@@ -2480,12 +2588,13 @@ export function TaskDetailView({
             {sidebarCollapsed && (
               <button
                 type="button"
-                className={`${ui.btn} ${ui.btnGhost}`}
-                style={{ padding: 6 }}
-                title="Show sidebar"
+                className={layout.sidebarToggleBtn}
+                title="Show sidebar (⌘B)"
+                aria-label="Show sidebar"
                 onClick={onToggleSidebar}
               >
                 <PanelLeft size={15} />
+                {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
               </button>
             )}
 
@@ -3003,23 +3112,25 @@ export function TaskDetailView({
         />
         <div ref={timelineScrollRef} className={styles.timelineScroll}>
           <div ref={timelineInnerRef} className={styles.timelineInner}>
-            {hasMoreRuns && (
-              <div className={styles.loadEarlierRow}>
-                <button
-                  type="button"
-                  className={styles.loadEarlierBtn}
-                  disabled={loadingOlderRuns}
-                  onClick={() => void handleLoadOlder()}
-                >
-                  <ChevronUp size={13} />
-                  {loadingOlderRuns
-                    ? "Loading earlier turns…"
-                    : remainingOlderCount > 0
-                      ? `Load earlier turns (${remainingOlderCount} more)`
-                      : "Load earlier turns"}
-                </button>
-              </div>
-            )}
+            <div ref={timelineTopRef} className={styles.timelineTop}>
+              {hasMoreRuns && (
+                <div className={styles.loadEarlierRow}>
+                  <button
+                    type="button"
+                    className={styles.loadEarlierBtn}
+                    disabled={loadingOlderRuns}
+                    onClick={() => void handleLoadOlder()}
+                  >
+                    <ChevronUp size={13} />
+                    {loadingOlderRuns
+                      ? "Loading earlier turns…"
+                      : remainingOlderCount > 0
+                        ? `Load earlier turns (${remainingOlderCount} more)`
+                        : "Load earlier turns"}
+                  </button>
+                </div>
+              )}
+            </div>
 
             {timelineItems.length === 0 ? (
               <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
@@ -3040,9 +3151,10 @@ export function TaskDetailView({
                 ref={virtualizerRef}
                 scrollRef={timelineScrollRef}
                 data={timelineItems}
-                shift={isPrependingRef.current}
-                bufferSize={420}
-                startMargin={hasMoreRuns ? 44 : 0}
+                itemSize={280}
+                shift={isPrependRender}
+                bufferSize={900}
+                startMargin={timelineStartMargin}
                 onScroll={handleTimelineScroll}
                 onResize={handleVirtualizerResize}
               >

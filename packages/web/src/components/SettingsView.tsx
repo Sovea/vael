@@ -1,5 +1,14 @@
-import { ArrowLeft, Bot, FolderGit2, Layers, Server, SlidersHorizontal } from "lucide-react";
+import {
+  ArrowLeft,
+  Bot,
+  FolderGit2,
+  Layers,
+  PanelLeft,
+  Server,
+  SlidersHorizontal,
+} from "lucide-react";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
+import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import { NodesView } from "./NodesView.js";
 import { PreferencesView } from "./PreferencesView.js";
@@ -7,7 +16,15 @@ import { ProfilesView } from "./ProfilesView.js";
 import { ProvidersView } from "./ProvidersView.js";
 import { ReposView } from "./ReposView.js";
 
-export function SettingsView() {
+export function SettingsView({
+  sidebarCollapsed = false,
+  hasSidebarAlert = false,
+  onToggleSidebar,
+}: {
+  sidebarCollapsed?: boolean;
+  hasSidebarAlert?: boolean;
+  onToggleSidebar?: () => void;
+}) {
   const settingsTab = useVaelStore((s) => s.settingsTab);
   const openSettings = useVaelStore((s) => s.openSettings);
   const setNav = useVaelStore((s) => s.setNav);
@@ -66,14 +83,27 @@ export function SettingsView() {
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnGhost}`}
-            style={{ marginBottom: 8 }}
-            onClick={() => setNav("tasks")}
-          >
-            <ArrowLeft size={14} /> Tasks
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+            {sidebarCollapsed && onToggleSidebar && (
+              <button
+                type="button"
+                className={layout.sidebarToggleBtn}
+                title="Show sidebar (⌘B)"
+                aria-label="Show sidebar"
+                onClick={onToggleSidebar}
+              >
+                <PanelLeft size={15} />
+                {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost}`}
+              onClick={() => setNav("tasks")}
+            >
+              <ArrowLeft size={14} /> Tasks
+            </button>
+          </div>
 
           <nav style={{ display: "flex", gap: 4 }}>
             {tabs.map((tab) => {

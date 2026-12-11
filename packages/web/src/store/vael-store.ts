@@ -43,6 +43,7 @@ export interface UiPreferences {
   diffDefaultStyle: DiffDefaultStyle;
   preferredEditor: string;
   sidebarGroupBy: SidebarGroupBy;
+  sidebarCollapsed: boolean;
 }
 
 export type InspectorToolId = "brief" | "diff" | "files" | "topology" | "workspace" | "activity";
@@ -97,6 +98,7 @@ function loadUiPreferences(): UiPreferences {
     diffDefaultStyle: "unified",
     preferredEditor: "code",
     sidebarGroupBy: "status",
+    sidebarCollapsed: false,
   };
   if (typeof window === "undefined") return defaults;
   try {
@@ -122,6 +124,10 @@ function loadUiPreferences(): UiPreferences {
         parsed.sidebarGroupBy === "repo" || parsed.sidebarGroupBy === "status"
           ? parsed.sidebarGroupBy
           : defaults.sidebarGroupBy,
+      sidebarCollapsed:
+        typeof parsed.sidebarCollapsed === "boolean"
+          ? parsed.sidebarCollapsed
+          : defaults.sidebarCollapsed,
     };
   } catch {
     return defaults;

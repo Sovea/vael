@@ -15,15 +15,27 @@
   flex-direction: column;
   background: var(--bg-rail);
   border-right: 1px solid var(--border-hairline);
-  padding: 14px 10px 10px;
-  gap: 10px;
+  padding: 0;
   min-height: 0;
   overflow: hidden;
+  transition:
+    opacity 150ms var(--ease-out),
+    border-color 150ms var(--ease-out);
+}
+
+.railInner {
+  width: 248px;
+  min-width: 248px;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px 10px;
+  gap: 10px;
 }
 
 .shell[data-sidebar-collapsed="true"] .rail {
-  padding-inline: 0;
-  border-right: 0;
+  border-right-color: transparent;
   opacity: 0;
   pointer-events: none;
 }
@@ -32,8 +44,61 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 2px 6px 4px;
+  gap: 6px;
+  padding: 2px 4px 4px 6px;
   flex-shrink: 0;
+}
+
+.brandActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.sidebarToggleBtn {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.sidebarToggleBtn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.sidebarToggleDot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand-gold);
+  box-shadow: 0 0 0 1.5px var(--bg-canvas);
+}
+
+.draftTopBar {
+  display: flex;
+  align-items: center;
+  padding: 12px 24px 0;
+  flex-shrink: 0;
+}
+
+.drawerBackdrop {
+  display: none;
 }
 
 .brand {
@@ -579,6 +644,12 @@
   background: var(--status-active);
 }
 
+.taskDot[data-tone="idle"] {
+  background: transparent;
+  border: 1.5px solid var(--text-muted);
+  opacity: 0.72;
+}
+
 .taskDot[data-tone="failed"] {
   background: var(--status-failed);
 }
@@ -683,14 +754,47 @@
 }
 
 @media (max-width: 900px) {
-  .shell {
-    grid-template-columns: 1fr;
+  .shell,
+  .shell[data-sidebar-collapsed="true"] {
+    grid-template-columns: minmax(0, 1fr);
   }
+
   .rail {
-    border-right: 0;
-    border-bottom: 1px solid var(--border-hairline);
-    max-height: 240px;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(272px, 84vw);
+    z-index: 40;
+    border-right: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-popup);
+    transform: translateX(-100%);
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform 200ms var(--ease-out),
+      opacity 150ms var(--ease-out);
   }
+
+  .railInner {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .shell[data-mobile-drawer-open="true"] .rail {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+    border-right-color: var(--border-subtle);
+  }
+
+  .drawerBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: rgba(0, 0, 0, 0.44);
+    backdrop-filter: blur(2px);
+  }
+
   .stageGrid[data-inspector-open="true"] {
     grid-template-columns: 1fr;
   }

@@ -1049,7 +1049,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;
-  padding: 24px 28px 28px;
+  padding: 0 28px 28px;
 }
 
 .timelineInner {
@@ -1057,6 +1057,11 @@
   margin: 0 auto;
   display: flex;
   flex-direction: column;
+}
+
+.timelineTop {
+  padding-top: 24px;
+  flex-shrink: 0;
 }
 
 .loadEarlierRow {
