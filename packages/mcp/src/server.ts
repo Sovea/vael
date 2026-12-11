@@ -14,6 +14,43 @@ export interface VaelMcpBridgeOptions {
   runToken: string;
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+const MCP_FETCH_RETRY_DELAYS_MS = [250, 500, 1000, 1500, 2000, 3000, 3500];
+
+function isRetryableNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  if (
+    msg.includes("fetch failed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("socket hang up") ||
+    msg.includes("other side closed")
+  ) {
+    return true;
+  }
+  const cause = (err as { cause?: { code?: string } }).cause;
+  if (
+    cause &&
+    typeof cause.code === "string" &&
+    [
+      "ECONNREFUSED",
+      "ECONNRESET",
+      "ETIMEDOUT",
+      "UND_ERR_SOCKET",
+      "UND_ERR_CONNECT_TIMEOUT",
+    ].includes(cause.code)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function callHubMcpEndpoint(
   options: VaelMcpBridgeOptions,
   method: "GET" | "POST",
@@ -29,19 +66,42 @@ async function callHubMcpEndpoint(
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(`${base}${endpoint}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let lastError: Error | null = null;
+  const maxAttempts = MCP_FETCH_RETRY_DELAYS_MS.length + 1;
 
-  const payload = (await res.json()) as { error?: { code?: string; message?: string } };
-  if (!res.ok) {
-    throw new Error(
-      `[${payload.error?.code ?? `HTTP_${res.status}`}] ${payload.error?.message ?? "Hub request failed"}`,
-    );
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${base}${endpoint}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxAttempts - 1) {
+        const delayMs = MCP_FETCH_RETRY_DELAYS_MS[attempt] ?? 1000;
+        await sleep(delayMs);
+        continue;
+      }
+
+      const payload = (await res.json()) as { error?: { code?: string; message?: string } };
+      if (!res.ok) {
+        throw new Error(
+          `[${payload.error?.code ?? `HTTP_${res.status}`}] ${payload.error?.message ?? "Hub request failed"}`,
+        );
+      }
+      return payload;
+    } catch (err) {
+      if (isRetryableNetworkError(err) && attempt < maxAttempts - 1) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const delayMs = MCP_FETCH_RETRY_DELAYS_MS[attempt] ?? 1000;
+        await sleep(delayMs);
+        continue;
+      }
+      throw err;
+    }
   }
-  return payload;
+
+  throw lastError ?? new Error("Hub request failed after retries");
 }
 
 function asTextResult(data: unknown) {

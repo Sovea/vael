@@ -8,11 +8,14 @@ import {
   type GlobalSkillRecord,
   type InspectedLocalRepo,
   type MountGitStatus,
+  type NodeAckRunEventsRequest,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeCloneRepoRequest,
   type NodeCreateRepoRequest,
   type NodeDescriptor,
+  type NodeDrainRequest,
+  type NodeDrainResult,
   type NodeExecuteRunRequest,
   type NodeExecutor,
   type NodeGetMountGitStatusRequest,
@@ -23,6 +26,8 @@ import {
   type NodeMountRepoResult,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
+  type NodeReattachRunRequest,
+  type NodeReattachRunResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeShipMountRequest,
@@ -83,6 +88,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     } else {
       entry.resolve(result);
     }
+  }
+
+  hasRunEventListener(runId: string): boolean {
+    return this.runEventListeners.has(runId);
+  }
+
+  hasPermissionListener(runId: string): boolean {
+    return this.permissionListeners.has(runId);
   }
 
   async handleRunEventNotification(runId: string, event: NormalizedRunEvent): Promise<void> {
@@ -294,6 +307,22 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
     return this.call<NodeReadTaskFileResult>("node.readTaskFile", input, 30_000);
+  }
+
+  startRun(input: NodeExecuteRunRequest): Promise<{ accepted: boolean }> {
+    return this.call<{ accepted: boolean }>("node.startRun", input, 30_000);
+  }
+
+  reattachRun(input: NodeReattachRunRequest): Promise<NodeReattachRunResult> {
+    return this.call<NodeReattachRunResult>("node.reattachRun", input, 30_000);
+  }
+
+  async ackRunEvents(input: NodeAckRunEventsRequest): Promise<void> {
+    await this.call("node.ackRunEvents", input, 15_000);
+  }
+
+  drain(input?: NodeDrainRequest): Promise<NodeDrainResult> {
+    return this.call<NodeDrainResult>("node.drain", input ?? {}, 15_000);
   }
 
   async executeRun(

@@ -380,6 +380,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   settings: {
     defaultLeadAgentId: "",
     defaultLeadModel: "default",
+    autoResumeInterruptedRuns: false,
   },
   nodes: [],
   agents: [],
@@ -956,6 +957,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       socket = new WebSocket(wsUrl);
 
       socket.addEventListener("open", () => {
+        const wasReconnect = get().lastSeq > 0;
         set({ connection: "connected", errorBanner: null });
         socket?.send(
           JSON.stringify({
@@ -965,6 +967,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params: { lastSeq: get().lastSeq },
           }),
         );
+        if (wasReconnect) {
+          void get().refreshNodes();
+          void get().refreshTasks();
+          void vaelApi
+            .listPendingPermissions()
+            .then((res) => set({ pendingPermissions: res.permissions }))
+            .catch(() => {});
+        }
       });
 
       socket.addEventListener("message", (msgEv) => {
@@ -1064,10 +1074,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       });
 
-      socket.addEventListener("close", () => {
+      socket.addEventListener("close", (ev) => {
         if (closedByCleanup) return;
         set({ connection: "reconnecting" });
-        retryTimer = setTimeout(connect, 2_000);
+        const delayMs = ev.code === 1012 ? 350 : 2_000;
+        retryTimer = setTimeout(connect, delayMs);
       });
 
       socket.addEventListener("error", () => {

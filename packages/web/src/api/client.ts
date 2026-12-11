@@ -9,6 +9,7 @@ import type {
   GlobalSettings,
   GlobalSkillRecord,
   MountGitStatus,
+  NodeDrainResult,
   NodeListTaskFilesResult,
   NodeReadTaskFileResult,
   NodeRecord,
@@ -85,6 +86,12 @@ export const vaelApi = {
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
+  drainNode: (nodeId: string, exitWhenIdle = false) =>
+    apiFetch<{ result: NodeDrainResult }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/drain`,
+      { exitWhenIdle },
+    ),
 
   listAgents: (refresh = false, nodeId?: string) => {
     const params = new URLSearchParams();

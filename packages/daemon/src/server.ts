@@ -23,6 +23,8 @@ import {
   MarkTaskReadyInputSchema,
   MountTaskRepoInputSchema,
   type NodeDescriptor,
+  NodeDrainRequestSchema,
+  type NodeManagedRunSummary,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
@@ -157,7 +159,7 @@ export class VaelServer {
       return c.json({
         ok: true,
         protocolVersion: PROTOCOL_VERSION,
-        nodes: this.controlPlane.listNodes().length,
+        ...this.controlPlane.getRuntimeHealth(),
       });
     });
 
@@ -171,6 +173,12 @@ export class VaelServer {
     });
 
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
+
+    app.post("/api/nodes/:id/drain", async (c) => {
+      const body = NodeDrainRequestSchema.parse(await c.req.json().catch(() => ({})));
+      const result = await this.controlPlane.drainNode(c.req.param("id"), body);
+      return c.json({ result });
+    });
 
     app.get("/api/agents", async (c) => {
       const refresh = c.req.query("refresh") === "true";
@@ -764,10 +772,13 @@ export class VaelServer {
     ws.on("close", () => {
       this.wsNodes.delete(ws);
       if (remoteExecutor) {
-        const nodeId = remoteExecutor.descriptor.id;
-        remoteExecutor.rejectAllPending();
+        const exec = remoteExecutor;
+        const nodeId = exec.descriptor.id;
+        exec.rejectAllPending();
         try {
-          this.controlPlane.setNodeOffline(nodeId);
+          if (this.controlPlane.isCurrentExecutor(nodeId, exec)) {
+            this.controlPlane.setNodeOffline(nodeId);
+          }
         } catch {
           // Ignore if control plane is shutting down
         }
@@ -797,17 +808,55 @@ export class VaelServer {
       if (typeof msg.method === "string" && !("id" in msg)) {
         if (msg.method === "node.heartbeat" && remoteExecutor) {
           this.controlPlane.touchNodeHeartbeat(remoteExecutor.descriptor.id);
+        } else if (msg.method === "node.statusUpdate" && remoteExecutor) {
+          const params = msg.params as { status?: string } | undefined;
+          if (params?.status === "draining") {
+            this.controlPlane.setNodeDraining(remoteExecutor.descriptor.id);
+          }
         } else if (msg.method === "node.runEvent" && remoteExecutor) {
-          const params = msg.params as { runId?: string; event?: NormalizedRunEvent } | undefined;
+          const params = msg.params as
+            | {
+                runId?: string;
+                dispatchId?: string;
+                seq?: number;
+                event?: NormalizedRunEvent;
+              }
+            | undefined;
           if (params?.runId && params.event) {
-            await remoteExecutor.handleRunEventNotification(params.runId, params.event);
+            if (remoteExecutor.hasRunEventListener(params.runId)) {
+              await remoteExecutor.handleRunEventNotification(params.runId, params.event);
+            } else if (params.dispatchId) {
+              await this.controlPlane.handleNodeRunEvent(
+                remoteExecutor.descriptor.id,
+                params.runId,
+                params.dispatchId,
+                params.event,
+                typeof params.seq === "number" ? params.seq : undefined,
+              );
+            }
           }
         } else if (msg.method === "node.permissionRequest" && remoteExecutor) {
           const params = msg.params as
-            | { runId?: string; request?: PendingPermissionRequest }
+            | {
+                runId?: string;
+                dispatchId?: string;
+                request?: PendingPermissionRequest;
+              }
             | undefined;
           if (params?.runId && params.request) {
-            await remoteExecutor.handlePermissionRequestNotification(params.runId, params.request);
+            if (remoteExecutor.hasPermissionListener(params.runId)) {
+              await remoteExecutor.handlePermissionRequestNotification(
+                params.runId,
+                params.request,
+              );
+            } else {
+              this.controlPlane.handleNodePermissionRequest(
+                remoteExecutor.descriptor.id,
+                params.runId,
+                params.dispatchId ?? "",
+                params.request,
+              );
+            }
           }
         } else if (msg.method === "node.agentProgress" && remoteExecutor) {
           const params = msg.params as { progress?: AgentSetupProgress } | undefined;
@@ -830,15 +879,21 @@ export class VaelServer {
 
       if (req.method === "node.register") {
         try {
-          const p = req.params as { descriptor?: NodeDescriptor };
+          const p = req.params as {
+            descriptor?: NodeDescriptor;
+            draining?: boolean;
+            activeRuns?: NodeManagedRunSummary[];
+          };
           if (!p?.descriptor?.id || !p.descriptor.name) {
             throw new VaelError(
               "VALIDATION_ERROR",
               "node.register requires descriptor.id and name",
             );
           }
+          const draining = Boolean(p.draining);
+          const activeRuns = Array.isArray(p.activeRuns) ? p.activeRuns : [];
           remoteExecutor = new RemoteWsNodeExecutor(p.descriptor, ws);
-          this.controlPlane.registerNodeExecutor(remoteExecutor);
+          this.controlPlane.registerNodeExecutor(remoteExecutor, { draining, activeRuns });
 
           ws.send(
             JSON.stringify({
@@ -848,15 +903,16 @@ export class VaelServer {
             }),
           );
 
-          // Automatically reconcile and flush any delayed outbox GC/commands queued while offline
+          // First reattach any live/un-acked runs seamlessly, then reconcile & flush delayed outbox
           const joinedNodeId = p.descriptor.id;
           void this.controlPlane
-            .reconcileNode(joinedNodeId)
+            .reattachRunsForNode(joinedNodeId, activeRuns, { draining })
+            .then(() => this.controlPlane.reconcileNode(joinedNodeId))
             .then(() => this.controlPlane.flushOutbox())
             .catch((err) => {
               this.controlPlane.logger.warn(
                 { err, nodeId: joinedNodeId },
-                "Post-join node reconcile/outbox flush failed",
+                "Post-join node reattach/reconcile/outbox flush failed",
               );
             });
         } catch (err) {
@@ -1026,18 +1082,20 @@ export class VaelServer {
   }
 
   async stop(): Promise<void> {
+    this.controlPlane.setHubDraining(true);
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
     this.unsubscribeTransient?.();
     this.unsubscribeTransient = null;
 
+    // Close with 1012 (Service Restart) so Web clients & vael-node reconnect swiftly
     for (const client of this.wsClients) {
-      client.close();
+      client.close(1012, "Service Restart");
     }
     this.wsClients.clear();
 
     for (const nodeWs of this.wsNodes) {
-      nodeWs.close();
+      nodeWs.close(1012, "Service Restart");
     }
     this.wsNodes.clear();
 

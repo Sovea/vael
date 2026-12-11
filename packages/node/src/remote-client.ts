@@ -3,21 +3,47 @@ import {
   type JsonRpcErrorResponse,
   JsonRpcRequestSchema,
   type JsonRpcSuccessResponse,
+  type NodeAckRunEventsRequest,
+  type NodeBufferedRunEvent,
   type NodeCleanupTaskRequest,
   type NodeDescriptor,
+  type NodeDrainRequest,
+  type NodeDrainResult,
   type NodeExecuteRunRequest,
   type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
+  type NodeManagedRunSummary,
   type NodeMountRepoRequest,
+  type NodeReattachRunRequest,
+  type NodeReattachRunResult,
   type NodeReconcileRequest,
   type NodeShipMountRequest,
   type NodeUnmountRepoRequest,
+  type NormalizedRunEvent,
+  type PendingPermissionRequest,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  VaelError,
 } from "@vael/shared";
 import WebSocket from "ws";
 import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
+
+const MAX_BUFFERED_EVENTS_PER_RUN = 6000;
+const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
+
+interface ManagedRunEntry {
+  runId: string;
+  taskId: string;
+  dispatchId: string;
+  status: "running" | "finished";
+  nextSeq: number;
+  ackedSeq: number;
+  hasTerminalEvent: boolean;
+  events: NodeBufferedRunEvent[];
+  pendingPermissions: Map<string, PendingPermissionRequest>;
+  finishedAt: number | null;
+}
 
 export interface VaelNodeWsClientOptions extends LocalNodeOptions {
   hubWsUrl: string;
@@ -25,6 +51,8 @@ export interface VaelNodeWsClientOptions extends LocalNodeOptions {
   heartbeatIntervalMs?: number;
   reconnectDelayMs?: number;
   autoReconnect?: boolean;
+  keepProcessAlive?: boolean;
+  onDrainComplete?: () => void;
 }
 
 export class VaelNodeWsClient {
@@ -35,12 +63,18 @@ export class VaelNodeWsClient {
   private readonly heartbeatIntervalMs: number;
   private readonly reconnectDelayMs: number;
   private readonly autoReconnect: boolean;
+  private readonly keepProcessAlive: boolean;
+  private readonly onDrainComplete?: () => void;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  private draining = false;
+  private exitWhenIdle = false;
+  private drainExitScheduled = false;
   private rpcSeq = 1;
+  private readonly managedRuns = new Map<string, ManagedRunEntry>();
   private readonly pendingClientRpcs = new Map<
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
@@ -55,8 +89,58 @@ export class VaelNodeWsClient {
     this.hubWsUrl = options.hubWsUrl;
     this.authToken = options.authToken;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
-    this.reconnectDelayMs = options.reconnectDelayMs ?? 2_000;
+    this.reconnectDelayMs = options.reconnectDelayMs ?? 1_500;
     this.autoReconnect = options.autoReconnect ?? true;
+    this.keepProcessAlive = options.keepProcessAlive ?? false;
+    this.onDrainComplete = options.onDrainComplete;
+  }
+
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  getActiveRunCount(): number {
+    let count = 0;
+    for (const entry of this.managedRuns.values()) {
+      if (entry.status === "running") count += 1;
+    }
+    return count;
+  }
+
+  getManagedRunSummaries(): NodeManagedRunSummary[] {
+    this.pruneExpiredFinishedRuns();
+    const out: NodeManagedRunSummary[] = [];
+    for (const entry of this.managedRuns.values()) {
+      out.push({
+        runId: entry.runId,
+        taskId: entry.taskId,
+        dispatchId: entry.dispatchId,
+        status: entry.status,
+        latestEventSeq: entry.nextSeq - 1,
+        ackedEventSeq: entry.ackedSeq,
+        pendingPermissions: [...entry.pendingPermissions.values()],
+      });
+    }
+    return out;
+  }
+
+  requestDrain(exitWhenIdle = false): NodeDrainResult {
+    this.draining = true;
+    if (exitWhenIdle) {
+      this.exitWhenIdle = true;
+    }
+    const activeRuns = this.getActiveRunCount();
+    this.sendNotification("node.statusUpdate", {
+      nodeId: this.descriptor.id,
+      status: "draining",
+      activeRuns,
+    });
+    const exiting = this.maybeTriggerDrainComplete();
+    return {
+      draining: true,
+      activeRuns,
+      exiting,
+    };
   }
 
   async connect(): Promise<void> {
@@ -92,6 +176,48 @@ export class VaelNodeWsClient {
     }
   }
 
+  private pruneExpiredFinishedRuns(): void {
+    const now = Date.now();
+    for (const [runId, entry] of this.managedRuns.entries()) {
+      if (
+        entry.status === "finished" &&
+        entry.finishedAt !== null &&
+        now - entry.finishedAt > FINISHED_RUN_TTL_MS
+      ) {
+        this.managedRuns.delete(runId);
+      }
+    }
+  }
+
+  private hasUnsettledRuns(): boolean {
+    this.pruneExpiredFinishedRuns();
+    for (const entry of this.managedRuns.values()) {
+      if (entry.status === "running") return true;
+      // Wait for the hub to ACK finished runs if currently connected
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && entry.events.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private maybeTriggerDrainComplete(): boolean {
+    if (!this.draining || !this.exitWhenIdle || this.drainExitScheduled) {
+      return false;
+    }
+    if (this.hasUnsettledRuns()) {
+      return false;
+    }
+    this.drainExitScheduled = true;
+    const timer = setTimeout(() => {
+      void this.disconnect().finally(() => {
+        this.onDrainComplete?.();
+      });
+    }, 50);
+    timer.unref();
+    return true;
+  }
+
   private openConnection(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -108,6 +234,8 @@ export class VaelNodeWsClient {
           await this.sendHubRequest("node.register", {
             protocolVersion: PROTOCOL_VERSION,
             descriptor: this.descriptor,
+            draining: this.draining,
+            activeRuns: this.getManagedRunSummaries(),
           });
           this.startHeartbeat();
           if (!settled) {
@@ -134,7 +262,10 @@ export class VaelNodeWsClient {
         }
       });
 
-      ws.once("close", () => {
+      ws.once("close", (code) => {
+        if (this.ws === ws) {
+          this.ws = null;
+        }
         this.clearTimers();
         for (const pending of this.pendingClientRpcs.values()) {
           pending.reject(new Error("WebSocket connection closed"));
@@ -142,12 +273,17 @@ export class VaelNodeWsClient {
         this.pendingClientRpcs.clear();
 
         if (!this.stopped && this.autoReconnect) {
+          // Close code 1012 (Service Restart) -> fast reconnect
+          const delay =
+            code === 1012 ? Math.min(300, this.reconnectDelayMs) : this.reconnectDelayMs;
           this.reconnectTimer = setTimeout(() => {
             void this.openConnection().catch(() => {
               // Retry handled on next close
             });
-          }, this.reconnectDelayMs);
-          this.reconnectTimer.unref();
+          }, delay);
+          if (!this.keepProcessAlive) {
+            this.reconnectTimer.unref();
+          }
         }
       });
     });
@@ -159,9 +295,13 @@ export class VaelNodeWsClient {
       this.sendNotification("node.heartbeat", {
         nodeId: this.descriptor.id,
         ts: Date.now(),
+        draining: this.draining,
+        activeRuns: this.getActiveRunCount(),
       });
     }, this.heartbeatIntervalMs);
-    this.heartbeatTimer.unref();
+    if (!this.keepProcessAlive) {
+      this.heartbeatTimer.unref();
+    }
   }
 
   private sendHubRequest(method: string, params: unknown): Promise<unknown> {
@@ -180,6 +320,133 @@ export class VaelNodeWsClient {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+  }
+
+  private pushBufferedRunEvent(entry: ManagedRunEntry, event: NormalizedRunEvent): void {
+    if (event.kind === "finished" || event.kind === "error") {
+      entry.hasTerminalEvent = true;
+    }
+    const buffered: NodeBufferedRunEvent = {
+      seq: entry.nextSeq++,
+      ts: Date.now(),
+      event,
+    };
+    entry.events.push(buffered);
+    if (entry.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
+      // Drop oldest delta events first if buffer grows extreme during long hub outage
+      const dropIdx = entry.events.findIndex((item) => item.event.kind === "delta");
+      if (dropIdx >= 0) {
+        entry.events.splice(dropIdx, 1);
+      } else {
+        entry.events.shift();
+      }
+    }
+    this.sendNotification("node.runEvent", {
+      runId: entry.runId,
+      dispatchId: entry.dispatchId,
+      seq: buffered.seq,
+      event,
+    });
+  }
+
+  private startManagedRun(input: NodeExecuteRunRequest): { accepted: boolean } {
+    if (this.draining) {
+      throw new VaelError("CONFLICT", `Node '${this.descriptor.id}' is draining for upgrade`);
+    }
+
+    const existing = this.managedRuns.get(input.runId);
+    if (existing && existing.dispatchId === input.dispatchId) {
+      return { accepted: true };
+    }
+
+    const entry: ManagedRunEntry = {
+      runId: input.runId,
+      taskId: input.taskId,
+      dispatchId: input.dispatchId,
+      status: "running",
+      nextSeq: 1,
+      ackedSeq: 0,
+      hasTerminalEvent: false,
+      events: [],
+      pendingPermissions: new Map(),
+      finishedAt: null,
+    };
+    this.managedRuns.set(input.runId, entry);
+
+    void this.localNode
+      .executeRun(
+        input,
+        (event) => {
+          this.pushBufferedRunEvent(entry, event);
+        },
+        (request) => {
+          entry.pendingPermissions.set(request.requestId, request);
+          this.sendNotification("node.permissionRequest", {
+            runId: input.runId,
+            dispatchId: input.dispatchId,
+            request,
+          });
+        },
+      )
+      .catch((err) => {
+        if (!entry.hasTerminalEvent) {
+          this.pushBufferedRunEvent(entry, {
+            kind: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })
+      .finally(() => {
+        entry.status = "finished";
+        entry.finishedAt = Date.now();
+        entry.pendingPermissions.clear();
+        if (!entry.hasTerminalEvent) {
+          this.pushBufferedRunEvent(entry, {
+            kind: "finished",
+            stopReason: "end_turn",
+          });
+        }
+        this.maybeTriggerDrainComplete();
+      });
+
+    return { accepted: true };
+  }
+
+  private reattachManagedRun(input: NodeReattachRunRequest): NodeReattachRunResult {
+    this.pruneExpiredFinishedRuns();
+    const entry = this.managedRuns.get(input.runId);
+    if (!entry || entry.dispatchId !== input.dispatchId) {
+      return {
+        found: false,
+        status: "missing",
+        latestEventSeq: 0,
+        events: [],
+        pendingPermissions: [],
+      };
+    }
+
+    const events = entry.events.filter((e) => e.seq > input.afterEventSeq);
+    return {
+      found: true,
+      status: entry.status,
+      latestEventSeq: entry.nextSeq - 1,
+      events,
+      pendingPermissions: [...entry.pendingPermissions.values()],
+    };
+  }
+
+  private ackManagedRunEvents(input: NodeAckRunEventsRequest): { ok: boolean } {
+    const entry = this.managedRuns.get(input.runId);
+    if (!entry || entry.dispatchId !== input.dispatchId) {
+      return { ok: true };
+    }
+    entry.ackedSeq = Math.max(entry.ackedSeq, input.ackedSeq);
+    entry.events = entry.events.filter((e) => e.seq > entry.ackedSeq);
+    if (input.terminalAck && entry.status === "finished") {
+      this.managedRuns.delete(input.runId);
+    }
+    this.maybeTriggerDrainComplete();
+    return { ok: true };
   }
 
   private async handleIncoming(text: string): Promise<void> {
@@ -344,6 +611,19 @@ export class VaelNodeWsClient {
         return await this.localNode.readTaskFile(
           params as import("@vael/shared").NodeReadTaskFileRequest,
         );
+      case "node.startRun": {
+        return this.startManagedRun(params as NodeExecuteRunRequest);
+      }
+      case "node.reattachRun": {
+        return this.reattachManagedRun(params as NodeReattachRunRequest);
+      }
+      case "node.ackRunEvents": {
+        return this.ackManagedRunEvents(params as NodeAckRunEventsRequest);
+      }
+      case "node.drain": {
+        const p = (params ?? {}) as NodeDrainRequest;
+        return this.requestDrain(Boolean(p.exitWhenIdle));
+      }
       case "node.executeRun": {
         const input = params as NodeExecuteRunRequest;
         await this.localNode.executeRun(
@@ -358,6 +638,7 @@ export class VaelNodeWsClient {
           (request) => {
             this.sendNotification("node.permissionRequest", {
               runId: input.runId,
+              dispatchId: input.dispatchId,
               request,
             });
           },
@@ -370,6 +651,8 @@ export class VaelNodeWsClient {
           requestId: string;
           response: RespondPermissionInput;
         };
+        const managed = this.managedRuns.get(p.runId);
+        managed?.pendingPermissions.delete(p.requestId);
         await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
         return { ok: true };
       }

@@ -1,12 +1,25 @@
-import { Copy, Cpu, Server } from "lucide-react";
+import { Copy, Cpu, PauseCircle, Server } from "lucide-react";
 import { useState } from "react";
+import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
+  const refreshNodes = useVaelStore((s) => s.refreshNodes);
   const [copied, setCopied] = useState(false);
+  const [drainingId, setDrainingId] = useState<string | null>(null);
+
+  async function handleDrainNode(nodeId: string) {
+    setDrainingId(nodeId);
+    try {
+      await vaelApi.drainNode(nodeId, false);
+      await refreshNodes();
+    } finally {
+      setDrainingId(null);
+    }
+  }
 
   const hubOrigin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
@@ -63,14 +76,24 @@ export function NodesView() {
                       height: 7,
                       borderRadius: "50%",
                       background:
-                        node.status === "online" ? "var(--status-review)" : "var(--status-closed)",
+                        node.status === "online"
+                          ? "var(--status-review)"
+                          : node.status === "draining"
+                            ? "var(--brand-gold)"
+                            : "var(--status-closed)",
                     }}
                   />
                   <Server size={14} color="var(--text-secondary)" />
                   <strong style={{ fontSize: 14 }}>{node.name}</strong>
                   <span
                     className={ui.badge}
-                    data-tone={node.status === "online" ? "review" : "closed"}
+                    data-tone={
+                      node.status === "online"
+                        ? "review"
+                        : node.status === "draining"
+                          ? "decision"
+                          : "closed"
+                    }
                   >
                     {node.status}
                   </span>
@@ -82,7 +105,7 @@ export function NodesView() {
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <Cpu size={12} /> {node.os} / {node.arch}
                   </span>
-                  <span>{node.transport === "in_process" ? "Local host" : "Remote WebSocket"}</span>
+                  <span>{node.transport === "in_process" ? "Local host" : "WebSocket node"}</span>
                   {node.sshHost && <span className="mono">ssh: {node.sshHost}</span>}
                 </div>
               </div>
@@ -93,6 +116,18 @@ export function NodesView() {
                     {t}
                   </span>
                 ))}
+                {node.transport === "ws" && node.status === "online" && (
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ fontSize: 12, padding: "4px 8px" }}
+                    disabled={drainingId === node.id}
+                    onClick={() => void handleDrainNode(node.id)}
+                  >
+                    <PauseCircle size={12} />
+                    {drainingId === node.id ? "Draining..." : "Drain"}
+                  </button>
+                )}
               </div>
             </div>
           ))}

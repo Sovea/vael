@@ -37,8 +37,11 @@ import {
   type MountGitStatus,
   type MountTaskRepoInput,
   type NodeCleanupTaskRequest,
+  type NodeDrainRequest,
+  type NodeDrainResult,
   type NodeExecutor,
   type NodeListTaskFilesResult,
+  type NodeManagedRunSummary,
   type NodeMcpServerSpec,
   type NodeReadTaskFileResult,
   type NodeRecord,
@@ -137,11 +140,33 @@ export interface ControlPlaneOptions {
   dataDir: string;
   dbPath?: string;
   localNode?: NodeExecutor;
+  disableLocalNode?: boolean;
+  reattachGraceMs?: number;
   outboxPollIntervalMs?: number;
   hubUrl?: string;
   mcpBinPath?: string;
   logger?: Logger;
   enableMockAgent?: boolean;
+}
+
+interface RunIngestionContext {
+  runId: string;
+  taskId: string;
+  dispatchId: string;
+  nodeId: string;
+  alias: string;
+  agentId: string;
+  model: string;
+  lastDeltaChunks: string[];
+  assistantParts: string[];
+  thoughtParts: string[];
+  toolMap: Map<string, RunToolCallRecord>;
+  needsAssistantBreak: boolean;
+  unackedDeltaCount: number;
+}
+
+function hashRunToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
 }
 
 export interface MountTaskRepoDetailedResult {
@@ -245,6 +270,7 @@ export class VaelControlPlane {
 
   private readonly taskLock = new KeyedAsyncLock();
   private readonly outboxLock = new KeyedAsyncLock();
+  private readonly runIngestLock = new KeyedAsyncLock();
   private readonly executors = new Map<string, NodeExecutor>();
   private readonly listeners = new Set<EventListener>();
   private readonly transientListeners = new Set<TransientListener>();
@@ -252,11 +278,18 @@ export class VaelControlPlane {
   private readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
+  private readonly runContexts = new Map<string, RunIngestionContext>();
+  private readonly runWaiters = new Map<string, Array<() => void>>();
+  private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly autoResumedRunIds = new Set<string>();
   private readonly localNodeId: string;
+  private readonly disableLocalNode: boolean;
+  private readonly reattachGraceMs: number;
   private readonly outboxPollIntervalMs: number;
   private readonly mcpBinPath: string;
   private readonly enableMockAgent: boolean;
   private hubUrl: string | null;
+  private hubDraining = false;
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ControlPlaneOptions) {
@@ -265,6 +298,8 @@ export class VaelControlPlane {
     this.sqlite = this.dbHandle.sqlite;
     this.db = this.dbHandle.db;
     this.outboxPollIntervalMs = options.outboxPollIntervalMs ?? 2_000;
+    this.reattachGraceMs = options.reattachGraceMs ?? 25_000;
+    this.disableLocalNode = Boolean(options.disableLocalNode && !options.localNode);
     this.hubUrl = options.hubUrl ?? null;
     this.mcpBinPath = options.mcpBinPath ?? defaultMcpBinPath();
     this.logger =
@@ -274,18 +309,48 @@ export class VaelControlPlane {
         level: process.env.VAEL_LOG_LEVEL ?? "silent",
       });
 
-    const localExecutor =
-      options.localNode ??
-      new LocalInProcessNode({
-        dataDir: this.dataDir,
-        enableMockAgent: options.enableMockAgent,
-      });
-    this.enableMockAgent =
-      options.enableMockAgent ??
-      (localExecutor.descriptor.agents.includes("mock") ||
-        process.env.VAEL_ENABLE_MOCK_AGENT === "1");
-    this.localNodeId = localExecutor.descriptor.id;
-    this.registerNodeExecutor(localExecutor);
+    if (this.disableLocalNode) {
+      this.localNodeId = "node_local";
+      this.enableMockAgent = options.enableMockAgent ?? process.env.VAEL_ENABLE_MOCK_AGENT === "1";
+    } else {
+      const localExecutor =
+        options.localNode ??
+        new LocalInProcessNode({
+          dataDir: this.dataDir,
+          enableMockAgent: options.enableMockAgent,
+        });
+      this.enableMockAgent =
+        options.enableMockAgent ??
+        (localExecutor.descriptor.agents.includes("mock") ||
+          process.env.VAEL_ENABLE_MOCK_AGENT === "1");
+      this.localNodeId = localExecutor.descriptor.id;
+      this.registerNodeExecutor(localExecutor);
+    }
+  }
+
+  getRuntimeHealth(): {
+    mode: "hub-only" | "embedded";
+    draining: boolean;
+    nodes: number;
+    onlineNodes: number;
+    activeRuns: number;
+  } {
+    const allNodes = this.listNodes();
+    const onlineNodes = allNodes.filter((n) => n.status === "online").length;
+    const activeRunsRow = this.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
+      .get() as { cnt: number } | undefined;
+    return {
+      mode: this.disableLocalNode ? "hub-only" : "embedded",
+      draining: this.hubDraining,
+      nodes: allNodes.length,
+      onlineNodes,
+      activeRuns: activeRunsRow?.cnt ?? 0,
+    };
+  }
+
+  setHubDraining(draining: boolean): void {
+    this.hubDraining = draining;
   }
 
   setHubUrl(url: string): void {
@@ -298,7 +363,9 @@ export class VaelControlPlane {
 
   async start(): Promise<void> {
     this.reconcileOrphanedRunsOnStartup();
-    await this.reconcileNode(this.localNodeId);
+    if (!this.disableLocalNode && this.executors.has(this.localNodeId)) {
+      await this.reconcileNode(this.localNodeId);
+    }
     await this.flushOutbox();
 
     if (!this.outboxTimer) {
@@ -312,8 +379,10 @@ export class VaelControlPlane {
   }
 
   /**
-   * Marks any in-flight runs left behind by a prior crash or daemon restart as failed
-   * so they never remain stuck in "running" and can be resumed with one-click Retry.
+   * Reconciles in-flight runs left behind by a prior crash or daemon restart:
+   * - In-process local runs cannot survive a daemon restart and are marked interrupted immediately.
+   * - External WS node runs (including standalone local vael-node.service) enter a grace window
+   *   so the node can reconnect and reattach seamlessly without interrupting active agents.
    */
   private reconcileOrphanedRunsOnStartup(): void {
     const staleRuns = this.db
@@ -325,60 +394,135 @@ export class VaelControlPlane {
 
     if (staleRuns.length === 0) return;
 
-    const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    const affectedTaskIds = new Set<string>();
+    const externalNodeIds = new Set<string>();
+    const immediateInterruptRunIds: string[] = [];
 
-    this.sqlite.transaction(() => {
-      for (const r of staleRuns) {
-        affectedTaskIds.add(r.taskId);
-        this.db
-          .update(runs)
-          .set({
-            status: "failed",
-            currentDispatchId: null,
-            errorMessage: "Interrupted by daemon restart — click Retry to resume.",
-            endedAt: now,
-          })
-          .where(eq(runs.id, r.id))
-          .run();
+    for (const r of staleRuns) {
+      const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, r.nodeId)).get();
+      const isEmbeddedLocal =
+        !this.disableLocalNode &&
+        (nodeRow?.transport === "in_process" || this.executors.has(r.nodeId));
+      if (isEmbeddedLocal) {
+        immediateInterruptRunIds.push(r.id);
+      } else {
+        externalNodeIds.add(r.nodeId);
+      }
+    }
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId: r.taskId,
-            runId: r.id,
-            nodeId: r.nodeId,
-            type: "run.failed",
-            payload: {
-              runId: r.id,
-              alias: r.alias,
-              error: "Interrupted by daemon restart — click Retry to resume.",
-              recoveredOnStartup: true,
-            },
-            now,
-          }),
+    for (const runId of immediateInterruptRunIds) {
+      this.markRunInterrupted(
+        runId,
+        "daemon_restart",
+        "Interrupted by daemon restart — click Resume to continue.",
+      );
+    }
+
+    for (const nodeId of externalNodeIds) {
+      this.scheduleNodeReattachGrace(nodeId, "daemon_restart");
+    }
+  }
+
+  private scheduleNodeReattachGrace(nodeId: string, reason: string): void {
+    if (this.reattachGraceTimers.has(nodeId)) return;
+    const timer = setTimeout(() => {
+      this.reattachGraceTimers.delete(nodeId);
+      // If node reconnected before grace expired, reattach already handled it
+      if (this.executors.has(nodeId)) return;
+
+      const orphaned = this.db
+        .select()
+        .from(runs)
+        .where(
+          and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])),
+        )
+        .all();
+      for (const r of orphaned) {
+        this.markRunInterrupted(
+          r.id,
+          reason,
+          reason === "node_disconnected"
+            ? "Execution node disconnected before completing — click Resume to continue."
+            : "Execution node did not reconnect after restart — click Resume to continue.",
         );
       }
+    }, this.reattachGraceMs);
+    timer.unref();
+    this.reattachGraceTimers.set(nodeId, timer);
+  }
 
-      for (const taskId of affectedTaskIds) {
-        const taskRow = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-        if (taskRow?.status !== "active") continue;
+  private clearNodeReattachGrace(nodeId: string): void {
+    const existing = this.reattachGraceTimers.get(nodeId);
+    if (existing) {
+      clearTimeout(existing);
+      this.reattachGraceTimers.delete(nodeId);
+    }
+  }
+
+  private markRunInterrupted(runId: string, reason: string, message: string): void {
+    if (!this.sqlite.open) return;
+    const row = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!row || !["queued", "starting", "running"].includes(row.status)) return;
+
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    const ctx = this.runContexts.get(runId);
+    const transcriptJson = ctx ? this.buildTranscriptJson(ctx) : row.transcriptJson;
+
+    this.sqlite.transaction(() => {
+      this.db
+        .update(runs)
+        .set({
+          status: "failed",
+          currentDispatchId: null,
+          runTokenHash: null,
+          interruptedReason: reason,
+          errorMessage: message,
+          transcriptJson,
+          endedAt: now,
+        })
+        .where(eq(runs.id, runId))
+        .run();
+
+      emitted.push(
+        this.insertEventInTx({
+          taskId: row.taskId,
+          runId: row.id,
+          nodeId: row.nodeId,
+          type: "run.failed",
+          payload: {
+            runId: row.id,
+            alias: row.alias,
+            error: message,
+            interruptedReason: reason,
+            recoveredOnStartup: true,
+          },
+          now,
+        }),
+      );
+
+      const taskRow = this.db.select().from(tasks).where(eq(tasks.id, row.taskId)).get();
+      if (taskRow?.status === "active") {
         const pendingDecs = this.db
           .select()
           .from(decisions)
-          .where(and(eq(decisions.taskId, taskId), eq(decisions.status, "pending")))
+          .where(and(eq(decisions.taskId, row.taskId), eq(decisions.status, "pending")))
           .all();
-        if (pendingDecs.length > 0) continue;
-
-        this.db
-          .update(tasks)
-          .set({ status: "failed", updatedAt: now })
-          .where(eq(tasks.id, taskId))
-          .run();
+        if (pendingDecs.length === 0) {
+          this.db
+            .update(tasks)
+            .set({ status: "failed", updatedAt: now })
+            .where(eq(tasks.id, row.taskId))
+            .run();
+        }
       }
     })();
 
+    this.clearPendingPermissionsForRun(runId);
+    this.revokeTokensForRun(runId);
+    this.runContexts.delete(runId);
+    this.resolveRunWaiters(runId);
     this.emitEvents(emitted);
+    void this.maybeWakeWaitingParents(row.taskId);
   }
 
   stop(): void {
@@ -386,7 +530,15 @@ export class VaelControlPlane {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
+    for (const timer of this.reattachGraceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reattachGraceTimers.clear();
+    for (const runId of [...this.runWaiters.keys()]) {
+      this.resolveRunWaiters(runId);
+    }
     this.runTokens.clear();
+    this.runContexts.clear();
     this.dbHandle.close();
   }
 
@@ -483,7 +635,25 @@ export class VaelControlPlane {
   }
 
   authenticateRunToken(token: string): RunTokenClaims {
-    const claims = this.runTokens.get(token);
+    let claims = this.runTokens.get(token);
+    if (!claims) {
+      const tokenHash = hashRunToken(token);
+      const row = this.db.select().from(runs).where(eq(runs.runTokenHash, tokenHash)).get();
+      if (
+        row?.currentDispatchId &&
+        ["queued", "starting", "running", "waiting_decision", "waiting_children"].includes(
+          row.status,
+        )
+      ) {
+        claims = {
+          taskId: row.taskId,
+          runId: row.id,
+          dispatchId: row.currentDispatchId,
+          nodeId: row.nodeId,
+        };
+        this.runTokens.set(token, claims);
+      }
+    }
     if (!claims) {
       throw new VaelError("UNAUTHORIZED", "Invalid or expired run token");
     }
@@ -493,10 +663,15 @@ export class VaelControlPlane {
 
   // --- Node & Agent Catalog Management ---
 
-  registerNodeExecutor(executor: NodeExecutor): NodeRecord {
+  registerNodeExecutor(
+    executor: NodeExecutor,
+    options?: { draining?: boolean; activeRuns?: NodeManagedRunSummary[] },
+  ): NodeRecord {
     const desc = executor.descriptor;
     const now = Date.now();
+    const nextStatus = options?.draining ? "draining" : "online";
     this.executors.set(desc.id, executor);
+    this.clearNodeReattachGrace(desc.id);
 
     const emitted: VaelEvent[] = [];
     this.sqlite.transaction(() => {
@@ -513,7 +688,7 @@ export class VaelControlPlane {
             tagsJson: JSON.stringify(desc.tags),
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
-            status: "online",
+            status: nextStatus,
             lastHeartbeatAt: now,
             updatedAt: now,
           })
@@ -532,7 +707,7 @@ export class VaelControlPlane {
             tagsJson: JSON.stringify(desc.tags),
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
-            status: "online",
+            status: nextStatus,
             lastHeartbeatAt: now,
             createdAt: now,
             updatedAt: now,
@@ -550,7 +725,7 @@ export class VaelControlPlane {
       emitted.push(
         this.insertEventInTx({
           nodeId: desc.id,
-          type: "node.online",
+          type: nextStatus === "draining" ? "node.draining" : "node.online",
           payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
           now,
         }),
@@ -561,6 +736,53 @@ export class VaelControlPlane {
     return this.getNode(desc.id);
   }
 
+  setNodeDraining(nodeId: string): NodeRecord {
+    const now = Date.now();
+    const emitted: VaelEvent[] = [];
+    this.sqlite.transaction(() => {
+      const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+      }
+      this.db
+        .update(nodes)
+        .set({ status: "draining", updatedAt: now })
+        .where(eq(nodes.id, nodeId))
+        .run();
+      emitted.push(
+        this.insertEventInTx({
+          nodeId,
+          type: "node.draining",
+          payload: { nodeId },
+          now,
+        }),
+      );
+    })();
+    this.emitEvents(emitted);
+    return this.getNode(nodeId);
+  }
+
+  async drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
+    const executor = this.executors.get(nodeId);
+    if (!executor) {
+      throw new VaelError("NODE_OFFLINE", `Node '${nodeId}' is offline`, { nodeId });
+    }
+    this.setNodeDraining(nodeId);
+    if (executor.drain) {
+      return await executor.drain(input);
+    }
+    const activeRunsRow = this.sqlite
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM runs WHERE node_id = ? AND status IN ('queued', 'starting', 'running')",
+      )
+      .get(nodeId) as { cnt: number } | undefined;
+    return {
+      draining: true,
+      activeRuns: activeRunsRow?.cnt ?? 0,
+      exiting: false,
+    };
+  }
+
   touchNodeHeartbeat(nodeId: string): void {
     const now = Date.now();
     this.db
@@ -568,6 +790,10 @@ export class VaelControlPlane {
       .set({ lastHeartbeatAt: now, updatedAt: now })
       .where(eq(nodes.id, nodeId))
       .run();
+  }
+
+  isCurrentExecutor(nodeId: string, executor: NodeExecutor): boolean {
+    return this.executors.get(nodeId) === executor;
   }
 
   setNodeOffline(nodeId: string): NodeRecord {
@@ -594,6 +820,17 @@ export class VaelControlPlane {
     })();
     this.executors.delete(nodeId);
     this.emitEvents(emitted);
+
+    // Give disconnected WS nodes a grace window to reconnect and reattach active runs
+    const activeOnNode = this.db
+      .select({ id: runs.id })
+      .from(runs)
+      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])))
+      .all();
+    if (activeOnNode.length > 0) {
+      this.scheduleNodeReattachGrace(nodeId, "node_disconnected");
+    }
+
     return this.getNode(nodeId);
   }
 
@@ -3264,6 +3501,8 @@ export class VaelControlPlane {
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
     const emitted: VaelEvent[] = [];
+    const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
+    const runTokenHash = hashRunToken(runToken);
 
     this.sqlite.transaction(() => {
       lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
@@ -3304,7 +3543,7 @@ export class VaelControlPlane {
           triggerKind: effectiveTriggerKind,
           agentId: effectiveAgentId,
           model: effectiveModel,
-          cwdScope: input.cwdScope,
+          cwdScope: input.cwdScope ?? ".",
           prompt: input.prompt,
           permissionMode: effectivePermissionMode,
           providerOptionsJson: JSON.stringify(effectiveProviderOptions),
@@ -3315,6 +3554,9 @@ export class VaelControlPlane {
           resumeNote: null,
           summary: null,
           errorMessage: null,
+          interruptedReason: null,
+          runTokenHash,
+          lastNodeEventSeq: 0,
           tokenUsageJson: null,
           createdAt: now,
           startedAt: now,
@@ -3349,7 +3591,7 @@ export class VaelControlPlane {
             role: effectiveRole,
             agentId: effectiveAgentId,
             model: effectiveModel,
-            cwdScope: input.cwdScope,
+            cwdScope: input.cwdScope ?? ".",
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
             hasDeltaContext: deltaContextMd !== null,
@@ -3371,7 +3613,6 @@ export class VaelControlPlane {
 
     this.emitEvents(emitted);
 
-    const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
     const env: Record<string, string> = {
       VAEL_TASK_ID: taskId,
       VAEL_RUN_ID: runId,
@@ -3450,12 +3691,10 @@ export class VaelControlPlane {
       }
     }
 
-    const execPromise = this.driveRunExecution({
-      executor,
+    const runRequest = {
       taskId,
       runId,
       dispatchId,
-      nodeId,
       alias,
       agentId: effectiveAgentId,
       model: effectiveModel,
@@ -3470,63 +3709,242 @@ export class VaelControlPlane {
       commandOverride,
       argsOverride,
       mcpServers,
+    };
+
+    this.runContexts.set(runId, {
+      runId,
+      taskId,
+      dispatchId,
+      nodeId,
+      alias,
+      agentId: effectiveAgentId,
+      model: effectiveModel,
+      lastDeltaChunks: [],
+      assistantParts: [],
+      thoughtParts: [],
+      toolMap: new Map(),
+      needsAssistantBreak: false,
+      unackedDeltaCount: 0,
     });
-    this.activeRunPromises.set(runId, execPromise);
-    void execPromise.finally(() => {
-      this.activeRunPromises.delete(runId);
-      void this.maybeWakeWaitingParents(taskId);
-    });
+
+    if (executor.startRun) {
+      // Detached asynchronous execution on WS execution node (survives hub restarts)
+      try {
+        await executor.startRun(runRequest);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.failRunIfCurrent(runId, dispatchId, msg);
+        throw err;
+      }
+    } else {
+      const execPromise = this.driveInProcessRunExecution(executor, runRequest);
+      this.activeRunPromises.set(runId, execPromise);
+      void execPromise.finally(() => {
+        this.activeRunPromises.delete(runId);
+        void this.maybeWakeWaitingParents(taskId);
+      });
+    }
 
     return this.getRun(runId);
   }
 
-  private async driveRunExecution(params: {
-    executor: NodeExecutor;
-    taskId: string;
-    runId: string;
-    dispatchId: string;
-    nodeId: string;
-    alias: string;
-    agentId: string;
-    model: string;
-    cwdScope: string;
-    prompt: string;
-    permissionMode: PermissionMode;
-    providerOptions: Record<string, string>;
-    resumeProviderSessionId: string | null;
-    deltaContextMd: string | null;
-    env: Record<string, string>;
-    hostEnv: Record<string, string>;
-    commandOverride: string | null;
-    argsOverride: string[] | null;
-    mcpServers: NodeMcpServerSpec[];
-  }): Promise<void> {
-    let lastDeltaChunks: string[] = [];
-    const assistantParts: string[] = [];
-    const thoughtParts: string[] = [];
-    const toolMap = new Map<string, RunToolCallRecord>();
-    let needsAssistantBreak = false;
+  private buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
+    const assistantText = (ctx.assistantParts.join("") || fallbackSummary || "").slice(0, 200_000);
+    const thoughtText = ctx.thoughtParts.join("").slice(0, 100_000);
+    const transcript: RunTranscript = {
+      assistantText,
+      thoughtText,
+      tools: [...ctx.toolMap.values()].slice(0, 200),
+    };
+    return JSON.stringify(transcript);
+  }
 
-    const buildTranscriptJson = (fallbackSummary?: string): string => {
-      const assistantText = (assistantParts.join("") || fallbackSummary || "").slice(0, 200_000);
-      const thoughtText = thoughtParts.join("").slice(0, 100_000);
-      const transcript: RunTranscript = {
-        assistantText,
-        thoughtText,
-        tools: [...toolMap.values()].slice(0, 200),
-      };
-      return JSON.stringify(transcript);
+  private resolveRunWaiters(runId: string): void {
+    const waiters = this.runWaiters.get(runId);
+    if (!waiters) return;
+    this.runWaiters.delete(runId);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private getOrRehydrateRunContext(row: typeof runs.$inferSelect): RunIngestionContext {
+    const existing = this.runContexts.get(row.id);
+    if (existing && existing.dispatchId === row.currentDispatchId) {
+      return existing;
+    }
+
+    const ctx: RunIngestionContext = {
+      runId: row.id,
+      taskId: row.taskId,
+      dispatchId: row.currentDispatchId ?? "",
+      nodeId: row.nodeId,
+      alias: row.alias,
+      agentId: row.agentId,
+      model: row.model,
+      lastDeltaChunks: [],
+      assistantParts: [],
+      thoughtParts: [],
+      toolMap: new Map(),
+      needsAssistantBreak: false,
+      unackedDeltaCount: 0,
     };
 
-    const handleEvent = async (ev: NormalizedRunEvent) => {
+    // Rehydrate partial transcript state from persisted events (survives hub restart mid-run)
+    const pastEvents = this.db
+      .select()
+      .from(events)
+      .where(eq(events.runId, row.id))
+      .orderBy(asc(events.seq))
+      .all();
+
+    for (const evRow of pastEvents) {
+      const payload = parseJsonRecord(evRow.payloadJson);
+      if (evRow.type === "run.delta") {
+        const channel = payload.channel === "thought" ? "thought" : "assistant";
+        const text = typeof payload.text === "string" ? payload.text : "";
+        if (channel === "assistant") {
+          if (ctx.needsAssistantBreak && text.length > 0) {
+            const prevChunk = ctx.assistantParts[ctx.assistantParts.length - 1] ?? "";
+            if (!prevChunk.endsWith("\n\n") && !text.startsWith("\n")) {
+              const sep = prevChunk.endsWith("\n") ? "\n" : "\n\n";
+              ctx.assistantParts.push(sep);
+              ctx.lastDeltaChunks.push(sep);
+            }
+            ctx.needsAssistantBreak = false;
+          }
+          ctx.assistantParts.push(text);
+          ctx.lastDeltaChunks.push(text);
+          if (ctx.lastDeltaChunks.length > 50) {
+            ctx.lastDeltaChunks = ctx.lastDeltaChunks.slice(-50);
+          }
+        } else {
+          ctx.thoughtParts.push(text);
+        }
+      } else if (evRow.type === "run.tool_use") {
+        if (ctx.assistantParts.length > 0) {
+          ctx.needsAssistantBreak = true;
+        }
+        const toolCallId =
+          typeof payload.toolCallId === "string" && payload.toolCallId
+            ? payload.toolCallId
+            : `tool_${ctx.toolMap.size + 1}`;
+        ctx.toolMap.set(toolCallId, {
+          id: toolCallId,
+          name: typeof payload.name === "string" ? payload.name : toolCallId,
+          status: "running",
+          input: payload.input,
+        });
+      } else if (evRow.type === "run.tool_result") {
+        const toolCallId = typeof payload.toolCallId === "string" ? payload.toolCallId : "";
+        const status = payload.status === "failed" ? "failed" : "completed";
+        const existingTool = ctx.toolMap.get(toolCallId);
+        if (existingTool) {
+          existingTool.status = status;
+          existingTool.output = payload.output;
+        } else if (toolCallId) {
+          ctx.toolMap.set(toolCallId, {
+            id: toolCallId,
+            name: toolCallId,
+            status,
+            output: payload.output,
+          });
+        }
+      }
+    }
+
+    this.runContexts.set(row.id, ctx);
+    return ctx;
+  }
+
+  private async failRunIfCurrent(runId: string, dispatchId: string, msg: string): Promise<void> {
+    await this.runIngestLock.withLock(runId, async () => {
+      if (!this.sqlite.open) return;
+      const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (
+        !current ||
+        current.currentDispatchId !== dispatchId ||
+        current.status === "failed" ||
+        current.status === "cancelled" ||
+        current.status === "completed"
+      ) {
+        return;
+      }
+      const ctx = this.getOrRehydrateRunContext(current);
+      const now = Date.now();
+      const transcriptJson = this.buildTranscriptJson(ctx);
+      const emitted: VaelEvent[] = [];
+      this.sqlite.transaction(() => {
+        this.db
+          .update(runs)
+          .set({
+            status: "failed",
+            transcriptJson,
+            errorMessage: msg,
+            runTokenHash: null,
+            endedAt: now,
+          })
+          .where(eq(runs.id, runId))
+          .run();
+        if (current.role === "lead") {
+          this.db
+            .update(tasks)
+            .set({ status: "failed", updatedAt: now })
+            .where(eq(tasks.id, current.taskId))
+            .run();
+        }
+        emitted.push(
+          this.insertEventInTx({
+            taskId: current.taskId,
+            runId: current.id,
+            nodeId: current.nodeId,
+            type: "run.failed",
+            payload: { runId: current.id, alias: current.alias, error: msg },
+            now,
+          }),
+        );
+      })();
+      this.clearPendingPermissionsForRun(runId);
+      this.revokeTokensForRun(runId);
+      this.runContexts.delete(runId);
+      this.resolveRunWaiters(runId);
+      this.emitEvents(emitted);
+      void this.maybeWakeWaitingParents(current.taskId);
+    });
+  }
+
+  async handleNodeRunEvent(
+    nodeId: string,
+    runId: string,
+    dispatchId: string,
+    ev: NormalizedRunEvent,
+    nodeEventSeq?: number,
+  ): Promise<void> {
+    let ackPayload: { ackedSeq: number; terminalAck: boolean } | null = null;
+    let wakeTaskId: string | null = null;
+
+    await this.runIngestLock.withLock(runId, async () => {
+      if (!this.sqlite.open) return;
       // Dispatch fencing: silently ignore stale/cancelled dispatch events
-      const current = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
-      if (!current || current.currentDispatchId !== params.dispatchId) {
+      const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (!current || current.currentDispatchId !== dispatchId) {
+        if (nodeEventSeq !== undefined && (ev.kind === "finished" || ev.kind === "error")) {
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
+        }
         return;
       }
 
+      if (nodeEventSeq !== undefined && nodeEventSeq <= current.lastNodeEventSeq) {
+        if (ev.kind === "finished" || ev.kind === "error") {
+          ackPayload = { ackedSeq: current.lastNodeEventSeq, terminalAck: true };
+        }
+        return;
+      }
+
+      const ctx = this.getOrRehydrateRunContext(current);
       const now = Date.now();
       const emitted: VaelEvent[] = [];
+      let isSettled = false;
 
       if (ev.kind === "started") {
         this.sqlite.transaction(() => {
@@ -3535,8 +3953,9 @@ export class VaelControlPlane {
             .set({
               providerSessionId: ev.providerSessionId,
               status: "running",
+              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
             })
-            .where(eq(runs.id, params.runId))
+            .where(eq(runs.id, runId))
             .run();
 
           if (ev.pgid) {
@@ -3544,11 +3963,11 @@ export class VaelControlPlane {
               .insert(processGroups)
               .values({
                 id: createPrefixedId("pg"),
-                taskId: params.taskId,
-                nodeId: params.nodeId,
-                runId: params.runId,
+                taskId: current.taskId,
+                nodeId: current.nodeId,
+                runId,
                 pgid: ev.pgid,
-                label: `agent:${params.agentId}`,
+                label: `agent:${current.agentId}`,
                 alive: 1,
                 startedAt: now,
                 endedAt: null,
@@ -3557,19 +3976,19 @@ export class VaelControlPlane {
           }
 
           this.upsertProviderSessionInTx({
-            taskId: params.taskId,
-            nodeId: params.nodeId,
-            alias: params.alias,
-            agentId: params.agentId,
-            model: params.model,
+            taskId: current.taskId,
+            nodeId: current.nodeId,
+            alias: current.alias,
+            agentId: current.agentId,
+            model: current.model,
             providerSessionId: ev.providerSessionId,
-            syncedUntilSeq: this.getLatestTaskEventSeq(params.taskId),
+            syncedUntilSeq: this.getLatestTaskEventSeq(current.taskId),
             now,
           });
 
           // Cache live ACP configOptions/models on configured providers
           if (ev.configOptions && ev.configOptions.length > 0) {
-            const cfgRow = this.getAgentConfigRow(params.nodeId, params.agentId);
+            const cfgRow = this.getAgentConfigRow(current.nodeId, current.agentId);
             if (cfgRow) {
               const discoveredModels: string[] = [];
               for (const opt of ev.configOptions) {
@@ -3594,62 +4013,81 @@ export class VaelControlPlane {
                 })
                 .where(
                   and(
-                    eq(nodeAgentConfigs.nodeId, params.nodeId),
-                    eq(nodeAgentConfigs.agentId, params.agentId),
+                    eq(nodeAgentConfigs.nodeId, current.nodeId),
+                    eq(nodeAgentConfigs.agentId, current.agentId),
                   ),
                 )
                 .run();
             }
           }
         })();
+        if (nodeEventSeq !== undefined) {
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
+        }
       } else if (ev.kind === "delta") {
         if (ev.channel === "assistant") {
-          if (needsAssistantBreak && ev.text.length > 0) {
-            const prevChunk = assistantParts[assistantParts.length - 1] ?? "";
+          if (ctx.needsAssistantBreak && ev.text.length > 0) {
+            const prevChunk = ctx.assistantParts[ctx.assistantParts.length - 1] ?? "";
             if (!prevChunk.endsWith("\n\n") && !ev.text.startsWith("\n")) {
               const sep = prevChunk.endsWith("\n") ? "\n" : "\n\n";
-              assistantParts.push(sep);
-              lastDeltaChunks.push(sep);
+              ctx.assistantParts.push(sep);
+              ctx.lastDeltaChunks.push(sep);
             }
-            needsAssistantBreak = false;
+            ctx.needsAssistantBreak = false;
           }
-          assistantParts.push(ev.text);
-          lastDeltaChunks.push(ev.text);
-          if (lastDeltaChunks.length > 50) lastDeltaChunks = lastDeltaChunks.slice(-50);
+          ctx.assistantParts.push(ev.text);
+          ctx.lastDeltaChunks.push(ev.text);
+          if (ctx.lastDeltaChunks.length > 50) {
+            ctx.lastDeltaChunks = ctx.lastDeltaChunks.slice(-50);
+          }
         } else {
-          thoughtParts.push(ev.text);
+          ctx.thoughtParts.push(ev.text);
         }
         this.sqlite.transaction(() => {
+          if (nodeEventSeq !== undefined) {
+            this.db
+              .update(runs)
+              .set({ lastNodeEventSeq: nodeEventSeq })
+              .where(eq(runs.id, runId))
+              .run();
+          }
           emitted.push(
             this.insertEventInTx({
-              taskId: params.taskId,
-              runId: params.runId,
-              nodeId: params.nodeId,
+              taskId: current.taskId,
+              runId,
+              nodeId: current.nodeId,
               type: "run.delta",
               payload: { channel: ev.channel, text: ev.text },
               now,
             }),
           );
         })();
+        if (nodeEventSeq !== undefined) {
+          ctx.unackedDeltaCount += 1;
+          if (ctx.unackedDeltaCount >= 10) {
+            ctx.unackedDeltaCount = 0;
+            ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
+          }
+        }
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
         if (ev.kind === "tool_use") {
-          if (assistantParts.length > 0) {
-            needsAssistantBreak = true;
+          if (ctx.assistantParts.length > 0) {
+            ctx.needsAssistantBreak = true;
           }
-          const id = ev.toolCallId || `tool_${toolMap.size + 1}`;
-          toolMap.set(id, {
+          const id = ev.toolCallId || `tool_${ctx.toolMap.size + 1}`;
+          ctx.toolMap.set(id, {
             id,
             name: ev.name,
             status: "running",
             input: ev.input,
           });
         } else {
-          const existing = toolMap.get(ev.toolCallId);
+          const existing = ctx.toolMap.get(ev.toolCallId);
           if (existing) {
             existing.status = ev.status;
             existing.output = ev.output;
           } else if (ev.toolCallId) {
-            toolMap.set(ev.toolCallId, {
+            ctx.toolMap.set(ev.toolCallId, {
               id: ev.toolCallId,
               name: ev.toolCallId,
               status: ev.status,
@@ -3658,29 +4096,46 @@ export class VaelControlPlane {
           }
         }
         this.sqlite.transaction(() => {
+          if (nodeEventSeq !== undefined) {
+            this.db
+              .update(runs)
+              .set({ lastNodeEventSeq: nodeEventSeq })
+              .where(eq(runs.id, runId))
+              .run();
+          }
           emitted.push(
             this.insertEventInTx({
-              taskId: params.taskId,
-              runId: params.runId,
-              nodeId: params.nodeId,
+              taskId: current.taskId,
+              runId,
+              nodeId: current.nodeId,
               type: ev.kind === "tool_use" ? "run.tool_use" : "run.tool_result",
               payload: ev,
               now,
             }),
           );
         })();
+        if (nodeEventSeq !== undefined) {
+          ctx.unackedDeltaCount = 0;
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
+        }
       } else if (ev.kind === "usage") {
         this.db
           .update(runs)
-          .set({ tokenUsageJson: JSON.stringify(ev) })
-          .where(eq(runs.id, params.runId))
+          .set({
+            tokenUsageJson: JSON.stringify(ev),
+            ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
+          })
+          .where(eq(runs.id, runId))
           .run();
+        if (nodeEventSeq !== undefined) {
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
+        }
       } else if (ev.kind === "finished") {
-        const summary = ev.summary ?? lastDeltaChunks.join("").trim().slice(0, 1000);
-        const transcriptJson = buildTranscriptJson(summary);
+        const summary = ev.summary ?? ctx.lastDeltaChunks.join("").trim().slice(0, 1000);
+        const transcriptJson = this.buildTranscriptJson(ctx, summary);
         this.sqlite.transaction(() => {
-          const fresh = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
-          if (!fresh || fresh.currentDispatchId !== params.dispatchId) return;
+          const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+          if (!fresh || fresh.currentDispatchId !== dispatchId) return;
 
           // Preserve waiting_decision or waiting_children if the agent cleanly suspended this turn
           const nextStatus: RunStatus =
@@ -3699,26 +4154,28 @@ export class VaelControlPlane {
               summary: summary || fresh.summary,
               transcriptJson,
               providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
+              runTokenHash: null,
+              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
               endedAt:
                 nextStatus === "waiting_decision" || nextStatus === "waiting_children" ? null : now,
             })
-            .where(eq(runs.id, params.runId))
+            .where(eq(runs.id, runId))
             .run();
 
           emitted.push(
             this.insertEventInTx({
-              taskId: params.taskId,
-              runId: params.runId,
-              nodeId: params.nodeId,
+              taskId: current.taskId,
+              runId,
+              nodeId: current.nodeId,
               type:
                 nextStatus === "waiting_decision" || nextStatus === "waiting_children"
                   ? "run.suspended"
                   : "run.completed",
               payload: {
-                runId: params.runId,
-                alias: params.alias,
-                agentId: params.agentId,
-                model: params.model,
+                runId,
+                alias: current.alias,
+                agentId: current.agentId,
+                model: current.model,
                 stopReason: ev.stopReason,
                 waitingReason:
                   nextStatus === "waiting_decision"
@@ -3735,114 +4192,294 @@ export class VaelControlPlane {
           const finalSessionId = ev.providerSessionId ?? fresh.providerSessionId;
           if (finalSessionId) {
             this.upsertProviderSessionInTx({
-              taskId: params.taskId,
-              nodeId: params.nodeId,
-              alias: params.alias,
-              agentId: params.agentId,
-              model: params.model,
+              taskId: current.taskId,
+              nodeId: current.nodeId,
+              alias: current.alias,
+              agentId: current.agentId,
+              model: current.model,
               providerSessionId: finalSessionId,
-              syncedUntilSeq: this.getLatestTaskEventSeq(params.taskId),
+              syncedUntilSeq: this.getLatestTaskEventSeq(current.taskId),
               now,
             });
           }
         })();
+        isSettled = true;
+        wakeTaskId = current.taskId;
+        if (nodeEventSeq !== undefined) {
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
+        }
       } else if (ev.kind === "error") {
-        const transcriptJson = buildTranscriptJson();
+        const transcriptJson = this.buildTranscriptJson(ctx);
         this.sqlite.transaction(() => {
           this.db
             .update(runs)
-            .set({ status: "failed", transcriptJson, errorMessage: ev.message, endedAt: now })
-            .where(eq(runs.id, params.runId))
+            .set({
+              status: "failed",
+              transcriptJson,
+              errorMessage: ev.message,
+              runTokenHash: null,
+              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
+              endedAt: now,
+            })
+            .where(eq(runs.id, runId))
             .run();
+          if (current.role === "lead") {
+            this.db
+              .update(tasks)
+              .set({ status: "failed", updatedAt: now })
+              .where(eq(tasks.id, current.taskId))
+              .run();
+          }
           emitted.push(
             this.insertEventInTx({
-              taskId: params.taskId,
-              runId: params.runId,
-              nodeId: params.nodeId,
+              taskId: current.taskId,
+              runId,
+              nodeId: current.nodeId,
               type: "run.failed",
               payload: {
-                runId: params.runId,
-                alias: params.alias,
+                runId,
+                alias: current.alias,
                 error: ev.message,
               },
               now,
             }),
           );
         })();
+        isSettled = true;
+        wakeTaskId = current.taskId;
+        if (nodeEventSeq !== undefined) {
+          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
+        }
+      }
+
+      if (isSettled) {
+        this.clearPendingPermissionsForRun(runId);
+        this.revokeTokensForRun(runId);
+        this.runContexts.delete(runId);
+        this.resolveRunWaiters(runId);
       }
 
       this.emitEvents(emitted);
-    };
+    });
 
-    const handlePermissionRequest = (req: PendingPermissionRequest) => {
-      this.pendingPermissions.set(req.requestId, req);
-      this.emitTransient("vael.permissionRequest", req);
-    };
+    if (ackPayload) {
+      const ack = ackPayload as { ackedSeq: number; terminalAck: boolean };
+      const executor = this.executors.get(nodeId);
+      if (executor?.ackRunEvents) {
+        void executor
+          .ackRunEvents({
+            runId,
+            dispatchId,
+            ackedSeq: ack.ackedSeq,
+            terminalAck: ack.terminalAck,
+          })
+          .catch(() => {
+            // Node may have disconnected transiently; will re-sync on next register
+          });
+      }
+    }
 
+    if (wakeTaskId) {
+      void this.maybeWakeWaitingParents(wakeTaskId);
+    }
+  }
+
+  handleNodePermissionRequest(
+    _nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingPermissionRequest,
+  ): void {
+    if (!this.sqlite.open) return;
+    const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!current || (dispatchId && current.currentDispatchId !== dispatchId)) {
+      return;
+    }
+    this.pendingPermissions.set(req.requestId, req);
+    this.emitTransient("vael.permissionRequest", req);
+  }
+
+  /**
+   * Called after an external WS node connects/reconnects and reports its managed runs.
+   * Reattaches live or finished-unacked runs seamlessly, and marks runs absent from the
+   * node as interrupted (optionally auto-resuming via providerSessionId).
+   */
+  async reattachRunsForNode(
+    nodeId: string,
+    reportedRuns: NodeManagedRunSummary[],
+    options?: { draining?: boolean },
+  ): Promise<void> {
+    const executor = this.executors.get(nodeId);
+    if (!executor) return;
+
+    const reportedMap = new Map<string, NodeManagedRunSummary>();
+    for (const r of reportedRuns) {
+      reportedMap.set(r.runId, r);
+    }
+
+    const dbActiveRuns = this.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])))
+      .all();
+
+    const interruptedRunIds: string[] = [];
+
+    for (const dbRun of dbActiveRuns) {
+      const reported = reportedMap.get(dbRun.id);
+      if (reported && dbRun.currentDispatchId && reported.dispatchId === dbRun.currentDispatchId) {
+        if (!executor.reattachRun) continue;
+        try {
+          const res = await executor.reattachRun({
+            runId: dbRun.id,
+            dispatchId: dbRun.currentDispatchId,
+            afterEventSeq: dbRun.lastNodeEventSeq,
+          });
+          if (!res.found) {
+            this.markRunInterrupted(
+              dbRun.id,
+              "node_restarted",
+              "Interrupted by execution node restart — click Resume to continue.",
+            );
+            interruptedRunIds.push(dbRun.id);
+            continue;
+          }
+
+          // Rehydrate run context before replaying buffered events
+          this.getOrRehydrateRunContext(dbRun);
+
+          for (const buffered of res.events) {
+            await this.handleNodeRunEvent(
+              nodeId,
+              dbRun.id,
+              dbRun.currentDispatchId,
+              buffered.event,
+              buffered.seq,
+            );
+          }
+
+          for (const perm of res.pendingPermissions) {
+            this.handleNodePermissionRequest(nodeId, dbRun.id, dbRun.currentDispatchId, perm);
+          }
+
+          // Ensure final ACK for finished runs or latest seq
+          if (executor.ackRunEvents && res.latestEventSeq > 0) {
+            const refreshed = this.db.select().from(runs).where(eq(runs.id, dbRun.id)).get();
+            const isTerminal =
+              res.status === "finished" ||
+              (refreshed && !["queued", "starting", "running"].includes(refreshed.status));
+            await executor
+              .ackRunEvents({
+                runId: dbRun.id,
+                dispatchId: dbRun.currentDispatchId,
+                ackedSeq: res.latestEventSeq,
+                terminalAck: Boolean(isTerminal),
+              })
+              .catch(() => {});
+          }
+        } catch (err) {
+          this.logger.warn(
+            { err, nodeId, runId: dbRun.id },
+            "Failed to reattach run after node reconnect",
+          );
+        }
+      } else {
+        // Node reconnected without this run in memory -> node process itself restarted
+        this.markRunInterrupted(
+          dbRun.id,
+          "node_restarted",
+          "Interrupted by execution node restart — click Resume to continue.",
+        );
+        interruptedRunIds.push(dbRun.id);
+      }
+    }
+
+    // ACK any finished un-acked runs on the node that are already terminal in DB
+    if (executor.ackRunEvents) {
+      for (const reported of reportedRuns) {
+        if (reported.status !== "finished") continue;
+        const dbRun = this.db.select().from(runs).where(eq(runs.id, reported.runId)).get();
+        if (!dbRun || !["queued", "starting", "running"].includes(dbRun.status)) {
+          await executor
+            .ackRunEvents({
+              runId: reported.runId,
+              dispatchId: reported.dispatchId,
+              ackedSeq: reported.latestEventSeq,
+              terminalAck: true,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    // Optional T3-style auto-resume of interrupted runs when setting is enabled
+    if (
+      !options?.draining &&
+      interruptedRunIds.length > 0 &&
+      this.getSettings().autoResumeInterruptedRuns
+    ) {
+      for (const runId of interruptedRunIds) {
+        void this.maybeAutoResumeInterruptedRun(runId);
+      }
+    }
+  }
+
+  private async maybeAutoResumeInterruptedRun(runId: string): Promise<void> {
+    if (this.autoResumedRunIds.has(runId)) return;
+    this.autoResumedRunIds.add(runId);
+    const row = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!row?.interruptedReason) return;
+    // Avoid infinite auto-resume loops: do not auto-resume a run that was itself already an auto-retry of an interrupted run
+    if (row.retriedFromRunId) {
+      const prev = this.db.select().from(runs).where(eq(runs.id, row.retriedFromRunId)).get();
+      if (prev?.interruptedReason) {
+        this.logger.warn(
+          { runId, prevRunId: prev.id },
+          "Skipping auto-resume to prevent retry loop on repeatedly interrupted run",
+        );
+        return;
+      }
+    }
     try {
-      await params.executor.executeRun(
-        {
-          taskId: params.taskId,
-          runId: params.runId,
-          dispatchId: params.dispatchId,
-          alias: params.alias,
-          agentId: params.agentId,
-          model: params.model,
-          cwdScope: params.cwdScope,
-          prompt: params.prompt,
-          permissionMode: params.permissionMode,
-          providerOptions: params.providerOptions,
-          resumeProviderSessionId: params.resumeProviderSessionId,
-          deltaContextMd: params.deltaContextMd,
-          env: params.env,
-          hostEnv: params.hostEnv,
-          commandOverride: params.commandOverride,
-          argsOverride: params.argsOverride,
-          mcpServers: params.mcpServers,
+      this.logger.info({ runId, taskId: row.taskId }, "Auto-resuming interrupted run");
+      await this.retryRun(runId);
+    } catch (err) {
+      this.logger.warn({ err, runId }, "Auto-resume of interrupted run failed");
+    }
+  }
+
+  private async driveInProcessRunExecution(
+    executor: NodeExecutor,
+    params: import("@vael/shared").NodeExecuteRunRequest,
+  ): Promise<void> {
+    try {
+      await executor.executeRun(
+        params,
+        async (ev) => {
+          await this.handleNodeRunEvent(
+            executor.descriptor.id,
+            params.runId,
+            params.dispatchId,
+            ev,
+          );
         },
-        handleEvent,
-        handlePermissionRequest,
+        (req) => {
+          this.handleNodePermissionRequest(
+            executor.descriptor.id,
+            params.runId,
+            params.dispatchId,
+            req,
+          );
+        },
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const current = this.db.select().from(runs).where(eq(runs.id, params.runId)).get();
-      if (
-        current &&
-        current.currentDispatchId === params.dispatchId &&
-        current.status !== "failed"
-      ) {
-        const now = Date.now();
-        const transcriptJson = buildTranscriptJson();
-        const emitted: VaelEvent[] = [];
-        this.sqlite.transaction(() => {
-          this.db
-            .update(runs)
-            .set({ status: "failed", transcriptJson, errorMessage: msg, endedAt: now })
-            .where(eq(runs.id, params.runId))
-            .run();
-          if (current.role === "lead") {
-            this.db
-              .update(tasks)
-              .set({ status: "failed", updatedAt: now })
-              .where(eq(tasks.id, params.taskId))
-              .run();
-          }
-          emitted.push(
-            this.insertEventInTx({
-              taskId: params.taskId,
-              runId: params.runId,
-              nodeId: params.nodeId,
-              type: "run.failed",
-              payload: { runId: params.runId, alias: params.alias, error: msg },
-              now,
-            }),
-          );
-        })();
-        this.emitEvents(emitted);
-      }
+      await this.failRunIfCurrent(params.runId, params.dispatchId, msg);
     } finally {
       this.clearPendingPermissionsForRun(params.runId);
       this.revokeTokensForRun(params.runId);
+      this.runContexts.delete(params.runId);
+      this.resolveRunWaiters(params.runId);
     }
   }
 
@@ -3902,7 +4539,20 @@ export class VaelControlPlane {
     const pending = this.activeRunPromises.get(runId);
     if (pending) {
       await pending;
+      return this.getRun(runId);
     }
+    const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!current) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    if (!["queued", "starting", "running"].includes(current.status)) {
+      return this.mapRunRow(current);
+    }
+    await new Promise<void>((resolve) => {
+      const list = this.runWaiters.get(runId) ?? [];
+      list.push(resolve);
+      this.runWaiters.set(runId, list);
+    });
     return this.getRun(runId);
   }
 
@@ -3982,6 +4632,7 @@ export class VaelControlPlane {
         .set({
           status: "cancelled",
           currentDispatchId: null,
+          runTokenHash: null,
           endedAt: now,
         })
         .where(eq(runs.id, runId))
@@ -3997,6 +4648,8 @@ export class VaelControlPlane {
         }),
       );
     })();
+    this.runContexts.delete(runId);
+    this.resolveRunWaiters(runId);
     this.emitEvents(emitted);
 
     const executor = this.executors.get(run.nodeId);
@@ -5245,6 +5898,7 @@ export class VaelControlPlane {
       summary: row.summary,
       transcript,
       errorMessage: row.errorMessage,
+      interruptedReason: row.interruptedReason ?? null,
       tokenUsage: row.tokenUsageJson ? parseJsonRecord(row.tokenUsageJson) : null,
       createdAt: row.createdAt,
       startedAt: row.startedAt,

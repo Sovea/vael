@@ -1,4 +1,16 @@
-import { Code2, Columns2, FileDiff, Moon, PanelRight, RotateCcw, Rows2, Sun } from "lucide-react";
+import {
+  Code2,
+  Columns2,
+  FileDiff,
+  Moon,
+  PanelRight,
+  RefreshCw,
+  RotateCcw,
+  Rows2,
+  Sun,
+} from "lucide-react";
+import { useState } from "react";
+import { vaelApi } from "../api/client.js";
 import {
   type DiffDefaultExpand,
   type DiffDefaultStyle,
@@ -60,6 +72,19 @@ export function PreferencesView() {
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
+  const settings = useVaelStore((s) => s.settings);
+  const [savingResilience, setSavingResilience] = useState(false);
+
+  async function toggleAutoResume() {
+    setSavingResilience(true);
+    try {
+      const next = !settings.autoResumeInterruptedRuns;
+      const res = await vaelApi.updateSettings({ autoResumeInterruptedRuns: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingResilience(false);
+    }
+  }
 
   return (
     <div style={{ height: "100%", overflowY: "auto" }}>
@@ -270,6 +295,39 @@ export function PreferencesView() {
               onClick={resetInspectorTabs}
             >
               <RotateCcw size={13} /> Reset tabs
+            </button>
+          </div>
+
+          {/* Session Resilience */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3, maxWidth: 540 }}>
+              <div className={ui.row} style={{ gap: 7 }}>
+                <RefreshCw size={14} color="var(--brand-gold)" />
+                <strong style={{ fontSize: 13.5 }}>Auto-resume interrupted runs on restart</strong>
+              </div>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                When an execution node restarts or reboots mid-run, automatically resume the run
+                using its saved provider session. Off by default to avoid re-running commands with
+                side effects.
+              </span>
+            </div>
+            <button
+              type="button"
+              className={settings.autoResumeInterruptedRuns ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+              disabled={savingResilience}
+              onClick={() => void toggleAutoResume()}
+            >
+              {settings.autoResumeInterruptedRuns ? "Enabled" : "Disabled"}
             </button>
           </div>
         </div>

@@ -16,12 +16,18 @@ function parseArgs(argv: string[]): {
   dataDir: string;
   authToken?: string;
   allowInsecureNoAuth: boolean;
+  noLocalNode: boolean;
+  reattachGraceMs?: number;
 } {
   let host = process.env.VAEL_HOST ?? "127.0.0.1";
   let port = Number(process.env.VAEL_PORT ?? "7420");
   let dataDir = process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael");
   let authToken = process.env.VAEL_AUTH_TOKEN;
   let allowInsecureNoAuth = false;
+  let noLocalNode = process.env.VAEL_NO_LOCAL_NODE === "1";
+  let reattachGraceMs = process.env.VAEL_REATTACH_GRACE_MS
+    ? Number(process.env.VAEL_REATTACH_GRACE_MS)
+    : undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -40,10 +46,15 @@ function parseArgs(argv: string[]): {
       i += 1;
     } else if (arg === "--allow-insecure-no-auth") {
       allowInsecureNoAuth = true;
+    } else if (arg === "--no-local-node") {
+      noLocalNode = true;
+    } else if (arg === "--reattach-grace-ms" && next) {
+      reattachGraceMs = Number(next);
+      i += 1;
     }
   }
 
-  return { host, port, dataDir, authToken, allowInsecureNoAuth };
+  return { host, port, dataDir, authToken, allowInsecureNoAuth, noLocalNode, reattachGraceMs };
 }
 
 async function main() {
@@ -62,6 +73,11 @@ async function main() {
 
   const controlPlane = new VaelControlPlane({
     dataDir: opts.dataDir,
+    disableLocalNode: opts.noLocalNode,
+    reattachGraceMs:
+      opts.reattachGraceMs && Number.isFinite(opts.reattachGraceMs)
+        ? opts.reattachGraceMs
+        : undefined,
     logger,
   });
   const server = new VaelServer(controlPlane, {
@@ -84,6 +100,7 @@ async function main() {
       url: bound.url,
       wsUrl: bound.wsUrl,
       dataDir: opts.dataDir,
+      mode: opts.noLocalNode ? "hub-only" : "embedded",
       authSource: auth.source,
     },
     "vaeld started",
@@ -97,7 +114,10 @@ async function main() {
     }
   }
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, "Shutting down vaeld");
     await removeDaemonPidFile(opts.dataDir, process.pid);
     await server.stop();

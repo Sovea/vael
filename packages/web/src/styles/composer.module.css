@@ -1291,6 +1291,10 @@
   gap: 8px;
 }
 
+.errorCard[data-tone="interrupted"] {
+  border-left-color: var(--brand-gold);
+}
+
 .errorCardHeader {
   display: flex;
   align-items: center;

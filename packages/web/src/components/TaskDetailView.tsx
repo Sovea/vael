@@ -742,14 +742,24 @@ function WorkspaceMountEventCard({
 function parseRunErrorMessage(
   rawMessage: string | null,
   status: RunRecord["status"],
+  interruptedReason?: string | null,
 ): { title: string; summary: string; details: string | null; rawText: string } {
   const isCancelled = status === "cancelled";
-  const title = isCancelled ? "Run cancelled" : "Run failed";
+  const isInterrupted = Boolean(interruptedReason);
+  const title = isInterrupted
+    ? interruptedReason === "node_disconnected"
+      ? "Execution node disconnected"
+      : "Interrupted by restart"
+    : isCancelled
+      ? "Run cancelled"
+      : "Run failed";
   const trimmed = (rawMessage ?? "").trim();
   if (!trimmed) {
-    const fallback = isCancelled
-      ? "This run was stopped before completion."
-      : "The agent run exited unexpectedly.";
+    const fallback = isInterrupted
+      ? "The execution node restarted before this turn finished. Resume to continue with the saved session."
+      : isCancelled
+        ? "This run was stopped before completion."
+        : "The agent run exited unexpectedly.";
     return { title, summary: fallback, details: null, rawText: fallback };
   }
 
@@ -795,9 +805,10 @@ function RunErrorCard({
 }) {
   const [retrying, setRetrying] = useState(false);
   const [copied, setCopied] = useState(false);
+  const isInterrupted = Boolean(run.interruptedReason);
   const parsed = useMemo(
-    () => parseRunErrorMessage(run.errorMessage, run.status),
-    [run.errorMessage, run.status],
+    () => parseRunErrorMessage(run.errorMessage, run.status, run.interruptedReason),
+    [run.errorMessage, run.status, run.interruptedReason],
   );
 
   async function handleCopy() {
@@ -811,10 +822,13 @@ function RunErrorCard({
   }
 
   return (
-    <div className={styles.errorCard}>
+    <div className={styles.errorCard} data-tone={isInterrupted ? "interrupted" : "error"}>
       <div className={styles.errorCardHeader}>
         <span className={styles.errorCardTitle}>
-          <AlertCircle size={14} color="var(--status-failed)" />
+          <AlertCircle
+            size={14}
+            color={isInterrupted ? "var(--brand-gold)" : "var(--status-failed)"}
+          />
           <span>{parsed.title}</span>
         </span>
         <div className={ui.row} style={{ gap: 6 }}>
@@ -830,7 +844,7 @@ function RunErrorCard({
           {canRetry && (run.status === "failed" || run.status === "cancelled") && (
             <button
               type="button"
-              className={ui.btn}
+              className={isInterrupted ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
               style={{ fontSize: 11.5, padding: "3px 9px" }}
               disabled={retrying}
               onClick={async () => {
@@ -842,7 +856,14 @@ function RunErrorCard({
                 }
               }}
             >
-              <RotateCcw size={11} /> {retrying ? "Retrying..." : "Retry"}
+              <RotateCcw size={11} />{" "}
+              {retrying
+                ? isInterrupted
+                  ? "Resuming..."
+                  : "Retrying..."
+                : isInterrupted
+                  ? "Resume"
+                  : "Retry"}
             </button>
           )}
         </div>

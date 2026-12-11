@@ -213,6 +213,7 @@ export const RunRecordSchema = z.object({
   summary: z.string().nullable(),
   transcript: RunTranscriptSchema.nullable().optional(),
   errorMessage: z.string().nullable(),
+  interruptedReason: z.string().nullable().default(null),
   tokenUsage: z.record(z.string(), z.unknown()).nullable(),
   createdAt: z.number().int(),
   startedAt: z.number().int().nullable(),
@@ -548,6 +549,7 @@ export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
 export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
+  autoResumeInterruptedRuns: z.boolean().default(false),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 

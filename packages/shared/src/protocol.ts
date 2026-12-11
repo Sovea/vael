@@ -14,6 +14,7 @@ import {
   type GlobalSkillRecord,
   type MountGitStatus,
   type PendingPermissionRequest,
+  PendingPermissionRequestSchema,
   PermissionModeSchema,
   RepoMountKindSchema,
   RepoSourceModeSchema,
@@ -604,6 +605,63 @@ export const NodeReadTaskFileResultSchema = z.object({
 });
 export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema>;
 
+export const NodeBufferedRunEventSchema = z.object({
+  seq: z.number().int().positive(),
+  ts: z.number().int(),
+  event: z.unknown(),
+});
+export type NodeBufferedRunEvent = {
+  seq: number;
+  ts: number;
+  event: NormalizedRunEvent;
+};
+
+export const NodeManagedRunSummarySchema = z.object({
+  runId: z.string(),
+  taskId: z.string(),
+  dispatchId: z.string(),
+  status: z.enum(["running", "finished"]),
+  latestEventSeq: z.number().int().nonnegative(),
+  ackedEventSeq: z.number().int().nonnegative(),
+  pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
+});
+export type NodeManagedRunSummary = z.infer<typeof NodeManagedRunSummarySchema>;
+
+export const NodeReattachRunRequestSchema = z.object({
+  runId: z.string(),
+  dispatchId: z.string(),
+  afterEventSeq: z.number().int().nonnegative().default(0),
+});
+export type NodeReattachRunRequest = z.infer<typeof NodeReattachRunRequestSchema>;
+
+export interface NodeReattachRunResult {
+  found: boolean;
+  status: "running" | "finished" | "missing";
+  latestEventSeq: number;
+  events: NodeBufferedRunEvent[];
+  pendingPermissions: PendingPermissionRequest[];
+}
+
+export const NodeAckRunEventsRequestSchema = z.object({
+  runId: z.string(),
+  dispatchId: z.string(),
+  ackedSeq: z.number().int().nonnegative(),
+  terminalAck: z.boolean().default(false),
+});
+export type NodeAckRunEventsRequest = z.infer<typeof NodeAckRunEventsRequestSchema>;
+
+export const NodeDrainRequestSchema = z.object({
+  exitWhenIdle: z.boolean().default(false),
+});
+export type NodeDrainRequest = z.infer<typeof NodeDrainRequestSchema>;
+
+export const NodeDrainResultSchema = z.object({
+  draining: z.boolean(),
+  activeRuns: z.number().int().nonnegative(),
+  exiting: z.boolean().default(false),
+});
+export type NodeDrainResult = z.infer<typeof NodeDrainResultSchema>;
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo>;
@@ -664,6 +722,10 @@ export interface NodeExecutor {
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
   ): Promise<void>;
+  startRun?(input: NodeExecuteRunRequest): Promise<{ accepted: boolean }>;
+  reattachRun?(input: NodeReattachRunRequest): Promise<NodeReattachRunResult>;
+  ackRunEvents?(input: NodeAckRunEventsRequest): Promise<void>;
+  drain?(input?: NodeDrainRequest): Promise<NodeDrainResult>;
   respondRunPermission?(
     runId: string,
     requestId: string,

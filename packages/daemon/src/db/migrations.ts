@@ -350,6 +350,16 @@ ALTER TABLE task_repos ADD COLUMN mount_kind TEXT NOT NULL DEFAULT 'worktree';
 ALTER TABLE runs ADD COLUMN retried_from_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL;
 `,
   },
+  {
+    version: 13,
+    name: "013_resilient_runs",
+    sql: `
+ALTER TABLE runs ADD COLUMN run_token_hash TEXT;
+ALTER TABLE runs ADD COLUMN last_node_event_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN interrupted_reason TEXT;
+CREATE INDEX IF NOT EXISTS idx_runs_token_hash ON runs(run_token_hash) WHERE run_token_hash IS NOT NULL;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {
