@@ -13,6 +13,7 @@ import {
 } from "@vael/shared";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowRightLeft,
   BookmarkPlus,
   Brain,
@@ -1461,12 +1462,22 @@ export function TaskDetailView({
   const [menuOpen, setMenuOpen] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
   const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const timelineInnerRef = useRef<HTMLDivElement | null>(null);
   const virtualizerRef = useRef<VirtualizerHandle | null>(null);
   const isPrependingRef = useRef(false);
-  const isNearBottomRef = useRef(true);
+  const isFollowingBottomRef = useRef(true);
+  const prevScrollTopRef = useRef(0);
+  const isProgrammaticScrollRef = useRef(false);
+  const programmaticScrollTimerRef = useRef<number | null>(null);
+  const followRafRef = useRef<number | null>(null);
+  const followSecondRafRef = useRef<number | null>(null);
+  const detailsToggleSuppressedUntilRef = useRef(0);
+  const activeRunRef = useRef<boolean>(false);
   const pendingJumpRunIdRef = useRef<string | null>(null);
   const prevLastRunIdRef = useRef<string | null>(null);
   const prevDecisionCountRef = useRef<number>(0);
@@ -1479,6 +1490,15 @@ export function TaskDetailView({
     return () => {
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
+      }
+      if (programmaticScrollTimerRef.current !== null) {
+        window.clearTimeout(programmaticScrollTimerRef.current);
+      }
+      if (followRafRef.current !== null) {
+        window.cancelAnimationFrame(followRafRef.current);
+      }
+      if (followSecondRafRef.current !== null) {
+        window.cancelAnimationFrame(followSecondRafRef.current);
       }
     };
   }, []);
@@ -1807,6 +1827,9 @@ export function TaskDetailView({
 
   const handleRetryRun = useCallback(
     async (runId: string) => {
+      isFollowingBottomRef.current = true;
+      setShowScrollToBottom(false);
+      setHasUnreadBelow(false);
       await vaelApi.retryRun(runId);
       await refreshTasks();
     },
@@ -1825,6 +1848,9 @@ export function TaskDetailView({
   }
 
   async function handleSendMessage(payload: ChatComposerSubmitPayload) {
+    isFollowingBottomRef.current = true;
+    setShowScrollToBottom(false);
+    setHasUnreadBelow(false);
     await vaelApi.startRun(task.id, {
       prompt: payload.prompt,
       profileId: payload.profileId,
@@ -2030,19 +2056,229 @@ export function TaskDetailView({
     [loadingOlderRuns, loadOlderRuns, task.id],
   );
 
+  const REATTACH_BOTTOM_THRESHOLD_PX = 28;
+  const SHOW_JUMP_BOTTOM_THRESHOLD_PX = 120;
+  const UPWARD_DETACH_IGNORE_BOTTOM_PX = 20;
+
+  activeRunRef.current = Boolean(activeRun);
+
+  const getDistanceFromBottom = useCallback(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return 0;
+    return Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight));
+  }, []);
+
+  const markProgrammaticScroll = useCallback(() => {
+    isProgrammaticScrollRef.current = true;
+    if (programmaticScrollTimerRef.current !== null) {
+      window.clearTimeout(programmaticScrollTimerRef.current);
+    }
+    programmaticScrollTimerRef.current = window.setTimeout(() => {
+      isProgrammaticScrollRef.current = false;
+      programmaticScrollTimerRef.current = null;
+    }, 120);
+  }, []);
+
+  const scrollToBottomImmediate = useCallback(
+    (options?: { twoPass?: boolean }) => {
+      if (followRafRef.current !== null) {
+        window.cancelAnimationFrame(followRafRef.current);
+      }
+      if (followSecondRafRef.current !== null) {
+        window.cancelAnimationFrame(followSecondRafRef.current);
+        followSecondRafRef.current = null;
+      }
+
+      const twoPass = options?.twoPass ?? false;
+      followRafRef.current = window.requestAnimationFrame(() => {
+        followRafRef.current = null;
+        if (!isFollowingBottomRef.current) return;
+        const el = timelineScrollRef.current;
+        markProgrammaticScroll();
+        if (twoPass && timelineItems.length > 0 && virtualizerRef.current) {
+          virtualizerRef.current.scrollToIndex(timelineItems.length - 1, {
+            align: "end",
+            smooth: false,
+          });
+        }
+        if (el) {
+          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          el.scrollTop = targetTop;
+          prevScrollTopRef.current = el.scrollTop;
+        } else {
+          bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+        }
+        syncVisibleRunIds();
+
+        // Second pass settles flush to the real bottom after Virtua finishes measuring newly mounted tail items
+        if (twoPass) {
+          followSecondRafRef.current = window.requestAnimationFrame(() => {
+            followSecondRafRef.current = null;
+            if (!isFollowingBottomRef.current) return;
+            const el2 = timelineScrollRef.current;
+            if (el2) {
+              markProgrammaticScroll();
+              el2.scrollTop = Math.max(0, el2.scrollHeight - el2.clientHeight);
+              prevScrollTopRef.current = el2.scrollTop;
+            }
+            syncVisibleRunIds();
+          });
+        }
+      });
+    },
+    [timelineItems.length, markProgrammaticScroll, syncVisibleRunIds],
+  );
+
+  const enterFollowing = useCallback(
+    (options?: { twoPass?: boolean }) => {
+      isFollowingBottomRef.current = true;
+      setShowScrollToBottom(false);
+      setHasUnreadBelow(false);
+      scrollToBottomImmediate({ twoPass: options?.twoPass ?? true });
+    },
+    [scrollToBottomImmediate],
+  );
+
+  const detachFromBottom = useCallback(() => {
+    if (isFollowingBottomRef.current) {
+      isFollowingBottomRef.current = false;
+    }
+    const dist = getDistanceFromBottom();
+    setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+  }, [getDistanceFromBottom]);
+
+  // Explicit user-intent listeners (wheel up, touch drag up, keyboard nav up, and <details> toggle)
+  useEffect(() => {
+    const scrollEl = timelineScrollRef.current;
+    if (!scrollEl) return;
+
+    let touchStartY: number | null = null;
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && !isPrependingRef.current) {
+        isFollowingBottomRef.current = false;
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (touchStartY === null) return;
+      const currentY = e.touches[0]?.clientY ?? touchStartY;
+      // Finger dragging down scrolls the viewport upward toward earlier messages
+      if (currentY - touchStartY > 6 && !isPrependingRef.current) {
+        isFollowingBottomRef.current = false;
+      }
+    };
+
+    const onTouchEnd = () => {
+      touchStartY = null;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "PageUp" || e.key === "Home" || e.key === "ArrowUp") {
+        isFollowingBottomRef.current = false;
+      }
+    };
+
+    const onDetailsToggleCapture = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLDetailsElement)) return;
+      const anchor = target.closest<HTMLElement>("[data-timeline-run-id]");
+      const anchors = scrollEl.querySelectorAll<HTMLElement>("[data-timeline-run-id]");
+      const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
+      // If user expands/collapses a historical Reasoning/Tool block (or when idle), do not yank them to bottom
+      if (!activeRunRef.current || (anchor && lastAnchor && anchor !== lastAnchor)) {
+        detailsToggleSuppressedUntilRef.current = performance.now() + 260;
+      }
+    };
+
+    scrollEl.addEventListener("wheel", onWheel, { passive: true });
+    scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
+    scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
+    scrollEl.addEventListener("touchend", onTouchEnd, { passive: true });
+    scrollEl.addEventListener("keydown", onKeyDown);
+    scrollEl.addEventListener("toggle", onDetailsToggleCapture, true);
+
+    return () => {
+      scrollEl.removeEventListener("wheel", onWheel);
+      scrollEl.removeEventListener("touchstart", onTouchStart);
+      scrollEl.removeEventListener("touchmove", onTouchMove);
+      scrollEl.removeEventListener("touchend", onTouchEnd);
+      scrollEl.removeEventListener("keydown", onKeyDown);
+      scrollEl.removeEventListener("toggle", onDetailsToggleCapture, true);
+    };
+  }, []);
+
+  // Follow tail growth (streaming tokens, code blocks, tool cards, composer dock height change)
+  useEffect(() => {
+    const scrollEl = timelineScrollRef.current;
+    const innerEl = timelineInnerRef.current;
+    if (!scrollEl || !innerEl || typeof ResizeObserver === "undefined") return;
+
+    let prevInnerHeight = innerEl.offsetHeight;
+    const ro = new ResizeObserver(() => {
+      const nextInnerHeight = innerEl.offsetHeight;
+      const contentGrew = nextInnerHeight > prevInnerHeight + 1;
+      prevInnerHeight = nextInnerHeight;
+
+      if (isPrependingRef.current) return;
+      if (performance.now() < detailsToggleSuppressedUntilRef.current) return;
+
+      const dist = getDistanceFromBottom();
+      if (isFollowingBottomRef.current) {
+        if (dist > 1) {
+          scrollToBottomImmediate({ twoPass: false });
+        }
+      } else {
+        setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+        if (contentGrew && activeRunRef.current) {
+          setHasUnreadBelow(true);
+        }
+      }
+    });
+
+    ro.observe(innerEl);
+    ro.observe(scrollEl);
+    return () => ro.disconnect();
+  }, [getDistanceFromBottom, scrollToBottomImmediate]);
+
   const handleTimelineScroll = useCallback(
     (offset: number) => {
-      const v = virtualizerRef.current;
-      if (v) {
-        isNearBottomRef.current = v.scrollSize - (offset + v.viewportSize) < 140;
+      const el = timelineScrollRef.current;
+      const currentTop = el ? el.scrollTop : offset;
+      const dist = getDistanceFromBottom();
+      const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
+      prevScrollTopRef.current = currentTop;
+
+      if (!isProgrammaticScrollRef.current && !isPrependingRef.current) {
+        if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
+          isFollowingBottomRef.current = false;
+        } else if (!wasScrollingUp && dist <= REATTACH_BOTTOM_THRESHOLD_PX) {
+          isFollowingBottomRef.current = true;
+          setHasUnreadBelow(false);
+        }
       }
+
+      setShowScrollToBottom(!isFollowingBottomRef.current && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
       syncVisibleRunIds();
-      if (offset < 120 && hasMoreRuns && !loadingOlderRuns) {
+      if (currentTop < 120 && hasMoreRuns && !loadingOlderRuns) {
         void handleLoadOlder();
       }
     },
-    [syncVisibleRunIds, hasMoreRuns, loadingOlderRuns, handleLoadOlder],
+    [getDistanceFromBottom, syncVisibleRunIds, hasMoreRuns, loadingOlderRuns, handleLoadOlder],
   );
+
+  const handleVirtualizerResize = useCallback(() => {
+    syncVisibleRunIds();
+    if (isPrependingRef.current) return;
+    if (performance.now() < detailsToggleSuppressedUntilRef.current) return;
+    if (isFollowingBottomRef.current && getDistanceFromBottom() > 1) {
+      scrollToBottomImmediate({ twoPass: false });
+    }
+  }, [syncVisibleRunIds, getDistanceFromBottom, scrollToBottomImmediate]);
 
   const scrollToTimelineRun = useCallback(
     (runId: string) => {
@@ -2054,24 +2290,38 @@ export function TaskDetailView({
       const highlightTarget = matched?.kind === "run" ? matched.run.id : runId;
       const v = virtualizerRef.current;
       if (!v) return false;
+      detachFromBottom();
+      markProgrammaticScroll();
       v.scrollToIndex(idx, { align: "start", smooth: false });
       window.requestAnimationFrame(() => {
+        markProgrammaticScroll();
         virtualizerRef.current?.scrollToIndex(idx, { align: "start", smooth: false });
+        const el = timelineScrollRef.current;
+        if (el) prevScrollTopRef.current = el.scrollTop;
+        setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
         syncVisibleRunIds();
       });
       triggerRunHighlight(highlightTarget);
       return true;
     },
-    [timelineItems, syncVisibleRunIds, triggerRunHighlight],
+    [
+      timelineItems,
+      detachFromBottom,
+      markProgrammaticScroll,
+      getDistanceFromBottom,
+      syncVisibleRunIds,
+      triggerRunHighlight,
+    ],
   );
 
   const handleJumpToRun = useCallback(
     (runId: string) => {
       if (scrollToTimelineRun(runId)) return;
+      detachFromBottom();
       pendingJumpRunIdRef.current = runId;
       void handleLoadOlder(runId);
     },
-    [scrollToTimelineRun, handleLoadOlder],
+    [scrollToTimelineRun, detachFromBottom, handleLoadOlder],
   );
 
   // Fulfill pending scrubber jump after older runs finish loading
@@ -2097,27 +2347,31 @@ export function TaskDetailView({
     prevDecisionCountRef.current = task.decisions.length;
 
     if (taskChanged) {
-      isNearBottomRef.current = true;
       pendingJumpRunIdRef.current = null;
+      enterFollowing({ twoPass: true });
+      return;
     }
 
-    if (
-      (taskChanged || appendedNewRun || appendedNewDecision) &&
-      !isPrependingRef.current &&
-      isNearBottomRef.current
-    ) {
-      window.requestAnimationFrame(() => {
-        if (timelineItems.length > 0 && virtualizerRef.current) {
-          virtualizerRef.current.scrollToIndex(timelineItems.length - 1, { align: "end" });
-        } else {
-          bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-        }
-        syncVisibleRunIds();
-      });
+    if ((appendedNewRun || appendedNewDecision) && !isPrependingRef.current) {
+      if (isFollowingBottomRef.current) {
+        scrollToBottomImmediate({ twoPass: true });
+      } else {
+        setHasUnreadBelow(true);
+        setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+        window.requestAnimationFrame(syncVisibleRunIds);
+      }
     } else {
       window.requestAnimationFrame(syncVisibleRunIds);
     }
-  }, [task.id, task.runs, task.decisions.length, timelineItems.length, syncVisibleRunIds]);
+  }, [
+    task.id,
+    task.runs,
+    task.decisions.length,
+    enterFollowing,
+    scrollToBottomImmediate,
+    getDistanceFromBottom,
+    syncVisibleRunIds,
+  ]);
 
   const renderTimelineItem = useCallback(
     (item: (typeof timelineItems)[number]) => {
@@ -2748,7 +3002,7 @@ export function TaskDetailView({
           onSelectRun={handleJumpToRun}
         />
         <div ref={timelineScrollRef} className={styles.timelineScroll}>
-          <div className={styles.timelineInner}>
+          <div ref={timelineInnerRef} className={styles.timelineInner}>
             {hasMoreRuns && (
               <div className={styles.loadEarlierRow}>
                 <button
@@ -2790,7 +3044,7 @@ export function TaskDetailView({
                 bufferSize={420}
                 startMargin={hasMoreRuns ? 44 : 0}
                 onScroll={handleTimelineScroll}
-                onResize={syncVisibleRunIds}
+                onResize={handleVirtualizerResize}
               >
                 {renderTimelineItem}
               </Virtualizer>
@@ -2852,6 +3106,22 @@ export function TaskDetailView({
             </div>
           </div>
         </div>
+
+        {showScrollToBottom && (
+          <button
+            type="button"
+            className={styles.scrollToBottomBtn}
+            data-unread={hasUnreadBelow || activeRun ? "true" : "false"}
+            aria-label="Scroll to latest message"
+            title="Scroll to latest message"
+            onClick={() => enterFollowing({ twoPass: true })}
+          >
+            {(hasUnreadBelow || Boolean(activeRun)) && (
+              <span className={styles.scrollToBottomDot} aria-hidden="true" />
+            )}
+            <ArrowDown size={14} />
+          </button>
+        )}
       </div>
 
       {/* Pinned Bottom Composer */}
