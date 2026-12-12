@@ -183,10 +183,27 @@ export const RunToolCallRecordSchema = z.object({
 });
 export type RunToolCallRecord = z.infer<typeof RunToolCallRecordSchema>;
 
+export const RunTranscriptBlockSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("text"),
+    text: z.string(),
+  }),
+  z.object({
+    kind: z.literal("thought"),
+    text: z.string(),
+  }),
+  z.object({
+    kind: z.literal("tool"),
+    tool: RunToolCallRecordSchema,
+  }),
+]);
+export type RunTranscriptBlock = z.infer<typeof RunTranscriptBlockSchema>;
+
 export const RunTranscriptSchema = z.object({
   assistantText: z.string().default(""),
   thoughtText: z.string().default(""),
   tools: z.array(RunToolCallRecordSchema).default([]),
+  blocks: z.array(RunTranscriptBlockSchema).optional(),
 });
 export type RunTranscript = z.infer<typeof RunTranscriptSchema>;
 

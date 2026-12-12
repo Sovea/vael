@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { LocalInProcessNode } from "@vael/node";
+import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import type { VaelEvent } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -177,6 +177,112 @@ describe("Event Hydration Queries (tail, runId) & Cancelled Run Transcript Persi
             status: "completed",
           }),
         ]),
+      );
+    } finally {
+      cp.stop();
+    }
+  });
+
+  it("persists chronological interleaved transcript blocks and separates distinct thought bursts cleanly", async () => {
+    const mockAdapter = new MockProviderAdapter();
+    mockAdapter.setHandler(async (ctx) => {
+      await ctx.onEvent({
+        kind: "started",
+        providerSessionId: "sess_blocks",
+        acpProtocolVersion: "1",
+      });
+      await ctx.onEvent({
+        kind: "delta",
+        channel: "assistant",
+        text: "Step 1: inspecting README.",
+      });
+      await ctx.onEvent({
+        kind: "tool_use",
+        toolCallId: "t1",
+        name: "read_file",
+        input: { path: "README.md" },
+      });
+      await ctx.onEvent({
+        kind: "tool_result",
+        toolCallId: "t1",
+        status: "completed",
+        output: "ok",
+      });
+      await ctx.onEvent({
+        kind: "delta",
+        channel: "thought",
+        text: "**Wiring appApi.ping**",
+      });
+      await ctx.onEvent({
+        kind: "tool_use",
+        toolCallId: "t2",
+        name: "rg",
+        input: { pattern: "ping" },
+      });
+      await ctx.onEvent({
+        kind: "tool_result",
+        toolCallId: "t2",
+        status: "completed",
+        output: "matched",
+      });
+      await ctx.onEvent({
+        kind: "delta",
+        channel: "thought",
+        text: "**Choosing README implementation**",
+      });
+      await ctx.onEvent({
+        kind: "delta",
+        channel: "assistant",
+        text: "Final summary after edits.",
+      });
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "end_turn",
+        summary: "Final summary after edits.",
+        providerSessionId: "sess_blocks",
+      });
+    });
+
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode: new LocalInProcessNode({
+        dataDir,
+        registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+        mockAdapter,
+        enableMockAgent: true,
+      }),
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+
+    try {
+      const task = await cp.createTask({ title: "Chronological transcript blocks test" });
+      const run = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        prompt: "Rewrite README",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await cp.waitForRun(run.id);
+
+      const completed = cp.getRun(run.id);
+      expect(completed.transcript?.blocks?.map((b) => b.kind)).toEqual([
+        "text",
+        "tool",
+        "thought",
+        "tool",
+        "thought",
+        "text",
+      ]);
+      // Distinct thought bursts across tool calls must NEVER fuse into `****`
+      expect(completed.transcript?.thoughtText).toBe(
+        "**Wiring appApi.ping**\n\n**Choosing README implementation**",
+      );
+      expect(completed.transcript?.thoughtText).not.toContain("****");
+      expect(completed.transcript?.assistantText).toBe(
+        "Step 1: inspecting README.\n\nFinal summary after edits.",
       );
     } finally {
       cp.stop();

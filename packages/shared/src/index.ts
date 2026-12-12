@@ -4,3 +4,4 @@ export * from "./ids.js";
 export * from "./locks.js";
 export * from "./protocol.js";
 export * from "./text.js";
+export * from "./transcript.js";

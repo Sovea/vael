@@ -78,7 +78,6 @@ import {
   type RunRecord,
   type RunRole,
   type RunStatus,
-  type RunToolCallRecord,
   type RunTranscript,
   type RunTriggerKind,
   type ShipMountInput,
@@ -92,6 +91,7 @@ import {
   type TaskRepoRecord,
   type TaskStatus,
   type TerminalSessionRecord,
+  TranscriptAccumulator,
   type UpdateRepoInput,
   type UpdateTaskInput,
   type UpsertAgentProfileInput,
@@ -160,11 +160,7 @@ interface RunIngestionContext {
   alias: string;
   agentId: string;
   model: string;
-  lastDeltaChunks: string[];
-  assistantParts: string[];
-  thoughtParts: string[];
-  toolMap: Map<string, RunToolCallRecord>;
-  needsAssistantBreak: boolean;
+  transcript: TranscriptAccumulator;
   unackedDeltaCount: number;
 }
 
@@ -4011,11 +4007,7 @@ export class VaelControlPlane {
       alias,
       agentId: effectiveAgentId,
       model: effectiveModel,
-      lastDeltaChunks: [],
-      assistantParts: [],
-      thoughtParts: [],
-      toolMap: new Map(),
-      needsAssistantBreak: false,
+      transcript: new TranscriptAccumulator(),
       unackedDeltaCount: 0,
     });
 
@@ -4041,14 +4033,7 @@ export class VaelControlPlane {
   }
 
   private buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
-    const assistantText = (ctx.assistantParts.join("") || fallbackSummary || "").slice(0, 200_000);
-    const thoughtText = ctx.thoughtParts.join("").slice(0, 100_000);
-    const transcript: RunTranscript = {
-      assistantText,
-      thoughtText,
-      tools: [...ctx.toolMap.values()].slice(0, 200),
-    };
-    return JSON.stringify(transcript);
+    return JSON.stringify(ctx.transcript.toTranscript(fallbackSummary));
   }
 
   private resolveRunWaiters(runId: string): void {
@@ -4074,11 +4059,7 @@ export class VaelControlPlane {
       alias: row.alias,
       agentId: row.agentId,
       model: row.model,
-      lastDeltaChunks: [],
-      assistantParts: [],
-      thoughtParts: [],
-      toolMap: new Map(),
-      needsAssistantBreak: false,
+      transcript: new TranscriptAccumulator(),
       unackedDeltaCount: 0,
     };
 
@@ -4091,58 +4072,11 @@ export class VaelControlPlane {
       .all();
 
     for (const evRow of pastEvents) {
-      const payload = parseJsonRecord(evRow.payloadJson);
-      if (evRow.type === "run.delta") {
-        const channel = payload.channel === "thought" ? "thought" : "assistant";
-        const text = typeof payload.text === "string" ? payload.text : "";
-        if (channel === "assistant") {
-          if (ctx.needsAssistantBreak && text.length > 0) {
-            const prevChunk = ctx.assistantParts[ctx.assistantParts.length - 1] ?? "";
-            if (!prevChunk.endsWith("\n\n") && !text.startsWith("\n")) {
-              const sep = prevChunk.endsWith("\n") ? "\n" : "\n\n";
-              ctx.assistantParts.push(sep);
-              ctx.lastDeltaChunks.push(sep);
-            }
-            ctx.needsAssistantBreak = false;
-          }
-          ctx.assistantParts.push(text);
-          ctx.lastDeltaChunks.push(text);
-          if (ctx.lastDeltaChunks.length > 50) {
-            ctx.lastDeltaChunks = ctx.lastDeltaChunks.slice(-50);
-          }
-        } else {
-          ctx.thoughtParts.push(text);
-        }
-      } else if (evRow.type === "run.tool_use") {
-        if (ctx.assistantParts.length > 0) {
-          ctx.needsAssistantBreak = true;
-        }
-        const toolCallId =
-          typeof payload.toolCallId === "string" && payload.toolCallId
-            ? payload.toolCallId
-            : `tool_${ctx.toolMap.size + 1}`;
-        ctx.toolMap.set(toolCallId, {
-          id: toolCallId,
-          name: typeof payload.name === "string" ? payload.name : toolCallId,
-          status: "running",
-          input: payload.input,
-        });
-      } else if (evRow.type === "run.tool_result") {
-        const toolCallId = typeof payload.toolCallId === "string" ? payload.toolCallId : "";
-        const status = payload.status === "failed" ? "failed" : "completed";
-        const existingTool = ctx.toolMap.get(toolCallId);
-        if (existingTool) {
-          existingTool.status = status;
-          existingTool.output = payload.output;
-        } else if (toolCallId) {
-          ctx.toolMap.set(toolCallId, {
-            id: toolCallId,
-            name: toolCallId,
-            status,
-            output: payload.output,
-          });
-        }
-      }
+      ctx.transcript.applyVaelEvent({
+        type: evRow.type,
+        payload: parseJsonRecord(evRow.payloadJson),
+        seq: evRow.seq,
+      });
     }
 
     this.runContexts.set(row.id, ctx);
@@ -4328,24 +4262,7 @@ export class VaelControlPlane {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
         }
       } else if (ev.kind === "delta") {
-        if (ev.channel === "assistant") {
-          if (ctx.needsAssistantBreak && ev.text.length > 0) {
-            const prevChunk = ctx.assistantParts[ctx.assistantParts.length - 1] ?? "";
-            if (!prevChunk.endsWith("\n\n") && !ev.text.startsWith("\n")) {
-              const sep = prevChunk.endsWith("\n") ? "\n" : "\n\n";
-              ctx.assistantParts.push(sep);
-              ctx.lastDeltaChunks.push(sep);
-            }
-            ctx.needsAssistantBreak = false;
-          }
-          ctx.assistantParts.push(ev.text);
-          ctx.lastDeltaChunks.push(ev.text);
-          if (ctx.lastDeltaChunks.length > 50) {
-            ctx.lastDeltaChunks = ctx.lastDeltaChunks.slice(-50);
-          }
-        } else {
-          ctx.thoughtParts.push(ev.text);
-        }
+        ctx.transcript.pushDelta(ev.channel === "thought" ? "thought" : "assistant", ev.text);
         this.sqlite.transaction(() => {
           if (nodeEventSeq !== undefined) {
             this.db
@@ -4374,29 +4291,9 @@ export class VaelControlPlane {
         }
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
         if (ev.kind === "tool_use") {
-          if (ctx.assistantParts.length > 0) {
-            ctx.needsAssistantBreak = true;
-          }
-          const id = ev.toolCallId || `tool_${ctx.toolMap.size + 1}`;
-          ctx.toolMap.set(id, {
-            id,
-            name: ev.name,
-            status: "running",
-            input: ev.input,
-          });
+          ctx.transcript.pushToolUse(ev.toolCallId, ev.name, ev.input);
         } else {
-          const existing = ctx.toolMap.get(ev.toolCallId);
-          if (existing) {
-            existing.status = ev.status;
-            existing.output = ev.output;
-          } else if (ev.toolCallId) {
-            ctx.toolMap.set(ev.toolCallId, {
-              id: ev.toolCallId,
-              name: ev.toolCallId,
-              status: ev.status,
-              output: ev.output,
-            });
-          }
+          ctx.transcript.pushToolResult(ev.toolCallId, ev.status, ev.output);
         }
         this.sqlite.transaction(() => {
           if (nodeEventSeq !== undefined) {
@@ -4434,7 +4331,7 @@ export class VaelControlPlane {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
         }
       } else if (ev.kind === "finished") {
-        const summary = ev.summary ?? ctx.lastDeltaChunks.join("").trim().slice(0, 1000);
+        const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
         const transcriptJson = this.buildTranscriptJson(ctx, summary);
         this.sqlite.transaction(() => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();

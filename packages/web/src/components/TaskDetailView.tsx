@@ -2,10 +2,13 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
   type AgentCatalogEntry,
+  buildTranscriptFromEvents,
   type DecisionRecord,
+  getTranscriptBlocks,
   type PendingPermissionRequest,
   type RunRecord,
   type RunToolCallRecord,
+  type RunTranscriptBlock,
   type RunTriggerKind,
   stripMarkdownToPlainText,
   type TaskDetail,
@@ -919,6 +922,301 @@ function groupRetryChains(runs: RunRecord[]): Array<[RunRecord, ...RunRecord[]]>
   return Array.from(groups.values());
 }
 
+type TimelineDisplaySegment =
+  | { kind: "text"; key: string; text: string }
+  | {
+      kind: "activity";
+      key: string;
+      items: Array<
+        { kind: "thought"; key: string; text: string } | { kind: "tool"; tool: RunToolCallRecord }
+      >;
+    };
+
+function extractThoughtHeadline(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => stripMarkdownToPlainText(line).trim())
+    .filter((line) => line.length > 0);
+  const candidate = lines[lines.length - 1] ?? "";
+  return candidate.length > 76 ? `${candidate.slice(0, 75)}…` : candidate;
+}
+
+function groupBlocksIntoSegments(blocks: RunTranscriptBlock[]): TimelineDisplaySegment[] {
+  const segments: TimelineDisplaySegment[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (!block) continue;
+    if (block.kind === "text") {
+      if (block.text.trim().length === 0) continue;
+      segments.push({ kind: "text", key: `txt-${i}`, text: block.text });
+      continue;
+    }
+    const prev = segments[segments.length - 1];
+    const item =
+      block.kind === "thought"
+        ? ({ kind: "thought", key: `th-${i}`, text: block.text } as const)
+        : ({ kind: "tool", tool: block.tool } as const);
+    if (prev?.kind === "activity") {
+      prev.items.push(item);
+    } else {
+      segments.push({ kind: "activity", key: `act-${i}`, items: [item] });
+    }
+  }
+  return segments;
+}
+
+function ActivityCluster({
+  items,
+  onOpenFile,
+  onOpenToolOutput,
+  knownFileRefs,
+  mountedSlugs,
+}: {
+  items: Extract<TimelineDisplaySegment, { kind: "activity" }>["items"];
+  onOpenFile?: (ref: ParsedFileReference) => void;
+  onOpenToolOutput?: (payload: {
+    toolName: string;
+    status: "running" | "completed" | "failed";
+    inputText: string | null;
+    outputText: string | null;
+  }) => void;
+  knownFileRefs?: ReadonlySet<string>;
+  mountedSlugs?: readonly string[];
+}) {
+  let toolCount = 0;
+  let runningToolName: string | null = null;
+  let latestThoughtHeadline = "";
+
+  for (const item of items) {
+    if (item.kind === "tool") {
+      toolCount += 1;
+      if (item.tool.status === "running") {
+        runningToolName = item.tool.name;
+      }
+    } else {
+      const headline = extractThoughtHeadline(item.text);
+      if (headline) latestThoughtHeadline = headline;
+    }
+  }
+
+  const primaryLabel =
+    toolCount > 0 ? `${toolCount} tool call${toolCount > 1 ? "s" : ""}` : "Reasoning";
+  const previewText = runningToolName ?? latestThoughtHeadline;
+
+  return (
+    <details className={styles.activityDetails} data-active={runningToolName ? "true" : "false"}>
+      <summary className={styles.activitySummary}>
+        <ChevronRight size={12} className={styles.activityChevron} />
+        {runningToolName ? (
+          <span className={styles.activityLiveDot} aria-hidden="true" />
+        ) : toolCount > 0 ? (
+          <Wrench size={12} style={{ flexShrink: 0, opacity: 0.78 }} />
+        ) : (
+          <Brain size={12} style={{ flexShrink: 0, opacity: 0.78 }} />
+        )}
+        <span className={styles.activityCount}>{primaryLabel}</span>
+        {previewText && <span className={styles.activityPreview}>{previewText}</span>}
+      </summary>
+
+      <div className={styles.activityBody}>
+        {items.map((item) =>
+          item.kind === "thought" ? (
+            <div key={item.key} className={styles.thoughtNote}>
+              <MarkdownView
+                content={item.text}
+                onOpenFile={onOpenFile}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={mountedSlugs}
+              />
+            </div>
+          ) : (
+            <ToolCallItem
+              key={item.tool.id}
+              tool={item.tool}
+              onOpenFile={onOpenFile}
+              onOpenToolOutput={onOpenToolOutput}
+            />
+          ),
+        )}
+      </div>
+    </details>
+  );
+}
+
+function RunTranscriptTimeline({
+  blocks,
+  runMountEvents,
+  isStreaming,
+  idlePlaceholder,
+  onOpenFile,
+  onOpenToolOutput,
+  onOpenInspectorTool,
+  knownFileRefs,
+  mountedSlugs,
+  skillPathByNamespacedName,
+}: {
+  blocks: RunTranscriptBlock[];
+  runMountEvents: VaelEvent[];
+  isStreaming: boolean;
+  idlePlaceholder: string;
+  onOpenFile?: (ref: ParsedFileReference) => void;
+  onOpenToolOutput?: (payload: {
+    toolName: string;
+    status: "running" | "completed" | "failed";
+    inputText: string | null;
+    outputText: string | null;
+  }) => void;
+  onOpenInspectorTool: (tool: InspectorToolId) => void;
+  knownFileRefs?: ReadonlySet<string>;
+  mountedSlugs?: readonly string[];
+  skillPathByNamespacedName: Map<string, string>;
+}) {
+  const [processCollapsed, setProcessCollapsed] = useState(false);
+
+  const segments = useMemo(() => groupBlocksIntoSegments(blocks), [blocks]);
+
+  const { processSegments, finalTextSegment, canCollapseProcess, collapsedSummary } =
+    useMemo(() => {
+      const last = segments[segments.length - 1] ?? null;
+      if (isStreaming || !last || last.kind !== "text") {
+        return {
+          processSegments: [] as TimelineDisplaySegment[],
+          finalTextSegment: null as Extract<TimelineDisplaySegment, { kind: "text" }> | null,
+          canCollapseProcess: false,
+          collapsedSummary: "",
+        };
+      }
+
+      const preceding = segments.slice(0, -1);
+      let updateCount = 0;
+      let toolCount = 0;
+      let thoughtCount = 0;
+      for (const seg of preceding) {
+        if (seg.kind === "text") {
+          updateCount += 1;
+        } else {
+          for (const item of seg.items) {
+            if (item.kind === "tool") toolCount += 1;
+            else thoughtCount += 1;
+          }
+        }
+      }
+
+      const collapsible = updateCount > 0 || preceding.length >= 2 || runMountEvents.length > 0;
+      const summaryParts: string[] = [];
+      if (updateCount > 0) {
+        summaryParts.push(`${updateCount} update${updateCount > 1 ? "s" : ""}`);
+      }
+      if (toolCount > 0) {
+        summaryParts.push(`${toolCount} tool call${toolCount > 1 ? "s" : ""}`);
+      }
+      if (thoughtCount > 0 && toolCount === 0) {
+        summaryParts.push(`${thoughtCount} reasoning note${thoughtCount > 1 ? "s" : ""}`);
+      }
+      if (runMountEvents.length > 0) {
+        summaryParts.push(
+          `${runMountEvents.length} repo${runMountEvents.length > 1 ? "s" : ""} mounted`,
+        );
+      }
+
+      return {
+        processSegments: preceding,
+        finalTextSegment: last,
+        canCollapseProcess: collapsible,
+        collapsedSummary: summaryParts.join(", ") || "Intermediate steps",
+      };
+    }, [segments, isStreaming, runMountEvents.length]);
+
+  const renderSegment = (seg: TimelineDisplaySegment) =>
+    seg.kind === "text" ? (
+      <MarkdownView
+        key={seg.key}
+        content={seg.text}
+        onOpenFile={onOpenFile}
+        knownFileRefs={knownFileRefs}
+        mountedSlugs={mountedSlugs}
+      />
+    ) : (
+      <ActivityCluster
+        key={seg.key}
+        items={seg.items}
+        onOpenFile={onOpenFile}
+        onOpenToolOutput={onOpenToolOutput}
+        knownFileRefs={knownFileRefs}
+        mountedSlugs={mountedSlugs}
+      />
+    );
+
+  if (segments.length === 0 && runMountEvents.length === 0) {
+    return isStreaming ? (
+      <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{idlePlaceholder}</span>
+    ) : null;
+  }
+
+  if (canCollapseProcess && finalTextSegment) {
+    return (
+      <>
+        {processCollapsed ? (
+          <button
+            type="button"
+            className={styles.processCollapsedBtn}
+            onClick={() => setProcessCollapsed(false)}
+          >
+            <ChevronRight size={12} style={{ flexShrink: 0, opacity: 0.7 }} />
+            <span>{collapsedSummary}</span>
+          </button>
+        ) : (
+          <div className={styles.processStack}>
+            {runMountEvents.map((ev) => (
+              <WorkspaceMountEventCard
+                key={`mnt-${ev.seq}`}
+                event={ev}
+                skillPathByNamespacedName={skillPathByNamespacedName}
+                onOpenFile={onOpenFile}
+                onOpenInspectorTool={onOpenInspectorTool}
+              />
+            ))}
+            {processSegments.map(renderSegment)}
+            <div className={styles.processDivider}>
+              <span className={styles.processDividerRule} />
+              <button
+                type="button"
+                className={styles.processToggleBtn}
+                onClick={() => setProcessCollapsed(true)}
+              >
+                <ChevronUp size={12} />
+                <span>Hide steps</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <MarkdownView
+          content={finalTextSegment.text}
+          onOpenFile={onOpenFile}
+          knownFileRefs={knownFileRefs}
+          mountedSlugs={mountedSlugs}
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      {runMountEvents.map((ev) => (
+        <WorkspaceMountEventCard
+          key={`mnt-${ev.seq}`}
+          event={ev}
+          skillPathByNamespacedName={skillPathByNamespacedName}
+          onOpenFile={onOpenFile}
+          onOpenInspectorTool={onOpenInspectorTool}
+        />
+      ))}
+      {segments.map(renderSegment)}
+    </>
+  );
+}
+
 const RunTurn = memo(function RunTurn({
   attempts,
   prevRun,
@@ -982,74 +1280,14 @@ const RunTurn = memo(function RunTurn({
   const profileDisplayName = run.profileId
     ? (profileNameById.get(run.profileId) ?? run.profileId)
     : null;
-  const { assistantText, thoughtText, tools, hasDeltaContext } = useMemo(() => {
+  const { blocks, hasDeltaContext } = useMemo(() => {
     const deltaSynced = runEvents.some(
       (ev) => ev.type === "run.started" && ev.payload.hasDeltaContext === true,
     );
-    const persisted = run.transcript ?? null;
-    if (persisted) {
-      return {
-        assistantText: persisted.assistantText || run.summary || "",
-        thoughtText: persisted.thoughtText || "",
-        tools: persisted.tools,
-        hasDeltaContext: deltaSynced,
-      };
-    }
-
-    const assistantParts: string[] = [];
-    const thoughtParts: string[] = [];
-    const toolMap = new Map<string, RunToolCallRecord>();
-    let needsAssistantBreak = false;
-
-    for (const ev of runEvents) {
-      if (ev.type === "run.delta") {
-        const channel = ev.payload.channel === "thought" ? "thought" : "assistant";
-        const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
-        if (channel === "thought") {
-          thoughtParts.push(text);
-        } else {
-          if (needsAssistantBreak && text.length > 0) {
-            const prevChunk = assistantParts[assistantParts.length - 1] ?? "";
-            if (!prevChunk.endsWith("\n\n") && !text.startsWith("\n")) {
-              assistantParts.push(prevChunk.endsWith("\n") ? "\n" : "\n\n");
-            }
-            needsAssistantBreak = false;
-          }
-          assistantParts.push(text);
-        }
-      } else if (ev.type === "run.tool_use") {
-        if (assistantParts.length > 0) {
-          needsAssistantBreak = true;
-        }
-        const toolCallId = String(ev.payload.toolCallId ?? ev.seq);
-        toolMap.set(toolCallId, {
-          id: toolCallId,
-          name: String(ev.payload.name ?? "tool"),
-          status: "running",
-          input: ev.payload.input,
-        });
-      } else if (ev.type === "run.tool_result") {
-        const toolCallId = String(ev.payload.toolCallId ?? "");
-        const prev = toolMap.get(toolCallId);
-        const status = ev.payload.status === "failed" ? "failed" : "completed";
-        if (prev) {
-          prev.status = status;
-          prev.output = ev.payload.output;
-        } else if (toolCallId) {
-          toolMap.set(toolCallId, {
-            id: toolCallId,
-            name: toolCallId,
-            status,
-            output: ev.payload.output,
-          });
-        }
-      }
-    }
-
+    const transcript =
+      run.transcript ?? buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
     return {
-      assistantText: assistantParts.join("") || run.summary || "",
-      thoughtText: thoughtParts.join(""),
-      tools: Array.from(toolMap.values()),
+      blocks: getTranscriptBlocks(transcript, run.summary ?? undefined),
       hasDeltaContext: deltaSynced,
     };
   }, [runEvents, run.summary, run.transcript]);
@@ -1143,60 +1381,18 @@ const RunTurn = memo(function RunTurn({
               />
             </div>
 
-            {thoughtText.trim().length > 0 && (
-              <details className={styles.activityDetails}>
-                <summary className={styles.activitySummary}>
-                  <Brain size={13} /> Reasoning
-                </summary>
-                <div style={{ marginTop: 8, color: "var(--text-secondary)", fontSize: 13 }}>
-                  <MarkdownView
-                    content={thoughtText}
-                    onOpenFile={onOpenFile}
-                    knownFileRefs={knownFileRefs}
-                    mountedSlugs={mountedSlugs}
-                  />
-                </div>
-              </details>
-            )}
-
-            {tools.length > 0 && (
-              <details className={styles.activityDetails}>
-                <summary className={styles.activitySummary}>
-                  <Wrench size={13} /> {tools.length} tool call{tools.length > 1 ? "s" : ""}
-                </summary>
-                <div style={{ marginTop: 6 }}>
-                  {tools.map((t) => (
-                    <ToolCallItem
-                      key={t.id}
-                      tool={t}
-                      onOpenFile={onOpenFile}
-                      onOpenToolOutput={onOpenToolOutput}
-                    />
-                  ))}
-                </div>
-              </details>
-            )}
-
-            {runMountEvents.map((ev) => (
-              <WorkspaceMountEventCard
-                key={`mnt-${ev.seq}`}
-                event={ev}
-                skillPathByNamespacedName={skillPathByNamespacedName}
-                onOpenFile={onOpenFile}
-                onOpenInspectorTool={onOpenInspectorTool}
-              />
-            ))}
-
-            {assistantText.trim().length > 0 ? (
-              <MarkdownView
-                content={assistantText}
-                onOpenFile={onOpenFile}
-                knownFileRefs={knownFileRefs}
-                mountedSlugs={mountedSlugs}
-              />
-            ) : isStreaming ? (
-              <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Working...</span>
-            ) : null}
+            <RunTranscriptTimeline
+              blocks={blocks}
+              runMountEvents={runMountEvents}
+              isStreaming={isStreaming}
+              idlePlaceholder="Working..."
+              onOpenFile={onOpenFile}
+              onOpenToolOutput={onOpenToolOutput}
+              onOpenInspectorTool={onOpenInspectorTool}
+              knownFileRefs={knownFileRefs}
+              mountedSlugs={mountedSlugs}
+              skillPathByNamespacedName={skillPathByNamespacedName}
+            />
 
             {(run.errorMessage || run.status === "cancelled") && (
               <RunErrorCard
@@ -1324,60 +1520,18 @@ const RunTurn = memo(function RunTurn({
           </div>
         </div>
 
-        {thoughtText.trim().length > 0 && (
-          <details className={styles.activityDetails}>
-            <summary className={styles.activitySummary}>
-              <Brain size={13} /> Reasoning
-            </summary>
-            <div style={{ marginTop: 8, color: "var(--text-secondary)", fontSize: 13 }}>
-              <MarkdownView
-                content={thoughtText}
-                onOpenFile={onOpenFile}
-                knownFileRefs={knownFileRefs}
-                mountedSlugs={mountedSlugs}
-              />
-            </div>
-          </details>
-        )}
-
-        {tools.length > 0 && (
-          <details className={styles.activityDetails}>
-            <summary className={styles.activitySummary}>
-              <Wrench size={13} /> {tools.length} tool call{tools.length > 1 ? "s" : ""}
-            </summary>
-            <div style={{ marginTop: 6 }}>
-              {tools.map((t) => (
-                <ToolCallItem
-                  key={t.id}
-                  tool={t}
-                  onOpenFile={onOpenFile}
-                  onOpenToolOutput={onOpenToolOutput}
-                />
-              ))}
-            </div>
-          </details>
-        )}
-
-        {runMountEvents.map((ev) => (
-          <WorkspaceMountEventCard
-            key={`mnt-${ev.seq}`}
-            event={ev}
-            skillPathByNamespacedName={skillPathByNamespacedName}
-            onOpenFile={onOpenFile}
-            onOpenInspectorTool={onOpenInspectorTool}
-          />
-        ))}
-
-        {assistantText.trim().length > 0 ? (
-          <MarkdownView
-            content={assistantText}
-            onOpenFile={onOpenFile}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-          />
-        ) : isStreaming ? (
-          <span style={{ fontSize: 13, color: "var(--text-muted)" }}>Thinking...</span>
-        ) : null}
+        <RunTranscriptTimeline
+          blocks={blocks}
+          runMountEvents={runMountEvents}
+          isStreaming={isStreaming}
+          idlePlaceholder="Thinking..."
+          onOpenFile={onOpenFile}
+          onOpenToolOutput={onOpenToolOutput}
+          onOpenInspectorTool={onOpenInspectorTool}
+          knownFileRefs={knownFileRefs}
+          mountedSlugs={mountedSlugs}
+          skillPathByNamespacedName={skillPathByNamespacedName}
+        />
 
         {(run.errorMessage || run.status === "cancelled") && (
           <RunErrorCard run={run} canRetry={canRetry && isLatestAttempt} onRetryRun={onRetryRun} />
