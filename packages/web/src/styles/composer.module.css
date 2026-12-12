@@ -1177,6 +1177,13 @@
 }
 
 /* Editorial left-aligned user prompt block (reads cleanly at 70ch) */
+.userTurnBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: -6px;
+}
+
 .userTurn {
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
@@ -1185,6 +1192,218 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.userTurnFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 22px;
+  padding: 0 2px;
+}
+
+.userTurnActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-out);
+}
+
+.userTurnBlock:hover .userTurnActions,
+.userTurnBlock:focus-within .userTurnActions,
+.userTurnActions[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .userTurnActions {
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+}
+
+.userTurnIconBtn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out);
+}
+
+.userTurnIconBtn:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+.userTurnIconBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.userTurnIconBtn[data-copied="true"] {
+  color: var(--status-active);
+}
+
+/* Borderless hairline rewind divider (shown only for multi-turn or code-restoring rewinds) */
+.rewindDivider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.rewindDivider::before,
+.rewindDivider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-hairline);
+}
+
+.rewindDividerInner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.rewindUndoLink {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: var(--border-strong);
+  transition:
+    color 120ms var(--ease-out),
+    text-decoration-color 120ms var(--ease-out);
+}
+
+.rewindUndoLink:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.rewindUndoLink:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.rewindUndoLink:hover:not(:disabled) {
+  color: var(--text-primary);
+  text-decoration-color: var(--brand-gold);
+}
+
+.userTurnEditedMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Composer Edit-from-here quiet inline strip */
+.editingBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 4px 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.editingBannerLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.editingBannerTitle {
+  color: var(--text-primary);
+  font-weight: 550;
+  flex-shrink: 0;
+}
+
+.editingBannerHint {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Rewind confirmation dialog internals */
+.rewindRepoList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+}
+
+.rewindRepoRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rewindCheckboxRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.rewindCheckboxRow input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--brand-gold);
+}
+
+.rewindWarningBox {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--status-decision-bg);
+  border: 1px solid rgba(229, 169, 60, 0.28);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .userTurnMeta {

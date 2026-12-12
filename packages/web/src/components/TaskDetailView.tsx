@@ -7,11 +7,14 @@ import {
   getTranscriptBlocks,
   type PendingPermissionRequest,
   type RunRecord,
+  type RunRewindPreview,
   type RunToolCallRecord,
   type RunTranscriptBlock,
   type RunTriggerKind,
   stripMarkdownToPlainText,
   type TaskDetail,
+  type TaskRewindRecord,
+  type UndoRewindPreview,
   type VaelEvent,
 } from "@vael/shared";
 import {
@@ -29,12 +32,14 @@ import {
   FileCode2,
   FolderGit2,
   GitBranch,
+  History,
   Layers,
   Link2,
   MoreHorizontal,
   PanelLeft,
   PanelRight,
   PanelRightOpen,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -810,10 +815,12 @@ function RunErrorCard({
   run,
   canRetry,
   onRetryRun,
+  onEditFromHere,
 }: {
   run: RunRecord;
   canRetry: boolean;
   onRetryRun: (runId: string) => Promise<void>;
+  onEditFromHere?: (run: RunRecord) => void;
 }) {
   const [retrying, setRetrying] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -853,6 +860,20 @@ function RunErrorCard({
             {copied ? <Check size={11} /> : <Copy size={11} />}
             {copied ? "Copied" : "Copy"}
           </button>
+          {canRetry &&
+            !run.parentRunId &&
+            onEditFromHere &&
+            (run.status === "failed" || run.status === "cancelled") && (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ fontSize: 11.5, padding: "3px 8px" }}
+                disabled={retrying}
+                onClick={() => onEditFromHere(run)}
+              >
+                <Pencil size={11} /> Edit &amp; Retry
+              </button>
+            )}
           {canRetry && (run.status === "failed" || run.status === "cancelled") && (
             <button
               type="button"
@@ -1220,6 +1241,9 @@ function RunTranscriptTimeline({
 const RunTurn = memo(function RunTurn({
   attempts,
   prevRun,
+  rewindRecord,
+  canUndoRewind,
+  undoingRewind,
   eventsByRun,
   mountEventsByRunId,
   decisionsByRun,
@@ -1232,13 +1256,19 @@ const RunTurn = memo(function RunTurn({
   mountedSlugs,
   promptCatalog,
   canRetry,
+  canEditFromHere,
   onRetryRun,
+  onEditFromHere,
+  onUndoRewind,
   onOpenFile,
   onOpenToolOutput,
   onOpenInspectorTool,
 }: {
   attempts: [RunRecord, ...RunRecord[]];
   prevRun: RunRecord | null;
+  rewindRecord: TaskRewindRecord | null;
+  canUndoRewind: boolean;
+  undoingRewind: boolean;
   eventsByRun: Map<string, VaelEvent[]>;
   mountEventsByRunId: Map<string, VaelEvent[]>;
   decisionsByRun: Map<string, DecisionRecord[]>;
@@ -1251,7 +1281,10 @@ const RunTurn = memo(function RunTurn({
   mountedSlugs: readonly string[];
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
+  canEditFromHere: boolean;
   onRetryRun: (runId: string) => Promise<void>;
+  onEditFromHere: (run: RunRecord) => void;
+  onUndoRewind: (rewindId: string) => Promise<void>;
   onOpenFile: (ref: ParsedFileReference) => void;
   onOpenToolOutput: (payload: {
     toolName: string;
@@ -1263,6 +1296,7 @@ const RunTurn = memo(function RunTurn({
 }) {
   const latestIndex = attempts.length - 1;
   const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   useEffect(() => {
     setSelectedAttemptIdx(latestIndex);
@@ -1270,6 +1304,14 @@ const RunTurn = memo(function RunTurn({
 
   const safeIdx = Math.min(selectedAttemptIdx, latestIndex);
   const run = attempts[safeIdx] ?? attempts[0];
+
+  const handleCopyPrompt = useCallback(() => {
+    if (!navigator.clipboard) return;
+    void navigator.clipboard.writeText(run.prompt).then(() => {
+      setCopiedPrompt(true);
+      window.setTimeout(() => setCopiedPrompt(false), 1500);
+    });
+  }, [run.prompt]);
   const isLatestAttempt = safeIdx === latestIndex;
   const runEvents = eventsByRun.get(run.id) ?? EMPTY_EVENTS;
   const runMountEvents = mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS;
@@ -1429,23 +1471,91 @@ const RunTurn = memo(function RunTurn({
         </div>
       )}
 
+      {rewindRecord && (rewindRecord.codeRestored || rewindRecord.supersededCount > 1) && (
+        <div className={styles.rewindDivider}>
+          <span className={styles.rewindDividerInner}>
+            <History size={11} style={{ flexShrink: 0, opacity: 0.8 }} />
+            <span>
+              Rewound {rewindRecord.supersededCount} turn
+              {rewindRecord.supersededCount === 1 ? "" : "s"}
+              {rewindRecord.codeRestored ? ", restored code" : ""}
+            </span>
+            {canUndoRewind && (
+              <button
+                type="button"
+                className={styles.rewindUndoLink}
+                disabled={undoingRewind}
+                onClick={() => void onUndoRewind(rewindRecord.id)}
+              >
+                {undoingRewind ? "Undoing…" : "Undo"}
+              </button>
+            )}
+          </span>
+        </div>
+      )}
+
       {/* Editorial User Turn (hidden for automated decision/child-wakeup resumes) */}
       {!hideSyntheticUserTurn && (
-        <div className={styles.userTurn}>
-          <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
-            <PromptRichText
-              text={run.prompt}
-              catalog={promptCatalog}
-              onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-              onOpenRepoFiles={() => onOpenInspectorTool("files")}
-              onOpenTopology={() => onOpenInspectorTool("topology")}
-            />
-          </div>
-          {run.cwdScope !== "." && (
-            <div className={styles.userTurnMeta}>
-              <span className="mono">{run.cwdScope}</span>
+        <div className={styles.userTurnBlock}>
+          <div className={styles.userTurn}>
+            <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+              <PromptRichText
+                text={run.prompt}
+                catalog={promptCatalog}
+                onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                onOpenTopology={() => onOpenInspectorTool("topology")}
+              />
             </div>
-          )}
+          </div>
+
+          <div className={styles.userTurnFooter}>
+            <div className={styles.userTurnMeta}>
+              {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
+              {rewindRecord && !rewindRecord.codeRestored && rewindRecord.supersededCount <= 1 && (
+                <span className={styles.userTurnEditedMeta}>
+                  <span>Edited</span>
+                  {canUndoRewind && (
+                    <button
+                      type="button"
+                      className={styles.rewindUndoLink}
+                      disabled={undoingRewind}
+                      onClick={() => void onUndoRewind(rewindRecord.id)}
+                    >
+                      {undoingRewind ? "Undoing…" : "Undo"}
+                    </button>
+                  )}
+                </span>
+              )}
+            </div>
+
+            <div
+              className={styles.userTurnActions}
+              data-visible={copiedPrompt ? "true" : undefined}
+            >
+              {canEditFromHere && (
+                <button
+                  type="button"
+                  className={styles.userTurnIconBtn}
+                  title="Edit from here"
+                  aria-label="Edit from here"
+                  onClick={() => onEditFromHere(run)}
+                >
+                  <Pencil size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.userTurnIconBtn}
+                data-copied={copiedPrompt ? "true" : undefined}
+                title={copiedPrompt ? "Copied" : "Copy message"}
+                aria-label="Copy message"
+                onClick={handleCopyPrompt}
+              >
+                {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1534,7 +1644,12 @@ const RunTurn = memo(function RunTurn({
         />
 
         {(run.errorMessage || run.status === "cancelled") && (
-          <RunErrorCard run={run} canRetry={canRetry && isLatestAttempt} onRetryRun={onRetryRun} />
+          <RunErrorCard
+            run={run}
+            canRetry={canRetry && isLatestAttempt}
+            onRetryRun={onRetryRun}
+            onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
+          />
         )}
       </div>
 
@@ -1639,6 +1754,25 @@ export function TaskDetailView({
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [timelineStartMargin, setTimelineStartMargin] = useState(24);
+  const [editingTurn, setEditingTurn] = useState<{
+    run: RunRecord;
+    preview: RunRewindPreview | null;
+    loadingPreview: boolean;
+  } | null>(null);
+  const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
+  const [pendingRewindConfirm, setPendingRewindConfirm] = useState<{
+    targetRun: RunRecord;
+    preview: RunRewindPreview;
+    payload: ChatComposerSubmitPayload;
+    restoreCode: boolean;
+  } | null>(null);
+  const [pendingUndoConfirm, setPendingUndoConfirm] = useState<{
+    rewindId: string;
+    preview: UndoRewindPreview;
+  } | null>(null);
+  const [rewindBusy, setRewindBusy] = useState(false);
+  const [rewindError, setRewindError] = useState<string | null>(null);
+  const [undoingRewindId, setUndoingRewindId] = useState<string | null>(null);
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
@@ -2007,7 +2141,187 @@ export function TaskDetailView({
     await refreshTasks();
   }
 
+  const rewindByReplacementRunId = useMemo(() => {
+    const map = new Map<string, TaskRewindRecord>();
+    for (const rw of task.rewinds ?? []) {
+      if (rw.replacementRunId && rw.undoneAt === null) {
+        map.set(rw.replacementRunId, rw);
+      }
+    }
+    return map;
+  }, [task.rewinds]);
+
+  const latestTopLevelRunId = useMemo(() => {
+    const index = task.runIndex ?? [];
+    if (index.length > 0) {
+      return index[index.length - 1]?.id ?? null;
+    }
+    const topLevel = task.runs.filter((r) => !r.parentRunId);
+    return topLevel.at(-1)?.id ?? null;
+  }, [task.runIndex, task.runs]);
+
+  const latestActiveRewindId = useMemo(() => {
+    let latest: TaskRewindRecord | null = null;
+    for (const rw of task.rewinds ?? []) {
+      if (rw.undoneAt !== null) continue;
+      if (
+        !latest ||
+        rw.createdAt > latest.createdAt ||
+        (rw.createdAt === latest.createdAt && rw.id > latest.id)
+      ) {
+        latest = rw;
+      }
+    }
+    return latest?.id ?? null;
+  }, [task.rewinds]);
+
+  useEffect(() => {
+    if (!task.id) return;
+    setEditingTurn(null);
+    setPendingRewindConfirm(null);
+    setPendingUndoConfirm(null);
+    setRewindError(null);
+  }, [task.id]);
+
+  useEffect(() => {
+    if (!editingTurn) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !pendingRewindConfirm) {
+        setEditingTurn(null);
+        setRewindError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingTurn, pendingRewindConfirm]);
+
+  const handleStartEditFromHere = useCallback((run: RunRecord) => {
+    setRewindError(null);
+    setPendingRewindConfirm(null);
+    setEditingTurn({ run, preview: null, loadingPreview: true });
+    setPrefillPrompt(run.prompt);
+    void vaelApi
+      .getRunRewindPreview(run.id)
+      .then(({ preview }) => {
+        setEditingTurn((curr) =>
+          curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
+        );
+      })
+      .catch((err) => {
+        setEditingTurn((curr) =>
+          curr && curr.run.id === run.id ? { ...curr, loadingPreview: false } : curr,
+        );
+        setRewindError(err instanceof Error ? err.message : String(err));
+      });
+  }, []);
+
+  const executeRewindSubmit = useCallback(
+    async (targetRun: RunRecord, payload: ChatComposerSubmitPayload, restoreCode: boolean) => {
+      setRewindBusy(true);
+      setRewindError(null);
+      try {
+        isFollowingBottomRef.current = true;
+        setShowScrollToBottom(false);
+        setHasUnreadBelow(false);
+        await vaelApi.rewindFromRun(targetRun.id, {
+          prompt: payload.prompt,
+          restoreCode,
+          profileId: payload.profileId,
+          agentId: payload.agentId,
+          model: payload.model,
+          cwdScope: payload.cwdScope,
+          permissionMode: payload.permissionMode,
+          providerOptions: payload.providerOptions,
+        });
+        setEditingTurn(null);
+        setPendingRewindConfirm(null);
+        await refreshTasks();
+      } catch (err) {
+        setRewindError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRewindBusy(false);
+      }
+    },
+    [refreshTasks],
+  );
+
+  const executeUndoRewind = useCallback(
+    async (rewindId: string) => {
+      setUndoingRewindId(rewindId);
+      setRewindError(null);
+      try {
+        await vaelApi.undoRewind(rewindId);
+        setPendingUndoConfirm(null);
+        await refreshTasks();
+      } catch (err) {
+        setRewindError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUndoingRewindId(null);
+      }
+    },
+    [refreshTasks],
+  );
+
+  const handleUndoRewind = useCallback(
+    async (rewindId: string) => {
+      setUndoingRewindId(rewindId);
+      setRewindError(null);
+      try {
+        const { preview } = await vaelApi.getUndoRewindPreview(rewindId);
+        if (!preview.canUndo) {
+          setRewindError(preview.reason ?? "This rewind can no longer be undone.");
+          await refreshTasks();
+          return;
+        }
+        if (!preview.hasCodeChanges && preview.warnings.length === 0) {
+          await vaelApi.undoRewind(rewindId);
+          await refreshTasks();
+          return;
+        }
+        setPendingUndoConfirm({ rewindId, preview });
+      } catch (err) {
+        setRewindError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUndoingRewindId(null);
+      }
+    },
+    [refreshTasks],
+  );
+
   async function handleSendMessage(payload: ChatComposerSubmitPayload) {
+    if (editingTurn) {
+      let preview = editingTurn.preview;
+      if (!preview) {
+        try {
+          const res = await vaelApi.getRunRewindPreview(editingTurn.run.id);
+          preview = res.preview;
+        } catch (err) {
+          setRewindError(err instanceof Error ? err.message : String(err));
+          return;
+        }
+      }
+
+      // Frictionless fast path: editing the latest cancelled/failed turn with zero code changes & no warnings
+      const isSimpleLatestRetry =
+        !preview.hasCodeChanges &&
+        preview.supersededRunCount <= 1 &&
+        preview.warnings.length === 0 &&
+        (editingTurn.run.status === "cancelled" || editingTurn.run.status === "failed");
+
+      if (isSimpleLatestRetry) {
+        await executeRewindSubmit(editingTurn.run, payload, false);
+        return;
+      }
+
+      setPendingRewindConfirm({
+        targetRun: editingTurn.run,
+        preview,
+        payload,
+        restoreCode: Boolean(preview.checkpointId && preview.hasCodeChanges),
+      });
+      return;
+    }
+
     isFollowingBottomRef.current = true;
     setShowScrollToBottom(false);
     setHasUnreadBelow(false);
@@ -2643,6 +2957,17 @@ export function TaskDetailView({
       }
 
       const run = item.run;
+      const rewindRecord =
+        rewindByReplacementRunId.get(item.rootRunId) ??
+        rewindByReplacementRunId.get(run.id) ??
+        null;
+      const canUndoRewind = Boolean(
+        !isClosed &&
+          rewindRecord &&
+          rewindRecord.id === latestActiveRewindId &&
+          latestTopLevelRunId !== null &&
+          item.attempts.some((attempt) => attempt.id === latestTopLevelRunId),
+      );
       return (
         <div
           key={item.rootRunId}
@@ -2653,6 +2978,11 @@ export function TaskDetailView({
           <RunTurn
             attempts={item.attempts}
             prevRun={item.prevRun}
+            rewindRecord={rewindRecord}
+            canUndoRewind={canUndoRewind}
+            undoingRewind={
+              undoingRewindId !== null && undoingRewindId === (rewindRecord?.id ?? null)
+            }
             eventsByRun={eventsByRun}
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
@@ -2665,7 +2995,10 @@ export function TaskDetailView({
             mountedSlugs={activeMountSlugs}
             promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
+            canEditFromHere={!isClosed}
             onRetryRun={handleRetryRun}
+            onEditFromHere={handleStartEditFromHere}
+            onUndoRewind={handleUndoRewind}
             onOpenFile={handleOpenFilePreview}
             onOpenToolOutput={handleOpenToolOutputPreview}
             onOpenInspectorTool={onOpenInspectorTool}
@@ -2675,6 +3008,10 @@ export function TaskDetailView({
     },
     [
       highlightedRunId,
+      rewindByReplacementRunId,
+      latestActiveRewindId,
+      latestTopLevelRunId,
+      undoingRewindId,
       eventsByRun,
       mountEventsByRunId,
       decisionsByRun,
@@ -2689,6 +3026,8 @@ export function TaskDetailView({
       isClosed,
       activeRun,
       handleRetryRun,
+      handleStartEditFromHere,
+      handleUndoRewind,
       handleOpenFilePreview,
       handleOpenToolOutputPreview,
       onOpenInspectorTool,
@@ -3411,23 +3750,274 @@ export function TaskDetailView({
               </span>
             </div>
           ) : (
-            <ChatComposer
-              mode="reply"
-              initialAgentId={lastRun?.agentId ?? task.defaultAgentId}
-              initialModel={lastRun?.model ?? task.defaultModel}
-              initialPermissionMode={lastRun?.permissionMode ?? null}
-              mountedRepos={activeMounts}
-              preferredCwdScope={preferredCwdScope}
-              activeRunId={activeRun?.id ?? null}
-              onRequestMountRepo={handleQuickMountRepo}
-              onOpenMountPicker={() => setQuickMountOpen(true)}
-              onToggleInspector={onToggleInspector}
-              onSubmit={handleSendMessage}
-              onCancelRun={handleCancelRun}
-            />
+            <>
+              {editingTurn && (
+                <div className={styles.editingBanner}>
+                  <div className={styles.editingBannerLeft}>
+                    <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                    <span className={styles.editingBannerTitle}>
+                      {editingTurn.preview
+                        ? `Editing from turn #${editingTurn.preview.turnNumber}`
+                        : "Editing earlier turn"}
+                    </span>
+                    <span className={styles.editingBannerHint}>
+                      {editingTurn.loadingPreview
+                        ? "Checking workspace snapshot…"
+                        : editingTurn.preview?.hasCodeChanges
+                          ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
+                          : editingTurn.preview
+                            ? "No code changes since this turn"
+                            : "Press Esc to cancel"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ fontSize: 11.5, padding: "2px 8px" }}
+                    onClick={() => {
+                      setEditingTurn(null);
+                      setRewindError(null);
+                    }}
+                  >
+                    <X size={12} /> Cancel
+                  </button>
+                </div>
+              )}
+              {rewindError && (
+                <div
+                  className={styles.rewindWarningBox}
+                  style={{ marginBottom: 8, color: "var(--status-failed)" }}
+                >
+                  {rewindError}
+                </div>
+              )}
+              <ChatComposer
+                mode="reply"
+                initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
+                initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
+                initialPermissionMode={
+                  editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+                }
+                mountedRepos={activeMounts}
+                preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
+                activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                busy={rewindBusy}
+                prefillPrompt={prefillPrompt}
+                onPrefillConsumed={() => setPrefillPrompt(null)}
+                onRequestMountRepo={handleQuickMountRepo}
+                onOpenMountPicker={() => setQuickMountOpen(true)}
+                onToggleInspector={onToggleInspector}
+                onSubmit={handleSendMessage}
+                onCancelRun={handleCancelRun}
+              />
+            </>
           )}
         </div>
       </div>
+
+      {/* Rewind & Code Snapshot Confirmation Dialog */}
+      <Dialog.Root
+        open={pendingRewindConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !rewindBusy) setPendingRewindConfirm(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup
+            className={ui.dialogPopup}
+            style={{ width: "min(520px, calc(100vw - 28px))" }}
+          >
+            {pendingRewindConfirm && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div>
+                  <Dialog.Title className={ui.dialogTitle}>
+                    <History
+                      size={15}
+                      color="var(--brand-gold)"
+                      style={{ marginRight: 6, verticalAlign: "text-bottom" }}
+                    />
+                    Rewind to turn #{pendingRewindConfirm.preview.turnNumber}
+                  </Dialog.Title>
+                  <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
+                    {pendingRewindConfirm.preview.supersededRunCount > 1
+                      ? `This will archive ${pendingRewindConfirm.preview.supersededRunCount} turns from turn #${pendingRewindConfirm.preview.turnNumber} onward and run your edited prompt.`
+                      : `This will replace turn #${pendingRewindConfirm.preview.turnNumber} with your edited prompt.`}{" "}
+                    {pendingRewindConfirm.preview.sessionMode === "acp_fork"
+                      ? "Agent context will fork natively from the ACP turn cursor."
+                      : "A fresh session will reconstruct prior turns as context."}
+                  </Dialog.Description>
+                </div>
+
+                {pendingRewindConfirm.preview.repos.length > 0 && (
+                  <div className={styles.rewindRepoList}>
+                    {pendingRewindConfirm.preview.repos.map((repo) => (
+                      <div
+                        key={`${repo.nodeId}:${repo.mountSlug}`}
+                        className={styles.rewindRepoRow}
+                      >
+                        <span className="mono" style={{ color: "var(--text-primary)" }}>
+                          {repo.mountSlug}
+                        </span>
+                        <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                          {repo.mountedAfterCheckpoint
+                            ? "Mounted after this turn (kept)"
+                            : repo.skippedReason === "non_git"
+                              ? "Non-Git folder (files unchanged)"
+                              : repo.skippedReason === "node_offline"
+                                ? "Node offline"
+                                : repo.hasChanges
+                                  ? `${repo.changedFilesCount} file${repo.changedFilesCount === 1 ? "" : "s"} changed${repo.headChanged ? ", HEAD moved" : ""}${repo.pushedAheadOfCheckpoint ? " (pushed)" : ""}`
+                                  : "Unchanged"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {pendingRewindConfirm.preview.checkpointId &&
+                  pendingRewindConfirm.preview.hasCodeChanges && (
+                    <label className={styles.rewindCheckboxRow}>
+                      <input
+                        type="checkbox"
+                        checked={pendingRewindConfirm.restoreCode}
+                        onChange={(e) =>
+                          setPendingRewindConfirm((prev) =>
+                            prev ? { ...prev, restoreCode: e.target.checked } : null,
+                          )
+                        }
+                      />
+                      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <strong style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
+                          Restore workspace code to before turn #
+                          {pendingRewindConfirm.preview.turnNumber}
+                        </strong>
+                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          Vael saves a safety snapshot of your current code first so you can undo
+                          until a newer turn is sent.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+
+                {pendingRewindConfirm.preview.warnings.length > 0 && (
+                  <div className={styles.rewindWarningBox}>
+                    {pendingRewindConfirm.preview.warnings.map((w) => (
+                      <span key={w}>{w}</span>
+                    ))}
+                  </div>
+                )}
+
+                <div className={ui.dialogActions}>
+                  <Dialog.Close className={ui.btn} disabled={rewindBusy}>
+                    Cancel
+                  </Dialog.Close>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    disabled={rewindBusy}
+                    onClick={() =>
+                      void executeRewindSubmit(
+                        pendingRewindConfirm.targetRun,
+                        pendingRewindConfirm.payload,
+                        pendingRewindConfirm.restoreCode,
+                      )
+                    }
+                  >
+                    <RotateCcw size={13} />
+                    {rewindBusy
+                      ? "Rewinding…"
+                      : pendingRewindConfirm.restoreCode
+                        ? "Restore code & send"
+                        : "Rewind & send"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Undo Rewind Confirmation Dialog (shown only when workspace code will also be restored) */}
+      <Dialog.Root
+        open={pendingUndoConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !undoingRewindId) setPendingUndoConfirm(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup className={ui.dialogPopup} style={{ maxWidth: 480 }}>
+            {pendingUndoConfirm && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div>
+                  <Dialog.Title className={ui.dialogTitle}>
+                    <RotateCcw
+                      size={15}
+                      color="var(--brand-gold)"
+                      style={{ marginRight: 6, verticalAlign: "text-bottom" }}
+                    />
+                    Undo rewind &amp; restore workspace code
+                  </Dialog.Title>
+                  <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
+                    This will restore the previous conversation timeline and revert workspace files
+                    back to the pre-rewind safety snapshot so code and conversation stay in sync.
+                  </Dialog.Description>
+                </div>
+
+                {pendingUndoConfirm.preview.repos.length > 0 && (
+                  <div className={styles.rewindRepoList}>
+                    {pendingUndoConfirm.preview.repos.map((repo) => (
+                      <div
+                        key={`${repo.nodeId}:${repo.mountSlug}`}
+                        className={styles.rewindRepoRow}
+                      >
+                        <span className="mono" style={{ color: "var(--text-primary)" }}>
+                          {repo.mountSlug}
+                        </span>
+                        <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
+                          {repo.mountedAfterCheckpoint
+                            ? "Mounted after snapshot (kept)"
+                            : repo.skippedReason === "non_git"
+                              ? "Non-Git folder (files unchanged)"
+                              : repo.skippedReason === "node_offline"
+                                ? "Node offline"
+                                : repo.hasChanges
+                                  ? `${repo.changedFilesCount} file${repo.changedFilesCount === 1 ? "" : "s"} will revert${repo.headChanged ? ", HEAD moved" : ""}${repo.pushedAheadOfCheckpoint ? " (pushed)" : ""}`
+                                  : "Unchanged"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {pendingUndoConfirm.preview.warnings.length > 0 && (
+                  <div className={styles.rewindWarningBox}>
+                    {pendingUndoConfirm.preview.warnings.map((w) => (
+                      <span key={w}>{w}</span>
+                    ))}
+                  </div>
+                )}
+
+                <div className={ui.dialogActions}>
+                  <Dialog.Close className={ui.btn} disabled={undoingRewindId !== null}>
+                    Cancel
+                  </Dialog.Close>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    disabled={undoingRewindId !== null}
+                    onClick={() => void executeUndoRewind(pendingUndoConfirm.rewindId)}
+                  >
+                    <RotateCcw size={13} />
+                    {undoingRewindId !== null ? "Restoring…" : "Restore & undo"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Mount Repo Dialog */}
       <Dialog.Root open={mountOpen} onOpenChange={setMountOpen}>

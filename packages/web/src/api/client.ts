@@ -21,12 +21,16 @@ import type {
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
+  RewindRunInput,
   RunRecord,
+  RunRewindPreview,
   ShipMountInput,
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
+  TaskRewindRecord,
   TerminalSessionRecord,
+  UndoRewindPreview,
   UpdateRepoInput,
   UpsertAgentProfileInput,
   UpsertRepoEdgeInput,
@@ -387,6 +391,27 @@ export const vaelApi = {
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),
   retryRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/retry`),
+  getRunRewindPreview: (runId: string) =>
+    apiFetch<{ preview: RunRewindPreview }>(
+      "GET",
+      `/api/runs/${encodeURIComponent(runId)}/rewind-preview`,
+    ),
+  rewindFromRun: (runId: string, input: RewindRunInput) =>
+    apiFetch<{ rewind: TaskRewindRecord; run: RunRecord }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/rewind`,
+      input,
+    ),
+  getUndoRewindPreview: (rewindId: string) =>
+    apiFetch<{ preview: UndoRewindPreview }>(
+      "GET",
+      `/api/rewinds/${encodeURIComponent(rewindId)}/undo-preview`,
+    ),
+  undoRewind: (rewindId: string) =>
+    apiFetch<{ rewind: TaskRewindRecord; task: TaskDetail }>(
+      "POST",
+      `/api/rewinds/${encodeURIComponent(rewindId)}/undo`,
+    ),
   respondDecision: (decisionId: string, input: { selectedOption?: string; answerText?: string }) =>
     apiFetch<{ decision: unknown; resumedRun: RunRecord | null }>(
       "POST",

@@ -180,6 +180,8 @@ export const runs = sqliteTable("runs", {
   permissionMode: text("permission_mode").notNull().default("auto_edits"),
   providerOptionsJson: text("provider_options_json").notNull().default("{}"),
   providerSessionId: text("provider_session_id"),
+  providerCursorBefore: text("provider_cursor_before"),
+  supersededByRewindId: text("superseded_by_rewind_id"),
   currentDispatchId: text("current_dispatch_id"),
   status: text("status").notNull(),
   waitingForRunIdsJson: text("waiting_for_run_ids_json").notNull().default("[]"),
@@ -346,3 +348,31 @@ export const nodeAgentConfigs = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.nodeId, table.agentId] })],
 );
+
+export const runCheckpoints = sqliteTable("run_checkpoints", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  runId: text("run_id").references(() => runs.id, { onDelete: "set null" }),
+  kind: text("kind").notNull(),
+  reposJson: text("repos_json").notNull().default("[]"),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const taskRewinds = sqliteTable("task_rewinds", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  targetRunId: text("target_run_id").notNull(),
+  replacementRunId: text("replacement_run_id"),
+  restoredCheckpointId: text("restored_checkpoint_id"),
+  safetyCheckpointId: text("safety_checkpoint_id"),
+  codeRestored: integer("code_restored").notNull().default(0),
+  sessionMode: text("session_mode").notNull().default("context_replay"),
+  supersededCount: integer("superseded_count").notNull().default(0),
+  prevSessionsJson: text("prev_sessions_json").notNull().default("[]"),
+  undoneAt: integer("undone_at"),
+  createdAt: integer("created_at").notNull(),
+});

@@ -134,11 +134,22 @@ async function initializeAcpWithFallback<T = Record<string, unknown>>(
       String(acpV2.PROTOCOL_VERSION) !== String(acpV1.PROTOCOL_VERSION) &&
       isJsonRpcInvalidParams(err)
     ) {
-      return (await conn.agent.request("initialize", {
-        protocolVersion: acpV1.PROTOCOL_VERSION,
-        clientInfo: params.clientInfo,
-        clientCapabilities: params.clientCapabilities as unknown as Record<string, never>,
-      })) as T;
+      try {
+        return (await conn.agent.request("initialize", {
+          protocolVersion: acpV1.PROTOCOL_VERSION,
+          clientInfo: params.clientInfo,
+          clientCapabilities: params.clientCapabilities as unknown as Record<string, never>,
+        })) as T;
+      } catch (v1Err) {
+        if (Object.keys(params.clientCapabilities).length > 0 && isJsonRpcInvalidParams(v1Err)) {
+          return (await conn.agent.request("initialize", {
+            protocolVersion: acpV1.PROTOCOL_VERSION,
+            clientInfo: params.clientInfo,
+            clientCapabilities: {} as Record<string, never>,
+          })) as T;
+        }
+        throw v1Err;
+      }
     }
     throw err;
   }
@@ -690,6 +701,16 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         if (usage) {
           await ctx.onEvent({ kind: "usage", ...usage });
         }
+      } else if (kind === "cursor_update") {
+        const cursorId = typeof update.cursorId === "string" ? update.cursorId : "";
+        const caps =
+          update.capabilities && typeof update.capabilities === "object"
+            ? (update.capabilities as Record<string, unknown>)
+            : null;
+        const canFork = Boolean(caps && caps.fork !== undefined && caps.fork !== null);
+        if (cursorId) {
+          await ctx.onEvent({ kind: "cursor", cursorId, canFork });
+        }
       }
     });
 
@@ -825,14 +846,46 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           name: "vael-node",
           version: "0.1.0",
         },
-        clientCapabilities: {},
+        clientCapabilities: {
+          session: {
+            cursors: {},
+          },
+        },
       });
 
       const negotiatedVersion = String(initRes?.protocolVersion ?? acpV1.PROTOCOL_VERSION);
 
       let sessionId: string;
       let sessionRes: Record<string, unknown>;
-      if (ctx.request.resumeProviderSessionId) {
+      let usedForkFallback = false;
+
+      if (ctx.request.forkFromSessionId && ctx.request.forkCursorId) {
+        try {
+          const forked = (await conn.agent.request(
+            "session/fork" as Parameters<typeof conn.agent.request>[0],
+            {
+              sessionId: ctx.request.forkFromSessionId,
+              cursor: ctx.request.forkCursorId,
+              cwd: ctx.resolvedCwd,
+              mcpServers,
+            } as unknown as Parameters<typeof conn.agent.request>[1],
+          )) as Record<string, unknown>;
+          if (typeof forked?.sessionId === "string" && forked.sessionId) {
+            sessionId = forked.sessionId;
+            sessionRes = forked;
+          } else {
+            throw new Error("ACP session/fork response omitted sessionId");
+          }
+        } catch {
+          usedForkFallback = true;
+          const created = (await conn.agent.request("session/new", {
+            cwd: ctx.resolvedCwd,
+            mcpServers,
+          })) as Record<string, unknown>;
+          sessionId = String(created.sessionId);
+          sessionRes = created;
+        }
+      } else if (ctx.request.resumeProviderSessionId) {
         try {
           const resumed = (await conn.agent.request("session/resume", {
             sessionId: ctx.request.resumeProviderSessionId,
@@ -943,10 +996,13 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         configOptions: configOptions.length > 0 ? configOptions : undefined,
       });
 
-      const effectivePrompt = composeEffectivePrompt(
-        ctx.request.prompt,
-        ctx.request.deltaContextMd,
-      );
+      const effectiveDeltaContext = usedForkFallback
+        ? [ctx.request.forkFallbackContextMd, ctx.request.deltaContextMd]
+            .filter((part): part is string => Boolean(part && part.trim().length > 0))
+            .join("\n\n") || null
+        : ctx.request.deltaContextMd;
+
+      const effectivePrompt = composeEffectivePrompt(ctx.request.prompt, effectiveDeltaContext);
 
       const promptRes = (await conn.agent.request("session/prompt", {
         sessionId,

@@ -897,10 +897,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       set((s) => {
         const idx = s.tasks.findIndex((t) => t.id === taskId);
         const prev = idx >= 0 ? s.tasks[idx] : undefined;
-        const mergedRuns =
+        const activeIds = detailed.runIndex ? new Set(detailed.runIndex.map((r) => r.id)) : null;
+        const retainedPrevRuns =
           prev && s.loadedTaskDetails[taskId]
-            ? mergeTaskRunsAscending(prev.runs, detailed.runs)
-            : detailed.runs;
+            ? activeIds
+              ? prev.runs.filter((r) => activeIds.has(r.id))
+              : prev.runs
+            : null;
+        const mergedRuns = retainedPrevRuns
+          ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
+          : detailed.runs;
         const totalRuns = detailed.totalRuns ?? mergedRuns.length;
         const nextTask: TaskDetail = {
           ...detailed,
@@ -1134,10 +1140,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         if (selectedDetailRes && summaryTask.id === selectedDetailRes.task.id) {
           const detailed = selectedDetailRes.task;
           const prev = prevById.get(detailed.id);
-          const mergedRuns =
+          const activeIds = detailed.runIndex ? new Set(detailed.runIndex.map((r) => r.id)) : null;
+          const retainedPrevRuns =
             prev && s.loadedTaskDetails[detailed.id]
-              ? mergeTaskRunsAscending(prev.runs, detailed.runs)
-              : detailed.runs;
+              ? activeIds
+                ? prev.runs.filter((r) => activeIds.has(r.id))
+                : prev.runs
+              : null;
+          const mergedRuns = retainedPrevRuns
+            ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
+            : detailed.runs;
           const totalRuns = detailed.totalRuns ?? mergedRuns.length;
           nextLoadedDetails[detailed.id] = true;
           return {

@@ -19,6 +19,8 @@ import {
   RepoMountKindSchema,
   RepoSourceModeSchema,
   RepoVcsKindSchema,
+  RewindRepoPreviewSchema,
+  RunCheckpointRepoSnapshotSchema,
   RunRoleSchema,
   RunTriggerKindSchema,
   type TaskRepoDiff,
@@ -275,6 +277,11 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
     cachedInputTokens: z.number().int().optional(),
   }),
   z.object({
+    kind: z.literal("cursor"),
+    cursorId: z.string(),
+    canFork: z.boolean().default(false),
+  }),
+  z.object({
     kind: z.literal("finished"),
     stopReason: z.string(),
     summary: z.string().optional(),
@@ -433,6 +440,9 @@ export const NodeExecuteRunRequestSchema = z.object({
   permissionMode: PermissionModeSchema.default("auto_edits"),
   providerOptions: z.record(z.string(), z.string()).default({}),
   resumeProviderSessionId: z.string().nullable().default(null),
+  forkFromSessionId: z.string().nullable().optional(),
+  forkCursorId: z.string().nullable().optional(),
+  forkFallbackContextMd: z.string().nullable().optional(),
   deltaContextMd: z.string().nullable().default(null),
   env: z.record(z.string(), z.string()).default({}),
   hostEnv: z.record(z.string(), z.string()).default({}),
@@ -722,6 +732,71 @@ export const NodeTerminalExitEventSchema = z.object({
 });
 export type NodeTerminalExitEvent = z.infer<typeof NodeTerminalExitEventSchema>;
 
+export const RewindRunInputSchema = z.object({
+  prompt: z.string().min(1),
+  restoreCode: z.boolean().default(true),
+  profileId: z.string().min(1).max(64).optional(),
+  agentId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  cwdScope: z.string().min(1).optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  providerOptions: z.record(z.string(), z.string()).optional(),
+});
+export type RewindRunInput = z.infer<typeof RewindRunInputSchema>;
+
+export const NodeCheckpointMountSpecSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  worktreePath: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
+  branchName: z.string(),
+});
+export type NodeCheckpointMountSpec = z.infer<typeof NodeCheckpointMountSpecSchema>;
+
+export const NodeCaptureCheckpointRequestSchema = z.object({
+  taskId: z.string(),
+  checkpointId: z.string(),
+  mounts: z.array(NodeCheckpointMountSpecSchema),
+});
+export type NodeCaptureCheckpointRequest = z.infer<typeof NodeCaptureCheckpointRequestSchema>;
+
+export const NodeCaptureCheckpointResultSchema = z.object({
+  repos: z.array(RunCheckpointRepoSnapshotSchema),
+});
+export type NodeCaptureCheckpointResult = z.infer<typeof NodeCaptureCheckpointResultSchema>;
+
+export const NodeInspectCheckpointDiffRequestSchema = z.object({
+  taskId: z.string(),
+  snapshots: z.array(RunCheckpointRepoSnapshotSchema),
+});
+export type NodeInspectCheckpointDiffRequest = z.infer<
+  typeof NodeInspectCheckpointDiffRequestSchema
+>;
+
+export const NodeInspectCheckpointDiffResultSchema = z.object({
+  repos: z.array(RewindRepoPreviewSchema),
+});
+export type NodeInspectCheckpointDiffResult = z.infer<typeof NodeInspectCheckpointDiffResultSchema>;
+
+export const NodeRestoreCheckpointRequestSchema = z.object({
+  taskId: z.string(),
+  snapshots: z.array(RunCheckpointRepoSnapshotSchema),
+});
+export type NodeRestoreCheckpointRequest = z.infer<typeof NodeRestoreCheckpointRequestSchema>;
+
+export const NodeRestoreCheckpointResultSchema = z.object({
+  restoredSlugs: z.array(z.string()),
+  skippedSlugs: z.array(z.object({ mountSlug: z.string(), reason: z.string() })),
+});
+export type NodeRestoreCheckpointResult = z.infer<typeof NodeRestoreCheckpointResultSchema>;
+
+export const NodePruneCheckpointsRequestSchema = z.object({
+  taskId: z.string(),
+  worktreePaths: z.array(z.string()),
+});
+export type NodePruneCheckpointsRequest = z.infer<typeof NodePruneCheckpointsRequestSchema>;
+
 export interface NodeTerminalEventListener {
   onOutput: (event: NodeTerminalOutputEvent) => void;
   onExit: (event: NodeTerminalExitEvent) => void;
@@ -782,6 +857,12 @@ export interface NodeExecutor {
   shipMount?(input: NodeShipMountRequest): Promise<NodeShipMountResult>;
   listTaskFiles?(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult>;
   readTaskFile?(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult>;
+  captureCheckpoint?(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult>;
+  inspectCheckpointDiff?(
+    input: NodeInspectCheckpointDiffRequest,
+  ): Promise<NodeInspectCheckpointDiffResult>;
+  restoreCheckpoint?(input: NodeRestoreCheckpointRequest): Promise<NodeRestoreCheckpointResult>;
+  pruneTaskCheckpoints?(input: NodePruneCheckpointsRequest): Promise<void>;
   executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,

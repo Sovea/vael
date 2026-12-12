@@ -367,6 +367,44 @@ CREATE INDEX IF NOT EXISTS idx_runs_token_hash ON runs(run_token_hash) WHERE run
 CREATE INDEX IF NOT EXISTS events_run_seq_idx ON events(run_id, seq) WHERE run_id IS NOT NULL;
 `,
   },
+  {
+    version: 15,
+    name: "015_turn_checkpoints_and_rewind",
+    sql: `
+ALTER TABLE runs ADD COLUMN provider_cursor_before TEXT;
+ALTER TABLE runs ADD COLUMN superseded_by_rewind_id TEXT;
+
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+  id         TEXT PRIMARY KEY,
+  task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id     TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  kind       TEXT NOT NULL,
+  repos_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS run_checkpoints_task_run_idx
+  ON run_checkpoints(task_id, run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS task_rewinds (
+  id                     TEXT PRIMARY KEY,
+  task_id                TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  target_run_id          TEXT NOT NULL,
+  replacement_run_id     TEXT,
+  restored_checkpoint_id TEXT,
+  safety_checkpoint_id   TEXT,
+  code_restored          INTEGER NOT NULL DEFAULT 0,
+  session_mode           TEXT NOT NULL DEFAULT 'context_replay',
+  superseded_count       INTEGER NOT NULL DEFAULT 0,
+  prev_sessions_json     TEXT NOT NULL DEFAULT '[]',
+  undone_at              INTEGER,
+  created_at             INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS task_rewinds_task_idx
+  ON task_rewinds(task_id, created_at);
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

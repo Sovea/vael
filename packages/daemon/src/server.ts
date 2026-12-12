@@ -40,6 +40,7 @@ import {
   RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
   RespondPermissionInputSchema,
+  RewindRunInputSchema,
   ShipMountInputSchema,
   StartAgentAuthInputSchema,
   StartRunInputSchema,
@@ -523,6 +524,27 @@ export class VaelServer {
     app.post("/api/runs/:runId/retry", async (c) => {
       const run = await this.controlPlane.retryRun(c.req.param("runId"));
       return c.json({ run }, 201);
+    });
+
+    app.get("/api/runs/:runId/rewind-preview", async (c) => {
+      const preview = await this.controlPlane.getRunRewindPreview(c.req.param("runId"));
+      return c.json({ preview });
+    });
+
+    app.post("/api/runs/:runId/rewind", async (c) => {
+      const body = RewindRunInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.rewindFromRun(c.req.param("runId"), body);
+      return c.json(result, 201);
+    });
+
+    app.get("/api/rewinds/:rewindId/undo-preview", async (c) => {
+      const preview = await this.controlPlane.getUndoRewindPreview(c.req.param("rewindId"));
+      return c.json({ preview });
+    });
+
+    app.post("/api/rewinds/:rewindId/undo", async (c) => {
+      const result = await this.controlPlane.undoRewind(c.req.param("rewindId"));
+      return c.json(result);
     });
 
     app.post("/api/decisions/:id/respond", async (c) => {

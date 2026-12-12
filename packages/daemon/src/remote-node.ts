@@ -9,6 +9,8 @@ import {
   type InspectedLocalRepo,
   type MountGitStatus,
   type NodeAckRunEventsRequest,
+  type NodeCaptureCheckpointRequest,
+  type NodeCaptureCheckpointResult,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeCloneRepoRequest,
@@ -20,17 +22,22 @@ import {
   type NodeExecutor,
   type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
+  type NodeInspectCheckpointDiffRequest,
+  type NodeInspectCheckpointDiffResult,
   type NodeListTaskFilesRequest,
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeOpenTerminalRequest,
+  type NodePruneCheckpointsRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReattachRunRequest,
   type NodeReattachRunResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeRestoreCheckpointRequest,
+  type NodeRestoreCheckpointResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
@@ -327,6 +334,24 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
     return this.call<NodeReadTaskFileResult>("node.readTaskFile", input, 30_000);
+  }
+
+  captureCheckpoint(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult> {
+    return this.call<NodeCaptureCheckpointResult>("node.captureCheckpoint", input, 60_000);
+  }
+
+  inspectCheckpointDiff(
+    input: NodeInspectCheckpointDiffRequest,
+  ): Promise<NodeInspectCheckpointDiffResult> {
+    return this.call<NodeInspectCheckpointDiffResult>("node.inspectCheckpointDiff", input, 60_000);
+  }
+
+  restoreCheckpoint(input: NodeRestoreCheckpointRequest): Promise<NodeRestoreCheckpointResult> {
+    return this.call<NodeRestoreCheckpointResult>("node.restoreCheckpoint", input, 60_000);
+  }
+
+  async pruneTaskCheckpoints(input: NodePruneCheckpointsRequest): Promise<void> {
+    await this.call("node.pruneTaskCheckpoints", input, 30_000);
   }
 
   startRun(input: NodeExecuteRunRequest): Promise<{ accepted: boolean }> {

@@ -623,6 +623,23 @@ export class VaelNodeWsClient {
         return await this.localNode.readTaskFile(
           params as import("@vael/shared").NodeReadTaskFileRequest,
         );
+      case "node.captureCheckpoint":
+        return await this.localNode.captureCheckpoint(
+          params as import("@vael/shared").NodeCaptureCheckpointRequest,
+        );
+      case "node.inspectCheckpointDiff":
+        return await this.localNode.inspectCheckpointDiff(
+          params as import("@vael/shared").NodeInspectCheckpointDiffRequest,
+        );
+      case "node.restoreCheckpoint":
+        return await this.localNode.restoreCheckpoint(
+          params as import("@vael/shared").NodeRestoreCheckpointRequest,
+        );
+      case "node.pruneTaskCheckpoints":
+        await this.localNode.pruneTaskCheckpoints(
+          params as import("@vael/shared").NodePruneCheckpointsRequest,
+        );
+        return { ok: true };
       case "node.startRun": {
         return this.startManagedRun(params as NodeExecuteRunRequest);
       }

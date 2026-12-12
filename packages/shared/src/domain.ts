@@ -224,6 +224,8 @@ export const RunRecordSchema = z.object({
   permissionMode: PermissionModeSchema.default("auto_edits"),
   providerOptions: z.record(z.string(), z.string()).default({}),
   providerSessionId: z.string().nullable(),
+  providerCursorBefore: z.string().nullable().default(null),
+  supersededByRewindId: z.string().nullable().default(null),
   currentDispatchId: z.string().nullable(),
   status: RunStatusSchema,
   waitingForRunIds: z.array(z.string()).default([]),
@@ -343,12 +345,97 @@ export const RunIndexItemSchema = z.object({
 });
 export type RunIndexItem = z.infer<typeof RunIndexItemSchema>;
 
+export const RunCheckpointKindSchema = z.enum(["pre_run", "pre_rewind"]);
+export type RunCheckpointKind = z.infer<typeof RunCheckpointKindSchema>;
+
+export const RunCheckpointRepoSnapshotSchema = z.object({
+  mountId: z.string(),
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  worktreePath: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
+  branchName: z.string(),
+  headSha: z.string().nullable(),
+  treeSha: z.string().nullable(),
+  snapshotCommitSha: z.string().nullable(),
+  refName: z.string().nullable(),
+  skippedReason: z.string().nullable().default(null),
+});
+export type RunCheckpointRepoSnapshot = z.infer<typeof RunCheckpointRepoSnapshotSchema>;
+
+export const RunCheckpointRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  runId: z.string().nullable(),
+  kind: RunCheckpointKindSchema,
+  repos: z.array(RunCheckpointRepoSnapshotSchema).default([]),
+  createdAt: z.number().int(),
+});
+export type RunCheckpointRecord = z.infer<typeof RunCheckpointRecordSchema>;
+
+export const TaskRewindSessionModeSchema = z.enum(["acp_fork", "context_replay"]);
+export type TaskRewindSessionMode = z.infer<typeof TaskRewindSessionModeSchema>;
+
+export const TaskRewindRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  targetRunId: z.string(),
+  replacementRunId: z.string().nullable(),
+  restoredCheckpointId: z.string().nullable(),
+  safetyCheckpointId: z.string().nullable(),
+  codeRestored: z.boolean(),
+  sessionMode: TaskRewindSessionModeSchema,
+  supersededCount: z.number().int().nonnegative().default(0),
+  undoneAt: z.number().int().nullable().default(null),
+  createdAt: z.number().int(),
+});
+export type TaskRewindRecord = z.infer<typeof TaskRewindRecordSchema>;
+
+export const RewindRepoPreviewSchema = z.object({
+  mountSlug: z.string(),
+  nodeId: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
+  hasChanges: z.boolean(),
+  changedFilesCount: z.number().int().nonnegative(),
+  headChanged: z.boolean(),
+  pushedAheadOfCheckpoint: z.boolean(),
+  skippedReason: z.string().nullable().default(null),
+  mountedAfterCheckpoint: z.boolean().default(false),
+});
+export type RewindRepoPreview = z.infer<typeof RewindRepoPreviewSchema>;
+
+export const RunRewindPreviewSchema = z.object({
+  runId: z.string(),
+  taskId: z.string(),
+  turnNumber: z.number().int().positive(),
+  checkpointId: z.string().nullable(),
+  hasCodeChanges: z.boolean(),
+  supersededRunCount: z.number().int().nonnegative(),
+  sessionMode: TaskRewindSessionModeSchema,
+  repos: z.array(RewindRepoPreviewSchema).default([]),
+  warnings: z.array(z.string()).default([]),
+});
+export type RunRewindPreview = z.infer<typeof RunRewindPreviewSchema>;
+
+export const UndoRewindPreviewSchema = z.object({
+  rewindId: z.string(),
+  taskId: z.string(),
+  canUndo: z.boolean(),
+  reason: z.string().nullable().default(null),
+  codeRestored: z.boolean(),
+  hasCodeChanges: z.boolean(),
+  repos: z.array(RewindRepoPreviewSchema).default([]),
+  warnings: z.array(z.string()).default([]),
+});
+export type UndoRewindPreview = z.infer<typeof UndoRewindPreviewSchema>;
+
 export const TaskDetailSchema = TaskRecordSchema.extend({
   mounts: z.array(TaskRepoRecordSchema),
   portLeases: z.array(PortLeaseSchema),
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
+  rewinds: z.array(TaskRewindRecordSchema).default([]),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),

@@ -8,7 +8,10 @@ import {
   type BrowseDirectoryResult,
   type GlobalSkillRecord,
   type InspectedLocalRepo,
+  KeyedAsyncLock,
   type MountGitStatus,
+  type NodeCaptureCheckpointRequest,
+  type NodeCaptureCheckpointResult,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeCloneRepoRequest,
@@ -18,15 +21,20 @@ import {
   type NodeExecutor,
   type NodeGetMountGitStatusRequest,
   type NodeGetRepoDiffRequest,
+  type NodeInspectCheckpointDiffRequest,
+  type NodeInspectCheckpointDiffResult,
   type NodeListTaskFilesRequest,
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeOpenTerminalRequest,
+  type NodePruneCheckpointsRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeRestoreCheckpointRequest,
+  type NodeRestoreCheckpointResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
@@ -41,6 +49,12 @@ import {
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import {
+  captureWorkspaceCheckpoint,
+  inspectCheckpointDiff,
+  pruneTaskCheckpoints,
+  restoreWorkspaceCheckpoint,
+} from "./checkpoints.js";
 import { collectWorktreeDiff } from "./diff.js";
 import {
   AcpAgentAdapter,
@@ -79,6 +93,7 @@ export class LocalInProcessNode implements NodeExecutor {
   readonly mockAdapter: MockProviderAdapter | null;
   private readonly enableMockAgent: boolean;
   private readonly adapters: AgentRuntimeAdapter[];
+  private readonly checkpointLock = new KeyedAsyncLock();
 
   constructor(options: LocalNodeOptions) {
     this.enableMockAgent =
@@ -268,6 +283,24 @@ export class LocalInProcessNode implements NodeExecutor {
 
   readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
     return readNodeTaskFile(this.worktreeManager.dataDir, input);
+  }
+
+  captureCheckpoint(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult> {
+    return captureWorkspaceCheckpoint(input, this.checkpointLock);
+  }
+
+  inspectCheckpointDiff(
+    input: NodeInspectCheckpointDiffRequest,
+  ): Promise<NodeInspectCheckpointDiffResult> {
+    return inspectCheckpointDiff(input, this.checkpointLock);
+  }
+
+  restoreCheckpoint(input: NodeRestoreCheckpointRequest): Promise<NodeRestoreCheckpointResult> {
+    return restoreWorkspaceCheckpoint(input, this.checkpointLock);
+  }
+
+  pruneTaskCheckpoints(input: NodePruneCheckpointsRequest): Promise<void> {
+    return pruneTaskCheckpoints(input, this.checkpointLock);
   }
 
   async executeRun(

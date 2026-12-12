@@ -13,6 +13,7 @@ export async function execGit(
   args: string[],
   cwd: string,
   timeoutMs = 60_000,
+  extraEnv?: Record<string, string>,
 ): Promise<GitExecResult> {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
@@ -22,6 +23,7 @@ export async function execGit(
       env: {
         ...process.env,
         GIT_TERMINAL_PROMPT: "0",
+        ...extraEnv,
       },
     });
     return { stdout: stdout.trim(), stderr: stderr.trim() };
