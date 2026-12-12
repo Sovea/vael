@@ -662,6 +662,71 @@ export const NodeDrainResultSchema = z.object({
 });
 export type NodeDrainResult = z.infer<typeof NodeDrainResultSchema>;
 
+// --- Interactive Terminal (PTY on Execution Node) ---
+
+export const TerminalSessionStatusSchema = z.enum(["running", "exited"]);
+export type TerminalSessionStatus = z.infer<typeof TerminalSessionStatusSchema>;
+
+export const TerminalSessionRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  nodeId: z.string(),
+  title: z.string(),
+  cwdScope: z.string(),
+  cwdPath: z.string(),
+  shell: z.string(),
+  cols: z.number().int().positive(),
+  rows: z.number().int().positive(),
+  status: TerminalSessionStatusSchema,
+  exitCode: z.number().int().nullable(),
+  createdAt: z.number().int(),
+  exitedAt: z.number().int().nullable(),
+});
+export type TerminalSessionRecord = z.infer<typeof TerminalSessionRecordSchema>;
+
+export const CreateTerminalInputSchema = z.object({
+  cwdScope: z.string().default("."),
+  title: z.string().max(80).optional(),
+  cols: z.number().int().min(10).max(500).default(100),
+  rows: z.number().int().min(4).max(200).default(28),
+  nodeId: z.string().optional(),
+});
+export type CreateTerminalInput = z.infer<typeof CreateTerminalInputSchema>;
+
+export const NodeOpenTerminalRequestSchema = z.object({
+  sessionId: z.string(),
+  taskId: z.string(),
+  cwdScope: z.string().default("."),
+  title: z.string().optional(),
+  cols: z.number().int().min(10).max(500).default(100),
+  rows: z.number().int().min(4).max(200).default(28),
+});
+export type NodeOpenTerminalRequest = z.infer<typeof NodeOpenTerminalRequestSchema>;
+
+export const NodeTerminalAttachResultSchema = z.object({
+  session: TerminalSessionRecordSchema,
+  replayBase64: z.string(),
+});
+export type NodeTerminalAttachResult = z.infer<typeof NodeTerminalAttachResultSchema>;
+
+export const NodeTerminalOutputEventSchema = z.object({
+  sessionId: z.string(),
+  dataBase64: z.string(),
+});
+export type NodeTerminalOutputEvent = z.infer<typeof NodeTerminalOutputEventSchema>;
+
+export const NodeTerminalExitEventSchema = z.object({
+  sessionId: z.string(),
+  exitCode: z.number().int().nullable(),
+  exitedAt: z.number().int(),
+});
+export type NodeTerminalExitEvent = z.infer<typeof NodeTerminalExitEventSchema>;
+
+export interface NodeTerminalEventListener {
+  onOutput: (event: NodeTerminalOutputEvent) => void;
+  onExit: (event: NodeTerminalExitEvent) => void;
+}
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo>;
@@ -732,6 +797,14 @@ export interface NodeExecutor {
     response: RespondPermissionInput,
   ): Promise<void>;
   cancelRun(runId: string): Promise<void>;
+  openTerminal?(input: NodeOpenTerminalRequest): Promise<TerminalSessionRecord>;
+  listTerminals?(taskId?: string): Promise<TerminalSessionRecord[]>;
+  attachTerminal?(sessionId: string): Promise<NodeTerminalAttachResult>;
+  writeTerminal?(sessionId: string, dataBase64: string): Promise<void>;
+  resizeTerminal?(sessionId: string, cols: number, rows: number): Promise<void>;
+  closeTerminal?(sessionId: string): Promise<void>;
+  closeTaskTerminals?(taskId: string): Promise<void>;
+  subscribeTerminalEvents?(listener: NodeTerminalEventListener): () => void;
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult>;
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult>;
 }

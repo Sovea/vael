@@ -1414,6 +1414,8 @@ export function TaskDetailView({
   onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
+  terminalOpen,
+  onToggleTerminal,
   onOpenInspectorTool,
   onOpenPreview,
   mountOpen,
@@ -1425,6 +1427,8 @@ export function TaskDetailView({
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  terminalOpen: boolean;
+  onToggleTerminal: () => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
   onOpenPreview: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
   mountOpen: boolean;
@@ -1443,6 +1447,9 @@ export function TaskDetailView({
   const repoStacks = useVaelStore((s) => s.repoStacks);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const runningTerminalCount = useVaelStore(
+    (s) => (s.terminalsByTask[task.id] ?? []).filter((t) => t.status === "running").length,
+  );
 
   const promptCatalog = useMemo<PromptReferenceCatalog>(() => {
     const slashCommands = agents.flatMap((a) => a.commands ?? []);
@@ -2625,12 +2632,25 @@ export function TaskDetailView({
 
             <button
               type="button"
+              className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost}`}
+              title="Toggle terminal (Ctrl+`)"
+              onClick={onToggleTerminal}
+            >
+              <Terminal size={14} />
+              <span className={styles.headerBtnLabel}>Terminal</span>
+              {runningTerminalCount > 0 && (
+                <span className={ui.countPill}>{runningTerminalCount}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
               className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost}`}
               title={inspectorOpen ? "Hide side panel" : "Show side panel"}
               onClick={onToggleInspector}
             >
               <PanelRight size={14} />
-              <span>Panel</span>
+              <span className={styles.headerBtnLabel}>Panel</span>
               {inspectorTabs.length > 0 ? (
                 <span className={ui.countPill}>{inspectorTabs.length}</span>
               ) : (

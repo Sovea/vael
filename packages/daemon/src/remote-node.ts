@@ -24,6 +24,7 @@ import {
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodeOpenTerminalRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReattachRunRequest,
@@ -32,6 +33,10 @@ import {
   type NodeReconcileResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
+  type NodeTerminalAttachResult,
+  type NodeTerminalEventListener,
+  type NodeTerminalExitEvent,
+  type NodeTerminalOutputEvent,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -39,6 +44,7 @@ import {
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
   type TaskRepoDiff,
+  type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
 import type { WebSocket } from "ws";
@@ -72,6 +78,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     (progress: AgentSetupProgress) => void
   >();
   private readonly authStateListeners = new Map<string, (state: AuthSessionState) => void>();
+  private readonly terminalEventListeners = new Set<NodeTerminalEventListener>();
 
   constructor(descriptor: NodeDescriptor, ws: WebSocket) {
     this.descriptor = { ...descriptor, transport: "ws" };
@@ -129,6 +136,18 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
   }
 
+  handleTerminalOutputNotification(event: NodeTerminalOutputEvent): void {
+    for (const listener of this.terminalEventListeners) {
+      listener.onOutput(event);
+    }
+  }
+
+  handleTerminalExitNotification(event: NodeTerminalExitEvent): void {
+    for (const listener of this.terminalEventListeners) {
+      listener.onExit(event);
+    }
+  }
+
   rejectAllPending(): void {
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
@@ -143,6 +162,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     this.permissionListeners.clear();
     this.installProgressListeners.clear();
     this.authStateListeners.clear();
+    this.terminalEventListeners.clear();
   }
 
   private call<T>(method: string, params: unknown, timeoutMs = 120_000): Promise<T> {
@@ -352,6 +372,41 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   async cancelRun(runId: string): Promise<void> {
     await this.call("node.cancelRun", { runId });
+  }
+
+  openTerminal(input: NodeOpenTerminalRequest): Promise<TerminalSessionRecord> {
+    return this.call<TerminalSessionRecord>("node.openTerminal", input, 30_000);
+  }
+
+  listTerminals(taskId?: string): Promise<TerminalSessionRecord[]> {
+    return this.call<TerminalSessionRecord[]>("node.listTerminals", { taskId }, 15_000);
+  }
+
+  attachTerminal(sessionId: string): Promise<NodeTerminalAttachResult> {
+    return this.call<NodeTerminalAttachResult>("node.attachTerminal", { sessionId }, 15_000);
+  }
+
+  async writeTerminal(sessionId: string, dataBase64: string): Promise<void> {
+    await this.call("node.writeTerminal", { sessionId, dataBase64 }, 15_000);
+  }
+
+  async resizeTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
+    await this.call("node.resizeTerminal", { sessionId, cols, rows }, 15_000);
+  }
+
+  async closeTerminal(sessionId: string): Promise<void> {
+    await this.call("node.closeTerminal", { sessionId }, 15_000);
+  }
+
+  async closeTaskTerminals(taskId: string): Promise<void> {
+    await this.call("node.closeTaskTerminals", { taskId }, 15_000);
+  }
+
+  subscribeTerminalEvents(listener: NodeTerminalEventListener): () => void {
+    this.terminalEventListeners.add(listener);
+    return () => {
+      this.terminalEventListeners.delete(listener);
+    };
   }
 
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {

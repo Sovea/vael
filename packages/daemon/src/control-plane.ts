@@ -21,6 +21,7 @@ import {
   type CloseTaskInput,
   type CreateRepoInput,
   type CreateTaskInput,
+  type CreateTerminalInput,
   type CrossRepoContractHint,
   createPrefixedId,
   createTaskId,
@@ -47,6 +48,7 @@ import {
   type NodeRecord,
   type NodeRepoRecord,
   type NodeShipMountResult,
+  type NodeTerminalAttachResult,
   type NormalizedRunEvent,
   type OutboxCommandRecord,
   type PendingPermissionRequest,
@@ -89,6 +91,7 @@ import {
   type TaskRepoDiff,
   type TaskRepoRecord,
   type TaskStatus,
+  type TerminalSessionRecord,
   type UpdateRepoInput,
   type UpdateTaskInput,
   type UpsertAgentProfileInput,
@@ -280,6 +283,7 @@ export class VaelControlPlane {
   private readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
+  private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
   private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly autoResumedRunIds = new Set<string>();
   private readonly localNodeId: string;
@@ -2879,6 +2883,141 @@ export class VaelControlPlane {
       throw lastNotFoundErr;
     }
     throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+  }
+
+  async openTaskTerminal(
+    taskId: string,
+    input: CreateTerminalInput,
+  ): Promise<TerminalSessionRecord> {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    const cwdScope = input.cwdScope || ".";
+    const candidateNodes = this.resolveTaskFileNodeIds(taskId, cwdScope, input.nodeId);
+    const targetNodeId = candidateNodes.find((id) => this.executors.has(id)) ?? candidateNodes[0];
+    if (!targetNodeId) {
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `No online execution node available for task '${taskId}'`,
+      );
+    }
+    const executor = this.getOnlineExecutor(targetNodeId);
+    if (!executor.openTerminal) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${targetNodeId}' does not support interactive terminals`,
+      );
+    }
+
+    const lease = this.sqlite.transaction(() =>
+      this.ensurePortLeaseInTx(targetNodeId, taskId, Date.now()),
+    )();
+    await executor.ensureTaskWorkspace({
+      taskId,
+      specMd: task.specMd,
+      portSlot: {
+        slotId: lease.slotId,
+        portBase: lease.portBase,
+        portEnd: lease.portEnd,
+      },
+    });
+
+    const sessionId = createPrefixedId("term");
+    const session = await executor.openTerminal({
+      sessionId,
+      taskId,
+      cwdScope,
+      title: input.title,
+      cols: input.cols,
+      rows: input.rows,
+    });
+    this.terminalSessionRoutes.set(session.id, { taskId, nodeId: targetNodeId });
+    return session;
+  }
+
+  async listTaskTerminals(taskId: string): Promise<TerminalSessionRecord[]> {
+    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    const results: TerminalSessionRecord[] = [];
+    for (const [nodeId, executor] of this.executors.entries()) {
+      if (!executor.listTerminals) continue;
+      try {
+        const list = await executor.listTerminals(taskId);
+        for (const item of list) {
+          this.terminalSessionRoutes.set(item.id, { taskId, nodeId });
+          results.push(item);
+        }
+      } catch {
+        // Skip transiently unreachable remote nodes
+      }
+    }
+    results.sort((a, b) => a.createdAt - b.createdAt);
+    return results;
+  }
+
+  async resolveTerminalExecutor(
+    taskId: string,
+    sessionId: string,
+  ): Promise<{ nodeId: string; executor: NodeExecutor }> {
+    const cached = this.terminalSessionRoutes.get(sessionId);
+    if (cached) {
+      if (cached.taskId !== taskId) {
+        throw new VaelError(
+          "FORBIDDEN",
+          `Terminal '${sessionId}' does not belong to task '${taskId}'`,
+        );
+      }
+      const executor = this.executors.get(cached.nodeId);
+      if (executor) {
+        return { nodeId: cached.nodeId, executor };
+      }
+    }
+
+    // Rediscover across online executors (handles hub restarts where vael-node kept PTYs alive)
+    const discovered = await this.listTaskTerminals(taskId);
+    const match = discovered.find((s) => s.id === sessionId);
+    if (match) {
+      const executor = this.executors.get(match.nodeId);
+      if (executor) {
+        return { nodeId: match.nodeId, executor };
+      }
+    }
+
+    throw new VaelError(
+      "NOT_FOUND",
+      `Terminal session '${sessionId}' not found for task '${taskId}'`,
+    );
+  }
+
+  async attachTaskTerminal(
+    taskId: string,
+    sessionId: string,
+  ): Promise<{ attach: NodeTerminalAttachResult; executor: NodeExecutor }> {
+    const { nodeId, executor } = await this.resolveTerminalExecutor(taskId, sessionId);
+    if (!executor.attachTerminal) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${nodeId}' does not support interactive terminals`,
+      );
+    }
+    const attach = await executor.attachTerminal(sessionId);
+    return { attach, executor };
+  }
+
+  async closeTaskTerminal(taskId: string, sessionId: string): Promise<void> {
+    try {
+      const { executor } = await this.resolveTerminalExecutor(taskId, sessionId);
+      await executor.closeTerminal?.(sessionId);
+    } catch (err) {
+      if (!(err instanceof VaelError && err.code === "NOT_FOUND")) {
+        throw err;
+      }
+    } finally {
+      this.terminalSessionRoutes.delete(sessionId);
+    }
   }
 
   async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
@@ -5545,6 +5684,18 @@ export class VaelControlPlane {
 
       this.emitEvents(emitted);
       await this.flushOutbox();
+      for (const executor of this.executors.values()) {
+        try {
+          await executor.closeTaskTerminals?.(taskId);
+        } catch {
+          // Non-fatal: task cleanup also reaps terminal processes
+        }
+      }
+      for (const [sid, route] of this.terminalSessionRoutes.entries()) {
+        if (route.taskId === taskId) {
+          this.terminalSessionRoutes.delete(sid);
+        }
+      }
       return this.getTask(taskId);
     });
   }

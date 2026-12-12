@@ -26,6 +26,7 @@ import type {
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
+  TerminalSessionRecord,
   UpdateRepoInput,
   UpsertAgentProfileInput,
   UpsertRepoEdgeInput,
@@ -292,6 +293,25 @@ export const vaelApi = {
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/files/read`,
       input,
+    ),
+  listTaskTerminals: (taskId: string) =>
+    apiFetch<{ terminals: TerminalSessionRecord[] }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}/terminals`,
+    ),
+  createTaskTerminal: (
+    taskId: string,
+    input?: { cwdScope?: string; title?: string; cols?: number; rows?: number; nodeId?: string },
+  ) =>
+    apiFetch<{ terminal: TerminalSessionRecord }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/terminals`,
+      input ?? {},
+    ),
+  closeTaskTerminal: (taskId: string, sessionId: string) =>
+    apiFetch<{ ok: boolean }>(
+      "DELETE",
+      `/api/tasks/${encodeURIComponent(taskId)}/terminals/${encodeURIComponent(sessionId)}`,
     ),
   getTaskShipStatus: (taskId: string) =>
     apiFetch<{ statuses: MountGitStatus[] }>(

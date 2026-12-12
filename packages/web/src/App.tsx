@@ -18,7 +18,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getDesktopBridge } from "./bridge/desktop.js";
 import { AddRepoDialog } from "./components/AddRepoDialog.js";
 import { CommandPalette } from "./components/CommandPalette.js";
@@ -26,6 +26,7 @@ import { DraftTaskView } from "./components/DraftTaskView.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
+import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -149,7 +150,12 @@ export function App() {
   const nav = useVaelStore((s) => s.nav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
+  const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
   const openPreviewTab = useVaelStore((s) => s.openPreviewTab);
+  const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
+  const loadTaskTerminals = useVaelStore((s) => s.loadTaskTerminals);
+  const createTaskTerminal = useVaelStore((s) => s.createTaskTerminal);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const tasks = useVaelStore((s) => s.tasks);
@@ -168,6 +174,8 @@ export function App() {
   const connectWebSocket = useVaelStore((s) => s.connectWebSocket);
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [bottomTerminalOpen, setBottomTerminalOpen] = useState(false);
+  const toggleTerminalRef = useRef<() => void>(() => {});
   const [autoCollapsedForInspector, setAutoCollapsedForInspector] = useState(false);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.matchMedia("(max-width: 900px)").matches : false,
@@ -304,6 +312,9 @@ export function App() {
       ) {
         e.preventDefault();
         handleNewTaskClick();
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`") {
+        e.preventDefault();
+        toggleTerminalRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -504,6 +515,20 @@ export function App() {
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
 
+  // Discover any live PTY terminals on vael-node whenever the active task changes
+  useEffect(() => {
+    if (!selectedTask?.id) return;
+    void loadTaskTerminals(selectedTask.id);
+  }, [selectedTask?.id, loadTaskTerminals]);
+
+  const activeRightTab =
+    inspectorTabs.find((t) => t.id === activeInspectorTabId) ?? inspectorTabs[0] ?? null;
+  const effectiveTerminalDock = isNarrowViewport ? "bottom" : uiPreferences.terminalDock;
+  const terminalDockedRightOpen =
+    effectiveTerminalDock === "right" && inspectorOpen && activeRightTab?.tool === "terminal";
+  const terminalDockedBottomOpen = effectiveTerminalDock === "bottom" && bottomTerminalOpen;
+  const isTerminalVisible = terminalDockedRightOpen || terminalDockedBottomOpen;
+
   function maybeAutoCollapseSidebarForInspector() {
     const compactDesktop =
       typeof window !== "undefined" && !isNarrowViewport && window.innerWidth < 1280;
@@ -516,6 +541,9 @@ export function App() {
     setInspectorOpen((prev) => {
       const next = !prev;
       if (next) {
+        if (isNarrowViewport) {
+          setBottomTerminalOpen(false);
+        }
         maybeAutoCollapseSidebarForInspector();
       } else {
         setAutoCollapsedForInspector(false);
@@ -530,10 +558,84 @@ export function App() {
   }
 
   function openInspectorTool(tool: InspectorToolId) {
+    if (tool === "terminal" && effectiveTerminalDock === "bottom") {
+      if (isNarrowViewport) closeInspector();
+      setBottomTerminalOpen(true);
+      return;
+    }
+    if (isNarrowViewport) {
+      setBottomTerminalOpen(false);
+    }
     openInspectorTab(tool);
     setInspectorOpen(true);
     maybeAutoCollapseSidebarForInspector();
   }
+
+  function toggleTerminal() {
+    if (!selectedTask) return;
+    if (effectiveTerminalDock === "bottom") {
+      setBottomTerminalOpen((v) => {
+        const next = !v;
+        if (next && isNarrowViewport) {
+          closeInspector();
+        }
+        return next;
+      });
+      return;
+    }
+    if (inspectorOpen && activeRightTab?.tool === "terminal") {
+      closeInspector();
+    } else {
+      openInspectorTab("terminal");
+      setInspectorOpen(true);
+      maybeAutoCollapseSidebarForInspector();
+    }
+  }
+
+  function toggleTerminalDock() {
+    if (isNarrowViewport) {
+      closeInspector();
+      setBottomTerminalOpen(true);
+      return;
+    }
+    if (uiPreferences.terminalDock === "right") {
+      setUiPreferences({ terminalDock: "bottom" });
+      const termTab = inspectorTabs.find((t) => t.tool === "terminal");
+      const otherTabsCount = inspectorTabs.filter((t) => t.tool !== "terminal").length;
+      if (termTab) {
+        closeInspectorTab(termTab.id);
+      }
+      if (otherTabsCount === 0) {
+        closeInspector();
+      }
+      setBottomTerminalOpen(true);
+    } else {
+      setUiPreferences({ terminalDock: "right" });
+      setBottomTerminalOpen(false);
+      openInspectorTab("terminal");
+      setInspectorOpen(true);
+      maybeAutoCollapseSidebarForInspector();
+    }
+  }
+
+  function openTerminalInScope(cwdScope: string, title?: string) {
+    if (!selectedTask) return;
+    const isNarrow = typeof window !== "undefined" && window.innerWidth <= 900;
+    const estCols = isNarrow ? Math.max(24, Math.floor((window.innerWidth - 20) / 6.95)) : 100;
+    void createTaskTerminal(selectedTask.id, { cwdScope, title, cols: estCols, rows: 24 }).catch(
+      () => {},
+    );
+    if (effectiveTerminalDock === "bottom") {
+      if (isNarrowViewport) closeInspector();
+      setBottomTerminalOpen(true);
+    } else {
+      openInspectorTab("terminal");
+      setInspectorOpen(true);
+      maybeAutoCollapseSidebarForInspector();
+    }
+  }
+
+  toggleTerminalRef.current = toggleTerminal;
 
   function openPreviewInInspector(
     payload: InspectorPreviewPayload,
@@ -1213,18 +1315,55 @@ export function App() {
           >
             <section className={layout.detailCol}>
               {selectedTask ? (
-                <TaskDetailView
-                  task={selectedTask}
-                  sidebarCollapsed={effectiveSidebarCollapsed}
-                  hasSidebarAlert={allNeedsDecisionTasks.length > 0}
-                  onToggleSidebar={toggleSidebar}
-                  inspectorOpen={inspectorOpen}
-                  onToggleInspector={toggleInspector}
-                  onOpenInspectorTool={openInspectorTool}
-                  onOpenPreview={openPreviewInInspector}
-                  mountOpen={mountOpen}
-                  setMountOpen={setMountOpen}
-                />
+                <>
+                  <div
+                    style={{
+                      flex: 1,
+                      minHeight: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <TaskDetailView
+                      task={selectedTask}
+                      sidebarCollapsed={effectiveSidebarCollapsed}
+                      hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+                      onToggleSidebar={toggleSidebar}
+                      inspectorOpen={inspectorOpen}
+                      onToggleInspector={toggleInspector}
+                      terminalOpen={isTerminalVisible}
+                      onToggleTerminal={toggleTerminal}
+                      onOpenInspectorTool={openInspectorTool}
+                      onOpenPreview={openPreviewInInspector}
+                      mountOpen={mountOpen}
+                      setMountOpen={setMountOpen}
+                    />
+                  </div>
+                  {terminalDockedBottomOpen && (
+                    <div
+                      style={{
+                        height: isNarrowViewport
+                          ? "min(44vh, 320px)"
+                          : uiPreferences.terminalBottomHeight,
+                        flexShrink: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                      }}
+                    >
+                      <TaskTerminalWorkbench
+                        task={selectedTask}
+                        dock="bottom"
+                        allowDockToggle={!isNarrowViewport}
+                        onToggleDock={toggleTerminalDock}
+                        onCloseBottomDock={() => setBottomTerminalOpen(false)}
+                        onResizeBottomHeight={(nextH) =>
+                          setUiPreferences({ terminalBottomHeight: nextH })
+                        }
+                      />
+                    </div>
+                  )}
+                </>
               ) : !bootstrapped ? (
                 <div className={layout.stageSkeleton} aria-hidden="true">
                   {effectiveSidebarCollapsed && (
@@ -1281,6 +1420,8 @@ export function App() {
                 task={selectedTask}
                 onClose={closeInspector}
                 onOpenMountDialog={() => setMountOpen(true)}
+                onToggleTerminalDock={toggleTerminalDock}
+                onOpenTerminalInScope={openTerminalInScope}
               />
             )}
           </div>
@@ -1293,6 +1434,8 @@ export function App() {
         onOpenAddRepo={() => setAddRepoOpen(true)}
         sidebarCollapsed={effectiveSidebarCollapsed}
         onToggleSidebar={toggleSidebar}
+        onToggleTerminal={selectedTask ? toggleTerminal : undefined}
+        onToggleTerminalDock={selectedTask && !isNarrowViewport ? toggleTerminalDock : undefined}
       />
 
       <AddRepoDialog open={addRepoOpen} onOpenChange={setAddRepoOpen} />

@@ -5,12 +5,14 @@ import {
   FolderPlus,
   Layers,
   Moon,
+  PanelBottom,
   PanelLeft,
   Plus,
   Search,
   Server,
   SlidersHorizontal,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
@@ -32,12 +34,16 @@ export function CommandPalette({
   onOpenAddRepo,
   sidebarCollapsed = false,
   onToggleSidebar,
+  onToggleTerminal,
+  onToggleTerminalDock,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenAddRepo?: () => void;
   sidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
+  onToggleTerminal?: () => void;
+  onToggleTerminalDock?: () => void;
 }) {
   const tasks = useVaelStore((s) => s.tasks);
   const theme = useVaelStore((s) => s.theme);
@@ -68,6 +74,29 @@ export function CommandPalette({
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
+      ...(onToggleTerminal
+        ? [
+            {
+              id: "act:toggle-terminal",
+              group: "Actions" as const,
+              title: "Toggle terminal",
+              hint: "Ctrl+`",
+              icon: <Terminal size={14} />,
+              run: () => onToggleTerminal(),
+            },
+          ]
+        : []),
+      ...(onToggleTerminalDock
+        ? [
+            {
+              id: "act:toggle-terminal-dock",
+              group: "Actions" as const,
+              title: "Switch terminal dock (Right / Bottom)",
+              icon: <PanelBottom size={14} />,
+              run: () => onToggleTerminalDock(),
+            },
+          ]
+        : []),
       ...(onToggleSidebar
         ? [
             {
@@ -189,6 +218,8 @@ export function CommandPalette({
     onOpenAddRepo,
     sidebarCollapsed,
     onToggleSidebar,
+    onToggleTerminal,
+    onToggleTerminalDock,
   ]);
 
   const clampedIndex = items.length === 0 ? 0 : Math.min(activeIndex, items.length - 1);

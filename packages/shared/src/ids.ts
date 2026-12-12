@@ -33,7 +33,8 @@ export function createPrefixedId(
     | "cmd"
     | "auth"
     | "elc"
-    | "perm",
+    | "perm"
+    | "term",
 ): string {
   return `${prefix}_${longNano()}`;
 }

@@ -22,12 +22,15 @@ import {
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodeOpenTerminalRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
+  type NodeTerminalAttachResult,
+  type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -35,6 +38,7 @@ import {
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
   type TaskRepoDiff,
+  type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
 import { collectWorktreeDiff } from "./diff.js";
@@ -50,6 +54,7 @@ import {
   listTaskFiles as listNodeTaskFiles,
   readTaskFile as readNodeTaskFile,
 } from "./task-files.js";
+import { TerminalManager } from "./terminal-manager.js";
 import { discoverGlobalSkills } from "./workspace-projection.js";
 import { WorktreeManager } from "./worktree.js";
 
@@ -68,6 +73,7 @@ export interface LocalNodeOptions {
 export class LocalInProcessNode implements NodeExecutor {
   readonly descriptor: NodeDescriptor;
   readonly worktreeManager: WorktreeManager;
+  readonly terminalManager: TerminalManager;
   readonly acpRegistry: AcpRegistryManager;
   readonly acpAdapter: AcpAgentAdapter;
   readonly mockAdapter: MockProviderAdapter | null;
@@ -90,6 +96,11 @@ export class LocalInProcessNode implements NodeExecutor {
       maxConcurrency: options.maxConcurrency ?? 6,
     };
     this.worktreeManager = new WorktreeManager(options.dataDir);
+    this.terminalManager = new TerminalManager({
+      nodeId: this.descriptor.id,
+      getTaskDir: (taskId) => this.worktreeManager.getTaskDir(taskId),
+      getWorkspaceDir: (taskId) => this.worktreeManager.getWorkspaceDir(taskId),
+    });
     this.acpRegistry = new AcpRegistryManager(options.dataDir, {
       registryUrl: options.registryUrl,
       enableMockAgent: this.enableMockAgent,
@@ -306,7 +317,44 @@ export class LocalInProcessNode implements NodeExecutor {
     }
   }
 
+  openTerminal(input: NodeOpenTerminalRequest): Promise<TerminalSessionRecord> {
+    return this.terminalManager.openTerminal(input);
+  }
+
+  listTerminals(taskId?: string): Promise<TerminalSessionRecord[]> {
+    return Promise.resolve(this.terminalManager.listTerminals(taskId));
+  }
+
+  attachTerminal(sessionId: string): Promise<NodeTerminalAttachResult> {
+    return Promise.resolve(this.terminalManager.attachTerminal(sessionId));
+  }
+
+  writeTerminal(sessionId: string, dataBase64: string): Promise<void> {
+    this.terminalManager.writeTerminal(sessionId, dataBase64);
+    return Promise.resolve();
+  }
+
+  resizeTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
+    this.terminalManager.resizeTerminal(sessionId, cols, rows);
+    return Promise.resolve();
+  }
+
+  closeTerminal(sessionId: string): Promise<void> {
+    this.terminalManager.closeTerminal(sessionId);
+    return Promise.resolve();
+  }
+
+  closeTaskTerminals(taskId: string): Promise<void> {
+    this.terminalManager.closeTaskTerminals(taskId);
+    return Promise.resolve();
+  }
+
+  subscribeTerminalEvents(listener: NodeTerminalEventListener): () => void {
+    return this.terminalManager.subscribe(listener);
+  }
+
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+    this.terminalManager.closeTaskTerminals(input.taskId);
     return this.worktreeManager.cleanupTask(input);
   }
 

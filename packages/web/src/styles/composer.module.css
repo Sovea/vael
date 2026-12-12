@@ -838,7 +838,8 @@
     border-top: 1px solid var(--border-hairline);
   }
 
-  .capsuleEffortLabel {
+  .capsuleEffortLabel,
+  .headerBtnLabel {
     display: none;
   }
 }

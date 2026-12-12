@@ -6,5 +6,6 @@ export * from "./providers/index.js";
 export * from "./remote-client.js";
 export * from "./repo-fs.js";
 export * from "./task-files.js";
+export * from "./terminal-manager.js";
 export * from "./workspace-projection.js";
 export * from "./worktree.js";

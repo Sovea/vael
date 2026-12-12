@@ -1,0 +1,388 @@
+import { Popover } from "@base-ui/react/popover";
+import type { TaskDetail } from "@vael/shared";
+import {
+  Folder,
+  FolderGit2,
+  PanelBottom,
+  PanelRight,
+  Plus,
+  RotateCw,
+  Terminal as TerminalIcon,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type TerminalDockMode, useVaelStore } from "../store/vael-store.js";
+import prim from "../styles/primitives.module.css";
+import styles from "../styles/terminal.module.css";
+import ui from "../styles/ui.module.css";
+import { TerminalSurface } from "./TerminalSurface.js";
+
+const EMPTY_TERMINALS: never[] = [];
+
+export function TaskTerminalWorkbench({
+  task,
+  dock,
+  allowDockToggle = true,
+  onToggleDock,
+  onCloseBottomDock,
+  onResizeBottomHeight,
+}: {
+  task: TaskDetail;
+  dock: TerminalDockMode;
+  allowDockToggle?: boolean;
+  onToggleDock: () => void;
+  onCloseBottomDock?: () => void;
+  onResizeBottomHeight?: (nextHeight: number) => void;
+}) {
+  const terminals = useVaelStore((s) => s.terminalsByTask[task.id]) ?? EMPTY_TERMINALS;
+  const activeTerminalId = useVaelStore((s) => s.activeTerminalIdByTask[task.id] ?? null);
+  const loadTaskTerminals = useVaelStore((s) => s.loadTaskTerminals);
+  const createTaskTerminal = useVaelStore((s) => s.createTaskTerminal);
+  const closeTaskTerminal = useVaelStore((s) => s.closeTaskTerminal);
+  const setActiveTaskTerminal = useVaelStore((s) => s.setActiveTaskTerminal);
+  const markTerminalExited = useVaelStore((s) => s.markTerminalExited);
+
+  const [booting, setBooting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [draggingResize, setDraggingResize] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const autoSpawnedTasksRef = useRef<Set<string>>(new Set());
+
+  const estimateInitialGrid = useCallback((): { cols: number; rows: number } => {
+    const el = bodyRef.current;
+    const isNarrow = typeof window !== "undefined" && window.innerWidth <= 900;
+    const padX = isNarrow ? 20 : 28;
+    const padY = isNarrow ? 16 : 20;
+    const charW = isNarrow ? 6.95 : 7.55;
+    const rowH = isNarrow ? 16.5 : 18;
+    const availW = el
+      ? Math.max(0, el.clientWidth - padX)
+      : isNarrow
+        ? window.innerWidth - padX
+        : 680;
+    const availH = el ? Math.max(0, el.clientHeight - padY) : 220;
+    const cols = Math.max(24, Math.min(240, Math.floor(availW / charW)));
+    const rows = Math.max(8, Math.min(80, Math.floor(availH / rowH)));
+    return { cols, rows };
+  }, []);
+
+  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+
+  // Discover live terminals on vael-node; auto-spawn a fresh workspace shell on first open
+  useEffect(() => {
+    let cancelled = false;
+    setErrorMsg(null);
+    setBooting(true);
+
+    void loadTaskTerminals(task.id)
+      .then(async (list) => {
+        if (cancelled) return;
+        if (list.length === 0 && !autoSpawnedTasksRef.current.has(task.id)) {
+          autoSpawnedTasksRef.current.add(task.id);
+          try {
+            const { cols, rows } = estimateInitialGrid();
+            await createTaskTerminal(task.id, { cwdScope: ".", cols, rows });
+          } catch (err) {
+            if (!cancelled) {
+              setErrorMsg(err instanceof Error ? err.message : String(err));
+            }
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBooting(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [task.id, loadTaskTerminals, createTaskTerminal, estimateInitialGrid]);
+
+  const handleSpawnTerminal = useCallback(
+    async (cwdScope: string, title?: string) => {
+      setScopeMenuOpen(false);
+      setErrorMsg(null);
+      try {
+        const { cols, rows } = estimateInitialGrid();
+        await createTaskTerminal(task.id, { cwdScope, title, cols, rows });
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [task.id, createTaskTerminal, estimateInitialGrid],
+  );
+
+  const handleCloseSession = useCallback(
+    async (sessionId: string) => {
+      setErrorMsg(null);
+      try {
+        await closeTaskTerminal(task.id, sessionId);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [task.id, closeTaskTerminal],
+  );
+
+  const handleStartBottomResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (dock !== "bottom" || !onResizeBottomHeight) return;
+      e.preventDefault();
+      const startY = e.clientY;
+      const startHeight = e.currentTarget.parentElement?.getBoundingClientRect().height ?? 260;
+      setDraggingResize(true);
+
+      const onMove = (moveEv: PointerEvent) => {
+        const delta = startY - moveEv.clientY;
+        const maxH = Math.min(640, Math.floor(window.innerHeight * 0.62));
+        const nextH = Math.max(140, Math.min(maxH, Math.round(startHeight + delta)));
+        onResizeBottomHeight(nextH);
+      };
+
+      const onUp = () => {
+        setDraggingResize(false);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [dock, onResizeBottomHeight],
+  );
+
+  const activeSession = terminals.find((t) => t.id === activeTerminalId) ?? terminals[0] ?? null;
+
+  return (
+    <div className={styles.workbench} data-dock={dock}>
+      {dock === "bottom" && (
+        <div
+          className={styles.resizeHandle}
+          data-dragging={draggingResize ? "true" : "false"}
+          onPointerDown={handleStartBottomResize}
+          title="Drag to resize terminal"
+        />
+      )}
+
+      <div className={styles.headerBar}>
+        <div className={styles.tabStrip} role="tablist" aria-label="Task terminals">
+          {terminals.map((term) => {
+            const isActive = activeSession?.id === term.id;
+            return (
+              <div
+                key={term.id}
+                className={styles.tabItem}
+                data-active={isActive ? "true" : "false"}
+                title={`${term.cwdPath} (${term.shell})`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className={styles.tabSelectBtn}
+                  onClick={() => setActiveTaskTerminal(task.id, term.id)}
+                >
+                  <span className={styles.statusDot} data-status={term.status} />
+                  <span className={styles.tabLabel}>{term.title}</span>
+                </button>
+                <button
+                  type="button"
+                  className={styles.tabCloseBtn}
+                  title="Kill & close terminal"
+                  aria-label={`Close terminal ${term.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCloseSession(term.id);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+
+          {activeMounts.length > 0 ? (
+            <Popover.Root open={scopeMenuOpen} onOpenChange={setScopeMenuOpen}>
+              <Popover.Trigger
+                className={styles.iconBtn}
+                title="New terminal…"
+                aria-label="New terminal"
+              >
+                <Plus size={13} />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner
+                  side={dock === "bottom" ? "top" : "bottom"}
+                  align="start"
+                  sideOffset={6}
+                >
+                  <Popover.Popup className={prim.menuPopup} style={{ minWidth: 210 }}>
+                    <div className={styles.scopeHeader}>Open terminal in</div>
+                    <button
+                      type="button"
+                      className={prim.menuItem}
+                      onClick={() => void handleSpawnTerminal(".", "workspace")}
+                    >
+                      <span className={ui.row} style={{ gap: 8 }}>
+                        <Folder size={13} color="var(--text-secondary)" />
+                        <span className="mono" style={{ fontSize: 12 }}>
+                          workspace/
+                        </span>
+                      </span>
+                    </button>
+                    {activeMounts.map((mount) => (
+                      <button
+                        key={mount.id}
+                        type="button"
+                        className={prim.menuItem}
+                        onClick={() =>
+                          void handleSpawnTerminal(`repos/${mount.mountSlug}`, mount.mountSlug)
+                        }
+                      >
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <FolderGit2 size={13} color="var(--ref-repo-fg)" />
+                          <span className="mono" style={{ fontSize: 12 }}>
+                            {mount.mountSlug}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+          ) : (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              title="New terminal in workspace/"
+              aria-label="New terminal"
+              onClick={() => void handleSpawnTerminal(".", "workspace")}
+            >
+              <Plus size={13} />
+            </button>
+          )}
+        </div>
+
+        <div className={styles.headerActions}>
+          {allowDockToggle && (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              title={dock === "right" ? "Dock terminal to bottom" : "Dock terminal to right panel"}
+              aria-label={
+                dock === "right" ? "Dock terminal to bottom" : "Dock terminal to right panel"
+              }
+              onClick={onToggleDock}
+            >
+              {dock === "right" ? <PanelBottom size={13} /> : <PanelRight size={13} />}
+            </button>
+          )}
+
+          {dock === "bottom" && onCloseBottomDock && (
+            <button
+              type="button"
+              className={styles.iconBtn}
+              title="Hide terminal (Ctrl+`)"
+              aria-label="Hide terminal"
+              onClick={onCloseBottomDock}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div ref={bodyRef} className={styles.body}>
+        {errorMsg ? (
+          <div className={styles.overlayStatus}>
+            <span style={{ color: "var(--status-failed)", fontWeight: 500 }}>
+              Could not start terminal
+            </span>
+            <span style={{ maxWidth: 360 }}>{errorMsg}</span>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost}`}
+              style={{ marginTop: 4 }}
+              onClick={() => void handleSpawnTerminal(".", "workspace")}
+            >
+              <RotateCw size={12} />
+              Retry
+            </button>
+          </div>
+        ) : terminals.length === 0 ? (
+          <div className={styles.overlayStatus}>
+            <TerminalIcon size={18} color="var(--text-muted)" />
+            <span>{booting ? "Starting shell…" : "No open terminals"}</span>
+            {!booting && (
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ marginTop: 4 }}
+                onClick={() => void handleSpawnTerminal(".", "workspace")}
+              >
+                <Plus size={12} />
+                New terminal
+              </button>
+            )}
+          </div>
+        ) : (
+          terminals.map((term) => {
+            const isActive = activeSession?.id === term.id;
+            return (
+              <div
+                key={term.id}
+                style={{
+                  display: isActive ? "flex" : "none",
+                  flex: 1,
+                  minHeight: 0,
+                  minWidth: 0,
+                }}
+              >
+                <TerminalSurface
+                  taskId={task.id}
+                  sessionId={term.id}
+                  active={isActive}
+                  onExit={(exitCode, exitedAt) =>
+                    markTerminalExited(task.id, term.id, exitCode, exitedAt)
+                  }
+                />
+              </div>
+            );
+          })
+        )}
+
+        {activeSession?.status === "exited" && (
+          <div className={styles.exitedBanner}>
+            <span>
+              Shell exited
+              {activeSession.exitCode !== null ? ` (code ${activeSession.exitCode})` : ""}.
+            </span>
+            <span className={ui.row} style={{ gap: 6 }}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                onClick={() =>
+                  void handleSpawnTerminal(activeSession.cwdScope, activeSession.title)
+                }
+              >
+                <RotateCw size={11} />
+                New shell
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                onClick={() => void handleCloseSession(activeSession.id)}
+              >
+                Close
+              </button>
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -14,6 +14,7 @@ import {
   type NodeGetRepoDiffRequest,
   type NodeManagedRunSummary,
   type NodeMountRepoRequest,
+  type NodeOpenTerminalRequest,
   type NodeReattachRunRequest,
   type NodeReattachRunResult,
   type NodeReconcileRequest,
@@ -75,6 +76,7 @@ export class VaelNodeWsClient {
   private drainExitScheduled = false;
   private rpcSeq = 1;
   private readonly managedRuns = new Map<string, ManagedRunEntry>();
+  private readonly unsubscribeTerminalEvents: () => void;
   private readonly pendingClientRpcs = new Map<
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
@@ -93,6 +95,14 @@ export class VaelNodeWsClient {
     this.autoReconnect = options.autoReconnect ?? true;
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.onDrainComplete = options.onDrainComplete;
+    this.unsubscribeTerminalEvents = this.localNode.subscribeTerminalEvents({
+      onOutput: (event) => {
+        this.sendNotification("node.terminalOutput", event);
+      },
+      onExit: (event) => {
+        this.sendNotification("node.terminalExit", event);
+      },
+    });
   }
 
   isDraining(): boolean {
@@ -151,6 +161,8 @@ export class VaelNodeWsClient {
   async disconnect(): Promise<void> {
     this.stopped = true;
     this.clearTimers();
+    this.unsubscribeTerminalEvents();
+    this.localNode.terminalManager.closeAll();
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -659,6 +671,36 @@ export class VaelNodeWsClient {
       case "node.cancelRun": {
         const p = params as { runId: string };
         await this.localNode.cancelRun(p.runId);
+        return { ok: true };
+      }
+      case "node.openTerminal":
+        return await this.localNode.openTerminal(params as NodeOpenTerminalRequest);
+      case "node.listTerminals": {
+        const p = (params ?? {}) as { taskId?: string };
+        return await this.localNode.listTerminals(p.taskId);
+      }
+      case "node.attachTerminal": {
+        const p = params as { sessionId: string };
+        return await this.localNode.attachTerminal(p.sessionId);
+      }
+      case "node.writeTerminal": {
+        const p = params as { sessionId: string; dataBase64: string };
+        await this.localNode.writeTerminal(p.sessionId, p.dataBase64);
+        return { ok: true };
+      }
+      case "node.resizeTerminal": {
+        const p = params as { sessionId: string; cols: number; rows: number };
+        await this.localNode.resizeTerminal(p.sessionId, p.cols, p.rows);
+        return { ok: true };
+      }
+      case "node.closeTerminal": {
+        const p = params as { sessionId: string };
+        await this.localNode.closeTerminal(p.sessionId);
+        return { ok: true };
+      }
+      case "node.closeTaskTerminals": {
+        const p = params as { taskId: string };
+        await this.localNode.closeTaskTerminals(p.taskId);
         return { ok: true };
       }
       case "node.cleanupTask":

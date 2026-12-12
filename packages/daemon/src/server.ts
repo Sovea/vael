@@ -14,6 +14,7 @@ import {
   CloseTaskInputSchema,
   CreateRepoInputSchema,
   CreateTaskInputSchema,
+  CreateTerminalInputSchema,
   GlobalSettingsSchema,
   isVaelError,
   type JsonRpcErrorResponse,
@@ -24,7 +25,10 @@ import {
   MountTaskRepoInputSchema,
   type NodeDescriptor,
   NodeDrainRequestSchema,
+  type NodeExecutor,
   type NodeManagedRunSummary,
+  type NodeTerminalExitEvent,
+  type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
@@ -49,7 +53,7 @@ import {
   WaitRunsInputSchema,
 } from "@vael/shared";
 import { Hono } from "hono";
-import { type WebSocket, WebSocketServer } from "ws";
+import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
@@ -96,6 +100,7 @@ export class VaelServer {
   private unsubscribeTransient: (() => void) | null = null;
   private readonly wsClients = new Set<WebSocket>();
   private readonly wsNodes = new Set<WebSocket>();
+  private readonly wsTerminals = new Set<WebSocket>();
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
     this.controlPlane = controlPlane;
@@ -470,6 +475,22 @@ export class VaelServer {
       return c.json({ file });
     });
 
+    app.get("/api/tasks/:id/terminals", async (c) => {
+      const terminals = await this.controlPlane.listTaskTerminals(c.req.param("id"));
+      return c.json({ terminals });
+    });
+
+    app.post("/api/tasks/:id/terminals", async (c) => {
+      const body = CreateTerminalInputSchema.parse(await c.req.json().catch(() => ({})));
+      const terminal = await this.controlPlane.openTaskTerminal(c.req.param("id"), body);
+      return c.json({ terminal }, 201);
+    });
+
+    app.delete("/api/tasks/:id/terminals/:sessionId", async (c) => {
+      await this.controlPlane.closeTaskTerminal(c.req.param("id"), c.req.param("sessionId"));
+      return c.json({ ok: true });
+    });
+
     // --- Runs, Decisions & Artifacts (Client API) ---
     app.get("/api/tasks/:id/runs", (c) => {
       const beforeRunId = c.req.query("beforeRunId");
@@ -707,7 +728,11 @@ export class VaelServer {
 
     server.on("upgrade", (req, socket, head) => {
       const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-      if (reqUrl.pathname !== "/ws/client" && reqUrl.pathname !== "/ws/node") {
+      if (
+        reqUrl.pathname !== "/ws/client" &&
+        reqUrl.pathname !== "/ws/node" &&
+        reqUrl.pathname !== "/ws/terminal"
+      ) {
         socket.destroy();
         return;
       }
@@ -725,6 +750,8 @@ export class VaelServer {
       this.wss?.handleUpgrade(req, socket, head, (ws) => {
         if (reqUrl.pathname === "/ws/node") {
           this.handleNodeWebSocket(ws);
+        } else if (reqUrl.pathname === "/ws/terminal") {
+          void this.handleTerminalWebSocket(ws, reqUrl);
         } else {
           this.handleClientWebSocket(ws);
         }
@@ -873,6 +900,23 @@ export class VaelServer {
           if (params?.sessionId && params.state) {
             remoteExecutor.handleAgentAuthNotification(params.sessionId, params.state);
           }
+        } else if (msg.method === "node.terminalOutput" && remoteExecutor) {
+          const params = msg.params as Partial<NodeTerminalOutputEvent> | undefined;
+          if (params?.sessionId && typeof params.dataBase64 === "string") {
+            remoteExecutor.handleTerminalOutputNotification({
+              sessionId: params.sessionId,
+              dataBase64: params.dataBase64,
+            });
+          }
+        } else if (msg.method === "node.terminalExit" && remoteExecutor) {
+          const params = msg.params as Partial<NodeTerminalExitEvent> | undefined;
+          if (params?.sessionId && typeof params.exitedAt === "number") {
+            remoteExecutor.handleTerminalExitNotification({
+              sessionId: params.sessionId,
+              exitCode: typeof params.exitCode === "number" ? params.exitCode : null,
+              exitedAt: params.exitedAt,
+            });
+          }
         }
         return;
       }
@@ -934,6 +978,165 @@ export class VaelServer {
         }
       }
     });
+  }
+
+  private async handleTerminalWebSocket(ws: WebSocket, reqUrl: URL): Promise<void> {
+    this.wsTerminals.add(ws);
+    const taskId = reqUrl.searchParams.get("taskId") ?? "";
+    const sessionId = reqUrl.searchParams.get("sessionId") ?? "";
+
+    let unsubscribe: (() => void) | null = null;
+    let closed = false;
+    let activeExecutor: NodeExecutor | null = null;
+    const earlyMessages: Array<{ raw: RawData; isBinary: boolean }> = [];
+
+    const dispatchClientMessage = (raw: RawData, isBinary: boolean) => {
+      if (closed) return;
+      if (!activeExecutor) {
+        earlyMessages.push({ raw, isBinary });
+        return;
+      }
+      if (isBinary) {
+        const buf = Buffer.isBuffer(raw)
+          ? raw
+          : Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.from(raw);
+        if (buf.length > 0) {
+          void activeExecutor.writeTerminal?.(sessionId, buf.toString("base64")).catch(() => {});
+        }
+        return;
+      }
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type?: string;
+          data?: string;
+          cols?: number;
+          rows?: number;
+        };
+        if (msg.type === "input" && typeof msg.data === "string" && msg.data.length > 0) {
+          const b64 = Buffer.from(msg.data, "utf8").toString("base64");
+          void activeExecutor.writeTerminal?.(sessionId, b64).catch(() => {});
+        } else if (
+          msg.type === "resize" &&
+          typeof msg.cols === "number" &&
+          typeof msg.rows === "number"
+        ) {
+          void activeExecutor.resizeTerminal?.(sessionId, msg.cols, msg.rows).catch(() => {});
+        }
+      } catch {
+        // Ignore malformed client control frame
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      this.wsTerminals.delete(ws);
+      unsubscribe?.();
+      unsubscribe = null;
+    };
+
+    ws.on("message", dispatchClientMessage);
+    ws.on("close", cleanup);
+    ws.on("error", cleanup);
+
+    if (!taskId || !sessionId) {
+      ws.send(JSON.stringify({ type: "error", message: "taskId and sessionId are required" }));
+      ws.close(1008, "Missing taskId or sessionId");
+      return;
+    }
+
+    try {
+      const { executor } = await this.controlPlane.resolveTerminalExecutor(taskId, sessionId);
+      if (closed) return;
+      if (!executor.attachTerminal) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          "Target node does not support interactive terminals",
+        );
+      }
+
+      let attached = false;
+      const bufferedLive: Buffer[] = [];
+      let bufferedExit: NodeTerminalExitEvent | null = null;
+
+      if (executor.subscribeTerminalEvents) {
+        unsubscribe = executor.subscribeTerminalEvents({
+          onOutput: (ev) => {
+            if (closed || ev.sessionId !== sessionId) return;
+            const buf = Buffer.from(ev.dataBase64, "base64");
+            if (buf.length === 0) return;
+            if (!attached) {
+              bufferedLive.push(buf);
+            } else if (ws.readyState === ws.OPEN) {
+              ws.send(buf);
+            }
+          },
+          onExit: (ev) => {
+            if (closed || ev.sessionId !== sessionId) return;
+            if (!attached) {
+              bufferedExit = ev;
+            } else if (ws.readyState === ws.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "exit",
+                  exitCode: ev.exitCode,
+                  exitedAt: ev.exitedAt,
+                }),
+              );
+            }
+          },
+        });
+      }
+
+      const attach = await executor.attachTerminal(sessionId);
+      if (closed || ws.readyState !== ws.OPEN) return;
+
+      ws.send(JSON.stringify({ type: "ready", session: attach.session }));
+      if (attach.replayBase64.length > 0) {
+        const replayBuf = Buffer.from(attach.replayBase64, "base64");
+        if (replayBuf.length > 0 && ws.readyState === ws.OPEN) {
+          ws.send(replayBuf);
+        }
+      }
+      attached = true;
+
+      for (const chunk of bufferedLive) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(chunk);
+        }
+      }
+      bufferedLive.length = 0;
+
+      if (bufferedExit && ws.readyState === ws.OPEN) {
+        const exitEv = bufferedExit as NodeTerminalExitEvent;
+        ws.send(
+          JSON.stringify({
+            type: "exit",
+            exitCode: exitEv.exitCode,
+            exitedAt: exitEv.exitedAt,
+          }),
+        );
+      }
+
+      activeExecutor = executor;
+      for (const item of earlyMessages) {
+        dispatchClientMessage(item.raw, item.isBinary);
+      }
+      earlyMessages.length = 0;
+    } catch (err) {
+      if (!closed && ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.close(1011, "Terminal attach failed");
+      }
+      cleanup();
+    }
   }
 
   private handleClientWebSocket(ws: WebSocket): void {
@@ -1103,6 +1306,11 @@ export class VaelServer {
       nodeWs.close(1012, "Service Restart");
     }
     this.wsNodes.clear();
+
+    for (const termWs of this.wsTerminals) {
+      termWs.close(1012, "Service Restart");
+    }
+    this.wsTerminals.clear();
 
     if (this.wss) {
       await new Promise<void>((resolve) => this.wss?.close(() => resolve()));

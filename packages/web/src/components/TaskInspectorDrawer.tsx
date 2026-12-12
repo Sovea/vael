@@ -36,6 +36,7 @@ import { FilePreviewPane } from "./FilePreviewPane.js";
 import { MarkdownView } from "./MarkdownView.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 import { TaskFilesPane } from "./TaskFilesPane.js";
+import { TaskTerminalWorkbench } from "./TaskTerminalWorkbench.js";
 
 interface ToolMeta {
   id: InspectorToolId;
@@ -81,6 +82,12 @@ const TOOL_CATALOG: ToolMeta[] = [
     description: "Artifacts and live control-plane event timeline for this task.",
     icon: () => <Activity size={13} />,
   },
+  {
+    id: "terminal",
+    label: "Terminal",
+    description: "Interactive PTY shells inside this task workspace or mounted repos.",
+    icon: () => <Terminal size={13} />,
+  },
 ];
 
 const TOOL_BY_ID = new Map<InspectorToolId, ToolMeta>(TOOL_CATALOG.map((t) => [t.id, t]));
@@ -89,15 +96,20 @@ export function TaskInspectorDrawer({
   task,
   onClose,
   onOpenMountDialog,
+  onToggleTerminalDock,
+  onOpenTerminalInScope,
 }: {
   task: TaskDetail;
   onClose: () => void;
   onOpenMountDialog: () => void;
+  onToggleTerminalDock: () => void;
+  onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
   const nodes = useVaelStore((s) => s.nodes);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const preferredEditor = useVaelStore((s) => s.uiPreferences.preferredEditor);
+  const terminalDock = useVaelStore((s) => s.uiPreferences.terminalDock);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
@@ -105,6 +117,9 @@ export function TaskInspectorDrawer({
   const pinInspectorTab = useVaelStore((s) => s.pinInspectorTab);
   const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
   const setActiveInspectorTab = useVaelStore((s) => s.setActiveInspectorTab);
+  const runningTerminalCount = useVaelStore(
+    (s) => (s.terminalsByTask[task.id] ?? []).filter((t) => t.status === "running").length,
+  );
   const desktop = getDesktopBridge();
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -298,6 +313,16 @@ export function TaskInspectorDrawer({
                     {tab.tool === "workspace" && activeMounts.length > 0 && (
                       <span className={ui.countPill}>{activeMounts.length}</span>
                     )}
+                    {tab.tool === "terminal" && runningTerminalCount > 0 && (
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: "50%",
+                          background: "var(--status-active)",
+                        }}
+                      />
+                    )}
                     {tab.tool === "brief" && task.status === "ready_for_review" && (
                       <span
                         style={{
@@ -344,7 +369,12 @@ export function TaskInspectorDrawer({
                         type="button"
                         className={prim.menuItem}
                         onClick={() => {
-                          openInspectorTab(tool.id);
+                          const narrow = typeof window !== "undefined" && window.innerWidth <= 900;
+                          if (tool.id === "terminal" && (terminalDock === "bottom" || narrow)) {
+                            onToggleTerminalDock();
+                          } else {
+                            openInspectorTab(tool.id);
+                          }
                           setAddMenuOpen(false);
                         }}
                       >
@@ -398,7 +428,14 @@ export function TaskInspectorDrawer({
                   key={tool.id}
                   type="button"
                   className={styles.toolCard}
-                  onClick={() => openInspectorTab(tool.id)}
+                  onClick={() => {
+                    const narrow = typeof window !== "undefined" && window.innerWidth <= 900;
+                    if (tool.id === "terminal" && (terminalDock === "bottom" || narrow)) {
+                      onToggleTerminalDock();
+                    } else {
+                      openInspectorTab(tool.id);
+                    }
+                  }}
                 >
                   <div className={styles.toolCardLeft}>
                     <span className={styles.toolCardIcon}>{tool.icon(accentIcon)}</span>
@@ -706,6 +743,14 @@ export function TaskInspectorDrawer({
                           </button>
                         </>
                       )}
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        title={`Open integrated terminal in repos/${m.mountSlug}`}
+                        onClick={() => onOpenTerminalInScope(`repos/${m.mountSlug}`, m.mountSlug)}
+                      >
+                        <Terminal size={12} /> Shell
+                      </button>
                       {!isClosed && (
                         <button
                           type="button"
@@ -737,6 +782,8 @@ export function TaskInspectorDrawer({
             </div>
           </div>
         </div>
+      ) : activeTab.tool === "terminal" ? (
+        <TaskTerminalWorkbench task={task} dock="right" onToggleDock={onToggleTerminalDock} />
       ) : (
         <div className={styles.scroll}>
           <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>

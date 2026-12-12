@@ -17,6 +17,7 @@ import {
   type StartAgentAuthInput,
   stripMarkdownToPlainText,
   type TaskDetail,
+  type TerminalSessionRecord,
   type UpsertAgentProfileInput,
   type VaelEvent,
 } from "@vael/shared";
@@ -37,6 +38,7 @@ export type NavSection =
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
 export type SidebarGroupBy = "status" | "repo";
+export type TerminalDockMode = "right" | "bottom";
 
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
@@ -44,9 +46,18 @@ export interface UiPreferences {
   preferredEditor: string;
   sidebarGroupBy: SidebarGroupBy;
   sidebarCollapsed: boolean;
+  terminalDock: TerminalDockMode;
+  terminalBottomHeight: number;
 }
 
-export type InspectorToolId = "brief" | "diff" | "files" | "topology" | "workspace" | "activity";
+export type InspectorToolId =
+  | "brief"
+  | "diff"
+  | "files"
+  | "topology"
+  | "workspace"
+  | "activity"
+  | "terminal";
 
 export type InspectorPreviewPayload =
   | {
@@ -98,6 +109,7 @@ const VALID_TOOLS = new Set<InspectorToolId>([
   "topology",
   "workspace",
   "activity",
+  "terminal",
 ]);
 
 function loadUiPreferences(): UiPreferences {
@@ -107,12 +119,19 @@ function loadUiPreferences(): UiPreferences {
     preferredEditor: "code",
     sidebarGroupBy: "status",
     sidebarCollapsed: false,
+    terminalDock: "right",
+    terminalBottomHeight: 260,
   };
   if (typeof window === "undefined") return defaults;
   try {
     const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<UiPreferences>;
+    const rawBottomH =
+      typeof parsed.terminalBottomHeight === "number" &&
+      Number.isFinite(parsed.terminalBottomHeight)
+        ? Math.max(140, Math.min(640, Math.round(parsed.terminalBottomHeight)))
+        : defaults.terminalBottomHeight;
     return {
       diffDefaultExpand:
         parsed.diffDefaultExpand === "expanded" ||
@@ -136,6 +155,11 @@ function loadUiPreferences(): UiPreferences {
         typeof parsed.sidebarCollapsed === "boolean"
           ? parsed.sidebarCollapsed
           : defaults.sidebarCollapsed,
+      terminalDock:
+        parsed.terminalDock === "bottom" || parsed.terminalDock === "right"
+          ? parsed.terminalDock
+          : defaults.terminalDock,
+      terminalBottomHeight: rawBottomH,
     };
   } catch {
     return defaults;
@@ -376,6 +400,8 @@ interface VaelStoreState {
   loadedRunEvents: Record<string, boolean>;
   loadedTaskDetails: Record<string, boolean>;
   loadingOlderRuns: Record<string, boolean>;
+  terminalsByTask: Record<string, TerminalSessionRecord[]>;
+  activeTerminalIdByTask: Record<string, string | null>;
   errorBanner: string | null;
 
   setTheme: (theme: "dark" | "light") => void;
@@ -402,6 +428,19 @@ interface VaelStoreState {
   loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
   loadRunEvents: (taskId: string, runId: string, options?: { force?: boolean }) => Promise<void>;
+  loadTaskTerminals: (taskId: string) => Promise<TerminalSessionRecord[]>;
+  createTaskTerminal: (
+    taskId: string,
+    input?: { cwdScope?: string; title?: string; cols?: number; rows?: number; nodeId?: string },
+  ) => Promise<TerminalSessionRecord>;
+  closeTaskTerminal: (taskId: string, sessionId: string) => Promise<void>;
+  setActiveTaskTerminal: (taskId: string, sessionId: string | null) => void;
+  markTerminalExited: (
+    taskId: string,
+    sessionId: string,
+    exitCode: number | null,
+    exitedAt: number,
+  ) => void;
   respondRunPermission: (
     runId: string,
     requestId: string,
@@ -516,6 +555,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   loadedRunEvents: {},
   loadedTaskDetails: {},
   loadingOlderRuns: {},
+  terminalsByTask: {},
+  activeTerminalIdByTask: {},
   errorBanner: null,
 
   setTheme(theme) {
@@ -984,6 +1025,77 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     } catch {
       // Non-fatal: persisted run transcripts still render directly from task.runs
     }
+  },
+
+  async loadTaskTerminals(taskId) {
+    try {
+      const { terminals } = await vaelApi.listTaskTerminals(taskId);
+      set((s) => {
+        const currentActive = s.activeTerminalIdByTask[taskId] ?? null;
+        const stillValid = currentActive && terminals.some((t) => t.id === currentActive);
+        const fallbackActive =
+          terminals.find((t) => t.status === "running")?.id ?? terminals[0]?.id ?? null;
+        return {
+          terminalsByTask: { ...s.terminalsByTask, [taskId]: terminals },
+          activeTerminalIdByTask: {
+            ...s.activeTerminalIdByTask,
+            [taskId]: stillValid ? currentActive : fallbackActive,
+          },
+        };
+      });
+      return terminals;
+    } catch {
+      return get().terminalsByTask[taskId] ?? [];
+    }
+  },
+
+  async createTaskTerminal(taskId, input) {
+    const { terminal } = await vaelApi.createTaskTerminal(taskId, input);
+    set((s) => {
+      const existing = s.terminalsByTask[taskId] ?? [];
+      const nextList = [...existing.filter((t) => t.id !== terminal.id), terminal];
+      return {
+        terminalsByTask: { ...s.terminalsByTask, [taskId]: nextList },
+        activeTerminalIdByTask: { ...s.activeTerminalIdByTask, [taskId]: terminal.id },
+      };
+    });
+    return terminal;
+  },
+
+  async closeTaskTerminal(taskId, sessionId) {
+    await vaelApi.closeTaskTerminal(taskId, sessionId);
+    set((s) => {
+      const existing = s.terminalsByTask[taskId] ?? [];
+      const nextList = existing.filter((t) => t.id !== sessionId);
+      const currentActive = s.activeTerminalIdByTask[taskId] ?? null;
+      const nextActive =
+        currentActive === sessionId ? (nextList[nextList.length - 1]?.id ?? null) : currentActive;
+      return {
+        terminalsByTask: { ...s.terminalsByTask, [taskId]: nextList },
+        activeTerminalIdByTask: { ...s.activeTerminalIdByTask, [taskId]: nextActive },
+      };
+    });
+  },
+
+  setActiveTaskTerminal(taskId, sessionId) {
+    set((s) => ({
+      activeTerminalIdByTask: { ...s.activeTerminalIdByTask, [taskId]: sessionId },
+    }));
+  },
+
+  markTerminalExited(taskId, sessionId, exitCode, exitedAt) {
+    set((s) => {
+      const existing = s.terminalsByTask[taskId];
+      if (!existing) return s;
+      return {
+        terminalsByTask: {
+          ...s.terminalsByTask,
+          [taskId]: existing.map((t) =>
+            t.id === sessionId ? { ...t, status: "exited", exitCode, exitedAt } : t,
+          ),
+        },
+      };
+    });
   },
 
   async respondRunPermission(runId, requestId, input) {
