@@ -988,12 +988,14 @@ function groupBlocksIntoSegments(blocks: RunTranscriptBlock[]): TimelineDisplayS
 
 function ActivityCluster({
   items,
+  nested = false,
   onOpenFile,
   onOpenToolOutput,
   knownFileRefs,
   mountedSlugs,
 }: {
   items: Extract<TimelineDisplaySegment, { kind: "activity" }>["items"];
+  nested?: boolean;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
     toolName: string;
@@ -1025,15 +1027,19 @@ function ActivityCluster({
   const previewText = runningToolName ?? latestThoughtHeadline;
 
   return (
-    <details className={styles.activityDetails} data-active={runningToolName ? "true" : "false"}>
+    <details
+      className={styles.activityDetails}
+      data-nested={nested ? "true" : "false"}
+      data-active={runningToolName ? "true" : "false"}
+    >
       <summary className={styles.activitySummary}>
         <ChevronRight size={12} className={styles.activityChevron} />
         {runningToolName ? (
           <span className={styles.activityLiveDot} aria-hidden="true" />
         ) : toolCount > 0 ? (
-          <Wrench size={12} style={{ flexShrink: 0, opacity: 0.78 }} />
+          <Wrench size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
         ) : (
-          <Brain size={12} style={{ flexShrink: 0, opacity: 0.78 }} />
+          <Brain size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
         )}
         <span className={styles.activityCount}>{primaryLabel}</span>
         {previewText && <span className={styles.activityPreview}>{previewText}</span>}
@@ -1045,6 +1051,7 @@ function ActivityCluster({
             <div key={item.key} className={styles.thoughtNote}>
               <MarkdownView
                 content={item.text}
+                className={styles.traceMarkdown}
                 onOpenFile={onOpenFile}
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
@@ -1092,81 +1099,63 @@ function RunTranscriptTimeline({
   mountedSlugs?: readonly string[];
   skillPathByNamespacedName: Map<string, string>;
 }) {
-  const [processCollapsed, setProcessCollapsed] = useState(false);
+  // Explicit user toggle preference; null follows lifecycle (expanded while streaming,
+  // auto-collapsed once a completed turn has a distinct final answer).
+  const [userTracePref, setUserTracePref] = useState<boolean | null>(null);
 
   const segments = useMemo(() => groupBlocksIntoSegments(blocks), [blocks]);
 
-  const { processSegments, finalTextSegment, canCollapseProcess, collapsedSummary } =
-    useMemo(() => {
-      const last = segments[segments.length - 1] ?? null;
-      if (isStreaming || !last || last.kind !== "text") {
-        return {
-          processSegments: [] as TimelineDisplaySegment[],
-          finalTextSegment: null as Extract<TimelineDisplaySegment, { kind: "text" }> | null,
-          canCollapseProcess: false,
-          collapsedSummary: "",
-        };
-      }
+  const { processSegments, finalTextSegment, traceSummary, liveToolName } = useMemo(() => {
+    const last = segments[segments.length - 1] ?? null;
+    const hasTrailingText = last?.kind === "text";
+    const preceding = hasTrailingText ? segments.slice(0, -1) : segments;
+    const finalSeg = hasTrailingText ? last : null;
 
-      const preceding = segments.slice(0, -1);
-      let updateCount = 0;
-      let toolCount = 0;
-      let thoughtCount = 0;
-      for (const seg of preceding) {
-        if (seg.kind === "text") {
-          updateCount += 1;
-        } else {
-          for (const item of seg.items) {
-            if (item.kind === "tool") toolCount += 1;
-            else thoughtCount += 1;
+    let updateCount = 0;
+    let toolCount = 0;
+    let thoughtCount = 0;
+    let runningTool: string | null = null;
+
+    for (const seg of preceding) {
+      if (seg.kind === "text") {
+        updateCount += 1;
+      } else {
+        for (const item of seg.items) {
+          if (item.kind === "tool") {
+            toolCount += 1;
+            if (item.tool.status === "running") {
+              runningTool = item.tool.name;
+            }
+          } else {
+            thoughtCount += 1;
           }
         }
       }
+    }
 
-      const collapsible = updateCount > 0 || preceding.length >= 2 || runMountEvents.length > 0;
-      const summaryParts: string[] = [];
-      if (updateCount > 0) {
-        summaryParts.push(`${updateCount} update${updateCount > 1 ? "s" : ""}`);
-      }
-      if (toolCount > 0) {
-        summaryParts.push(`${toolCount} tool call${toolCount > 1 ? "s" : ""}`);
-      }
-      if (thoughtCount > 0 && toolCount === 0) {
-        summaryParts.push(`${thoughtCount} reasoning note${thoughtCount > 1 ? "s" : ""}`);
-      }
-      if (runMountEvents.length > 0) {
-        summaryParts.push(
-          `${runMountEvents.length} repo${runMountEvents.length > 1 ? "s" : ""} mounted`,
-        );
-      }
+    const summaryParts: string[] = [];
+    if (toolCount > 0) {
+      summaryParts.push(`${toolCount} tool call${toolCount > 1 ? "s" : ""}`);
+    }
+    if (updateCount > 0) {
+      summaryParts.push(`${updateCount} update${updateCount > 1 ? "s" : ""}`);
+    }
+    if (thoughtCount > 0 && toolCount === 0) {
+      summaryParts.push(`${thoughtCount} reasoning note${thoughtCount > 1 ? "s" : ""}`);
+    }
+    if (runMountEvents.length > 0) {
+      summaryParts.push(
+        `${runMountEvents.length} repo${runMountEvents.length > 1 ? "s" : ""} mounted`,
+      );
+    }
 
-      return {
-        processSegments: preceding,
-        finalTextSegment: last,
-        canCollapseProcess: collapsible,
-        collapsedSummary: summaryParts.join(", ") || "Intermediate steps",
-      };
-    }, [segments, isStreaming, runMountEvents.length]);
-
-  const renderSegment = (seg: TimelineDisplaySegment) =>
-    seg.kind === "text" ? (
-      <MarkdownView
-        key={seg.key}
-        content={seg.text}
-        onOpenFile={onOpenFile}
-        knownFileRefs={knownFileRefs}
-        mountedSlugs={mountedSlugs}
-      />
-    ) : (
-      <ActivityCluster
-        key={seg.key}
-        items={seg.items}
-        onOpenFile={onOpenFile}
-        onOpenToolOutput={onOpenToolOutput}
-        knownFileRefs={knownFileRefs}
-        mountedSlugs={mountedSlugs}
-      />
-    );
+    return {
+      processSegments: preceding,
+      finalTextSegment: finalSeg,
+      traceSummary: summaryParts.join(", ") || "Process",
+      liveToolName: runningTool,
+    };
+  }, [segments, runMountEvents.length]);
 
   if (segments.length === 0 && runMountEvents.length === 0) {
     return isStreaming ? (
@@ -1174,66 +1163,91 @@ function RunTranscriptTimeline({
     ) : null;
   }
 
-  if (canCollapseProcess && finalTextSegment) {
-    return (
-      <>
-        {processCollapsed ? (
-          <button
-            type="button"
-            className={styles.processCollapsedBtn}
-            onClick={() => setProcessCollapsed(false)}
-          >
-            <ChevronRight size={12} style={{ flexShrink: 0, opacity: 0.7 }} />
-            <span>{collapsedSummary}</span>
-          </button>
-        ) : (
-          <div className={styles.processStack}>
-            {runMountEvents.map((ev) => (
-              <WorkspaceMountEventCard
-                key={`mnt-${ev.seq}`}
-                event={ev}
-                skillPathByNamespacedName={skillPathByNamespacedName}
-                onOpenFile={onOpenFile}
-                onOpenInspectorTool={onOpenInspectorTool}
-              />
-            ))}
-            {processSegments.map(renderSegment)}
-            <div className={styles.processDivider}>
-              <span className={styles.processDividerRule} />
-              <button
-                type="button"
-                className={styles.processToggleBtn}
-                onClick={() => setProcessCollapsed(true)}
-              >
-                <ChevronUp size={12} />
-                <span>Hide steps</span>
-              </button>
-            </div>
-          </div>
-        )}
+  const hasTrace = processSegments.length > 0 || runMountEvents.length > 0;
+  const isSingleActivityOnly =
+    runMountEvents.length === 0 &&
+    processSegments.length === 1 &&
+    processSegments[0]?.kind === "activity";
+  const traceActive = isStreaming && finalTextSegment === null;
+  const traceExpanded = userTracePref ?? (isStreaming || finalTextSegment === null);
 
+  return (
+    <>
+      {hasTrace &&
+        (isSingleActivityOnly && processSegments[0]?.kind === "activity" ? (
+          <ActivityCluster
+            items={processSegments[0].items}
+            onOpenFile={onOpenFile}
+            onOpenToolOutput={onOpenToolOutput}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={mountedSlugs}
+          />
+        ) : (
+          <div className={styles.traceContainer}>
+            <button
+              type="button"
+              className={styles.traceToggle}
+              data-expanded={traceExpanded ? "true" : "false"}
+              data-active={traceActive ? "true" : "false"}
+              aria-expanded={traceExpanded}
+              onClick={() => setUserTracePref(!traceExpanded)}
+            >
+              <ChevronRight size={12} className={styles.traceChevron} />
+              {traceActive && <span className={styles.activityLiveDot} aria-hidden="true" />}
+              <span className={styles.traceLabel}>{traceSummary}</span>
+              {traceActive && liveToolName && (
+                <span className={styles.activityPreview}>{liveToolName}</span>
+              )}
+            </button>
+
+            {traceExpanded && (
+              <div className={styles.traceRail} data-active={traceActive ? "true" : "false"}>
+                {runMountEvents.map((ev) => (
+                  <WorkspaceMountEventCard
+                    key={`mnt-${ev.seq}`}
+                    event={ev}
+                    skillPathByNamespacedName={skillPathByNamespacedName}
+                    onOpenFile={onOpenFile}
+                    onOpenInspectorTool={onOpenInspectorTool}
+                  />
+                ))}
+                {processSegments.map((seg) =>
+                  seg.kind === "text" ? (
+                    <div key={seg.key} className={styles.traceProse}>
+                      <MarkdownView
+                        content={seg.text}
+                        className={styles.traceMarkdown}
+                        onOpenFile={onOpenFile}
+                        knownFileRefs={knownFileRefs}
+                        mountedSlugs={mountedSlugs}
+                      />
+                    </div>
+                  ) : (
+                    <ActivityCluster
+                      key={seg.key}
+                      items={seg.items}
+                      nested
+                      onOpenFile={onOpenFile}
+                      onOpenToolOutput={onOpenToolOutput}
+                      knownFileRefs={knownFileRefs}
+                      mountedSlugs={mountedSlugs}
+                    />
+                  ),
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+
+      {finalTextSegment && (
         <MarkdownView
           content={finalTextSegment.text}
+          mode={isStreaming ? "streaming" : "static"}
           onOpenFile={onOpenFile}
           knownFileRefs={knownFileRefs}
           mountedSlugs={mountedSlugs}
         />
-      </>
-    );
-  }
-
-  return (
-    <>
-      {runMountEvents.map((ev) => (
-        <WorkspaceMountEventCard
-          key={`mnt-${ev.seq}`}
-          event={ev}
-          skillPathByNamespacedName={skillPathByNamespacedName}
-          onOpenFile={onOpenFile}
-          onOpenInspectorTool={onOpenInspectorTool}
-        />
-      ))}
-      {segments.map(renderSegment)}
+      )}
     </>
   );
 }
