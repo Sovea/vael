@@ -6,7 +6,12 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { currentAcpPlatformKey, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
+import {
+  AcpRegistryManager,
+  currentAcpPlatformKey,
+  LocalInProcessNode,
+  MockProviderAdapter,
+} from "@vael/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -228,5 +233,85 @@ describe("Vael M2a Provider Config, Binary Installer & Same-Origin Web UI", () =
     } finally {
       await server.stop();
     }
+  });
+
+  it("falls back to ACP v1 initialize when an agent rejects protocolVersion v2 with -32602 Invalid params", async () => {
+    const fakeAgentScript = path.join(tmpRoot, "strict-v1-agent.mjs");
+    await writeFile(
+      fakeAgentScript,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    if (req.params?.protocolVersion !== 1) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: -32602, message: "Invalid params", data: "initialize.protocolVersion must be a valid ACP protocol version" }
+      }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "strict-v1-codex", version: "2.14.0" },
+        authMethods: [{ id: "api-key", name: "API Key" }]
+      }
+    }) + "\\n");
+  } else if (req.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        sessionId: "sess_v1_ok",
+        models: { availableModels: [{ modelId: "gpt-5.3-codex", name: "GPT 5.3 Codex" }] }
+      }
+    }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: `${fixtureUrl}/registry.json`,
+    });
+    const probe = await localNode.probeAgent("strict-v1-agent", {
+      commandOverride: process.execPath,
+      argsOverride: [fakeAgentScript],
+    });
+
+    expect(probe.status).toBe("ready");
+    expect(probe.protocolVersion).toBe("1");
+    expect(probe.agentName).toBe("strict-v1-codex");
+    expect(probe.models).toContain("gpt-5.3-codex");
+    expect(probe.authMethods.map((m) => m.id)).toEqual(["api-key"]);
+  });
+
+  it("keeps an existing installed binary agent usable when upstream ACP Registry bumps its version", async () => {
+    const legacyDir = path.join(dataDir, "agents", "bin", "fake-binary-acp", "1.0.0");
+    await mkdir(legacyDir, { recursive: true });
+    const legacyBin = path.join(legacyDir, "fake-acp-bin");
+    await writeFile(legacyBin, "#!/bin/sh\necho legacy\n", { mode: 0o755 });
+
+    const registry = new AcpRegistryManager(dataDir, {
+      registryUrl: `${fixtureUrl}/registry.json`,
+    });
+
+    // Registry advertises 1.2.3, while only 1.0.0 exists on disk
+    const catalog = await registry.listCatalog({ refresh: true });
+    const entry = catalog.find((a) => a.id === "fake-binary-acp");
+    expect(entry?.version).toBe("1.2.3");
+    expect(entry?.installed).toBe(true);
+    expect(entry?.installPath).toBe(legacyBin);
+
+    const launch = await registry.resolveLaunchSpec("fake-binary-acp");
+    expect(launch.command).toBe(legacyBin);
   });
 });

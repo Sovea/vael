@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { access, chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -57,6 +58,59 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
+function compareVersionStringsDesc(a: string, b: string): number {
+  const pa = a.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s));
+  const pb = b.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i];
+    const vb = pb[i];
+    if (va === vb) continue;
+    if (va === undefined) return 1;
+    if (vb === undefined) return -1;
+    if (typeof va === "number" && typeof vb === "number") {
+      return vb - va;
+    }
+    return String(vb).localeCompare(String(va));
+  }
+  return 0;
+}
+
+function extractNpmPackageName(pkgSpec: string): string {
+  const trimmed = pkgSpec.trim();
+  if (trimmed.startsWith("@")) {
+    const secondAt = trimmed.indexOf("@", 1);
+    return secondAt > 0 ? trimmed.slice(0, secondAt) : trimmed;
+  }
+  const atIdx = trimmed.indexOf("@");
+  return atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
+}
+
+async function purgeNpxCacheForPackage(pkgSpec: string): Promise<void> {
+  const pkgName = extractNpmPackageName(pkgSpec);
+  if (!pkgName) return;
+  const npxCacheRoot = path.join(os.homedir(), ".npm", "_npx");
+  let entries: string[];
+  try {
+    entries = await readdir(npxCacheRoot);
+  } catch {
+    return;
+  }
+  for (const dirName of entries) {
+    const dirPath = path.join(npxCacheRoot, dirName);
+    const pkgJsonPath = path.join(dirPath, "package.json");
+    try {
+      const raw = await readFile(pkgJsonPath, "utf8");
+      const parsed = JSON.parse(raw) as { dependencies?: Record<string, unknown> };
+      if (parsed.dependencies && Object.hasOwn(parsed.dependencies, pkgName)) {
+        await rm(dirPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Ignore unrelated or malformed _npx cache entry
+    }
+  }
+}
+
 export function currentAcpPlatformKey(): string {
   const osPart =
     process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux";
@@ -106,6 +160,40 @@ export class AcpRegistryManager {
     const installDir = path.join(this.binDir, agentId, version);
     const cleaned = cmdRel.replace(/^\.\//, "");
     return { installDir, binaryPath: path.resolve(installDir, cleaned) };
+  }
+
+  /**
+   * Locate the installed binary for an agent. Prefers the exact registry targetVersion,
+   * and falls back to the highest semver already installed on disk so upstream registry
+   * version bumps never break an existing working provider until the user chooses to upgrade.
+   */
+  private async findInstalledBinaryPath(
+    agentId: string,
+    targetVersion: string,
+    cmdRel: string,
+  ): Promise<{ version: string; binaryPath: string } | null> {
+    const exact = this.getInstalledBinaryPath(agentId, targetVersion, cmdRel);
+    if (await fileExists(exact.binaryPath)) {
+      return { version: targetVersion, binaryPath: exact.binaryPath };
+    }
+
+    const agentBinRoot = path.join(this.binDir, agentId);
+    let versionDirs: string[];
+    try {
+      versionDirs = await readdir(agentBinRoot);
+    } catch {
+      return null;
+    }
+
+    versionDirs.sort(compareVersionStringsDesc);
+    for (const ver of versionDirs) {
+      if (ver === targetVersion) continue;
+      const candidate = this.getInstalledBinaryPath(agentId, ver, cmdRel);
+      if (await fileExists(candidate.binaryPath)) {
+        return { version: ver, binaryPath: candidate.binaryPath };
+      }
+    }
+    return null;
   }
 
   async getRegistry(options: { refresh?: boolean } = {}): Promise<AcpRegistryDocument> {
@@ -214,10 +302,10 @@ export class AcpRegistryManager {
 
       const binEntry = dist.binary?.[platKey];
       if (binEntry) {
-        const { binaryPath } = this.getInstalledBinaryPath(agent.id, agent.version, binEntry.cmd);
-        if (await fileExists(binaryPath)) {
+        const found = await this.findInstalledBinaryPath(agent.id, agent.version, binEntry.cmd);
+        if (found) {
           installed = true;
-          installPath = binaryPath;
+          installPath = found.binaryPath;
         }
       }
 
@@ -265,7 +353,10 @@ export class AcpRegistryManager {
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
   ): Promise<AgentInstallResult> {
-    const [reg, custom] = await Promise.all([this.getRegistry(), this.loadCustomAgents()]);
+    const [reg, custom] = await Promise.all([
+      this.getRegistry({ refresh: true }),
+      this.loadCustomAgents(),
+    ]);
     const record = custom.find((a) => a.id === agentId) ?? reg.agents.find((a) => a.id === agentId);
     if (!record) {
       throw new VaelError("NOT_FOUND", `ACP agent '${agentId}' not found in registry`);
@@ -274,6 +365,33 @@ export class AcpRegistryManager {
     const platKey = currentAcpPlatformKey();
     const binEntry = record.distribution?.binary?.[platKey];
     if (!binEntry) {
+      if (record.distribution?.npx) {
+        onProgress?.({
+          agentId,
+          stage: "downloading",
+          message: `Refreshing npx package cache for ${record.name}...`,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+        });
+        await purgeNpxCacheForPackage(record.distribution.npx.package);
+        onProgress?.({
+          agentId,
+          stage: "completed",
+          message: `Refreshed ${record.name} v${record.version}`,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: 100,
+        });
+        return {
+          agentId,
+          version: record.version,
+          platform: platKey,
+          installDir: path.join(os.homedir(), ".npm", "_npx"),
+          binaryPath: record.distribution.npx.package,
+          sha256Verified: false,
+        };
+      }
       throw new VaelError(
         "VALIDATION_ERROR",
         `Agent '${agentId}' does not provide a binary archive for platform '${platKey}'`,
@@ -458,15 +576,15 @@ export class AcpRegistryManager {
       };
     }
 
-    // 2. Installed platform binary (fast native startup!)
+    // 2. Installed platform binary (fast native startup, with semver fallback to previously installed version)
     const platKey = currentAcpPlatformKey();
     const binEntry = dist.binary?.[platKey];
     if (binEntry) {
-      const { binaryPath } = this.getInstalledBinaryPath(agentId, record.version, binEntry.cmd);
-      if (await fileExists(binaryPath)) {
+      const found = await this.findInstalledBinaryPath(agentId, record.version, binEntry.cmd);
+      if (found) {
         return {
           agentId,
-          command: binaryPath,
+          command: found.binaryPath,
           args: overrides?.argsOverride ?? binEntry.args ?? [],
           env: {},
         };

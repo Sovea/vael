@@ -102,6 +102,48 @@ function isJsonRpcMethodNotFound(err: unknown): boolean {
   return msg.includes("-32601") || /\bmethod not found\b/i.test(msg);
 }
 
+function isJsonRpcInvalidParams(err: unknown): boolean {
+  const code = getJsonRpcErrorCode(err);
+  if (code === -32602) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("-32602") || /\binvalid params\b/i.test(msg) || /\bprotocolVersion\b/i.test(msg)
+  );
+}
+
+/**
+ * Negotiate ACP initialize with ACP v2 Preview first and transparently fall back
+ * to ACP v1 (protocolVersion: 1) when an agent strictly validates protocolVersion
+ * (for example, codex-acp rejecting v2 with JSON-RPC -32602 Invalid params).
+ */
+async function initializeAcpWithFallback<T = Record<string, unknown>>(
+  conn: ReturnType<acpV1.ClientApp["connect"]>,
+  params: {
+    clientInfo: { name: string; version: string };
+    clientCapabilities: Record<string, unknown>;
+  },
+): Promise<T> {
+  try {
+    return (await conn.agent.request("initialize", {
+      protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+      clientInfo: params.clientInfo,
+      clientCapabilities: params.clientCapabilities as unknown as Record<string, never>,
+    })) as T;
+  } catch (err) {
+    if (
+      String(acpV2.PROTOCOL_VERSION) !== String(acpV1.PROTOCOL_VERSION) &&
+      isJsonRpcInvalidParams(err)
+    ) {
+      return (await conn.agent.request("initialize", {
+        protocolVersion: acpV1.PROTOCOL_VERSION,
+        clientInfo: params.clientInfo,
+        clientCapabilities: params.clientCapabilities as unknown as Record<string, never>,
+      })) as T;
+    }
+    throw err;
+  }
+}
+
 function isAuthRequiredError(err: unknown, hasAuthMethods: boolean): boolean {
   const code = getJsonRpcErrorCode(err);
   if (code === -32000 || code === -32001 || code === 401 || code === 403) {
@@ -778,14 +820,13 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     this.activeRuns.set(ctx.request.runId, activeProc);
 
     try {
-      const initRes = (await conn.agent.request("initialize", {
-        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+      const initRes = await initializeAcpWithFallback<{ protocolVersion?: string | number }>(conn, {
         clientInfo: {
           name: "vael-node",
           version: "0.1.0",
         },
         clientCapabilities: {},
-      })) as { protocolVersion?: string | number };
+      });
 
       const negotiatedVersion = String(initRes?.protocolVersion ?? acpV1.PROTOCOL_VERSION);
 
@@ -1039,20 +1080,19 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const conn = clientApp.connect(stream);
 
     try {
-      const initPromise = conn.agent.request("initialize", {
-        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
-        clientInfo: { name: "vael-probe", version: "0.1.0" },
-        clientCapabilities: {
-          elicitation: { form: {}, url: {} },
-        } as unknown as Record<string, unknown>,
-      }) as Promise<{
+      const initPromise = initializeAcpWithFallback<{
         protocolVersion?: string | number;
         agentInfo?: { name?: string; version?: string };
         agentCapabilities?: { auth?: { logout?: unknown } };
         authMethods?: unknown;
         models?: unknown;
         configOptions?: unknown;
-      }>;
+      }>(conn, {
+        clientInfo: { name: "vael-probe", version: "0.1.0" },
+        clientCapabilities: {
+          elicitation: { form: {}, url: {} },
+        },
+      });
 
       // Allow 30s on initialize to cover cold npx package downloads
       const timeoutPromise = new Promise<never>((_, reject) =>
@@ -1317,13 +1357,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     this.activeAuthFlows.set(input.sessionId, activeFlow);
 
     try {
-      const initRes = (await conn.agent.request("initialize", {
-        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+      const initRes = await initializeAcpWithFallback<{ protocolVersion?: string | number }>(conn, {
         clientInfo: { name: "vael-auth", version: "0.1.0" },
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
-        } as unknown as Record<string, unknown>,
-      })) as { protocolVersion?: string | number };
+        },
+      });
 
       const isV2 = String(initRes?.protocolVersion ?? "").startsWith("2");
       const primaryMethod = isV2 ? "auth/login" : "authenticate";
@@ -1501,8 +1540,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     );
     const conn = clientApp.connect(stream);
     try {
-      await conn.agent.request("initialize", {
-        protocolVersion: acpV2.PROTOCOL_VERSION as unknown as typeof acpV1.PROTOCOL_VERSION,
+      await initializeAcpWithFallback(conn, {
         clientInfo: { name: "vael-auth", version: "0.1.0" },
         clientCapabilities: {},
       });

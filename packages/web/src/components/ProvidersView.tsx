@@ -942,6 +942,7 @@ function ProviderDetailPane({
   const progress = useVaelStore((s) => s.agentProgress[agent.id] ?? null);
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
   const setupAgent = useVaelStore((s) => s.setupAgent);
+  const installAgent = useVaelStore((s) => s.installAgent);
   const probeAgent = useVaelStore((s) => s.probeAgent);
   const logoutAgent = useVaelStore((s) => s.logoutAgent);
   const unconfigureAgent = useVaelStore((s) => s.unconfigureAgent);
@@ -972,6 +973,8 @@ function ProviderDetailPane({
     liveProbe && liveProbe.authMethods.length > 0 ? liveProbe.authMethods : agent.authMethods;
   const supportsLogout = liveProbe?.supportsLogout ?? agent.supportsLogout;
   const needsBinaryInstall = agent.distributionKinds.includes("binary") && !agent.installed;
+  const supportsRuntimeUpdate =
+    agent.distributionKinds.includes("binary") || agent.distributionKinds.includes("npx");
 
   const modelConfigOpt = agent.configOptions.find(
     (o) => o.category === "model" || o.id === "model",
@@ -1036,6 +1039,26 @@ function ProviderDetailPane({
       if (res.status === "ready") {
         setStatusMessage(
           `Connected (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"}, ${res.configOptions.length} option group${res.configOptions.length === 1 ? "" : "s"} discovered.`,
+        );
+      } else if (res.status !== "auth_required") {
+        setStatusMessage(res.error ?? `Status: ${res.status}`);
+      }
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleUpdateRuntime() {
+    setBusyAction("reinstall");
+    setStatusMessage(null);
+    try {
+      await installAgent(agent.id, nodeId);
+      const res = await probeAgent(agent.id, nodeId);
+      if (res.status === "ready") {
+        setStatusMessage(
+          `Runtime updated (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"} discovered.`,
         );
       } else if (res.status !== "auth_required") {
         setStatusMessage(res.error ?? `Status: ${res.status}`);
@@ -1477,6 +1500,32 @@ function ProviderDetailPane({
               </button>
             </div>
           </form>
+
+          {supportsRuntimeUpdate && (
+            <div className={styles.settingRow}>
+              <span className={styles.settingTitle}>Runtime package</span>
+              <span className={styles.settingHint}>
+                {agent.distributionKinds.includes("binary")
+                  ? `Download the latest binary from the ACP Registry (registry v${agent.version}) and re-probe capabilities.`
+                  : `Clear cached npx packages for ${agent.name} (registry v${agent.version}) so updated CLI dependencies and new models are fetched on next probe.`}
+              </span>
+              <div>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleUpdateRuntime()}
+                >
+                  <RefreshCw size={13} />
+                  {busyAction === "reinstall"
+                    ? "Updating runtime..."
+                    : agent.distributionKinds.includes("binary")
+                      ? "Update / Reinstall Binary"
+                      : "Refresh npx Package & Re-probe"}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </details>
     </div>

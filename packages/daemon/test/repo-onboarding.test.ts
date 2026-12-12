@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode } from "@vael/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openVaelDatabase, VaelControlPlane } from "../src/index.js";
+import { VaelControlPlane } from "../src/index.js";
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -31,7 +31,6 @@ async function initTempGitRepo(dir: string, files: Record<string, string>): Prom
 describe("Repository onboarding: browse, clone, create, and non-Git direct mount", () => {
   let tmpRoot: string;
   let dataDir: string;
-  let sqlite: ReturnType<typeof openVaelDatabase>["sqlite"];
   let cp: VaelControlPlane;
 
   beforeEach(async () => {
@@ -39,18 +38,16 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
     dataDir = path.join(tmpRoot, "data");
     await mkdir(dataDir, { recursive: true });
 
-    const opened = openVaelDatabase(path.join(dataDir, "vael.db"));
-    sqlite = opened.sqlite;
     const localNode = new LocalInProcessNode({
       dataDir,
       registryUrl: "http://127.0.0.1:1/unreachable",
       enableMockAgent: true,
     });
-    cp = new VaelControlPlane({ db: opened.db, sqlite, localNode });
+    cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
   });
 
   afterEach(async () => {
-    sqlite.close();
+    cp.stop();
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
