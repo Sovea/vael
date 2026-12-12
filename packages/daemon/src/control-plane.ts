@@ -3763,6 +3763,28 @@ export class VaelControlPlane {
     const runTokenHash = hashRunToken(runToken);
 
     this.sqlite.transaction(() => {
+      // Single-active invariant: never allow concurrent in-flight runs to collide on the same
+      // lead lane or shared provider session within a task.
+      if (effectiveRole === "lead" || input.reuseSession) {
+        const conflicting = this.db
+          .select({ id: runs.id, alias: runs.alias, status: runs.status })
+          .from(runs)
+          .where(
+            and(
+              eq(runs.taskId, taskId),
+              eq(runs.alias, alias),
+              inArray(runs.status, ["queued", "starting", "running"]),
+            ),
+          )
+          .get();
+        if (conflicting) {
+          throw new VaelError(
+            "CONFLICT",
+            `Run '${conflicting.id}' (alias '${conflicting.alias}') is still '${conflicting.status}'. Wait for it to finish or cancel it before starting another run on the same session.`,
+          );
+        }
+      }
+
       lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
 
       // Dual-Layer Thread lookup: reuse existing provider session + compute delta events
@@ -4195,11 +4217,22 @@ export class VaelControlPlane {
 
     await this.runIngestLock.withLock(runId, async () => {
       if (!this.sqlite.open) return;
-      // Dispatch fencing: silently ignore stale/cancelled dispatch events
+      const terminalStatuses = new Set<string>(["completed", "failed", "cancelled"]);
+      // Dispatch fencing + terminal-state monotonicity: ignore stale, cancelled, or post-terminal events
       const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-      if (!current || current.currentDispatchId !== dispatchId) {
-        if (nodeEventSeq !== undefined && (ev.kind === "finished" || ev.kind === "error")) {
-          ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
+      if (
+        !current ||
+        current.currentDispatchId !== dispatchId ||
+        terminalStatuses.has(current.status)
+      ) {
+        if (nodeEventSeq !== undefined) {
+          ackPayload = {
+            ackedSeq: nodeEventSeq,
+            terminalAck:
+              ev.kind === "finished" ||
+              ev.kind === "error" ||
+              Boolean(current && terminalStatuses.has(current.status)),
+          };
         }
         return;
       }
@@ -4405,16 +4438,31 @@ export class VaelControlPlane {
         const transcriptJson = this.buildTranscriptJson(ctx, summary);
         this.sqlite.transaction(() => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-          if (!fresh || fresh.currentDispatchId !== dispatchId) return;
+          if (
+            !fresh ||
+            fresh.currentDispatchId !== dispatchId ||
+            terminalStatuses.has(fresh.status)
+          ) {
+            return;
+          }
 
-          // Preserve waiting_decision or waiting_children if the agent cleanly suspended this turn
+          const hasPendingDecision = Boolean(
+            this.db
+              .select({ id: decisions.id })
+              .from(decisions)
+              .where(and(eq(decisions.runId, runId), eq(decisions.status, "pending")))
+              .get(),
+          );
+          const hasPendingChildWait = parseJsonArray(fresh.waitingForRunIdsJson).length > 0;
+
+          // Transition to waiting_decision / waiting_children only once the ACP turn has actually exited
           const nextStatus: RunStatus =
-            fresh.status === "waiting_decision"
-              ? "waiting_decision"
-              : fresh.status === "waiting_children"
-                ? "waiting_children"
-                : ev.stopReason === "cancelled"
-                  ? "cancelled"
+            ev.stopReason === "cancelled"
+              ? "cancelled"
+              : hasPendingDecision
+                ? "waiting_decision"
+                : hasPendingChildWait
+                  ? "waiting_children"
                   : "completed";
 
           this.db
@@ -4481,6 +4529,14 @@ export class VaelControlPlane {
       } else if (ev.kind === "error") {
         const transcriptJson = this.buildTranscriptJson(ctx);
         this.sqlite.transaction(() => {
+          const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+          if (
+            !fresh ||
+            fresh.currentDispatchId !== dispatchId ||
+            terminalStatuses.has(fresh.status)
+          ) {
+            return;
+          }
           this.db
             .update(runs)
             .set({
@@ -4488,6 +4544,7 @@ export class VaelControlPlane {
               transcriptJson,
               errorMessage: ev.message,
               runTokenHash: null,
+              waitingForRunIdsJson: "[]",
               ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
               endedAt: now,
             })
@@ -5032,10 +5089,11 @@ export class VaelControlPlane {
     const now = Date.now();
     const emitted: VaelEvent[] = [];
     this.sqlite.transaction(() => {
+      // Record the wait intent without mutating status out of "running".
+      // The run transitions to "waiting_children" only once its ACP turn truly exits ("finished").
       this.db
         .update(runs)
         .set({
-          status: "waiting_children",
           waitingForRunIdsJson: JSON.stringify(uniqueRunIds),
           resumeNote: input.note?.trim() || null,
         })
@@ -5064,7 +5122,7 @@ export class VaelControlPlane {
       runIds: uniqueRunIds,
       runs: summaries,
       instruction:
-        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once all delegated runs finish.",
+        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.",
     };
   }
 
@@ -5116,6 +5174,7 @@ export class VaelControlPlane {
             .set({
               status: "completed",
               waitingForRunIdsJson: "[]",
+              currentDispatchId: null,
               endedAt: fresh.endedAt ?? now,
             })
             .where(eq(runs.id, parent.id))
@@ -5220,8 +5279,8 @@ export class VaelControlPlane {
         })
         .run();
 
-      this.db.update(runs).set({ status: "waiting_decision" }).where(eq(runs.id, runId)).run();
-
+      // Leave runs.status as "running" while the turn is still executing; it will transition
+      // cleanly to "waiting_decision" when the ACP turn emits "finished".
       this.db
         .update(tasks)
         .set({ status: "needs_decision", updatedAt: now })
@@ -5344,10 +5403,22 @@ export class VaelControlPlane {
 
     this.emitEvents(emitted);
 
-    // Wait briefly if the suspended turn is still winding down, then automatically resume
-    const pendingPromise = this.activeRunPromises.get(existing.runId);
-    if (pendingPromise) {
-      await pendingPromise;
+    // If the original turn is still winding down (in-process or remote WS node), wait briefly
+    // for graceful exit and cancel it if it stayed open so the resumed run never races it.
+    if (originalRun && ["queued", "starting", "running"].includes(originalRun.status)) {
+      await Promise.race([
+        this.waitForRun(existing.runId).catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+      ]);
+      const latestOriginal = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
+      if (latestOriginal && ["queued", "starting", "running"].includes(latestOriginal.status)) {
+        await this.cancelRun(existing.runId);
+      }
+    } else {
+      const pendingPromise = this.activeRunPromises.get(existing.runId);
+      if (pendingPromise) {
+        await pendingPromise;
+      }
     }
 
     let resumedRun: RunRecord | null = null;

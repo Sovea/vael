@@ -366,4 +366,199 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       cp.stop();
     }
   });
+
+  it("never wakes a second concurrent Lead on a decoupled WS node when a child settles before the parent turn exits", async () => {
+    const wsDataDir = path.join(tmpRoot, "ws-node-data");
+    let leadTurn = 0;
+    let lead2ResumeSessionId: string | null = null;
+    let lead2Prompt = "";
+    let releaseLead1!: () => void;
+    const lead1Gate = new Promise<void>((resolve) => {
+      releaseLead1 = resolve;
+    });
+    let lead1CalledWait!: () => void;
+    const lead1WaitedPromise = new Promise<void>((resolve) => {
+      lead1CalledWait = resolve;
+    });
+    let childRunId = "";
+
+    const wsMock = new MockProviderAdapter();
+    wsMock.setHandler(async (ctx) => {
+      const hubUrl = ctx.request.env.VAEL_HUB_URL;
+      const token = ctx.request.env.VAEL_RUN_TOKEN;
+      const headers = {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      };
+
+      if (ctx.request.alias === "lead" && leadTurn === 0) {
+        leadTurn += 1;
+        await ctx.onEvent({
+          kind: "started",
+          providerSessionId: "sess_lead_ws",
+          acpProtocolVersion: "1",
+        });
+
+        const spawnRes = await fetch(`${hubUrl}/api/mcp/spawn-run`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            alias: "ipc-review",
+            role: "reviewer",
+            agentId: "mock",
+            model: "default",
+            cwdScope: ".",
+            prompt: "Review IPC cancellation edge cases",
+          }),
+        });
+        expect(spawnRes.status).toBe(201);
+        const spawnJson = (await spawnRes.json()) as { run: { id: string } };
+        childRunId = spawnJson.run.id;
+
+        const waitRes = await fetch(`${hubUrl}/api/mcp/wait-runs`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            runIds: [childRunId],
+            note: "Merge review findings after local edits",
+          }),
+        });
+        expect(waitRes.status).toBe(200);
+        const waitJson = (await waitRes.json()) as { status: string };
+        expect(waitJson.status).toBe("waiting");
+        lead1CalledWait();
+
+        // Simulate an agent that keeps doing local work AFTER calling vael_wait_runs
+        await lead1Gate;
+        await ctx.onEvent({
+          kind: "delta",
+          channel: "assistant",
+          text: "Finished local edits before yielding.",
+        });
+        await ctx.onEvent({
+          kind: "finished",
+          stopReason: "end_turn",
+          summary: "Finished local edits before yielding.",
+          providerSessionId: "sess_lead_ws",
+        });
+        return;
+      }
+
+      if (ctx.request.alias === "ipc-review") {
+        // Ensure child finishes AFTER Lead1 registers vael_wait_runs, while Lead1 is still running
+        await lead1WaitedPromise;
+        await ctx.onEvent({
+          kind: "finished",
+          stopReason: "end_turn",
+          summary: "IPC review found 2 cancellation edge cases.",
+          providerSessionId: "sess_ipc_review",
+        });
+        return;
+      }
+
+      if (ctx.request.alias === "lead" && leadTurn === 1) {
+        leadTurn += 1;
+        lead2ResumeSessionId = ctx.request.resumeProviderSessionId;
+        lead2Prompt = ctx.request.prompt;
+        await ctx.onEvent({
+          kind: "finished",
+          stopReason: "end_turn",
+          summary: "Synthesized IPC review on resumed Lead session.",
+          providerSessionId: "sess_lead_ws",
+        });
+      }
+    });
+
+    const cp = new VaelControlPlane({
+      dataDir,
+      disableLocalNode: true,
+      enableMockAgent: true,
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const listening = await server.start();
+
+    const wsClient = new VaelNodeWsClient({
+      hubWsUrl: listening.wsUrl.replace("/ws/client", "/ws/node"),
+      nodeId: "node_local",
+      name: "detached-local",
+      dataDir: wsDataDir,
+      autoReconnect: false,
+      enableMockAgent: true,
+      mockAdapter: wsMock,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+    });
+
+    try {
+      await wsClient.connect();
+      await waitUntil(() =>
+        cp.listNodes().some((n) => n.id === "node_local" && n.status === "online"),
+      );
+
+      const task = await cp.createTask({
+        title: "Decoupled WS wait-runs concurrency test",
+        preferredNodeId: "node_local",
+        defaultAgentId: "mock",
+        defaultModel: "default",
+        autoStart: true,
+      });
+      const lead1Id = task.runs[0]?.id ?? "";
+
+      await lead1WaitedPromise;
+      // Wait for child to settle completely while Lead1 is STILL running
+      await waitUntil(() => Boolean(childRunId) && cp.getRun(childRunId).status === "completed");
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Lead1 MUST still be running and NO second Lead run may be active concurrently!
+      expect(cp.getRun(lead1Id).status).toBe("running");
+      expect(cp.listRuns(task.id).filter((r) => r.alias === "lead")).toHaveLength(1);
+
+      // Single-active invariant: starting another Lead concurrently must be rejected
+      await expect(
+        cp.startRun(task.id, {
+          nodeId: "node_local",
+          alias: "lead",
+          role: "lead",
+          agentId: "mock",
+          model: "default",
+          cwdScope: ".",
+          prompt: "Concurrent conflicting lead turn",
+          providerOptions: {},
+          reuseSession: true,
+        }),
+      ).rejects.toThrow(/still 'running'/);
+
+      // Now let Lead1 finish its turn cleanly -> Lead2 should wake automatically & resume sess_lead_ws!
+      releaseLead1();
+      await waitUntil(() => {
+        const leads = cp.listRuns(task.id).filter((r) => r.alias === "lead");
+        return leads.length === 2 && leads.every((r) => r.status === "completed");
+      });
+
+      expect(lead2ResumeSessionId).toBe("sess_lead_ws");
+      expect(lead2Prompt).toContain("IPC review found 2 cancellation edge cases.");
+      expect(cp.getRun(lead1Id).status).toBe("completed");
+
+      // Terminal-state monotonicity: post-terminal delta events must be ignored even with matching dispatchId
+      const lead2Run = cp.listRuns(task.id).find((r) => r.alias === "lead" && r.id !== lead1Id);
+      expect(lead2Run?.currentDispatchId).toBeTruthy();
+      const eventsBefore = cp.listEvents({ taskId: task.id, limit: 500 }).length;
+      await cp.handleNodeRunEvent(
+        "node_local",
+        lead2Run?.id ?? "",
+        lead2Run?.currentDispatchId ?? "",
+        {
+          kind: "delta",
+          channel: "assistant",
+          text: "Zombie delta after completion",
+        },
+      );
+      expect(cp.listEvents({ taskId: task.id, limit: 500 }).length).toBe(eventsBefore);
+    } finally {
+      await wsClient.disconnect();
+      await server.stop();
+      cp.stop();
+    }
+  });
 });

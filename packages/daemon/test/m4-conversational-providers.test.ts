@@ -175,6 +175,7 @@ describe("Vael M4 Configured Providers Isolation, ACP Options & Conversational T
         reuseSession: true,
       });
       expect(runWithDefaultPerm.permissionMode).toBe("ask");
+      await cp.waitForRun(runWithDefaultPerm.id);
 
       const runWithOverridePerm = await cp.startRun(task.id, {
         prompt: "Override permission for unattended turn",
@@ -187,6 +188,7 @@ describe("Vael M4 Configured Providers Isolation, ACP Options & Conversational T
         reuseSession: true,
       });
       expect(runWithOverridePerm.permissionMode).toBe("full_auto");
+      await cp.waitForRun(runWithOverridePerm.id);
     } finally {
       await server.stop();
     }
