@@ -14,6 +14,7 @@ import type {
   NodeReadTaskFileResult,
   NodeRecord,
   NodeShipMountResult,
+  OrchestratorPreview,
   PendingPermissionRequest,
   RelayAuthCallbackResult,
   RepoEdgeRecord,
@@ -89,6 +90,8 @@ export const vaelApi = {
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
+  getOrchestratorPreview: () =>
+    apiFetch<{ preview: OrchestratorPreview }>("GET", "/api/orchestrator/preview"),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
   drainNode: (nodeId: string, exitWhenIdle = false) =>
@@ -383,6 +386,7 @@ export const vaelApi = {
       cwdScope?: string;
       nodeId?: string;
       permissionMode?: "ask" | "auto_edits" | "full_auto";
+      readOnly?: boolean;
       providerOptions?: Record<string, string>;
       reuseSession?: boolean;
     },

@@ -405,6 +405,13 @@ CREATE INDEX IF NOT EXISTS task_rewinds_task_idx
   ON task_rewinds(task_id, created_at);
 `,
   },
+  {
+    version: 16,
+    name: "016_run_readonly",
+    sql: `
+ALTER TABLE runs ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

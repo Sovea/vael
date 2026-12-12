@@ -178,6 +178,7 @@ export const runs = sqliteTable("runs", {
   cwdScope: text("cwd_scope").notNull(),
   prompt: text("prompt").notNull(),
   permissionMode: text("permission_mode").notNull().default("auto_edits"),
+  readOnly: integer("read_only").notNull().default(0),
   providerOptionsJson: text("provider_options_json").notNull().default("{}"),
   providerSessionId: text("provider_session_id"),
   providerCursorBefore: text("provider_cursor_before"),

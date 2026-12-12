@@ -28,6 +28,7 @@ import {
   DEFAULT_MAX_PORT_SLOTS,
   type DecisionOption,
   type DecisionRecord,
+  type DelegationPolicy,
   type DiscoveredSkill,
   type GlobalSettings,
   GlobalSettingsSchema,
@@ -51,6 +52,8 @@ import {
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
+  type OrchestratorPreview,
+  type OrchestratorReadyAgent,
   type OutboxCommandRecord,
   type PendingPermissionRequest,
   type PermissionMode,
@@ -3481,37 +3484,23 @@ export class VaelControlPlane {
   }
 
   async listOrchestrationCapabilities(): Promise<{
+    delegationPolicy: DelegationPolicy;
+    onlineNodeCount: number;
     profiles: AgentProfile[];
-    readyAgents: Array<{
-      nodeId: string;
-      nodeName: string;
-      nodeTags: string[];
-      agentId: string;
-      name: string;
-      defaultModel: string | null;
-      models: string[];
-      permissionMode: PermissionMode;
-      status: AgentProbeStatus | null;
-    }>;
+    readyAgents: OrchestratorReadyAgent[];
   }> {
+    const settings = this.getSettings();
     const profiles = this.listProfiles({ enabledOnly: true });
-    const readyAgents: Array<{
-      nodeId: string;
-      nodeName: string;
-      nodeTags: string[];
-      agentId: string;
-      name: string;
-      defaultModel: string | null;
-      models: string[];
-      permissionMode: PermissionMode;
-      status: AgentProbeStatus | null;
-    }> = [];
+    const readyAgents: OrchestratorReadyAgent[] = [];
 
     for (const [nodeId, executor] of this.executors.entries()) {
       try {
         const catalog = await this.listAgents({ nodeId });
         for (const a of catalog) {
           if (!a.configured || !a.enabled) continue;
+          const nonModelOptions = a.configOptions.filter(
+            (opt) => opt.category !== "model" && opt.id.toLowerCase() !== "model",
+          );
           readyAgents.push({
             nodeId,
             nodeName: executor.descriptor.name,
@@ -3522,6 +3511,7 @@ export class VaelControlPlane {
             models: [...new Set([...a.models, ...a.customModels])],
             permissionMode: a.permissionMode,
             status: a.lastProbeStatus ?? null,
+            configOptions: nonModelOptions,
           });
         }
       } catch {
@@ -3529,7 +3519,140 @@ export class VaelControlPlane {
       }
     }
 
-    return { profiles, readyAgents };
+    return {
+      delegationPolicy: settings.delegationPolicy,
+      onlineNodeCount: this.executors.size,
+      profiles,
+      readyAgents,
+    };
+  }
+
+  private buildOrchestratorGuidanceFromCaps(
+    caps: {
+      delegationPolicy: DelegationPolicy;
+      onlineNodeCount: number;
+      profiles: AgentProfile[];
+      readyAgents: OrchestratorReadyAgent[];
+    },
+    currentLead?: { agentId: string; model: string },
+  ): string {
+    if (caps.delegationPolicy === "manual") {
+      return "";
+    }
+
+    const lines: string[] = [`[Vael Orchestrator — Policy: ${caps.delegationPolicy}]`];
+    const multiNode = caps.onlineNodeCount > 1;
+
+    if (caps.delegationPolicy === "same_model") {
+      lines.push(
+        "Delegation is restricted to your current provider and model (cross-model switching is disabled).",
+      );
+      const matchingPresets = currentLead
+        ? caps.profiles.filter(
+            (p) => p.agentId === currentLead.agentId && p.model === currentLead.model,
+          )
+        : caps.profiles;
+      if (matchingPresets.length > 0) {
+        lines.push("Matching Execution Presets:");
+        for (const p of matchingPresets) {
+          const opts = Object.entries(p.providerOptions)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(", ");
+          const specParts = [
+            `${p.agentId}/${p.model}`,
+            opts || null,
+            p.readOnly ? "read-only" : p.permissionMode,
+            multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
+          ].filter(Boolean);
+          const useFor = p.description.trim();
+          lines.push(
+            `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
+          );
+        }
+      }
+      lines.push(
+        "Routing rules:",
+        "- Handle simple linear edits yourself.",
+        '- Delegate via `vael_spawn_run` for context isolation, single-repo scope (`cwdScope: "repos/<slug>"`), or parallel read-only inspection; omit `profileId`/`agentId`/`model` to inherit your current model.',
+        "- Pass `readOnly: true` for exploration, search, and review subtasks (Vael enforces hard read-only permission denial).",
+        "- Call `vael_wait_runs({ runIds })` after spawning parallel children so Vael resumes your session automatically once they finish.",
+      );
+      return lines.join("\n");
+    }
+
+    // Policy: auto
+    if (caps.profiles.length > 0) {
+      lines.push(
+        "Execution Presets (routing hints for delegation — omit profileId to inherit your current model):",
+      );
+      for (const p of caps.profiles) {
+        const opts = Object.entries(p.providerOptions)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ");
+        const specParts = [
+          `${p.agentId}/${p.model}`,
+          opts || null,
+          p.readOnly ? "read-only" : p.permissionMode,
+          multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
+        ].filter(Boolean);
+        const useFor = p.description.trim();
+        lines.push(
+          `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
+        );
+      }
+    }
+
+    if (caps.readyAgents.length > 0) {
+      lines.push("Ready Providers & Models:");
+      for (const a of caps.readyAgents) {
+        const modelList =
+          a.models.length > 0
+            ? a.models.slice(0, 6).join(", ") + (a.models.length > 6 ? ", …" : "")
+            : (a.defaultModel ?? "default");
+        const optSummary = a.configOptions
+          .slice(0, 3)
+          .map((opt) => {
+            const vals = opt.options
+              .map((o) => o.value)
+              .slice(0, 5)
+              .join("|");
+            return vals ? `${opt.id}(${vals})` : opt.id;
+          })
+          .join(", ");
+        const details = [
+          `models: ${modelList}`,
+          optSummary ? `options: ${optSummary}` : null,
+          multiNode
+            ? `node: ${a.nodeName}${a.nodeTags.length > 0 ? ` [${a.nodeTags.join(",")}]` : ""}`
+            : null,
+        ].filter(Boolean);
+        lines.push(`- \`${a.agentId}\` (${a.name}; ${details.join("; ")})`);
+      }
+    }
+
+    lines.push(
+      "Routing rules:",
+      '- Default: handle simple linear edits yourself. When delegating purely for context isolation or single-repo parallelism (`cwdScope: "repos/<slug>"`), omit `profileId`/`agentId`/`model` to inherit your current model.',
+      "- Honor explicit user requests for a specific model, preset, or node first.",
+      "- Pass `readOnly: true` (or choose a read-only preset) for exploration, search, and review subtasks — Vael hard-blocks mutating tool permissions on read-only runs.",
+      "- Match effort/speed to task complexity (use a fast/low-effort preset or lower `providerOptions` effort for parallel read-only scans; use high effort for hard debugging or architecture).",
+      "- For independent second-opinion reviews of substantial changes, prefer a read-only preset or ready model from a different provider family (`agentId` different from yours), or match a preset's `useFor` hint / `nodeTags` when applicable.",
+      "- After spawning parallel children via `vael_spawn_run`, call `vael_wait_runs({ runIds })` and end your turn cleanly — Vael resumes your session automatically once all children finish.",
+    );
+
+    return lines.join("\n");
+  }
+
+  async getOrchestratorPreview(): Promise<OrchestratorPreview> {
+    const caps = await this.listOrchestrationCapabilities();
+    const promptPreview = this.buildOrchestratorGuidanceFromCaps(caps);
+    return {
+      delegationPolicy: caps.delegationPolicy,
+      onlineNodeCount: caps.onlineNodeCount,
+      readyAgents: caps.readyAgents,
+      presets: caps.profiles,
+      promptPreview,
+    };
   }
 
   // --- Runs & Dual-Layer ProviderSession Delta Sync ---
@@ -3733,14 +3856,19 @@ export class VaelControlPlane {
       throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
     }
 
+    const parentRun = input.parentRunId
+      ? this.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
+      : null;
     const profile = input.profileId ? this.getProfile(input.profileId) : null;
-    const effectiveRole: RunRole = input.role ?? profile?.role ?? "lead";
+    const effectiveRole: RunRole =
+      input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
     const effectiveTriggerKind: RunTriggerKind =
       input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
     const settings = this.getSettings();
     const resolvedAgentId =
       input.agentId?.trim() ||
       profile?.agentId?.trim() ||
+      parentRun?.agentId?.trim() ||
       task.defaultAgentId?.trim() ||
       settings.defaultLeadAgentId.trim() ||
       (this.enableMockAgent ? "mock" : "");
@@ -3751,12 +3879,27 @@ export class VaelControlPlane {
       );
     }
     const effectiveAgentId = resolvedAgentId;
-    const effectiveModel = input.model ?? profile?.model ?? task.defaultModel ?? "default";
+    const effectiveModel =
+      input.model ??
+      profile?.model ??
+      (parentRun && parentRun.agentId === effectiveAgentId ? parentRun.model : undefined) ??
+      task.defaultModel ??
+      "default";
+
+    if (parentRun && settings.delegationPolicy === "same_model") {
+      if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
+        throw new VaelError(
+          "CONFLICT",
+          `Delegation policy is 'same_model': delegated runs must use the parent's model (${parentRun.agentId}/${parentRun.model}), not ${effectiveAgentId}/${effectiveModel}.`,
+        );
+      }
+    }
+
     const nodeId = input.nodeId
       ? this.resolveTargetNodeId(input.nodeId)
       : profile && profile.nodeTags.length > 0
         ? this.resolveNodeForProfile(undefined, profile.nodeTags)
-        : this.resolveTargetNodeId(task.preferredNodeId);
+        : this.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
     const executor = this.getOnlineExecutor(nodeId);
     const runId = createPrefixedId("run");
     const dispatchId = createPrefixedId("dsp");
@@ -3764,9 +3907,10 @@ export class VaelControlPlane {
     const now = Date.now();
 
     const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
+    const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
     const effectivePermissionMode: PermissionMode =
       input.permissionMode ??
-      (profile?.readOnly ? "ask" : profile?.permissionMode) ??
+      (effectiveReadOnly ? "ask" : profile?.permissionMode) ??
       (agentCfg?.permissionMode as PermissionMode) ??
       "auto_edits";
     const effectiveProviderOptions: Record<string, string> = {
@@ -3849,6 +3993,7 @@ export class VaelControlPlane {
           cwdScope: input.cwdScope ?? ".",
           prompt: input.prompt,
           permissionMode: effectivePermissionMode,
+          readOnly: effectiveReadOnly ? 1 : 0,
           providerOptionsJson: JSON.stringify(effectiveProviderOptions),
           providerSessionId: resumeProviderSessionId,
           providerCursorBefore: null,
@@ -3966,42 +4111,23 @@ export class VaelControlPlane {
       ? parseJsonArray(agentCfg.argsOverrideJson)
       : null;
 
-    // Compose profile guardrails & orchestration roster on fresh sessions without bloating resumed cache,
-    // and always resolve explicit `$skill` references into concrete SKILL.md paths for any ACP agent.
+    // Compose read-only constraint & policy-driven orchestrator routing guidance on fresh sessions
+    // without bloating resumed cache, and always resolve explicit `$skill` references.
     const prefixBlocks: string[] = [];
     if (!resumeProviderSessionId) {
-      if (profile && (profile.readOnly || profile.instructions.trim().length > 0)) {
-        const lines = [`[Vael Profile: ${profile.name} (${profile.id})]`];
-        if (profile.readOnly) {
-          lines.push(
-            "Constraint: You are running in READ-ONLY consultation/review mode. Inspect, analyze, and report findings — do not edit files, run mutating commands, or commit changes.",
-          );
-        }
-        if (profile.instructions.trim().length > 0) {
-          lines.push(profile.instructions.trim());
-        }
-        prefixBlocks.push(lines.join("\n"));
+      if (effectiveReadOnly) {
+        prefixBlocks.push(
+          "[Vael Read-Only Mode] Non-mutating run: Vael hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.",
+        );
       }
-      if (effectiveRole === "lead") {
-        const enabledProfiles = this.listProfiles({ enabledOnly: true });
-        if (enabledProfiles.length > 0) {
-          const rosterLines = enabledProfiles.map((p) => {
-            const flags = [
-              p.role,
-              p.readOnly ? "read-only" : null,
-              p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
-            ]
-              .filter(Boolean)
-              .join(", ");
-            return `- \`${p.id}\` (${p.name}; ${flags}; ${p.agentId}/${p.model}): ${p.description || "Specialized agent profile"}`;
-          });
-          prefixBlocks.push(
-            [
-              "[Vael Models Orchestrator — Available Agent Profiles]",
-              ...rosterLines,
-              'Orchestration guidance: Handle simple linear edits yourself. For heavy isolated implementation, cross-repo work (`cwdScope: "repos/<slug>"`), cross-device builds, or read-only expert review, delegate via `vael_spawn_run({ profileId, prompt, ... })` and suspend cleanly with `vael_wait_runs({ runIds })` — Vael will automatically resume your session once all delegated runs finish.',
-            ].join("\n"),
-          );
+      if (!input.parentRunId && settings.delegationPolicy !== "manual") {
+        const caps = await this.listOrchestrationCapabilities();
+        const guidance = this.buildOrchestratorGuidanceFromCaps(caps, {
+          agentId: effectiveAgentId,
+          model: effectiveModel,
+        });
+        if (guidance) {
+          prefixBlocks.push(guidance);
         }
       }
     }
@@ -4031,6 +4157,7 @@ export class VaelControlPlane {
       cwdScope: input.cwdScope,
       prompt: effectivePrompt,
       permissionMode: effectivePermissionMode,
+      readOnly: effectiveReadOnly,
       providerOptions: effectiveProviderOptions,
       resumeProviderSessionId,
       forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
@@ -4980,6 +5107,7 @@ export class VaelControlPlane {
       cwdScope: original.cwdScope,
       prompt: original.prompt,
       permissionMode: (original.permissionMode as PermissionMode) || "auto_edits",
+      readOnly: original.readOnly === 1,
       providerOptions: parseStringRecord(original.providerOptionsJson),
       reuseSession: true,
     });
@@ -6091,6 +6219,7 @@ export class VaelControlPlane {
             cwdScope: parent.cwdScope,
             prompt: resumePrompt,
             permissionMode: (parent.permissionMode as PermissionMode) || "auto_edits",
+            readOnly: parent.readOnly === 1,
             providerOptions: parseStringRecord(parent.providerOptionsJson),
             reuseSession: true,
           });
@@ -7165,6 +7294,7 @@ export class VaelControlPlane {
       cwdScope: row.cwdScope,
       prompt: row.prompt,
       permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
+      readOnly: row.readOnly === 1,
       providerOptions: parseStringRecord(row.providerOptionsJson),
       providerSessionId: row.providerSessionId,
       providerCursorBefore: row.providerCursorBefore ?? null,

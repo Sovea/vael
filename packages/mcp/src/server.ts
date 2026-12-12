@@ -5,7 +5,6 @@ import {
   ArtifactStatusSchema,
   DecisionOptionSchema,
   PermissionModeSchema,
-  RunRoleSchema,
 } from "@vael/shared";
 import { z } from "zod";
 
@@ -140,9 +139,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
   server.registerTool(
     "vael_list_profiles",
     {
-      title: "List Agent Profiles & Ready Models",
+      title: "List Orchestrator Presets & Ready Models",
       description:
-        "Discover configured specialist Agent Profiles (id, role, description, readOnly, nodeTags, bound agent/model) and ready providers across online nodes before delegating work.",
+        "Discover the current delegation policy, configured Execution Presets (id, bound agent/model, reasoning options, readOnly, nodeTags, useFor routing hint), and all ready providers/models across online nodes.",
       inputSchema: {},
     },
     async () => {
@@ -229,14 +228,14 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     {
       title: "Spawn Child Agent Run",
       description:
-        "Delegate a subtask to a specialist Agent Profile (profileId) or explicit ACP agent/model/node. Use cwdScope='repos/<slug>' to inherit a single repository's native CLAUDE.md/AGENTS.md & skills. Combine with vael_wait_runs to suspend cleanly until parallel children finish.",
+        "Delegate a subtask to an isolated child run. Omit profileId/agentId/model to inherit your current model, or target an Execution Preset (profileId) or explicit agent/model/options. Use cwdScope='repos/<slug>' for single-repo native context, readOnly=true for hard read-only exploration/review, and vael_wait_runs to suspend until parallel children finish.",
       inputSchema: {
         prompt: z.string().min(1).describe("Clear task brief for the child run"),
         profileId: z
           .string()
           .optional()
           .describe(
-            "Agent Profile ID from vael_list_profiles (automatically resolves agent, model, permissions, nodeTags, and instructions)",
+            "Optional Execution Preset ID from vael_list_profiles (resolves agent, model, reasoning options, permissions, and nodeTags)",
           ),
         agentId: z
           .string()
@@ -250,13 +249,18 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
         alias: z
           .string()
           .optional()
-          .describe("Logical handle inside this task (defaults to profileId or role)"),
-        role: RunRoleSchema.optional().describe("Role: worker | reviewer | researcher | lead"),
+          .describe("Short descriptive handle for this subtask (e.g. 'auth-review', 'ipc-tests')"),
         cwdScope: z
           .string()
           .optional()
           .describe(
             "Working directory scope: '.' (task workspace root) or 'repos/<slug>' (single-repo native context)",
+          ),
+        readOnly: z
+          .boolean()
+          .optional()
+          .describe(
+            "When true, Vael enforces hard read-only permission denial (blocks file edits and mutating commands)",
           ),
         permissionMode: PermissionModeSchema.optional().describe(
           "Optional permission override: ask | auto_edits | full_auto",
@@ -264,7 +268,7 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
         providerOptions: z
           .record(z.string(), z.string())
           .optional()
-          .describe("Optional ACP provider config option overrides"),
+          .describe("Optional ACP provider config overrides (e.g. reasoning effort)"),
         reuseSession: z
           .boolean()
           .optional()

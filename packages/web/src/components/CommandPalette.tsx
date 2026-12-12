@@ -132,8 +132,8 @@ export function CommandPalette({
       {
         id: "act:profiles",
         group: "Actions",
-        title: "Settings: Agent Profiles",
-        hint: "Models orchestrator",
+        title: "Settings: Orchestrator & Presets",
+        hint: "Delegation policy & presets",
         icon: <Layers size={14} />,
         run: () => openSettings("profiles"),
       },

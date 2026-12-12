@@ -14,6 +14,7 @@ import {
   FolderGit2,
   FolderPlus,
   Layers,
+  Lock,
   Plus,
   Search,
   Server,
@@ -94,6 +95,7 @@ export interface ChatComposerSubmitPayload {
   agentId: string;
   model: string;
   permissionMode: PermissionMode;
+  readOnly?: boolean;
   providerOptions: Record<string, string>;
   cwdScope: string;
   role: RunRole;
@@ -160,6 +162,7 @@ export function ChatComposer({
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const nodes = useVaelStore((s) => s.nodes);
   const settings = useVaelStore((s) => s.settings);
+  const upsertProfile = useVaelStore((s) => s.upsertProfile);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
 
@@ -177,10 +180,14 @@ export function ChatComposer({
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("default");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
+  const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [optionValues, setOptionValues] = useState<Record<string, string>>({});
   const [cwdScope, setCwdScope] = useState<string>(".");
-  const [role, setRole] = useState<RunRole>("lead");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [savePresetOpen, setSavePresetOpen] = useState(false);
+  const [savePresetName, setSavePresetName] = useState("");
+  const [savePresetUseFor, setSavePresetUseFor] = useState("");
+  const [savingPreset, setSavingPreset] = useState(false);
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [activeRailTab, setActiveRailTab] = useState<string>("");
@@ -451,8 +458,8 @@ export function ChatComposer({
     setSelectedProfileId(profile.id);
     setSelectedAgentId(prov.id);
     setSelectedModel(profile.model || prov.defaultModel || "default");
+    setReadOnlyMode(profile.readOnly);
     setPermissionMode(profile.readOnly ? "ask" : profile.permissionMode);
-    setRole(profile.role);
     const nextOpts: Record<string, string> = {};
     for (const opt of prov.configOptions) {
       if (opt.category === "model" || opt.id === "model") continue;
@@ -460,6 +467,7 @@ export function ChatComposer({
         profile.providerOptions[opt.id] ?? prov.defaultOptions[opt.id] ?? opt.currentValue;
     }
     setOptionValues(nextOpts);
+    setSavePresetOpen(false);
     setPickerOpen(false);
   }
 
@@ -467,6 +475,7 @@ export function ChatComposer({
     setSelectedProfileId(null);
     setSelectedAgentId(agent.id);
     setSelectedModel(model);
+    setReadOnlyMode(false);
     const nextPerm = agent.id === selectedAgentId ? permissionMode : agent.permissionMode;
     setPermissionMode(nextPerm);
     const nextOpts: Record<string, string> = {};
@@ -501,6 +510,7 @@ export function ChatComposer({
   }
 
   function handlePermissionChange(nextPerm: PermissionMode) {
+    setReadOnlyMode(false);
     setPermissionMode(nextPerm);
     if (activeProvider) {
       saveStickySelection({
@@ -509,6 +519,35 @@ export function ChatComposer({
         permissionMode: nextPerm,
         options: optionValues,
       });
+    }
+  }
+
+  async function handleSaveCurrentAsPreset() {
+    if (!activeProvider || !savePresetName.trim()) return;
+    setSavingPreset(true);
+    setError(null);
+    try {
+      const saved = await upsertProfile({
+        name: savePresetName.trim(),
+        description: savePresetUseFor.trim(),
+        role: "worker",
+        agentId: activeProvider.id,
+        model: selectedModel || "default",
+        providerOptions: { ...optionValues },
+        permissionMode: readOnlyMode ? "ask" : permissionMode,
+        readOnly: readOnlyMode,
+        nodeTags: [],
+        instructions: "",
+        enabled: true,
+      });
+      setSelectedProfileId(saved.id);
+      setSavePresetOpen(false);
+      setSavePresetName("");
+      setSavePresetUseFor("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPreset(false);
     }
   }
 
@@ -688,19 +727,23 @@ export function ChatComposer({
           (p) =>
             !q ||
             p.name.toLowerCase().includes(q) ||
-            p.role.toLowerCase().includes(q) ||
+            p.model.toLowerCase().includes(q) ||
             p.description.toLowerCase().includes(q),
         )
-        .map((p) => ({
-          section: "Agent profiles",
-          kind: "profile",
-          key: `profile:${p.id}`,
-          token: `@${p.name}`,
-          title: p.name,
-          subtitle: p.description || `${p.role} · ${p.model}`,
-          badge: p.readOnly ? "read-only" : p.role,
-          profile: p,
-        }));
+        .map((p) => {
+          const optVals = Object.values(p.providerOptions).filter(Boolean);
+          const spec = [p.model === "default" ? p.agentId : p.model, ...optVals].join(" · ");
+          return {
+            section: "Execution presets",
+            kind: "profile",
+            key: `profile:${p.id}`,
+            token: `@${p.name}`,
+            title: p.name,
+            subtitle: p.description || spec,
+            badge: p.readOnly ? "read-only" : "preset",
+            profile: p,
+          };
+        });
 
       return [...stackItems, ...repoItems, ...profileItems].slice(0, 12);
     }
@@ -904,10 +947,11 @@ export function ChatComposer({
         profileId: activeProfile?.id,
         agentId: activeProvider.id,
         model: selectedModel || "default",
-        permissionMode,
+        permissionMode: readOnlyMode ? "ask" : permissionMode,
+        readOnly: readOnlyMode,
         providerOptions: optionValues,
         cwdScope,
-        role,
+        role: "lead",
         nodeId: selectedNodeId || undefined,
         initialRepos: selectedRepos,
       });
@@ -1244,7 +1288,7 @@ export function ChatComposer({
                               aria-selected={activeRailTab === "profiles"}
                               className={styles.railBtn}
                               data-active={activeRailTab === "profiles" ? "true" : "false"}
-                              title="Agent Profiles"
+                              title="Execution Presets"
                               onClick={() => {
                                 setActiveRailTab("profiles");
                                 setModelSearch("");
@@ -1301,7 +1345,7 @@ export function ChatComposer({
                             className={styles.pickerSearchInput}
                             placeholder={
                               activeRailTab === "profiles"
-                                ? "Search profiles..."
+                                ? "Search presets..."
                                 : `Search ${railProvider?.name ?? "models"}...`
                             }
                             value={modelSearch}
@@ -1328,12 +1372,22 @@ export function ChatComposer({
                         <div className={styles.modelList} role="listbox">
                           {activeRailTab === "profiles" ? (
                             filteredProfiles.length === 0 ? (
-                              <div className={styles.modelEmpty}>No matching profiles</div>
+                              <div className={styles.modelEmpty}>No matching presets</div>
                             ) : (
                               filteredProfiles.map((profile, idx) => {
                                 const prov = enabledProviders.find((a) => a.id === profile.agentId);
                                 const isSelected = selectedProfileId === profile.id;
                                 const isHighlighted = idx === highlightedIdx;
+                                const optLabels = Object.values(profile.providerOptions).filter(
+                                  Boolean,
+                                );
+                                const specLine = [
+                                  resolveModelDisplayName(prov, profile.model),
+                                  ...optLabels,
+                                  profile.readOnly ? "Read-only" : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ");
                                 return (
                                   <button
                                     key={profile.id}
@@ -1343,6 +1397,7 @@ export function ChatComposer({
                                     className={styles.modelRow}
                                     data-selected={isSelected ? "true" : "false"}
                                     data-highlighted={isHighlighted ? "true" : "false"}
+                                    title={profile.description || specLine}
                                     onMouseEnter={() => setHighlightedIdx(idx)}
                                     onClick={() => handleSelectProfile(profile)}
                                   >
@@ -1350,10 +1405,7 @@ export function ChatComposer({
                                       <AgentIcon agent={prov} size={15} />
                                       <span className={styles.modelRowText}>
                                         <span className={styles.modelRowName}>{profile.name}</span>
-                                        <span className={styles.modelRowSub}>
-                                          {resolveModelDisplayName(prov, profile.model)}
-                                          {profile.readOnly ? " · Read-only" : ""}
-                                        </span>
+                                        <span className={styles.modelRowSub}>{specLine}</span>
                                       </span>
                                     </span>
                                     <span className={styles.modelRowMeta}>
@@ -1581,8 +1633,21 @@ export function ChatComposer({
                           Approval
                         </span>
                         <div className={styles.approvalPills}>
+                          <button
+                            type="button"
+                            aria-pressed={readOnlyMode}
+                            className={styles.approvalBtn}
+                            data-active={readOnlyMode ? "true" : "false"}
+                            title="Hard read-only mode — blocks file edits and mutating tool calls"
+                            onClick={() => {
+                              setReadOnlyMode(true);
+                              setPermissionMode("ask");
+                            }}
+                          >
+                            <Lock size={10} /> Read-only
+                          </button>
                           {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
-                            const active = permissionMode === m;
+                            const active = !readOnlyMode && permissionMode === m;
                             return (
                               <button
                                 key={m}
@@ -1601,31 +1666,22 @@ export function ChatComposer({
                       </div>
 
                       <div className={styles.pickerFooterRight}>
-                        {mode === "reply" && (
-                          <VaelSelect
-                            variant="pill"
-                            ariaLabel="Run Role"
-                            value={role}
-                            onChange={(val) => setRole(val as RunRole)}
-                            options={[
-                              { value: "lead", label: "Lead", description: "Primary orchestrator" },
-                              {
-                                value: "worker",
-                                label: "Worker",
-                                description: "Focused repo implementation",
-                              },
-                              {
-                                value: "reviewer",
-                                label: "Reviewer",
-                                description: "Independent review pass",
-                              },
-                              {
-                                value: "researcher",
-                                label: "Researcher",
-                                description: "Read-only exploration",
-                              },
-                            ]}
-                          />
+                        {activeProvider && (
+                          <button
+                            type="button"
+                            className={styles.savePresetTrigger}
+                            title="Save current model, effort, and permissions as an Orchestrator preset"
+                            onClick={() => {
+                              setSavePresetOpen((v) => !v);
+                              if (!savePresetName) {
+                                setSavePresetName(
+                                  `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
+                                );
+                              }
+                            }}
+                          >
+                            <Plus size={11} /> Save preset
+                          </button>
                         )}
 
                         {mode === "draft" && onlineNodes.length > 1 && (
@@ -1651,6 +1707,52 @@ export function ChatComposer({
                         )}
                       </div>
                     </div>
+
+                    {savePresetOpen && activeProvider && (
+                      <div className={styles.savePresetBar}>
+                        <input
+                          type="text"
+                          className={styles.savePresetInput}
+                          placeholder="Preset name (e.g. Fast Scan)"
+                          value={savePresetName}
+                          onChange={(e) => setSavePresetName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleSaveCurrentAsPreset();
+                            } else if (e.key === "Escape") {
+                              e.stopPropagation();
+                              setSavePresetOpen(false);
+                            }
+                          }}
+                        />
+                        <input
+                          type="text"
+                          className={styles.savePresetInput}
+                          placeholder="Use for (optional routing hint for lead)"
+                          value={savePresetUseFor}
+                          onChange={(e) => setSavePresetUseFor(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleSaveCurrentAsPreset();
+                            } else if (e.key === "Escape") {
+                              e.stopPropagation();
+                              setSavePresetOpen(false);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnPrimary}`}
+                          style={{ padding: "4px 10px", fontSize: 11.5 }}
+                          disabled={savingPreset || !savePresetName.trim()}
+                          onClick={() => void handleSaveCurrentAsPreset()}
+                        >
+                          {savingPreset ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+                    )}
                   </Popover.Popup>
                 </Popover.Positioner>
               </Popover.Portal>

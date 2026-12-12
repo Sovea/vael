@@ -242,20 +242,20 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
         (r) => r.alias === "lead" && Boolean(r.resumeProviderSessionId),
       );
 
-      // Lead1 received the live profile roster
-      expect(lead1?.prompt).toContain("[Vael Models Orchestrator");
+      // Lead1 received the policy-driven orchestrator routing block with presets (without persona bloat)
+      expect(lead1?.prompt).toContain("[Vael Orchestrator — Policy: auto]");
       expect(lead1?.prompt).toContain("`sidekick`");
       expect(lead1?.prompt).toContain("`oracle`");
 
-      // Sidekick resolved its profile model, permissions, and instructions
+      // Sidekick resolved its preset model and permissions without persona instructions injection
       expect(sidekickRun?.model).toBe("gpt-5.3-codex");
       expect(sidekickRun?.permissionMode).toBe("full_auto");
-      expect(sidekickRun?.prompt).toContain("Keep edits tightly scoped");
+      expect(sidekickRun?.prompt).not.toContain("Keep edits tightly scoped");
 
-      // Oracle resolved readOnly constraint + forced permissionMode="ask"
+      // Oracle resolved hard read-only constraint + forced permissionMode="ask"
       expect(oracleRun?.model).toBe("claude-opus-4-6");
       expect(oracleRun?.permissionMode).toBe("ask");
-      expect(oracleRun?.prompt).toContain("READ-ONLY");
+      expect(oracleRun?.prompt).toContain("[Vael Read-Only Mode]");
 
       // Lead2 automatically resumed its exact original ACP session with Delta Sync + both child summaries!
       expect(lead2?.resumeProviderSessionId).toBe("sess_lead");
@@ -557,6 +557,140 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       expect(cp.listEvents({ taskId: task.id, limit: 500 }).length).toBe(eventsBefore);
     } finally {
       await wsClient.disconnect();
+      await server.stop();
+      cp.stop();
+    }
+  });
+
+  it("enforces delegationPolicy (auto / same_model / manual), propagates readOnly & providerOptions, and serves orchestrator preview", async () => {
+    const capturedRequests: Array<{
+      alias: string;
+      model: string;
+      readOnly: boolean;
+      providerOptions: Record<string, string>;
+      prompt: string;
+    }> = [];
+
+    const mockAdapter = new MockProviderAdapter();
+    mockAdapter.setHandler(async (ctx) => {
+      capturedRequests.push({
+        alias: ctx.request.alias,
+        model: ctx.request.model,
+        readOnly: Boolean(ctx.request.readOnly),
+        providerOptions: { ...ctx.request.providerOptions },
+        prompt: ctx.request.prompt,
+      });
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "end_turn",
+        summary: `done:${ctx.request.alias}`,
+        providerSessionId: `sess_${ctx.request.alias}`,
+      });
+    });
+
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      mockAdapter,
+    });
+    const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
+    await cp.start();
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const listening = await server.start();
+
+    try {
+      // 1. Auto mode preview works even with 0 presets
+      const previewAutoRes = await fetch(`${listening.url}/api/orchestrator/preview`);
+      expect(previewAutoRes.status).toBe(200);
+      const previewAuto = (await previewAutoRes.json()) as {
+        preview: { delegationPolicy: string; promptPreview: string; presets: unknown[] };
+      };
+      expect(previewAuto.preview.delegationPolicy).toBe("auto");
+      expect(previewAuto.preview.presets).toHaveLength(0);
+      expect(previewAuto.preview.promptPreview).toContain("[Vael Orchestrator — Policy: auto]");
+
+      // 2. Preset with providerOptions (reasoning effort) + readOnly propagates cleanly
+      cp.upsertProfile({
+        id: "fast-scan",
+        name: "Fast Scan",
+        description: "Parallel read-only exploration",
+        role: "worker",
+        agentId: "mock",
+        model: "gpt-6.3-astra",
+        providerOptions: { reasoning_effort: "low" },
+        permissionMode: "auto_edits",
+        readOnly: true,
+        nodeTags: [],
+        instructions: "",
+        enabled: true,
+      });
+
+      const task = await cp.createTask({ title: "Policy enforcement test" });
+      const leadRun = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "gpt-6.3-astra",
+        cwdScope: ".",
+        prompt: "Lead work",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await cp.waitForRun(leadRun.id);
+
+      // 3. Switch to same_model policy -> same-model child with readOnly & low effort succeeds,
+      //    while cross-model child is rejected with CONFLICT!
+      cp.updateSettings({ delegationPolicy: "same_model" });
+
+      const sameModelChild = await cp.startRun(task.id, {
+        parentRunId: leadRun.id,
+        profileId: "fast-scan",
+        alias: "scan-1",
+        cwdScope: ".",
+        prompt: "Scan codebase",
+        providerOptions: {},
+        reuseSession: false,
+      });
+      await cp.waitForRun(sameModelChild.id);
+      expect(cp.getRun(sameModelChild.id).readOnly).toBe(true);
+      const scanReq = capturedRequests.find((r) => r.alias === "scan-1");
+      expect(scanReq?.readOnly).toBe(true);
+      expect(scanReq?.providerOptions.reasoning_effort).toBe("low");
+      expect(scanReq?.prompt).toContain("[Vael Read-Only Mode]");
+
+      await expect(
+        cp.startRun(task.id, {
+          parentRunId: leadRun.id,
+          alias: "cross-model-attempt",
+          agentId: "mock",
+          model: "claude-opus-4-6",
+          cwdScope: ".",
+          prompt: "Try cross model under same_model policy",
+          providerOptions: {},
+          reuseSession: false,
+        }),
+      ).rejects.toThrow(/same_model/);
+
+      // 4. Switch to manual policy -> preview prompt is empty and new Lead receives zero orchestrator block
+      cp.updateSettings({ delegationPolicy: "manual" });
+      const previewManualRes = await fetch(`${listening.url}/api/orchestrator/preview`);
+      const previewManual = (await previewManualRes.json()) as {
+        preview: { delegationPolicy: string; promptPreview: string };
+      };
+      expect(previewManual.preview.delegationPolicy).toBe("manual");
+      expect(previewManual.preview.promptPreview).toBe("");
+
+      const manualTask = await cp.createTask({ title: "Manual policy test" });
+      const manualLead = await cp.startRun(manualTask.id, {
+        agentId: "mock",
+        model: "gpt-6.3-astra",
+        cwdScope: ".",
+        prompt: "Just do this directly",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await cp.waitForRun(manualLead.id);
+      const manualReq = capturedRequests.at(-1);
+      expect(manualReq?.prompt).not.toContain("[Vael Orchestrator");
+    } finally {
       await server.stop();
       cp.stop();
     }

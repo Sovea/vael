@@ -46,7 +46,7 @@ export function SettingsView({
     },
     {
       id: "profiles",
-      label: "Profiles",
+      label: "Orchestrator",
       count: String(enabledProfiles),
       icon: <Layers size={14} />,
     },

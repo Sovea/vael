@@ -178,6 +178,11 @@ export class VaelServer {
       return c.json({ settings });
     });
 
+    app.get("/api/orchestrator/preview", async (c) => {
+      const preview = await this.controlPlane.getOrchestratorPreview();
+      return c.json({ preview });
+    });
+
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
 
     app.post("/api/nodes/:id/drain", async (c) => {

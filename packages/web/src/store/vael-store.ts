@@ -451,6 +451,7 @@ interface VaelStoreState {
   refreshNodes: () => Promise<void>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
+  updateSettings: (patch: Partial<GlobalSettings>) => Promise<GlobalSettings>;
   upsertProfile: (input: UpsertAgentProfileInput) => Promise<AgentProfile>;
   deleteProfile: (profileId: string) => Promise<void>;
   probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
@@ -537,6 +538,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     defaultLeadAgentId: "",
     defaultLeadModel: "default",
     autoResumeInterruptedRuns: false,
+    delegationPolicy: "auto",
   },
   nodes: [],
   agents: [],
@@ -1205,6 +1207,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async refreshProfiles() {
     const { profiles } = await vaelApi.listProfiles(false);
     set({ profiles });
+  },
+
+  async updateSettings(patch) {
+    const { settings } = await vaelApi.updateSettings(patch);
+    set({ settings });
+    return settings;
   },
 
   async upsertProfile(input) {

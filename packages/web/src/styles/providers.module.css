@@ -423,8 +423,329 @@
   white-space: nowrap;
 }
 
+/* Orchestrator & Execution Presets workspace */
+.orchRoot {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.orchPolicyBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.orchPolicyControls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.orchPolicyLabel {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.orchSegmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  gap: 2px;
+}
+
+.orchSegBtn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition:
+    color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out);
+}
+
+.orchSegBtn:hover {
+  color: var(--text-primary);
+}
+
+.orchSegBtn[data-active="true"] {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.orchSegBtn:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+.orchPolicyHint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.orchPolicyMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.orchBody {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+}
+
+.orchListHeader {
+  padding: 14px 14px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.presetRow {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms var(--ease-out);
+}
+
+.presetRow:hover {
+  background: var(--bg-surface-hover);
+}
+
+.presetRow[data-active="true"] {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.presetRowTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.presetRowName {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presetRowSpec {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 14px;
+}
+
+.presetRowUseFor {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 14px;
+}
+
+.emptyDetail {
+  height: 100%;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 24px;
+}
+
+.detailHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.sectionBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.orchRuntimeGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+
+.orchPermBar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.orchPermBtn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition:
+    color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out);
+}
+
+.orchPermBtn:hover {
+  color: var(--text-primary);
+}
+
+.orchPermBtn[data-active="true"] {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.orchPermBtn[data-active="true"][data-tone="readonly"] {
+  color: var(--brand-gold);
+}
+
+.orchPermBtn:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+.orchTagChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.orchTagChip {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition:
+    color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out);
+}
+
+.orchTagChip:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.orchTagChip[data-active="true"] {
+  border-color: var(--brand-gold);
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.orchPreviewBar {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  padding: 10px 24px;
+  flex-shrink: 0;
+}
+
+.orchPreviewToggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.orchPreviewToggle:hover {
+  color: var(--text-primary);
+}
+
+.orchPreviewCode {
+  margin: 10px 0 2px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
 @media (max-width: 820px) {
-  .shell {
+  .shell,
+  .orchBody {
     grid-template-columns: 1fr;
   }
   .listCol {
@@ -434,5 +755,12 @@
   }
   .detailCol {
     padding: 20px 18px;
+  }
+  .orchPolicyBar,
+  .orchPreviewBar {
+    padding: 10px 16px;
+  }
+  .orchPermBar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -203,6 +203,7 @@ export const StartRunInputSchema = z.object({
   cwdScope: z.string().min(1).default("."),
   prompt: z.string().min(1),
   permissionMode: PermissionModeSchema.optional(),
+  readOnly: z.boolean().optional(),
   providerOptions: z.record(z.string(), z.string()).default({}),
   reuseSession: z.boolean().default(true),
 });
@@ -438,6 +439,7 @@ export const NodeExecuteRunRequestSchema = z.object({
   cwdScope: z.string().default("."),
   prompt: z.string(),
   permissionMode: PermissionModeSchema.default("auto_edits"),
+  readOnly: z.boolean().default(false),
   providerOptions: z.record(z.string(), z.string()).default({}),
   resumeProviderSessionId: z.string().nullable().default(null),
   forkFromSessionId: z.string().nullable().optional(),

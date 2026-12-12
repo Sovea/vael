@@ -721,7 +721,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
     };
 
-    // Enforce run's configured permissionMode ("full_auto" | "auto_edits" | "ask")
+    // Enforce hard read-only guardrails first, then permissionMode ("full_auto" | "auto_edits" | "ask")
     clientApp.onRequest("session/request_permission", async (rawCtx: unknown) => {
       const ctxObj = rawCtx as {
         params?: {
@@ -733,6 +733,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       };
       const p = ctxObj?.params ?? ctxObj;
       const options = Array.isArray(p?.options) ? p.options : [];
+      const readOnly = Boolean(ctx.request.readOnly);
       const mode = ctx.request.permissionMode ?? "auto_edits";
       const toolTitle = String(p?.toolCall?.title ?? p?.toolCall?.kind ?? "Tool execution");
       const toolKind = String(p?.toolCall?.kind ?? "").toLowerCase();
@@ -748,6 +749,27 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const pickReject = () =>
         options.find((o) => o.kind === "reject_once") ??
         options.find((o) => o.kind === "reject_always");
+
+      if (readOnly) {
+        const isSafeReadOnlyTool =
+          toolKind === "read" ||
+          toolKind === "search" ||
+          toolKind === "think" ||
+          toolKind === "fetch" ||
+          /^vael_(list|get|search)_/i.test(toolTitle.trim());
+        if (isSafeReadOnlyTool) {
+          const chosen = pickAllow(false);
+          if (chosen?.optionId) {
+            return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } };
+          }
+          return { outcome: { outcome: "cancelled" as const } };
+        }
+        const rejected = pickReject();
+        if (rejected?.optionId) {
+          return { outcome: { outcome: "selected" as const, optionId: rejected.optionId } };
+        }
+        return { outcome: { outcome: "cancelled" as const } };
+      }
 
       if (mode === "full_auto" || activeProc.alwaysAllowedKeys.has(allowKey)) {
         const chosen = pickAllow(true);

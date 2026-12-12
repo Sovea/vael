@@ -1353,14 +1353,14 @@ const RunTurn = memo(function RunTurn({
   const durationLabel = formatRunDuration(run);
   const tokenLabel = formatRunTokens(run.tokenUsage);
   const optionEntries = Object.entries(run.providerOptions ?? {});
+  const optionValues = Object.values(run.providerOptions ?? {}).filter(Boolean);
   const primarySpeakerLabel = profileDisplayName ?? modelDisplayName ?? agentDisplayName;
   const runConfigTooltip = [
-    profileDisplayName ? `Profile: ${profileDisplayName}` : null,
+    profileDisplayName ? `Preset: ${profileDisplayName}` : null,
     agentDisplayName,
     run.model !== "default" ? run.model : null,
-    run.role !== "lead" ? run.role : null,
+    run.readOnly ? "Read-only" : PERMISSION_MODE_META[run.permissionMode].shortLabel,
     run.cwdScope !== "." ? run.cwdScope : null,
-    PERMISSION_MODE_META[run.permissionMode].shortLabel,
     ...optionEntries.map(([k, v]) => `${k}=${v}`),
   ]
     .filter(Boolean)
@@ -1391,7 +1391,13 @@ const RunTurn = memo(function RunTurn({
               <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                 {agentDisplayName}
                 {run.model !== "default" ? ` · ${run.model}` : ""}
+                {optionValues.length > 0 ? ` · ${optionValues.join(" · ")}` : ""}
               </span>
+              {run.readOnly && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--brand-gold)" }}>
+                  Read-only
+                </span>
+              )}
               {run.cwdScope !== "." && (
                 <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
                   {run.cwdScope}
@@ -2349,6 +2355,7 @@ export function TaskDetailView({
       cwdScope: payload.cwdScope,
       nodeId: payload.nodeId,
       permissionMode: payload.permissionMode,
+      readOnly: payload.readOnly,
       providerOptions: payload.providerOptions,
       reuseSession: true,
     });

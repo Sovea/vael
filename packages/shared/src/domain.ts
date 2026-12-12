@@ -29,6 +29,9 @@ export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 export const PermissionModeSchema = z.enum(["ask", "auto_edits", "full_auto"]);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
+export const DelegationPolicySchema = z.enum(["auto", "same_model", "manual"]);
+export type DelegationPolicy = z.infer<typeof DelegationPolicySchema>;
+
 export const TaskRepoStatusSchema = z.enum(["mounting", "mounted", "unmounted", "error"]);
 export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
 
@@ -222,6 +225,7 @@ export const RunRecordSchema = z.object({
   cwdScope: z.string(),
   prompt: z.string(),
   permissionMode: PermissionModeSchema.default("auto_edits"),
+  readOnly: z.boolean().default(false),
   providerOptions: z.record(z.string(), z.string()).default({}),
   providerSessionId: z.string().nullable(),
   providerCursorBefore: z.string().nullable().default(null),
@@ -654,6 +658,7 @@ export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
   autoResumeInterruptedRuns: z.boolean().default(false),
+  delegationPolicy: DelegationPolicySchema.default("auto"),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 
@@ -674,6 +679,29 @@ export const AgentProfileSchema = z.object({
   updatedAt: z.number().int(),
 });
 export type AgentProfile = z.infer<typeof AgentProfileSchema>;
+
+export const OrchestratorReadyAgentSchema = z.object({
+  nodeId: z.string(),
+  nodeName: z.string(),
+  nodeTags: z.array(z.string()).default([]),
+  agentId: z.string(),
+  name: z.string(),
+  defaultModel: z.string().nullable(),
+  models: z.array(z.string()).default([]),
+  permissionMode: PermissionModeSchema,
+  status: AgentProbeStatusSchema.nullable(),
+  configOptions: z.array(AgentConfigOptionSchema).default([]),
+});
+export type OrchestratorReadyAgent = z.infer<typeof OrchestratorReadyAgentSchema>;
+
+export const OrchestratorPreviewSchema = z.object({
+  delegationPolicy: DelegationPolicySchema,
+  onlineNodeCount: z.number().int().nonnegative(),
+  readyAgents: z.array(OrchestratorReadyAgentSchema).default([]),
+  presets: z.array(AgentProfileSchema).default([]),
+  promptPreview: z.string(),
+});
+export type OrchestratorPreview = z.infer<typeof OrchestratorPreviewSchema>;
 
 export const UpsertAgentProfileInputSchema = z.object({
   id: z.string().min(1).max(64).optional(),
