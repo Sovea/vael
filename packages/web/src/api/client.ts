@@ -8,20 +8,24 @@ import type {
   BrowseDirectoryResult,
   GlobalSettings,
   GlobalSkillRecord,
+  InitialRepoMountSpec,
   MountGitStatus,
   NodeDrainResult,
   NodeListTaskFilesResult,
   NodeReadTaskFileResult,
   NodeRecord,
+  NodeRetargetMountResult,
   NodeShipMountResult,
   OrchestratorPreview,
   PendingPermissionRequest,
   RelayAuthCallbackResult,
   RepoEdgeRecord,
+  RepoRefsResult,
   RepoStackRecord,
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
+  RetargetMountMode,
   RewindRunInput,
   RunRecord,
   RunRewindPreview,
@@ -29,6 +33,7 @@ import type {
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
+  TaskRepoRecord,
   TaskRewindRecord,
   TerminalSessionRecord,
   UndoRewindPreview,
@@ -254,6 +259,20 @@ export const vaelApi = {
       "DELETE",
       `/api/repos/${encodeURIComponent(repoId)}`,
     ),
+  listRepoRefs: (
+    repoIdOrSlug: string,
+    options?: { fetch?: boolean; nodeId?: string; excludeTaskId?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.fetch) params.set("fetch", "true");
+    if (options?.nodeId) params.set("nodeId", options.nodeId);
+    if (options?.excludeTaskId) params.set("excludeTaskId", options.excludeTaskId);
+    const qs = params.toString();
+    return apiFetch<RepoRefsResult>(
+      "GET",
+      `/api/repos/${encodeURIComponent(repoIdOrSlug)}/refs${qs ? `?${qs}` : ""}`,
+    );
+  },
 
   listTasks: (options?: { summary?: boolean }) =>
     apiFetch<{ tasks: TaskDetail[] }>(
@@ -352,7 +371,7 @@ export const vaelApi = {
     defaultModel?: string;
     permissionMode?: "ask" | "auto_edits" | "full_auto";
     providerOptions?: Record<string, string>;
-    initialRepos?: string[];
+    initialRepos?: InitialRepoMountSpec[];
     autoStart?: boolean;
     cwdScope?: string;
   }) => apiFetch<{ task: TaskDetail }>("POST", "/api/tasks", input),
@@ -369,6 +388,16 @@ export const vaelApi = {
       discoveredInstructions: string[];
       discoveredSkills: Array<{ namespacedName: string }>;
     }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/mounts`, input),
+  retargetMount: (
+    taskId: string,
+    slug: string,
+    input: { baseRef: string; mode?: RetargetMountMode; fetchRemote?: boolean },
+  ) =>
+    apiFetch<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}/retarget`,
+      input,
+    ),
   unmountRepo: (taskId: string, slug: string, deleteBranch = false) =>
     apiFetch<{ ok: boolean }>(
       "DELETE",

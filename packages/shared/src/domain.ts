@@ -32,6 +32,9 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 export const DelegationPolicySchema = z.enum(["auto", "same_model", "manual"]);
 export type DelegationPolicy = z.infer<typeof DelegationPolicySchema>;
 
+export const DefaultBaseStrategySchema = z.enum(["remote_default", "local_head"]);
+export type DefaultBaseStrategy = z.infer<typeof DefaultBaseStrategySchema>;
+
 export const TaskRepoStatusSchema = z.enum(["mounting", "mounted", "unmounted", "error"]);
 export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
 
@@ -659,6 +662,8 @@ export const GlobalSettingsSchema = z.object({
   defaultLeadModel: z.string().default("default"),
   autoResumeInterruptedRuns: z.boolean().default(false),
   delegationPolicy: DelegationPolicySchema.default("auto"),
+  defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  fetchRemoteOnMount: z.boolean().default(true),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 
@@ -852,3 +857,48 @@ export const CrossRepoContractHintSchema = z.object({
   note: z.string().default(""),
 });
 export type CrossRepoContractHint = z.infer<typeof CrossRepoContractHintSchema>;
+
+export const RepoRefKindSchema = z.enum([
+  "default",
+  "local_head",
+  "active_task",
+  "local",
+  "remote",
+]);
+export type RepoRefKind = z.infer<typeof RepoRefKindSchema>;
+
+export const RepoRefEntrySchema = z.object({
+  ref: z.string(),
+  name: z.string(),
+  kind: RepoRefKindSchema,
+  sha: z.string().nullable().default(null),
+  subject: z.string().nullable().default(null),
+  committedAt: z.number().int().nullable().default(null),
+  isDefault: z.boolean().default(false),
+  isCurrentLocalHead: z.boolean().default(false),
+  dirty: z.boolean().default(false),
+  dirtyFilesCount: z.number().int().nonnegative().default(0),
+  taskId: z.string().nullable().optional(),
+  taskTitle: z.string().nullable().optional(),
+  taskBaseRef: z.string().nullable().optional(),
+});
+export type RepoRefEntry = z.infer<typeof RepoRefEntrySchema>;
+
+export const RepoRefsResultSchema = z.object({
+  repoId: z.string(),
+  repoSlug: z.string(),
+  nodeId: z.string(),
+  vcsKind: RepoVcsKindSchema.default("git"),
+  defaultBranch: z.string(),
+  primaryRemote: z.string().nullable().default(null),
+  resolvedDefaultRef: z.string().nullable().default(null),
+  localHeadBranch: z.string().nullable().default(null),
+  localHeadDirtyCount: z.number().int().nonnegative().default(0),
+  fetched: z.boolean().default(false),
+  fetchWarning: z.string().nullable().default(null),
+  refs: z.array(RepoRefEntrySchema).default([]),
+});
+export type RepoRefsResult = z.infer<typeof RepoRefsResultSchema>;
+
+export const RetargetMountModeSchema = z.enum(["auto", "reset", "rebase"]);
+export type RetargetMountMode = z.infer<typeof RetargetMountModeSchema>;

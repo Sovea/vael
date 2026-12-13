@@ -23,6 +23,7 @@ import {
   type NodeGetRepoDiffRequest,
   type NodeInspectCheckpointDiffRequest,
   type NodeInspectCheckpointDiffResult,
+  type NodeListRepoRefsRequest,
   type NodeListTaskFilesRequest,
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
@@ -35,6 +36,8 @@ import {
   type NodeReconcileResult,
   type NodeRestoreCheckpointRequest,
   type NodeRestoreCheckpointResult,
+  type NodeRetargetMountRequest,
+  type NodeRetargetMountResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
@@ -43,6 +46,7 @@ import {
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
+  type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
   type TaskRepoDiff,
@@ -259,6 +263,14 @@ export class LocalInProcessNode implements NodeExecutor {
 
   mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
     return this.worktreeManager.mountRepo(input);
+  }
+
+  listRepoRefs(input: NodeListRepoRefsRequest): Promise<RepoRefsResult> {
+    return this.worktreeManager.listRepoRefs(input, this.descriptor.id);
+  }
+
+  retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+    return this.worktreeManager.retargetMount(input);
   }
 
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {

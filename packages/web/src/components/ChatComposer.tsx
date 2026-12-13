@@ -2,6 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import type {
   AgentCatalogEntry,
   AgentProfile,
+  InitialRepoMountSpec,
   PermissionMode,
   RunRole,
   TaskRepoRecord,
@@ -13,6 +14,7 @@ import {
   ChevronDown,
   FolderGit2,
   FolderPlus,
+  GitBranch,
   Layers,
   Lock,
   Plus,
@@ -34,6 +36,7 @@ import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
+import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -100,7 +103,7 @@ export interface ChatComposerSubmitPayload {
   cwdScope: string;
   role: RunRole;
   nodeId?: string;
-  initialRepos: string[];
+  initialRepos: InitialRepoMountSpec[];
 }
 
 interface TriggerCandidate {
@@ -189,6 +192,10 @@ export function ChatComposer({
   const [savePresetUseFor, setSavePresetUseFor] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
+  const [selectedRepoBases, setSelectedRepoBases] = useState<
+    Record<string, { baseRef?: string; fetchRemote?: boolean }>
+  >({});
+  const [openBranchPickerSlug, setOpenBranchPickerSlug] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [activeRailTab, setActiveRailTab] = useState<string>("");
   const [modelSearch, setModelSearch] = useState("");
@@ -953,12 +960,24 @@ export function ChatComposer({
         cwdScope,
         role: "lead",
         nodeId: selectedNodeId || undefined,
-        initialRepos: selectedRepos,
+        initialRepos: selectedRepos.map((slug) => {
+          const override = selectedRepoBases[slug];
+          if (!override || (!override.baseRef && override.fetchRemote === undefined)) {
+            return slug;
+          }
+          return {
+            repoRef: slug,
+            baseRef: override.baseRef,
+            fetchRemote: override.fetchRemote,
+          };
+        }),
       });
       editorRef.current?.clear();
       setPrompt("");
       if (mode === "draft") {
         setSelectedRepos([]);
+        setSelectedRepoBases({});
+        setOpenBranchPickerSlug(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1192,20 +1211,111 @@ export function ChatComposer({
 
         {mode === "draft" && selectedRepos.length > 0 && (
           <div className={ws.stagedRibbon}>
-            {selectedRepos.map((slug) => (
-              <span key={slug} className={ws.stagedChip}>
-                <FolderGit2 size={11} color="var(--ref-repo-fg)" />
-                <span className="mono">{slug}</span>
-                <button
-                  type="button"
-                  className={ws.stagedChipRemove}
-                  aria-label={`Remove ${slug}`}
-                  onClick={() => toggleInitialRepo(slug)}
+            {selectedRepos.map((slug) => {
+              const repo = repos.find((r) => r.slug === slug);
+              const isDirect = repo?.vcsKind === "none";
+              const override = selectedRepoBases[slug];
+              const effectiveBaseLabel = override?.baseRef
+                ? formatShortBaseRef(override.baseRef, repo?.defaultBranch)
+                : settings.defaultBaseStrategy === "local_head"
+                  ? "local HEAD"
+                  : repo?.defaultBranch || "main";
+              const isCustomBase = Boolean(
+                override?.baseRef && isNonDefaultBaseRef(override.baseRef, repo?.defaultBranch),
+              );
+              const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
+
+              return (
+                <span
+                  key={slug}
+                  className={ws.stagedChip}
+                  data-custom-base={isCustomBase ? "true" : "false"}
                 >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
+                  <span className={ws.stagedChipSlug}>
+                    <FolderGit2 size={11} color="var(--ref-repo-fg)" />
+                    <span className="mono">{slug}</span>
+                  </span>
+
+                  {!isDirect && (
+                    <Popover.Root
+                      open={openBranchPickerSlug === slug}
+                      onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
+                    >
+                      <Popover.Trigger
+                        className={ws.stagedChipBranchBtn}
+                        data-custom-base={isCustomBase ? "true" : "false"}
+                        title={
+                          override?.baseRef
+                            ? `Base branch: ${override.baseRef} — click to change`
+                            : `Default base (${effectiveBaseLabel}) — click to pick a branch`
+                        }
+                      >
+                        <GitBranch size={10} style={{ flexShrink: 0 }} />
+                        <span className={`${ws.stagedChipBranchLabel} mono`}>
+                          {effectiveBaseLabel}
+                        </span>
+                        <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Positioner side="top" align="start" sideOffset={8}>
+                          <Popover.Popup
+                            className={ws.repoPickerPopup}
+                            style={{ width: "auto", maxHeight: "none" }}
+                          >
+                            <BranchPickerPanel
+                              repoRef={repo?.id ?? slug}
+                              repoLabel={slug}
+                              selectedRef={override?.baseRef}
+                              nodeId={selectedNodeId || undefined}
+                              fetchRemote={effectiveFetch}
+                              onFetchRemoteChange={(next) =>
+                                setSelectedRepoBases((prev) => ({
+                                  ...prev,
+                                  [slug]: { ...prev[slug], fetchRemote: next },
+                                }))
+                              }
+                              onResetToDefault={() => {
+                                setSelectedRepoBases((prev) => {
+                                  const next = { ...prev };
+                                  delete next[slug];
+                                  return next;
+                                });
+                                setOpenBranchPickerSlug(null);
+                              }}
+                              onSelect={(ref, opts) => {
+                                setSelectedRepoBases((prev) => ({
+                                  ...prev,
+                                  [slug]: { baseRef: ref, fetchRemote: opts.fetchRemote },
+                                }));
+                                setOpenBranchPickerSlug(null);
+                              }}
+                              onClose={() => setOpenBranchPickerSlug(null)}
+                            />
+                          </Popover.Popup>
+                        </Popover.Positioner>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  )}
+
+                  <button
+                    type="button"
+                    className={ws.stagedChipRemove}
+                    aria-label={`Remove ${slug}`}
+                    onClick={() => {
+                      toggleInitialRepo(slug);
+                      setSelectedRepoBases((prev) => {
+                        if (!(slug in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[slug];
+                        return next;
+                      });
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              );
+            })}
 
             {draftRelatedSuggestions.map((sug) => (
               <button

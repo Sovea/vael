@@ -1,0 +1,454 @@
+import type { RepoRefEntry, RepoRefsResult } from "@vael/shared";
+import {
+  ArrowLeft,
+  Check,
+  GitBranch,
+  GitCommitHorizontal,
+  GitFork,
+  HardDrive,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { vaelApi } from "../api/client.js";
+import styles from "../styles/branch-picker.module.css";
+
+export function formatShortBaseRef(baseRef: string, defaultBranch?: string): string {
+  const trimmed = baseRef.trim();
+  if (!trimmed) return defaultBranch || "main";
+  if (trimmed.startsWith("vael/")) {
+    const parts = trimmed.split("/");
+    if (parts[1]) return `task/${parts[1]}`;
+  }
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx > 0) {
+    const prefix = trimmed.slice(0, slashIdx);
+    if (prefix === "origin" || prefix === "upstream") {
+      return trimmed.slice(slashIdx + 1);
+    }
+  }
+  return trimmed;
+}
+
+export function isNonDefaultBaseRef(
+  baseRef: string | undefined,
+  defaultBranch: string | undefined,
+  primaryRemote = "origin",
+): boolean {
+  if (!baseRef?.trim()) return false;
+  const normalized = baseRef.trim();
+  const def = (defaultBranch || "main").trim();
+  if (normalized === def || normalized === `${primaryRemote}/${def}`) return false;
+  return true;
+}
+
+function formatRelativeAge(tsMs: number | null): string {
+  if (!tsMs) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (deltaSec < 60) return "now";
+  if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m`;
+  if (deltaSec < 86_400) return `${Math.floor(deltaSec / 3600)}h`;
+  const days = Math.floor(deltaSec / 86_400);
+  if (days < 30) return `${days}d`;
+  return `${Math.floor(days / 30)}mo`;
+}
+
+interface GroupedRefSection {
+  key: string;
+  label: string;
+  items: RepoRefEntry[];
+}
+
+export interface BranchPickerPanelProps {
+  repoRef: string;
+  repoLabel?: string;
+  selectedRef?: string;
+  excludeTaskId?: string;
+  nodeId?: string;
+  fetchRemote: boolean;
+  onFetchRemoteChange?: (next: boolean) => void;
+  fetchToggleLabel?: string;
+  embedded?: boolean;
+  busy?: boolean;
+  externalError?: string | null;
+  backLabel?: string;
+  onBack?: () => void;
+  onResetToDefault?: () => void;
+  onSelect: (ref: string, options: { fetchRemote: boolean }) => void;
+  onClose?: () => void;
+}
+
+export function BranchPickerPanel({
+  repoRef,
+  repoLabel,
+  selectedRef,
+  excludeTaskId,
+  nodeId,
+  fetchRemote,
+  onFetchRemoteChange,
+  fetchToggleLabel = "Fetch remote before mounting",
+  embedded = false,
+  busy = false,
+  externalError = null,
+  backLabel,
+  onBack,
+  onResetToDefault,
+  onSelect,
+  onClose,
+}: BranchPickerPanelProps) {
+  const [data, setData] = useState<RepoRefsResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadRefs = useCallback(
+    async (doFetch: boolean) => {
+      if (doFetch) {
+        setFetching(true);
+      } else {
+        setLoading(true);
+      }
+      setLoadError(null);
+      try {
+        const res = await vaelApi.listRepoRefs(repoRef, {
+          fetch: doFetch,
+          nodeId,
+          excludeTaskId,
+        });
+        setData(res);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+        setFetching(false);
+      }
+    },
+    [repoRef, nodeId, excludeTaskId],
+  );
+
+  useEffect(() => {
+    void loadRefs(false);
+  }, [loadRefs]);
+
+  useEffect(() => {
+    if (!embedded) {
+      inputRef.current?.focus();
+    }
+  }, [embedded]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+
+  const sections = useMemo<GroupedRefSection[]>(() => {
+    const refs = data?.refs ?? [];
+    const matches = (entry: RepoRefEntry) => {
+      if (!normalizedQuery) return true;
+      return (
+        entry.ref.toLowerCase().includes(normalizedQuery) ||
+        entry.name.toLowerCase().includes(normalizedQuery) ||
+        (entry.taskTitle ?? "").toLowerCase().includes(normalizedQuery) ||
+        (entry.subject ?? "").toLowerCase().includes(normalizedQuery)
+      );
+    };
+
+    const suggested: RepoRefEntry[] = [];
+    const activeTasks: RepoRefEntry[] = [];
+    const localBranches: RepoRefEntry[] = [];
+    const remoteBranches: RepoRefEntry[] = [];
+
+    for (const entry of refs) {
+      if (!matches(entry)) continue;
+      if (entry.kind === "default" || entry.kind === "local_head") {
+        suggested.push(entry);
+      } else if (entry.kind === "active_task") {
+        activeTasks.push(entry);
+      } else if (entry.kind === "local") {
+        localBranches.push(entry);
+      } else {
+        remoteBranches.push(entry);
+      }
+    }
+
+    // Keep default before local_head inside Suggested
+    suggested.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+
+    const out: GroupedRefSection[] = [];
+    if (suggested.length > 0) out.push({ key: "suggested", label: "Suggested", items: suggested });
+    if (activeTasks.length > 0) {
+      out.push({ key: "active_tasks", label: "Active tasks", items: activeTasks });
+    }
+    if (localBranches.length > 0) {
+      out.push({ key: "local", label: "Local branches", items: localBranches });
+    }
+    if (remoteBranches.length > 0) {
+      out.push({ key: "remote", label: "Remote branches", items: remoteBranches });
+    }
+    return out;
+  }, [data, normalizedQuery]);
+
+  const exactMatchExists = useMemo(() => {
+    const q = query.trim();
+    if (!q) return true;
+    return (data?.refs ?? []).some((r) => r.ref === q || r.name === q);
+  }, [data, query]);
+
+  const flatRefs = useMemo(() => {
+    const list: string[] = [];
+    for (const sec of sections) {
+      for (const item of sec.items) {
+        list.push(item.ref);
+      }
+    }
+    const q = query.trim();
+    if (q && !exactMatchExists) {
+      list.push(q);
+    }
+    return list;
+  }, [sections, query, exactMatchExists]);
+
+  const activeHighlightIdx = flatRefs.length > 0 ? Math.min(highlightIdx, flatRefs.length - 1) : 0;
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (flatRefs.length > 0) {
+        setHighlightIdx((i) => (i + 1) % flatRefs.length);
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (flatRefs.length > 0) {
+        setHighlightIdx((i) => (i - 1 + flatRefs.length) % flatRefs.length);
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = flatRefs[activeHighlightIdx] ?? query.trim();
+      if (chosen && !busy) {
+        onSelect(chosen, { fetchRemote });
+      }
+    } else if (e.key === "Escape") {
+      if (onBack) {
+        e.preventDefault();
+        onBack();
+      } else if (onClose) {
+        e.preventDefault();
+        onClose();
+      }
+    }
+  }
+
+  let runningIndex = 0;
+
+  return (
+    <div className={`${styles.panel} ${embedded ? styles.panelEmbedded : ""}`}>
+      {(onBack || repoLabel) && (
+        <div className={styles.headerBar}>
+          {onBack ? (
+            <button type="button" className={styles.headerBackBtn} onClick={onBack}>
+              <ArrowLeft size={12} />
+              <span>{backLabel ?? "Back"}</span>
+            </button>
+          ) : (
+            <span className={`${styles.headerTitle} mono`}>{repoLabel}</span>
+          )}
+          {onBack && repoLabel && (
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {repoLabel}
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className={styles.searchBar}>
+        <Search size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+        <input
+          ref={inputRef}
+          type="text"
+          className={styles.searchInput}
+          placeholder="Filter branches or enter ref..."
+          value={query}
+          disabled={busy}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setHighlightIdx(0);
+          }}
+          onKeyDown={handleKeyDown}
+        />
+        {query && (
+          <button
+            type="button"
+            className={styles.resetLink}
+            aria-label="Clear filter"
+            onClick={() => setQuery("")}
+          >
+            <X size={11} />
+          </button>
+        )}
+        <button
+          type="button"
+          className={styles.fetchBtn}
+          disabled={fetching || loading || busy || data?.vcsKind === "none"}
+          title="Fetch latest branches from remote"
+          onClick={() => void loadRefs(true)}
+        >
+          <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
+          <span>{fetching ? "Fetching" : "Fetch"}</span>
+        </button>
+      </div>
+
+      {externalError && <div className={styles.errorBanner}>{externalError}</div>}
+      {loadError && !externalError && <div className={styles.errorBanner}>{loadError}</div>}
+      {data?.fetchWarning && <div className={styles.warningBanner}>{data.fetchWarning}</div>}
+
+      <div className={styles.scrollArea} role="listbox" aria-label="Git branches">
+        {loading ? (
+          <div className={styles.emptyState}>Loading branches…</div>
+        ) : data?.vcsKind === "none" ? (
+          <div className={styles.emptyState}>
+            Direct folder without Git — no branches available.
+          </div>
+        ) : flatRefs.length === 0 ? (
+          <div className={styles.emptyState}>No matching branches found.</div>
+        ) : (
+          <>
+            {sections.map((section) => (
+              <div key={section.key}>
+                <div className={styles.sectionLabel}>{section.label}</div>
+                {section.items.map((item) => {
+                  const idx = runningIndex;
+                  runningIndex += 1;
+                  const isSelected = Boolean(selectedRef && selectedRef === item.ref);
+                  const isHighlighted = idx === activeHighlightIdx;
+                  const age = formatRelativeAge(item.committedAt);
+
+                  const primaryText =
+                    item.kind === "active_task" && item.taskTitle ? item.taskTitle : item.ref;
+                  const secondaryText =
+                    item.kind === "active_task"
+                      ? item.ref
+                      : item.isCurrentLocalHead && !item.isDefault
+                        ? item.subject
+                          ? `Local checkout — ${item.subject}`
+                          : "Local checkout"
+                        : item.subject;
+
+                  return (
+                    <button
+                      key={`${section.key}:${item.ref}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={styles.refRow}
+                      data-selected={isSelected ? "true" : "false"}
+                      data-highlighted={isHighlighted ? "true" : "false"}
+                      disabled={busy}
+                      onMouseEnter={() => setHighlightIdx(idx)}
+                      onClick={() => onSelect(item.ref, { fetchRemote })}
+                    >
+                      <span className={styles.refRowLead}>
+                        {item.kind === "active_task" ? (
+                          <GitFork
+                            size={12}
+                            className={`${styles.refIcon} ${styles.refIconTask}`}
+                          />
+                        ) : item.isCurrentLocalHead && !item.isDefault ? (
+                          <HardDrive size={12} className={styles.refIcon} />
+                        ) : (
+                          <GitBranch
+                            size={12}
+                            className={`${styles.refIcon} ${item.isDefault ? styles.refIconDefault : ""}`}
+                          />
+                        )}
+                        <span className={styles.refText}>
+                          <span
+                            className={`${styles.refPrimary} ${item.kind === "active_task" ? "" : "mono"}`}
+                          >
+                            {primaryText}
+                          </span>
+                          {secondaryText && (
+                            <span
+                              className={`${styles.refSecondary} ${item.kind === "active_task" ? "mono" : ""}`}
+                            >
+                              {secondaryText}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+
+                      <span className={styles.refTrail}>
+                        {item.dirty && (
+                          <span
+                            className={styles.dirtyTag}
+                            title={`${item.dirtyFilesCount} uncommitted file${item.dirtyFilesCount === 1 ? "" : "s"} — worktrees start from committed Git state`}
+                          >
+                            uncommitted
+                          </span>
+                        )}
+                        {item.isDefault && !item.dirty && (
+                          <span className={styles.defaultTag}>default</span>
+                        )}
+                        {age && !item.isDefault && !item.dirty && (
+                          <span className={styles.refTime}>{age}</span>
+                        )}
+                        {isSelected && <Check size={12} color="var(--brand-gold)" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+
+            {query.trim() && !exactMatchExists && (
+              <div>
+                <div className={styles.sectionLabel}>Custom ref</div>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className={styles.refRow}
+                  data-highlighted={runningIndex === activeHighlightIdx ? "true" : "false"}
+                  disabled={busy}
+                  onMouseEnter={() => setHighlightIdx(runningIndex)}
+                  onClick={() => onSelect(query.trim(), { fetchRemote })}
+                >
+                  <span className={styles.refRowLead}>
+                    <GitCommitHorizontal size={12} className={styles.refIcon} />
+                    <span className={styles.refText}>
+                      <span className={`${styles.refPrimary} mono`}>{query.trim()}</span>
+                      <span className={styles.refSecondary}>Use branch, tag, or commit SHA</span>
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {(onFetchRemoteChange || (onResetToDefault && selectedRef)) && (
+        <div className={styles.footerBar}>
+          {onFetchRemoteChange ? (
+            <label className={styles.checkboxLabel}>
+              <input
+                type="checkbox"
+                className={styles.checkboxInput}
+                checked={fetchRemote}
+                onChange={(e) => onFetchRemoteChange(e.target.checked)}
+              />
+              <span>{fetchToggleLabel}</span>
+            </label>
+          ) : (
+            <span />
+          )}
+          {onResetToDefault && selectedRef && (
+            <button type="button" className={styles.resetLink} onClick={onResetToDefault}>
+              Use default
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

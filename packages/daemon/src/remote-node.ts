@@ -24,6 +24,7 @@ import {
   type NodeGetRepoDiffRequest,
   type NodeInspectCheckpointDiffRequest,
   type NodeInspectCheckpointDiffResult,
+  type NodeListRepoRefsRequest,
   type NodeListTaskFilesRequest,
   type NodeListTaskFilesResult,
   type NodeMountRepoRequest,
@@ -38,6 +39,8 @@ import {
   type NodeReconcileResult,
   type NodeRestoreCheckpointRequest,
   type NodeRestoreCheckpointResult,
+  type NodeRetargetMountRequest,
+  type NodeRetargetMountResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
@@ -48,6 +51,7 @@ import {
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
+  type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
   type TaskRepoDiff,
@@ -310,6 +314,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
     return this.call<NodeMountRepoResult>("node.mountRepo", input);
+  }
+
+  listRepoRefs(input: NodeListRepoRefsRequest): Promise<RepoRefsResult> {
+    return this.call<RepoRefsResult>("node.listRepoRefs", input, 30_000);
+  }
+
+  retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+    return this.call<NodeRetargetMountResult>("node.retargetMount", input, 60_000);
   }
 
   async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {

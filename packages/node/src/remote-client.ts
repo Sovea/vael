@@ -606,6 +606,14 @@ export class VaelNodeWsClient {
       }
       case "node.mountRepo":
         return await this.localNode.mountRepo(params as NodeMountRepoRequest);
+      case "node.listRepoRefs":
+        return await this.localNode.listRepoRefs(
+          params as import("@vael/shared").NodeListRepoRefsRequest,
+        );
+      case "node.retargetMount":
+        return await this.localNode.retargetMount(
+          params as import("@vael/shared").NodeRetargetMountRequest,
+        );
       case "node.unmountRepo":
         await this.localNode.unmountRepo(params as NodeUnmountRepoRequest);
         return { ok: true };

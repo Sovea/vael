@@ -195,6 +195,35 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
+  // 2c. vael_list_repo_refs
+  server.registerTool(
+    "vael_list_repo_refs",
+    {
+      title: "List Repository Branches & Active Task Refs",
+      description:
+        "Inspect available Git branches (default branch, local HEAD, active Vael task branches, local and remote branches) for a registered repository before calling vael_mount_repo with a specific baseRef.",
+      inputSchema: {
+        repoRef: z.string().min(1).describe("Repository ID or slug from vael_search_repos"),
+        fetchRemote: z
+          .boolean()
+          .optional()
+          .describe("Set true to fetch latest remote refs before listing"),
+        nodeId: z.string().optional().describe("Optional target execution node ID"),
+      },
+    },
+    async ({ repoRef, fetchRemote, nodeId }) => {
+      const params = new URLSearchParams({ repoRef });
+      if (fetchRemote) params.set("fetch", "true");
+      if (nodeId) params.set("nodeId", nodeId);
+      const data = await callHubMcpEndpoint(
+        options,
+        "GET",
+        `/api/mcp/repos/refs?${params.toString()}`,
+      );
+      return asTextResult(data);
+    },
+  );
+
   // 3. vael_mount_repo
   server.registerTool(
     "vael_mount_repo",

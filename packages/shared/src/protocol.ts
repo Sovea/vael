@@ -10,6 +10,7 @@ import {
   type AuthSessionState,
   CrossRepoContractHintSchema,
   DecisionOptionSchema,
+  DefaultBaseStrategySchema,
   DiscoveredSkillSchema,
   type GlobalSkillRecord,
   type MountGitStatus,
@@ -17,8 +18,10 @@ import {
   PendingPermissionRequestSchema,
   PermissionModeSchema,
   RepoMountKindSchema,
+  type RepoRefsResult,
   RepoSourceModeSchema,
   RepoVcsKindSchema,
+  RetargetMountModeSchema,
   RewindRepoPreviewSchema,
   RunCheckpointRepoSnapshotSchema,
   RunRoleSchema,
@@ -142,6 +145,17 @@ export const UpdateRepoInputSchema = z.object({
 });
 export type UpdateRepoInput = z.infer<typeof UpdateRepoInputSchema>;
 
+export const InitialRepoMountSpecSchema = z.union([
+  z.string().min(1),
+  z.object({
+    repoRef: z.string().min(1),
+    baseRef: z.string().min(1).optional(),
+    mountSlug: z.string().min(1).optional(),
+    fetchRemote: z.boolean().optional(),
+  }),
+]);
+export type InitialRepoMountSpec = z.infer<typeof InitialRepoMountSpecSchema>;
+
 export const CreateTaskInputSchema = z
   .object({
     title: z.string().optional(),
@@ -153,7 +167,7 @@ export const CreateTaskInputSchema = z
     defaultModel: z.string().optional(),
     permissionMode: PermissionModeSchema.optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
-    initialRepos: z.array(z.string().min(1)).default([]),
+    initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
     autoStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
     clientRequestId: z.string().min(1).optional(),
@@ -176,10 +190,17 @@ export const MountTaskRepoInputSchema = z.object({
   nodeId: z.string().optional(),
   baseRef: z.string().optional(),
   mountSlug: z.string().optional(),
-  fetchRemote: z.boolean().default(false),
+  fetchRemote: z.boolean().optional(),
   clientRequestId: z.string().min(1).optional(),
 });
 export type MountTaskRepoInput = z.infer<typeof MountTaskRepoInputSchema>;
+
+export const RetargetTaskMountInputSchema = z.object({
+  baseRef: z.string().min(1),
+  mode: RetargetMountModeSchema.default("auto"),
+  fetchRemote: z.boolean().optional(),
+});
+export type RetargetTaskMountInput = z.infer<typeof RetargetTaskMountInputSchema>;
 
 export const CloseTaskInputSchema = z.object({
   mode: z.enum(["completed", "killed"]),
@@ -335,6 +356,7 @@ export const NodeMountRepoRequestSchema = z.object({
   remoteUrl: z.string().nullable(),
   defaultBranch: z.string(),
   baseRef: z.string().optional(),
+  baseStrategy: DefaultBaseStrategySchema.default("remote_default"),
   envCopyPatterns: z.array(z.string()).default([]),
   fetchRemote: z.boolean().default(false),
   crossRepoContracts: z.array(CrossRepoContractHintSchema).optional(),
@@ -351,6 +373,8 @@ export const NodeMountRepoResultSchema = z.object({
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
+  headSha: z.string().nullable().optional(),
+  fetchWarning: z.string().nullable().optional(),
   barePath: z.string().nullable(),
   workspaceDir: z.string(),
   envFilePath: z.string(),
@@ -358,6 +382,53 @@ export const NodeMountRepoResultSchema = z.object({
   discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
 });
 export type NodeMountRepoResult = z.infer<typeof NodeMountRepoResultSchema>;
+
+export const NodeListRepoRefsRequestSchema = z.object({
+  repoId: z.string(),
+  repoSlug: z.string(),
+  vcsKind: RepoVcsKindSchema.default("git"),
+  sourceMode: RepoSourceModeSchema,
+  localPath: z.string().nullable(),
+  barePath: z.string().nullable(),
+  remoteUrl: z.string().nullable(),
+  defaultBranch: z.string(),
+  fetchRemote: z.boolean().default(false),
+});
+export type NodeListRepoRefsRequest = z.infer<typeof NodeListRepoRefsRequestSchema>;
+
+export const NodeRetargetMountRequestSchema = z.object({
+  taskId: z.string(),
+  specMd: z.string(),
+  repoId: z.string(),
+  mountSlug: z.string(),
+  mountKind: RepoMountKindSchema.default("worktree"),
+  sourceGitDir: z.string(),
+  worktreePath: z.string(),
+  branchName: z.string(),
+  currentBaseRef: z.string(),
+  targetBaseRef: z.string().min(1),
+  mode: RetargetMountModeSchema.default("auto"),
+  fetchRemote: z.boolean().default(false),
+  crossRepoContracts: z.array(CrossRepoContractHintSchema).optional(),
+  portSlot: z.object({
+    slotId: z.number().int().positive(),
+    portBase: z.number().int(),
+    portEnd: z.number().int(),
+  }),
+});
+export type NodeRetargetMountRequest = z.infer<typeof NodeRetargetMountRequestSchema>;
+
+export const NodeRetargetMountResultSchema = z.object({
+  baseRef: z.string(),
+  branchName: z.string(),
+  headSha: z.string().nullable().default(null),
+  strategyUsed: z.enum(["reset", "rebase"]),
+  aheadCountBefore: z.number().int().nonnegative().default(0),
+  fetchWarning: z.string().nullable().default(null),
+  discoveredInstructions: z.array(z.string()).default([]),
+  discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
+});
+export type NodeRetargetMountResult = z.infer<typeof NodeRetargetMountResultSchema>;
 
 export const NodeUnmountRepoRequestSchema = z.object({
   taskId: z.string(),
@@ -853,6 +924,8 @@ export interface NodeExecutor {
     portSlot: { slotId: number; portBase: number; portEnd: number };
   }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }>;
   mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult>;
+  listRepoRefs?(input: NodeListRepoRefsRequest): Promise<RepoRefsResult>;
+  retargetMount?(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult>;
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void>;
   getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff>;
   getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;

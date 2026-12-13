@@ -539,6 +539,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     defaultLeadModel: "default",
     autoResumeInterruptedRuns: false,
     delegationPolicy: "auto",
+    defaultBaseStrategy: "remote_default",
+    fetchRemoteOnMount: true,
   },
   nodes: [],
   agents: [],

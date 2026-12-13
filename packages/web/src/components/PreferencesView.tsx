@@ -1,7 +1,9 @@
+import type { DefaultBaseStrategy } from "@vael/shared";
 import {
   Code2,
   Columns2,
   FileDiff,
+  GitBranch,
   Moon,
   PanelRight,
   RefreshCw,
@@ -58,6 +60,25 @@ const STYLE_OPTIONS: Array<{
   },
 ];
 
+const BASE_STRATEGY_OPTIONS: Array<{
+  value: DefaultBaseStrategy;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "remote_default",
+    label: "Remote default branch",
+    description:
+      "Start every new task worktree from origin's default branch (e.g. origin/main) for a clean, consistent baseline.",
+  },
+  {
+    value: "local_head",
+    label: "Local checked-out branch",
+    description:
+      "Follow whichever Git branch is currently checked out in the local source repository (committed state only).",
+  },
+];
+
 const EDITOR_PRESETS: Array<{ command: string; label: string }> = [
   { command: "code", label: "VS Code" },
   { command: "cursor", label: "Cursor" },
@@ -74,6 +95,7 @@ export function PreferencesView() {
   const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
   const settings = useVaelStore((s) => s.settings);
   const [savingResilience, setSavingResilience] = useState(false);
+  const [savingGitDefaults, setSavingGitDefaults] = useState(false);
 
   async function toggleAutoResume() {
     setSavingResilience(true);
@@ -83,6 +105,28 @@ export function PreferencesView() {
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingResilience(false);
+    }
+  }
+
+  async function updateBaseStrategy(defaultBaseStrategy: DefaultBaseStrategy) {
+    if (settings.defaultBaseStrategy === defaultBaseStrategy) return;
+    setSavingGitDefaults(true);
+    try {
+      const res = await vaelApi.updateSettings({ defaultBaseStrategy });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingGitDefaults(false);
+    }
+  }
+
+  async function toggleFetchRemoteOnMount() {
+    setSavingGitDefaults(true);
+    try {
+      const next = !settings.fetchRemoteOnMount;
+      const res = await vaelApi.updateSettings({ fetchRemoteOnMount: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingGitDefaults(false);
     }
   }
 
@@ -295,6 +339,78 @@ export function PreferencesView() {
               onClick={resetInspectorTabs}
             >
               <RotateCcw size={13} /> Reset tabs
+            </button>
+          </div>
+
+          {/* Repository & Worktree Baseline Defaults */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div className={ui.row} style={{ gap: 8 }}>
+              <GitBranch size={14} color="var(--brand-gold)" />
+              <strong style={{ fontSize: 13.5 }}>Default base branch for new worktrees</strong>
+            </div>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                gap: 8,
+              }}
+            >
+              {BASE_STRATEGY_OPTIONS.map((opt) => {
+                const selected = settings.defaultBaseStrategy === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={ui.optionBtn}
+                    data-selected={selected}
+                    disabled={savingGitDefaults}
+                    onClick={() => void updateBaseStrategy(opt.value)}
+                  >
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                    <span
+                      style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                    >
+                      {opt.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 16,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 3, maxWidth: 540 }}>
+              <strong style={{ fontSize: 13.5 }}>Fetch remote refs before mounting</strong>
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                Runs a fast best-effort git fetch before branching a worktree so tasks start from
+                up-to-date remote refs. Falls back cleanly to cached refs when offline.
+              </span>
+            </div>
+            <button
+              type="button"
+              className={settings.fetchRemoteOnMount ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+              disabled={savingGitDefaults}
+              onClick={() => void toggleFetchRemoteOnMount()}
+            >
+              {settings.fetchRemoteOnMount ? "Enabled" : "Disabled"}
             </button>
           </div>
 

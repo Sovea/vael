@@ -49,6 +49,7 @@ import {
   type NodeReadTaskFileResult,
   type NodeRecord,
   type NodeRepoRecord,
+  type NodeRetargetMountResult,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
@@ -70,6 +71,8 @@ import {
   type RepoEdgeRecord,
   type RepoMountKind,
   type RepoRecord,
+  type RepoRefEntry,
+  type RepoRefsResult,
   type RepoRelationKind,
   type RepoStackRecord,
   type RepoVcsKind,
@@ -78,6 +81,7 @@ import {
   type RespondAuthElicitationInput,
   type RespondDecisionInput,
   type RespondPermissionInput,
+  type RetargetTaskMountInput,
   type RewindRepoPreview,
   type RewindRunInput,
   type RunCheckpointKind,
@@ -2388,8 +2392,18 @@ export class VaelControlPlane {
     this.emitEvents(emitted);
 
     // Mount any optional initial repositories chosen in the draft composer
-    for (const repoRef of input.initialRepos ?? []) {
-      await this.mountTaskRepo(taskId, { repoRef, nodeId, fetchRemote: false });
+    for (const repoSpec of input.initialRepos ?? []) {
+      if (typeof repoSpec === "string") {
+        await this.mountTaskRepo(taskId, { repoRef: repoSpec, nodeId });
+      } else {
+        await this.mountTaskRepo(taskId, {
+          repoRef: repoSpec.repoRef,
+          nodeId,
+          baseRef: repoSpec.baseRef,
+          mountSlug: repoSpec.mountSlug,
+          fetchRemote: repoSpec.fetchRemote,
+        });
+      }
     }
 
     if (input.autoStart) {
@@ -2659,6 +2673,9 @@ export class VaelControlPlane {
         repo.id,
       ]);
 
+      const settings = this.getSettings();
+      const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
+
       const mountResult = await executor.mountRepo({
         taskId,
         specMd: task.specMd,
@@ -2672,8 +2689,9 @@ export class VaelControlPlane {
         remoteUrl: repo.remoteUrl,
         defaultBranch: repo.defaultBranch,
         baseRef: input.baseRef,
+        baseStrategy: settings.defaultBaseStrategy,
         envCopyPatterns: repo.envCopyPatterns,
-        fetchRemote: input.fetchRemote,
+        fetchRemote: shouldFetchRemote,
         crossRepoContracts,
         portSlot: {
           slotId: lease.slotId,
@@ -3037,6 +3055,256 @@ export class VaelControlPlane {
   async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
     const detailed = await this.mountTaskRepoDetailed(taskId, input);
     return detailed.mount;
+  }
+
+  async listRepoRefs(
+    repoRef: string,
+    options: { nodeId?: string; fetchRemote?: boolean; excludeTaskId?: string } = {},
+  ): Promise<RepoRefsResult> {
+    const repoRow =
+      this.db.select().from(repos).where(eq(repos.id, repoRef)).get() ??
+      this.db.select().from(repos).where(eq(repos.slug, repoRef)).get();
+    if (!repoRow) {
+      throw new VaelError("NOT_FOUND", `Repo '${repoRef}' not found in registry`);
+    }
+    const repo = this.getRepo(repoRow.id);
+    const localLoc = repo.locations.find(
+      (l) => l.sourceMode === "local" && l.localPath && this.executors.has(l.nodeId),
+    );
+    const targetNodeId = this.resolveTargetNodeId(options.nodeId ?? localLoc?.nodeId);
+    const executor = this.getOnlineExecutor(targetNodeId);
+    if (!executor.listRepoRefs) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${targetNodeId}' does not support listing Git refs`,
+      );
+    }
+
+    const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
+    const sourceMode = nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
+
+    const result = await executor.listRepoRefs({
+      repoId: repo.id,
+      repoSlug: repo.slug,
+      vcsKind: repo.vcsKind,
+      sourceMode,
+      localPath: nodeLoc?.localPath ?? null,
+      barePath: nodeLoc?.barePath ?? null,
+      remoteUrl: repo.remoteUrl,
+      defaultBranch: repo.defaultBranch,
+      fetchRemote: Boolean(options.fetchRemote),
+    });
+
+    if (result.vcsKind === "none") {
+      return result;
+    }
+
+    // Enrich with active Vael task worktree branches for this repo so users and agents
+    // can branch directly off another live task by readable title rather than raw branch IDs.
+    const activeTaskMountRows = this.db
+      .select({
+        mount: taskRepos,
+        taskTitle: tasks.title,
+        taskStatus: tasks.status,
+      })
+      .from(taskRepos)
+      .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
+      .where(and(eq(taskRepos.repoId, repo.id), eq(taskRepos.status, "mounted")))
+      .all()
+      .filter(
+        (row) =>
+          row.taskStatus !== "completed" &&
+          row.taskStatus !== "killed" &&
+          row.mount.mountKind !== "direct" &&
+          Boolean(row.mount.branchName) &&
+          row.mount.taskId !== options.excludeTaskId,
+      );
+
+    const rawByRef = new Map<string, RepoRefEntry>();
+    for (const r of result.refs) {
+      rawByRef.set(r.ref, r);
+    }
+
+    const activeBranchNames = new Set<string>();
+    const activeEntries: RepoRefEntry[] = await Promise.all(
+      activeTaskMountRows.map(async (row) => {
+        activeBranchNames.add(row.mount.branchName);
+        const existing = rawByRef.get(row.mount.branchName);
+        let dirtyFilesCount = 0;
+        let headSha = existing?.sha ?? null;
+
+        const mountExecutor = this.executors.get(row.mount.nodeId);
+        if (mountExecutor?.getMountGitStatus) {
+          try {
+            const st = await mountExecutor.getMountGitStatus({
+              mountId: row.mount.id,
+              mountSlug: row.mount.mountSlug,
+              nodeId: row.mount.nodeId,
+              mountKind: "worktree",
+              worktreePath: row.mount.worktreePath,
+              branchName: row.mount.branchName,
+              baseRef: row.mount.baseRef,
+            });
+            dirtyFilesCount = st.dirtyFilesCount;
+            if (st.headSha) headSha = st.headSha;
+          } catch {
+            // Ignore transient status failures on individual task worktrees
+          }
+        }
+
+        return {
+          ref: row.mount.branchName,
+          name: row.mount.branchName,
+          kind: "active_task" as const,
+          sha: headSha,
+          subject: existing?.subject ?? null,
+          committedAt: existing?.committedAt ?? row.mount.mountedAt,
+          isDefault: false,
+          isCurrentLocalHead: false,
+          dirty: dirtyFilesCount > 0,
+          dirtyFilesCount,
+          taskId: row.mount.taskId,
+          taskTitle: row.taskTitle,
+          taskBaseRef: row.mount.baseRef,
+        };
+      }),
+    );
+
+    activeEntries.sort((a, b) => (b.committedAt ?? 0) - (a.committedAt ?? 0));
+
+    const remainingRefs = result.refs.filter((r) => !activeBranchNames.has(r.ref));
+    return {
+      ...result,
+      refs: [...activeEntries, ...remainingRefs],
+    };
+  }
+
+  async retargetTaskMount(
+    taskId: string,
+    mountSlug: string,
+    input: RetargetTaskMountInput,
+  ): Promise<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }> {
+    return this.taskLock.withLock(taskId, async () => {
+      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+      if (task.status === "completed" || task.status === "killed") {
+        throw new VaelError("CONFLICT", `Cannot switch base branch on closed task '${taskId}'`);
+      }
+
+      const mount = this.db
+        .select()
+        .from(taskRepos)
+        .where(
+          and(
+            eq(taskRepos.taskId, taskId),
+            eq(taskRepos.mountSlug, mountSlug),
+            eq(taskRepos.status, "mounted"),
+          ),
+        )
+        .get();
+      if (!mount) {
+        throw new VaelError(
+          "NOT_FOUND",
+          `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
+        );
+      }
+
+      const executor = this.getOnlineExecutor(mount.nodeId);
+      if (!executor.retargetMount) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `Node '${mount.nodeId}' does not support retargeting worktree base branches`,
+        );
+      }
+
+      const sourceGitDir = this.resolveSourceGitDir(mount.nodeId, mount.repoId);
+      const settings = this.getSettings();
+      const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
+
+      const now = Date.now();
+      let lease!: PortLease;
+      this.sqlite.transaction(() => {
+        lease = this.ensurePortLeaseInTx(mount.nodeId, taskId, now);
+      })();
+
+      const activeMounts = this.db
+        .select()
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .all();
+      const crossRepoContracts = this.collectCrossRepoContractsForRepos(
+        activeMounts.map((m) => m.repoId),
+      );
+
+      const retargetResult = await executor.retargetMount({
+        taskId,
+        specMd: task.specMd,
+        repoId: mount.repoId,
+        mountSlug: mount.mountSlug,
+        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
+        sourceGitDir,
+        worktreePath: mount.worktreePath,
+        branchName: mount.branchName,
+        currentBaseRef: mount.baseRef,
+        targetBaseRef: input.baseRef.trim(),
+        mode: input.mode,
+        fetchRemote: shouldFetchRemote,
+        crossRepoContracts,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
+      });
+
+      const updatedAt = Date.now();
+      const emitted: VaelEvent[] = [];
+      this.sqlite.transaction(() => {
+        this.db
+          .update(taskRepos)
+          .set({
+            baseRef: retargetResult.baseRef,
+            discoveredInstructionsJson: JSON.stringify(retargetResult.discoveredInstructions ?? []),
+            discoveredSkillsJson: JSON.stringify(retargetResult.discoveredSkills ?? []),
+          })
+          .where(eq(taskRepos.id, mount.id))
+          .run();
+
+        this.db.update(tasks).set({ updatedAt }).where(eq(tasks.id, taskId)).run();
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId,
+            nodeId: mount.nodeId,
+            type: "task.repo.retargeted",
+            payload: {
+              mountId: mount.id,
+              repoId: mount.repoId,
+              mountSlug: mount.mountSlug,
+              branchName: mount.branchName,
+              previousBaseRef: mount.baseRef,
+              baseRef: retargetResult.baseRef,
+              headSha: retargetResult.headSha,
+              strategyUsed: retargetResult.strategyUsed,
+              aheadCountBefore: retargetResult.aheadCountBefore,
+            },
+            now: updatedAt,
+          }),
+        );
+      })();
+
+      this.emitEvents(emitted);
+      const updatedRow = this.db.select().from(taskRepos).where(eq(taskRepos.id, mount.id)).get();
+      if (!updatedRow) {
+        throw new VaelError("INTERNAL_ERROR", "Mounted repo row missing after retarget");
+      }
+      return {
+        mount: this.mapTaskRepoRow(updatedRow),
+        result: retargetResult,
+      };
+    });
   }
 
   async getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
@@ -3660,6 +3928,7 @@ export class VaelControlPlane {
   private buildDeltaContextMd(taskId: string, syncedUntilSeq: number): string | null {
     const DELTA_SYNC_EVENT_TYPES = new Set([
       "task.repo.mounted",
+      "task.repo.retargeted",
       "task.repo.unmounted",
       "task.repo.shipped",
       "run.completed",
@@ -3679,7 +3948,9 @@ export class VaelControlPlane {
       const p = ev.payload;
       switch (ev.type) {
         case "task.repo.mounted":
-          return `- [seq=${ev.seq}] Mounted repo \`${String(p.mountSlug)}\` on branch \`${String(p.branchName)}\``;
+          return `- [seq=${ev.seq}] Mounted repo \`${String(p.mountSlug)}\` on branch \`${String(p.branchName)}\`${p.baseRef ? ` (based on \`${String(p.baseRef)}\`)` : ""}`;
+        case "task.repo.retargeted":
+          return `- [seq=${ev.seq}] Retargeted repo \`${String(p.mountSlug)}\` from \`${String(p.previousBaseRef)}\` to \`${String(p.baseRef)}\` (${String(p.strategyUsed ?? "reset")}${p.headSha ? `, HEAD ${String(p.headSha)}` : ""})`;
         case "task.repo.shipped":
           return `- [seq=${ev.seq}] Shipped repo \`${String(p.mountSlug ?? p.branchName ?? "repo")}\` (${String(p.action ?? "ship")}): ${String(p.message ?? "done")}`;
         case "run.completed":
@@ -5326,7 +5597,13 @@ export class VaelControlPlane {
       .all();
     if (activeMounts.length > 0) {
       lines.push(
-        `Currently mounted repositories: ${activeMounts.map((m) => `repos/${m.mountSlug} (${m.branchName})`).join(", ")}`,
+        `Currently mounted repositories: ${activeMounts
+          .map((m) =>
+            m.mountKind === "direct"
+              ? `repos/${m.mountSlug} (direct folder)`
+              : `repos/${m.mountSlug} (${m.branchName}${m.baseRef ? ` based on ${m.baseRef}` : ""})`,
+          )
+          .join(", ")}`,
       );
     }
 

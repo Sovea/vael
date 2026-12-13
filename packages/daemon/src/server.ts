@@ -40,6 +40,7 @@ import {
   RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
   RespondPermissionInputSchema,
+  RetargetTaskMountInputSchema,
   RewindRunInputSchema,
   ShipMountInputSchema,
   StartAgentAuthInputSchema,
@@ -332,6 +333,18 @@ export class VaelServer {
       return c.json({ repo }, 201);
     });
 
+    app.get("/api/repos/:id/refs", async (c) => {
+      const fetchRemote = c.req.query("fetch") === "true" || c.req.query("fetch") === "1";
+      const nodeId = c.req.query("nodeId") || undefined;
+      const excludeTaskId = c.req.query("excludeTaskId") || undefined;
+      const result = await this.controlPlane.listRepoRefs(c.req.param("id"), {
+        nodeId,
+        fetchRemote,
+        excludeTaskId,
+      });
+      return c.json(result);
+    });
+
     app.patch("/api/repos/:id", async (c) => {
       const body = UpdateRepoInputSchema.parse(await c.req.json());
       const repo = this.controlPlane.updateRepo(c.req.param("id"), body);
@@ -455,6 +468,16 @@ export class VaelServer {
       const body = MountTaskRepoInputSchema.parse(await c.req.json());
       const detailed = await this.controlPlane.mountTaskRepoDetailed(c.req.param("id"), body);
       return c.json(detailed, 201);
+    });
+
+    app.post("/api/tasks/:id/mounts/:slug/retarget", async (c) => {
+      const body = RetargetTaskMountInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.retargetTaskMount(
+        c.req.param("id"),
+        c.req.param("slug"),
+        body,
+      );
+      return c.json(result);
     });
 
     app.delete("/api/tasks/:id/mounts/:slug", async (c) => {
@@ -585,6 +608,22 @@ export class VaelServer {
     app.get("/api/mcp/repos", (c) => {
       this.authenticateMcpHeader(c.req.header("authorization"));
       return c.json(this.controlPlane.searchReposWithTopology(c.req.query("q")));
+    });
+
+    app.get("/api/mcp/repos/refs", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const repoRef = c.req.query("repoRef");
+      if (!repoRef) {
+        throw new VaelError("VALIDATION_ERROR", "Query parameter 'repoRef' is required");
+      }
+      const fetchRemote = c.req.query("fetch") === "true" || c.req.query("fetch") === "1";
+      const nodeId = c.req.query("nodeId") || undefined;
+      const result = await this.controlPlane.listRepoRefs(repoRef, {
+        nodeId,
+        fetchRemote,
+        excludeTaskId: claims.taskId,
+      });
+      return c.json(result);
     });
 
     app.post("/api/mcp/repo-relations", async (c) => {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { VaelError } from "@vael/shared";
+import { type DefaultBaseStrategy, type RepoRefEntry, VaelError } from "@vael/shared";
 
 const execFileAsync = promisify(execFile);
 
@@ -116,10 +116,20 @@ export async function resolveBaseRef(
   repoDir: string,
   requestedRef: string | undefined,
   defaultBranch: string,
+  baseStrategy: DefaultBaseStrategy = "remote_default",
 ): Promise<string> {
+  const remote = await detectPrimaryRemote(repoDir);
+
   if (requestedRef) {
     if (await hasGitRef(repoDir, requestedRef)) {
       return requestedRef;
+    }
+    if (
+      remote &&
+      !requestedRef.includes("/") &&
+      (await hasGitRef(repoDir, `${remote}/${requestedRef}`))
+    ) {
+      return `${remote}/${requestedRef}`;
     }
     throw new VaelError(
       "GIT_ERROR",
@@ -127,14 +137,132 @@ export async function resolveBaseRef(
     );
   }
 
-  const remote = await detectPrimaryRemote(repoDir);
-  const candidates = [...(remote ? [`${remote}/${defaultBranch}`] : []), defaultBranch, "HEAD"];
+  const candidates: string[] = [];
+  if (baseStrategy === "local_head") {
+    const headBranch = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
+    if (headBranch?.stdout) {
+      candidates.push(headBranch.stdout);
+    }
+  }
+  if (remote) {
+    candidates.push(`${remote}/${defaultBranch}`);
+  }
+  candidates.push(defaultBranch, "HEAD");
+
   for (const candidate of candidates) {
     if (await hasGitRef(repoDir, candidate)) {
       return candidate;
     }
   }
   throw new VaelError("GIT_ERROR", `Unable to resolve a valid base ref in ${repoDir}`);
+}
+
+export async function tryFetchRemoteBestEffort(
+  repoDir: string,
+  options: { isBare?: boolean; timeoutMs?: number } = {},
+): Promise<{ fetched: boolean; warning: string | null }> {
+  const remote = (await detectPrimaryRemote(repoDir)) ?? (options.isBare ? "origin" : null);
+  if (!remote) {
+    return { fetched: false, warning: null };
+  }
+  const args = options.isBare
+    ? ["fetch", "--prune", remote, "+refs/heads/*:refs/heads/*"]
+    : ["fetch", "--prune", remote];
+  try {
+    await execGit(args, repoDir, options.timeoutMs ?? 8_000);
+    return { fetched: true, warning: null };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const shortMsg = raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
+    return { fetched: false, warning: `Fetch skipped (${remote}): ${shortMsg}` };
+  }
+}
+
+export interface ListedGitRefs {
+  primaryRemote: string | null;
+  resolvedDefaultRef: string | null;
+  localHeadBranch: string | null;
+  localHeadDirtyCount: number;
+  refs: RepoRefEntry[];
+}
+
+export async function listGitRefs(repoDir: string, defaultBranch: string): Promise<ListedGitRefs> {
+  const primaryRemote = await detectPrimaryRemote(repoDir);
+  const isBareRes = await tryExecGit(["rev-parse", "--is-bare-repository"], repoDir);
+  const isBare = isBareRes?.stdout === "true";
+
+  let resolvedDefaultRef: string | null = null;
+  try {
+    resolvedDefaultRef = await resolveBaseRef(repoDir, undefined, defaultBranch, "remote_default");
+  } catch {
+    resolvedDefaultRef = null;
+  }
+
+  let localHeadBranch: string | null = null;
+  let localHeadDirtyCount = 0;
+  if (!isBare) {
+    const headRes = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
+    localHeadBranch = headRes?.stdout || null;
+    const statusRes = await tryExecGit(["status", "--porcelain=v1"], repoDir);
+    if (statusRes?.stdout) {
+      localHeadDirtyCount = statusRes.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.trim().length > 0).length;
+    }
+  }
+
+  const fmt =
+    "%(refname)%09%(refname:short)%09%(objectname:short)%09%(committerdate:unix)%09%(subject)";
+  const rawRes = await tryExecGit(
+    ["for-each-ref", "--sort=-committerdate", `--format=${fmt}`, "refs/heads", "refs/remotes"],
+    repoDir,
+  );
+
+  const refs: RepoRefEntry[] = [];
+  if (rawRes?.stdout) {
+    for (const line of rawRes.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [fullRef, shortName, sha, unixStr, ...subjectParts] = line.split("\t");
+      if (!fullRef || !shortName) continue;
+      // Skip remote HEAD symbolic pointers like origin/HEAD
+      if (fullRef.startsWith("refs/remotes/") && fullRef.endsWith("/HEAD")) continue;
+
+      const isRemote = fullRef.startsWith("refs/remotes/");
+      const unixSec = Number(unixStr);
+      const committedAt = Number.isFinite(unixSec) && unixSec > 0 ? unixSec * 1000 : null;
+      const subject = subjectParts.join("\t").trim() || null;
+      const isDefault = resolvedDefaultRef !== null && shortName === resolvedDefaultRef;
+      const isCurrentLocalHead =
+        !isRemote && localHeadBranch !== null && shortName === localHeadBranch;
+
+      refs.push({
+        ref: shortName,
+        name: shortName,
+        kind: isDefault
+          ? "default"
+          : isCurrentLocalHead
+            ? "local_head"
+            : isRemote
+              ? "remote"
+              : "local",
+        sha: sha || null,
+        subject,
+        committedAt,
+        isDefault,
+        isCurrentLocalHead,
+        dirty: isCurrentLocalHead && localHeadDirtyCount > 0,
+        dirtyFilesCount: isCurrentLocalHead ? localHeadDirtyCount : 0,
+      });
+    }
+  }
+
+  return {
+    primaryRemote,
+    resolvedDefaultRef,
+    localHeadBranch,
+    localHeadDirtyCount,
+    refs,
+  };
 }
 
 export interface GitWorktreeEntry {

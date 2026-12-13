@@ -18,13 +18,17 @@ import {
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeGetMountGitStatusRequest,
+  type NodeListRepoRefsRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
+  type NodeRetargetMountRequest,
+  type NodeRetargetMountResult,
   type NodeShipMountRequest,
   type NodeShipMountResult,
   type NodeUnmountRepoRequest,
+  type RepoRefsResult,
   shortTaskId,
   VaelError,
 } from "@vael/shared";
@@ -35,9 +39,11 @@ import {
   detectPrimaryRemote,
   execGit,
   hasGitRef,
+  listGitRefs,
   listWorktrees,
   resolveBaseRef,
   tryExecGit,
+  tryFetchRemoteBestEffort,
 } from "./git.js";
 import { isProcessGroupAlive, terminateProcessGroup } from "./process-groups.js";
 import { isGitDirectory } from "./repo-fs.js";
@@ -192,6 +198,7 @@ export class WorktreeManager {
 
       let sourceGitDir: string;
       let barePath: string | null = input.barePath;
+      let fetchWarning: string | null = null;
 
       if (localExists && input.localPath) {
         sourceGitDir = input.localPath;
@@ -210,20 +217,15 @@ export class WorktreeManager {
         if (!(await pathExists(resolvedBarePath))) {
           await execGit(["clone", "--bare", input.remoteUrl, resolvedBarePath], this.repoPoolDir);
         } else if (input.fetchRemote) {
-          const remote = (await detectPrimaryRemote(resolvedBarePath)) ?? "origin";
-          await tryExecGit(
-            ["fetch", "--prune", remote, "+refs/heads/*:refs/heads/*"],
-            resolvedBarePath,
-          );
+          const fetchRes = await tryFetchRemoteBestEffort(resolvedBarePath, { isBare: true });
+          fetchWarning = fetchRes.warning;
         }
         sourceGitDir = resolvedBarePath;
       }
 
       if (input.fetchRemote && input.sourceMode === "local") {
-        const remote = await detectPrimaryRemote(sourceGitDir);
-        if (remote) {
-          await tryExecGit(["fetch", "--prune", remote], sourceGitDir);
-        }
+        const fetchRes = await tryFetchRemoteBestEffort(sourceGitDir, { isBare: false });
+        fetchWarning = fetchRes.warning;
       }
 
       const headCheck = await tryExecGit(["rev-parse", "--verify", "HEAD"], sourceGitDir);
@@ -238,6 +240,7 @@ export class WorktreeManager {
         sourceGitDir,
         input.baseRef,
         input.defaultBranch,
+        input.baseStrategy,
       );
 
       const baseBranchName = `vael/${shortTaskId(input.taskId)}/${input.mountSlug}`;
@@ -252,6 +255,9 @@ export class WorktreeManager {
         ["worktree", "add", "-b", branchName, worktreePath, resolvedBaseRef],
         sourceGitDir,
       );
+
+      const headShaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], worktreePath);
+      const headSha = headShaRes?.stdout || null;
 
       // Copy configured untracked local env files from primary local repo into the new worktree
       if (input.sourceMode === "local" && input.localPath && input.envCopyPatterns.length > 0) {
@@ -273,6 +279,13 @@ export class WorktreeManager {
         specMd: input.specMd,
         portSlot: input.portSlot,
         crossRepoContracts: input.crossRepoContracts,
+        mountMetaBySlug: {
+          [input.mountSlug]: {
+            mountKind: "worktree",
+            branchName,
+            baseRef: resolvedBaseRef,
+          },
+        },
       });
       const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
 
@@ -281,9 +294,222 @@ export class WorktreeManager {
         worktreePath,
         branchName,
         baseRef: resolvedBaseRef,
+        headSha,
+        fetchWarning,
         barePath,
         workspaceDir,
         envFilePath,
+        discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
+        discoveredSkills: currentRepoDiscovery?.skills ?? [],
+      };
+    });
+  }
+
+  async listRepoRefs(input: NodeListRepoRefsRequest, nodeId: string): Promise<RepoRefsResult> {
+    return this.repoLock.withLock(input.repoId, async () => {
+      const localExists = input.localPath ? await pathExists(input.localPath) : false;
+      const localIsGit =
+        localExists && input.localPath ? await isGitDirectory(input.localPath) : false;
+
+      if (input.vcsKind === "none" || (localExists && !localIsGit)) {
+        return {
+          repoId: input.repoId,
+          repoSlug: input.repoSlug,
+          nodeId,
+          vcsKind: "none",
+          defaultBranch: input.defaultBranch,
+          primaryRemote: null,
+          resolvedDefaultRef: null,
+          localHeadBranch: null,
+          localHeadDirtyCount: 0,
+          fetched: false,
+          fetchWarning: null,
+          refs: [],
+        };
+      }
+
+      let sourceGitDir: string | null = null;
+      let isBare = false;
+      if (localIsGit && input.localPath) {
+        sourceGitDir = input.localPath;
+      } else {
+        const candidateBare =
+          input.barePath ?? path.join(this.repoPoolDir, `${input.repoSlug}.git`);
+        if (await pathExists(candidateBare)) {
+          sourceGitDir = candidateBare;
+          isBare = true;
+        }
+      }
+
+      if (!sourceGitDir) {
+        return {
+          repoId: input.repoId,
+          repoSlug: input.repoSlug,
+          nodeId,
+          vcsKind: "git",
+          defaultBranch: input.defaultBranch,
+          primaryRemote: input.remoteUrl ? "origin" : null,
+          resolvedDefaultRef: input.remoteUrl
+            ? `origin/${input.defaultBranch}`
+            : input.defaultBranch,
+          localHeadBranch: null,
+          localHeadDirtyCount: 0,
+          fetched: false,
+          fetchWarning: null,
+          refs: [
+            {
+              ref: input.remoteUrl ? `origin/${input.defaultBranch}` : input.defaultBranch,
+              name: input.remoteUrl ? `origin/${input.defaultBranch}` : input.defaultBranch,
+              kind: "default",
+              sha: null,
+              subject: null,
+              committedAt: null,
+              isDefault: true,
+              isCurrentLocalHead: false,
+              dirty: false,
+              dirtyFilesCount: 0,
+            },
+          ],
+        };
+      }
+
+      let fetched = false;
+      let fetchWarning: string | null = null;
+      if (input.fetchRemote) {
+        const fetchRes = await tryFetchRemoteBestEffort(sourceGitDir, { isBare });
+        fetched = fetchRes.fetched;
+        fetchWarning = fetchRes.warning;
+      }
+
+      const listed = await listGitRefs(sourceGitDir, input.defaultBranch);
+      return {
+        repoId: input.repoId,
+        repoSlug: input.repoSlug,
+        nodeId,
+        vcsKind: "git",
+        defaultBranch: input.defaultBranch,
+        primaryRemote: listed.primaryRemote,
+        resolvedDefaultRef: listed.resolvedDefaultRef,
+        localHeadBranch: listed.localHeadBranch,
+        localHeadDirtyCount: listed.localHeadDirtyCount,
+        fetched,
+        fetchWarning,
+        refs: listed.refs,
+      };
+    });
+  }
+
+  async retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+    if (input.mountKind === "direct") {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Cannot switch base branch for '${input.mountSlug}': it is mounted directly as a non-Git folder.`,
+      );
+    }
+    if (!(await pathExists(input.worktreePath))) {
+      throw new VaelError("NOT_FOUND", `Worktree '${input.worktreePath}' does not exist`);
+    }
+    if (!(await isGitDirectory(input.worktreePath))) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Cannot switch base branch for '${input.mountSlug}': directory is not a Git repository.`,
+      );
+    }
+
+    return this.repoLock.withLock(input.repoId, async () => {
+      const statusRes = await execGit(["status", "--porcelain=v1"], input.worktreePath);
+      const dirtyLines = statusRes.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      if (dirtyLines.length > 0) {
+        throw new VaelError(
+          "CONFLICT",
+          `Commit or discard ${dirtyLines.length} uncommitted file${dirtyLines.length === 1 ? "" : "s"} in repos/${input.mountSlug} before switching base branch.`,
+        );
+      }
+
+      let fetchWarning: string | null = null;
+      if (input.fetchRemote) {
+        const isBareRes = await tryExecGit(
+          ["rev-parse", "--is-bare-repository"],
+          input.sourceGitDir,
+        );
+        const isBare = isBareRes?.stdout === "true";
+        const fetchRes = await tryFetchRemoteBestEffort(input.sourceGitDir, { isBare });
+        fetchWarning = fetchRes.warning;
+      }
+
+      const resolvedTarget = await resolveBaseRef(
+        input.sourceGitDir,
+        input.targetBaseRef,
+        input.targetBaseRef,
+      );
+
+      let aheadCountBefore = 0;
+      const hasCurrentBase =
+        Boolean(input.currentBaseRef) &&
+        (await hasGitRef(input.worktreePath, input.currentBaseRef));
+      if (hasCurrentBase) {
+        const aheadRes = await tryExecGit(
+          ["rev-list", "--count", `${input.currentBaseRef}..HEAD`],
+          input.worktreePath,
+        );
+        const parsed = Number.parseInt(aheadRes?.stdout ?? "0", 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          aheadCountBefore = parsed;
+        }
+      }
+
+      let strategyUsed: "reset" | "rebase";
+      if (aheadCountBefore === 0) {
+        await execGit(["reset", "--hard", resolvedTarget], input.worktreePath);
+        strategyUsed = "reset";
+      } else if (input.mode === "reset") {
+        throw new VaelError(
+          "CONFLICT",
+          `repos/${input.mountSlug} has ${aheadCountBefore} local commit${aheadCountBefore === 1 ? "" : "s"} ahead of ${input.currentBaseRef}. Use rebase to replay them onto '${resolvedTarget}'.`,
+        );
+      } else {
+        const rebaseArgs = hasCurrentBase
+          ? ["rebase", "--onto", resolvedTarget, input.currentBaseRef, "HEAD"]
+          : ["rebase", resolvedTarget];
+        try {
+          await execGit(rebaseArgs, input.worktreePath);
+          strategyUsed = "rebase";
+        } catch {
+          await tryExecGit(["rebase", "--abort"], input.worktreePath);
+          throw new VaelError(
+            "CONFLICT",
+            `Rebasing ${aheadCountBefore} commit${aheadCountBefore === 1 ? "" : "s"} in repos/${input.mountSlug} onto '${resolvedTarget}' hit merge conflicts. Rebase was aborted and your worktree is unchanged.`,
+          );
+        }
+      }
+
+      const headShaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
+      const headSha = headShaRes?.stdout || null;
+
+      const workspaceDir = this.getWorkspaceDir(input.taskId);
+      const projected = await projectWorkspaceContext({
+        taskId: input.taskId,
+        workspaceDir,
+        specMd: input.specMd,
+        portSlot: input.portSlot,
+        crossRepoContracts: input.crossRepoContracts,
+        mountMetaBySlug: {
+          [input.mountSlug]: {
+            mountKind: "worktree",
+            branchName: input.branchName,
+            baseRef: resolvedTarget,
+          },
+        },
+      });
+      const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
+
+      return {
+        baseRef: resolvedTarget,
+        branchName: input.branchName,
+        headSha,
+        strategyUsed,
+        aheadCountBefore,
+        fetchWarning,
         discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
         discoveredSkills: currentRepoDiscovery?.skills ?? [],
       };

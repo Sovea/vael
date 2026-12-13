@@ -17,6 +17,7 @@ import {
   type GlobalSkillRecord,
   shortTaskId,
 } from "@vael/shared";
+import { tryExecGit } from "./git.js";
 
 const INSTRUCTION_CANDIDATES = [
   "AGENTS.md",
@@ -209,12 +210,19 @@ async function safeRemoveSymlinkOrPath(target: string): Promise<void> {
   }
 }
 
+export interface ProjectedMountMeta {
+  mountKind?: "worktree" | "direct";
+  branchName?: string;
+  baseRef?: string;
+}
+
 export async function projectWorkspaceContext(input: {
   taskId: string;
   workspaceDir: string;
   specMd: string;
   portSlot: { slotId: number; portBase: number; portEnd: number };
   crossRepoContracts?: CrossRepoContractHint[];
+  mountMetaBySlug?: Record<string, ProjectedMountMeta>;
 }): Promise<{
   repos: RepoContextDiscovery[];
 }> {
@@ -276,11 +284,32 @@ export async function projectWorkspaceContext(input: {
   const repoLines: string[] = [];
   if (discoveries.length === 0) {
     repoLines.push(
-      "_No repositories mounted yet. Use `vael_search_repos` and `vael_mount_repo` to discover and mount repos on demand._",
+      "_No repositories mounted yet. Use `vael_search_repos`, `vael_list_repo_refs`, and `vael_mount_repo` to discover and mount repos on demand._",
     );
   } else {
     for (const d of discoveries) {
-      repoLines.push(`- \`repos/${d.repoSlug}/\``);
+      const wtPath = path.join(reposDir, d.repoSlug);
+      const meta = input.mountMetaBySlug?.[d.repoSlug];
+      let gitSummary = "";
+      if (meta?.mountKind === "direct") {
+        gitSummary = " _(direct folder, no Git)_";
+      } else {
+        const [branchRes, shaRes] = await Promise.all([
+          tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
+          tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
+        ]);
+        const branch = branchRes?.stdout || meta?.branchName || "";
+        const sha = shaRes?.stdout || "";
+        const baseRef = meta?.baseRef || "";
+        const parts: string[] = [];
+        if (branch) parts.push(`branch \`${branch}\``);
+        if (baseRef) parts.push(`based on \`${baseRef}\``);
+        if (sha) parts.push(`HEAD \`${sha}\``);
+        if (parts.length > 0) {
+          gitSummary = ` (${parts.join(", ")})`;
+        }
+      }
+      repoLines.push(`- \`repos/${d.repoSlug}/\`${gitSummary}`);
       if (d.instructionsFiles.length > 0) {
         repoLines.push(
           `  - Instructions: ${d.instructionsFiles.map((f) => `\`${f}\``).join(", ")}`,
