@@ -747,7 +747,7 @@
   display: none;
 }
 
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .shell,
   .orchBody {
     grid-template-columns: 1fr;
@@ -760,7 +760,7 @@
   }
 
   .detailCol {
-    padding: 14px 14px calc(24px + env(safe-area-inset-bottom));
+    padding: 14px 14px calc(18px + var(--safe-bottom));
   }
 
   .shell[data-mobile-detail="false"] .listCol {

@@ -73,7 +73,7 @@ export function SettingsView({
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
       <header
         style={{
-          padding: "max(10px, env(safe-area-inset-top)) 14px 0",
+          padding: "10px 14px 0",
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
           alignItems: "center",

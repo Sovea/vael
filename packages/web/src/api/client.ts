@@ -18,6 +18,10 @@ import type {
   NodeShipMountResult,
   OrchestratorPreview,
   PendingPermissionRequest,
+  PushStatus,
+  PushSubscribeInput,
+  PushSubscriptionSummary,
+  PushTestResult,
   RelayAuthCallbackResult,
   RepoEdgeRecord,
   RepoRefsResult,
@@ -95,6 +99,22 @@ export const vaelApi = {
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
+  getPushStatus: (endpoint?: string) =>
+    apiFetch<PushStatus>(
+      "GET",
+      `/api/push/status${endpoint ? `?endpoint=${encodeURIComponent(endpoint)}` : ""}`,
+    ),
+  subscribePush: (input: PushSubscribeInput) =>
+    apiFetch<{ subscription: PushSubscriptionSummary; status: PushStatus }>(
+      "POST",
+      "/api/push/subscribe",
+      input,
+    ),
+  unsubscribePush: (endpoint: string) =>
+    apiFetch<{ removed: boolean; status: PushStatus }>("POST", "/api/push/unsubscribe", {
+      endpoint,
+    }),
+  sendTestPush: () => apiFetch<{ result: PushTestResult }>("POST", "/api/push/test", {}),
   getOrchestratorPreview: () =>
     apiFetch<{ preview: OrchestratorPreview }>("GET", "/api/orchestrator/preview"),
 

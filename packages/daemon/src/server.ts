@@ -33,6 +33,8 @@ import {
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
   PublishArtifactInputSchema,
+  PushSubscribeInputSchema,
+  PushUnsubscribeInputSchema,
   ReadTaskFileInputSchema,
   RegisterRepoInputSchema,
   RelayAuthCallbackInputSchema,
@@ -72,6 +74,7 @@ const MIME_TYPES: Record<string, string> = {
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -177,6 +180,30 @@ export class VaelServer {
       const body = GlobalSettingsSchema.partial().parse(await c.req.json());
       const settings = this.controlPlane.updateSettings(body);
       return c.json({ settings });
+    });
+
+    // --- Web Push (PWA Background Notifications) ---
+    app.get("/api/push/status", (c) => {
+      const endpoint = c.req.query("endpoint") || undefined;
+      return c.json(this.controlPlane.getPushStatus(endpoint));
+    });
+
+    app.post("/api/push/subscribe", async (c) => {
+      const body = PushSubscribeInputSchema.parse(await c.req.json());
+      const ua = c.req.header("user-agent") ?? "";
+      const subscription = this.controlPlane.subscribePush(body, ua);
+      return c.json({ subscription, status: this.controlPlane.getPushStatus(body.endpoint) }, 201);
+    });
+
+    app.post("/api/push/unsubscribe", async (c) => {
+      const body = PushUnsubscribeInputSchema.parse(await c.req.json());
+      const res = this.controlPlane.unsubscribePush(body.endpoint);
+      return c.json({ ...res, status: this.controlPlane.getPushStatus() });
+    });
+
+    app.post("/api/push/test", async (c) => {
+      const result = await this.controlPlane.sendTestPush();
+      return c.json({ result });
     });
 
     app.get("/api/orchestrator/preview", async (c) => {
@@ -764,10 +791,18 @@ export class VaelServer {
         return c.text("index.html not found", 404);
       }
       const ext = path.extname(candidate).toLowerCase();
+      const base = path.basename(candidate);
       const body = await readFile(candidate);
-      return c.body(body, 200, {
+      const headers: Record<string, string> = {
         "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
-      });
+      };
+      if (base === "sw.js") {
+        headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+        headers["Service-Worker-Allowed"] = "/";
+      } else if (base === "manifest.webmanifest") {
+        headers["Cache-Control"] = "no-cache";
+      }
+      return c.body(body, 200, headers);
     });
 
     return app;

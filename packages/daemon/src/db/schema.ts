@@ -305,6 +305,18 @@ export const vaelSettings = sqliteTable("vael_settings", {
   updatedAt: integer("updated_at").notNull(),
 });
 
+export const pushSubscriptions = sqliteTable("push_subscriptions", {
+  id: text("id").primaryKey(),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  deviceLabel: text("device_label").notNull().default(""),
+  userAgent: text("user_agent").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+  lastSentAt: integer("last_sent_at"),
+});
+
 export const agentProfiles = sqliteTable("agent_profiles", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),

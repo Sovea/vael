@@ -1,5 +1,7 @@
-import type { DefaultBaseStrategy } from "@vael/shared";
+import type { DefaultBaseStrategy, PushStatus } from "@vael/shared";
 import {
+  Bell,
+  BellOff,
   Code2,
   Columns2,
   FileDiff,
@@ -9,10 +11,18 @@ import {
   RefreshCw,
   RotateCcw,
   Rows2,
+  Send,
   Sun,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import {
+  getExistingPushSubscription,
+  getPwaEnvironment,
+  setWebPushSubscribedInSession,
+  subscribeBrowserWebPush,
+  unsubscribeBrowserWebPush,
+} from "../lib/pwa.js";
 import {
   type DiffDefaultExpand,
   type DiffDefaultStyle,
@@ -96,6 +106,106 @@ export function PreferencesView() {
   const settings = useVaelStore((s) => s.settings);
   const [savingResilience, setSavingResilience] = useState(false);
   const [savingGitDefaults, setSavingGitDefaults] = useState(false);
+  const [pushEnv, setPushEnv] = useState(() => getPwaEnvironment());
+  const [pushStatus, setPushStatus] = useState<PushStatus | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
+  const [pushNotice, setPushNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const loadPushState = useCallback(async () => {
+    setPushEnv(getPwaEnvironment());
+    try {
+      const existing = await getExistingPushSubscription();
+      const status = await vaelApi.getPushStatus(existing?.endpoint);
+      setPushStatus(status);
+      setWebPushSubscribedInSession(status.subscribed);
+    } catch {
+      // Ignore if push status cannot be fetched yet
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPushState();
+  }, [loadPushState]);
+
+  async function handleEnablePush() {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const status = pushStatus ?? (await vaelApi.getPushStatus());
+      const sub = await subscribeBrowserWebPush(status.vapidPublicKey);
+      const saved = await vaelApi.subscribePush(sub);
+      setPushStatus(saved.status);
+      setPushEnv(getPwaEnvironment());
+      setPushNotice({
+        kind: "ok",
+        text: "Push notifications enabled on this device.",
+      });
+    } catch (err) {
+      setPushEnv(getPwaEnvironment());
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleDisablePush() {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const endpoint = await unsubscribeBrowserWebPush();
+      if (endpoint) {
+        const res = await vaelApi.unsubscribePush(endpoint);
+        setPushStatus(res.status);
+      } else {
+        await loadPushState();
+      }
+      setPushNotice({
+        kind: "ok",
+        text: "Push notifications disabled for this device.",
+      });
+    } catch (err) {
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleTestPush() {
+    setPushTesting(true);
+    setPushNotice(null);
+    try {
+      const { result } = await vaelApi.sendTestPush();
+      if (result.sent > 0) {
+        setPushNotice({
+          kind: "ok",
+          text: `Delivered test notification to ${result.sent} device${result.sent === 1 ? "" : "s"}.`,
+        });
+      } else {
+        setPushNotice({
+          kind: "error",
+          text:
+            result.failed > 0
+              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}. Re-enable push on this device and try again.`
+              : "No active push subscriptions found. Enable push notifications first.",
+        });
+      }
+      await loadPushState();
+    } catch (err) {
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushTesting(false);
+    }
+  }
 
   async function toggleAutoResume() {
     setSavingResilience(true);
@@ -412,6 +522,106 @@ export function PreferencesView() {
             >
               {settings.fetchRemoteOnMount ? "Enabled" : "Disabled"}
             </button>
+          </div>
+
+          {/* Push Notifications & PWA */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 3, maxWidth: 540 }}>
+                <div className={ui.row} style={{ gap: 7 }}>
+                  <Bell size={14} color="var(--brand-gold)" />
+                  <strong style={{ fontSize: 13.5 }}>Background push notifications</strong>
+                  {pushStatus?.subscribed && (
+                    <span className={ui.badge} data-tone="review">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  Receive native alerts when an agent needs a decision, requests tool permission,
+                  finishes a task, or fails — even while your phone is locked.
+                  {pushStatus && pushStatus.subscriptionCount > 0
+                    ? ` ${pushStatus.subscriptionCount} device${pushStatus.subscriptionCount === 1 ? "" : "s"} connected.`
+                    : ""}
+                </span>
+              </div>
+
+              <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
+                {pushStatus?.subscribed ? (
+                  <>
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      disabled={pushTesting || pushBusy}
+                      onClick={() => void handleTestPush()}
+                    >
+                      <Send size={13} />
+                      {pushTesting ? "Sending…" : "Send test"}
+                    </button>
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      disabled={pushBusy}
+                      onClick={() => void handleDisablePush()}
+                    >
+                      <BellOff size={13} />
+                      {pushBusy ? "Updating…" : "Disable"}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    disabled={pushBusy || !pushEnv.pushSupported}
+                    onClick={() => void handleEnablePush()}
+                  >
+                    <Bell size={13} />
+                    {pushBusy ? "Enabling…" : "Enable push"}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!pushEnv.isSecureContext && (
+              <span style={{ fontSize: 12, color: "var(--status-decision)" }}>
+                Web Push requires HTTPS. Open Vael via your HTTPS URL (such as Cloudflare Tunnel or
+                Tailscale Serve) to enable notifications.
+              </span>
+            )}
+
+            {pushEnv.isSecureContext && pushEnv.isIos && !pushEnv.isStandalone && (
+              <span style={{ fontSize: 12, color: "var(--status-decision)" }}>
+                On iOS, tap Share → Add to Home Screen first, then open Vael from your Home Screen
+                to enable push notifications.
+              </span>
+            )}
+
+            {pushNotice && (
+              <span
+                style={{
+                  fontSize: 12,
+                  color: pushNotice.kind === "ok" ? "var(--status-review)" : "var(--status-failed)",
+                }}
+              >
+                {pushNotice.text}
+              </span>
+            )}
           </div>
 
           {/* Session Resilience */}

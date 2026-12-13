@@ -8,6 +8,8 @@ export function DraftTaskView() {
   const selectTask = useVaelStore((s) => s.selectTask);
   const draftSeedRepos = useVaelStore((s) => s.draftSeedRepos);
   const consumeDraftSeedRepos = useVaelStore((s) => s.consumeDraftSeedRepos);
+  const draftSeedPrompt = useVaelStore((s) => s.draftSeedPrompt);
+  const consumeDraftSeedPrompt = useVaelStore((s) => s.consumeDraftSeedPrompt);
 
   async function handleStartTask(payload: ChatComposerSubmitPayload) {
     const { task } = await vaelApi.createTask({
@@ -39,6 +41,8 @@ export function DraftTaskView() {
 
         <ChatComposer
           mode="draft"
+          prefillPrompt={draftSeedPrompt}
+          onPrefillConsumed={consumeDraftSeedPrompt}
           prefillRepos={draftSeedRepos}
           onPrefillReposConsumed={consumeDraftSeedRepos}
           onSubmit={handleStartTask}

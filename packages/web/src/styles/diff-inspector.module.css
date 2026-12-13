@@ -348,16 +348,18 @@
 @media (max-width: 900px) {
   .drawer {
     position: fixed;
-    inset: 0;
+    top: var(--app-offset-top);
+    left: 0;
+    right: 0;
+    height: var(--app-height);
     z-index: 35;
-    height: 100dvh;
     border-left: 0;
     background: var(--bg-canvas);
-    padding-bottom: env(safe-area-inset-bottom);
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   }
 
   .tabBar {
-    padding: max(8px, env(safe-area-inset-top)) 10px 0;
+    padding: 8px 10px 0;
     gap: 6px;
   }
 
@@ -392,7 +394,7 @@
   }
 
   .scroll {
-    padding: 10px 10px calc(18px + env(safe-area-inset-bottom));
+    padding: 10px 10px max(14px, var(--safe-bottom));
     gap: 10px;
   }
 

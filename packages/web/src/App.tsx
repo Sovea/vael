@@ -28,6 +28,11 @@ import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
 import {
+  installMobileViewportSync,
+  registerVaelServiceWorker,
+  syncThemeColorMeta,
+} from "./lib/pwa.js";
+import {
   type InspectorPreviewPayload,
   type InspectorToolId,
   useVaelStore,
@@ -194,8 +199,30 @@ export function App() {
   useEffect(() => {
     void bootstrap();
     const disconnect = connectWebSocket();
+    void registerVaelServiceWorker();
     return disconnect;
   }, [bootstrap, connectWebSocket]);
+
+  useEffect(() => {
+    syncThemeColorMeta(theme);
+  }, [theme]);
+
+  useEffect(() => installMobileViewportSync(), []);
+
+  // Listen for Service Worker notification click deep-links (focus existing PWA window -> open task)
+  useEffect(() => {
+    if (typeof window === "undefined" || !("serviceWorker" in window.navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; taskId?: string } | null;
+      if (data?.type === "vael:open-task" && typeof data.taskId === "string" && data.taskId) {
+        selectTask(data.taskId);
+        setMobileDrawerOpen(false);
+        setInspectorOpen(false);
+      }
+    };
+    window.navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
+  }, [selectTask]);
 
   // Reset scope filter if the selected repo or stack was removed
   useEffect(() => {

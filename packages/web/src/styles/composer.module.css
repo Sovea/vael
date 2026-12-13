@@ -872,140 +872,6 @@
   border-color: var(--brand-gold);
 }
 
-@media (max-width: 768px) {
-  .draftCanvas {
-    padding: 18px 14px calc(24px + env(safe-area-inset-bottom));
-    justify-content: flex-start;
-  }
-
-  .draftTitle {
-    font-size: 21px;
-  }
-
-  .draftSubtitle {
-    font-size: 13px;
-  }
-
-  .threadHeader {
-    padding: max(8px, env(safe-area-inset-top)) 12px 8px;
-    gap: 6px;
-  }
-
-  .timelineScroll {
-    padding: 0 12px 24px;
-  }
-
-  .composerDock {
-    padding: 6px 10px calc(10px + env(safe-area-inset-bottom));
-  }
-
-  .composerEditable {
-    padding: 11px 12px 6px;
-    min-height: 44px;
-    max-height: 150px;
-    font-size: 16px;
-    line-height: 1.5;
-  }
-
-  .composerEditable[data-rows="3"] {
-    min-height: 64px;
-  }
-
-  .composerPlaceholder {
-    top: 11px;
-    left: 12px;
-    right: 12px;
-    font-size: 15px;
-  }
-
-  .sendBtn,
-  .stopBtn {
-    min-height: 36px;
-    padding: 6px 13px;
-  }
-}
-
-@media (max-width: 640px) {
-  .pickerPopup,
-  .pickerPopup[data-columns="2"] {
-    width: calc(100vw - 16px);
-    max-width: none;
-    border-radius: 14px;
-  }
-
-  .pickerBody {
-    flex-direction: column;
-    flex-wrap: nowrap;
-    min-height: 0;
-    max-height: min(68dvh, 520px);
-    overflow-y: auto;
-  }
-
-  .providerRail {
-    width: 100%;
-    flex-direction: row;
-    border-right: 0;
-    border-bottom: 1px solid var(--border-hairline);
-    padding: 6px 8px;
-    gap: 6px;
-  }
-
-  .railProviders {
-    flex-direction: row;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-
-  .railSeparator {
-    width: 1px;
-    height: 22px;
-    margin: 0 3px;
-  }
-
-  .railBtn {
-    width: 38px;
-    height: 38px;
-  }
-
-  .railBtn[data-active="true"]::before {
-    left: 6px;
-    right: 6px;
-    top: auto;
-    bottom: -6px;
-    width: auto;
-    height: 2.5px;
-    border-radius: 2px 2px 0 0;
-  }
-
-  .railSettingsBtn {
-    margin-top: 0;
-    margin-left: auto;
-  }
-
-  .modelColumn {
-    min-width: 0;
-    flex: 0 0 auto;
-    max-height: 220px;
-  }
-
-  .inspectorColumn {
-    width: 100%;
-    border-left: 0;
-    border-top: 1px solid var(--border-hairline);
-  }
-
-  .savePresetBar {
-    grid-template-columns: 1fr;
-  }
-
-  .capsuleEffortLabel,
-  .headerBtnLabel {
-    display: none;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .pickerPopup {
     animation: none;
@@ -1030,6 +896,7 @@
   font-size: 12.5px;
   font-weight: 520;
   max-width: 260px;
+  min-width: 0;
   transition:
     background 110ms var(--ease-out),
     color 110ms var(--ease-out);
@@ -2179,4 +2046,210 @@
   word-break: break-word;
   max-height: 220px;
   overflow-y: auto;
+}
+
+@media (max-width: 900px) {
+  .draftCanvas {
+    padding: 18px 14px max(16px, calc(var(--safe-bottom) - 8px));
+    justify-content: flex-start;
+  }
+
+  .draftTitle {
+    font-size: 21px;
+  }
+
+  .draftSubtitle {
+    font-size: 13px;
+  }
+
+  .threadHeader {
+    padding: 8px 12px 8px;
+    gap: 6px;
+  }
+
+  .squadStrip {
+    padding: 6px 12px;
+  }
+
+  .timelineScroll {
+    padding: 0 12px 20px;
+  }
+
+  .composerEditable {
+    padding: 11px 12px 6px;
+    min-height: 44px;
+    max-height: 150px;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+
+  .composerEditable[data-rows="3"] {
+    min-height: 64px;
+  }
+
+  .composerPlaceholder {
+    top: 11px;
+    left: 12px;
+    right: 12px;
+    font-size: 15px;
+  }
+
+  .sendBtn,
+  .stopBtn {
+    min-height: 36px;
+    padding: 6px 13px;
+  }
+
+  .composerDock {
+    position: relative;
+    padding: 6px 12px max(10px, var(--safe-bottom));
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-canvas) 0%, transparent) 0%,
+      var(--bg-canvas) 28%
+    );
+  }
+
+  .composerDock .composerSurface {
+    border-radius: 22px;
+    box-shadow:
+      var(--shadow-composer),
+      inset 0 1px 0 color-mix(in srgb, var(--text-primary) 5%, transparent);
+  }
+
+  .composerDock .composerSurface:focus-within {
+    box-shadow:
+      var(--shadow-composer),
+      0 0 0 1.5px var(--border-strong),
+      inset 0 1px 0 color-mix(in srgb, var(--text-primary) 7%, transparent);
+  }
+
+  .composerDock .composerEditable {
+    padding: 13px 16px 6px;
+  }
+
+  .composerDock .composerPlaceholder {
+    top: 13px;
+    left: 16px;
+    right: 16px;
+  }
+
+  .composerDock .composerFooter {
+    padding: 4px 6px 6px 8px;
+    gap: 6px;
+  }
+
+  .composerDock .editingBanner {
+    padding: 4px 6px 8px;
+  }
+
+  .composerDock .closedBanner {
+    border-radius: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .composerDock .sendBtn,
+  .composerDock .stopBtn {
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: var(--radius-pill);
+    justify-content: center;
+  }
+
+  .composerDock .sendBtnLabel {
+    display: none;
+  }
+
+  .composerDock .agentCapsule {
+    height: 32px;
+    padding: 0 9px 0 8px;
+    gap: 6px;
+  }
+
+  .composerDock .pillTrigger {
+    padding: 5px 6px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .pickerPopup,
+  .pickerPopup[data-columns="2"] {
+    width: calc(100vw - 16px);
+    max-width: none;
+    border-radius: 14px;
+  }
+
+  .pickerBody {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    min-height: 0;
+    max-height: min(68dvh, 520px);
+    overflow-y: auto;
+  }
+
+  .providerRail {
+    width: 100%;
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-hairline);
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .railProviders {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .railSeparator {
+    width: 1px;
+    height: 22px;
+    margin: 0 3px;
+  }
+
+  .railBtn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .railBtn[data-active="true"]::before {
+    left: 6px;
+    right: 6px;
+    top: auto;
+    bottom: -6px;
+    width: auto;
+    height: 2.5px;
+    border-radius: 2px 2px 0 0;
+  }
+
+  .railSettingsBtn {
+    margin-top: 0;
+    margin-left: auto;
+  }
+
+  .modelColumn {
+    min-width: 0;
+    flex: 0 0 auto;
+    max-height: 220px;
+  }
+
+  .inspectorColumn {
+    width: 100%;
+    border-left: 0;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .savePresetBar {
+    grid-template-columns: 1fr;
+  }
+
+  .capsuleEffortLabel,
+  .headerBtnLabel {
+    display: none;
+  }
 }

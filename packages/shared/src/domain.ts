@@ -902,3 +902,26 @@ export type RepoRefsResult = z.infer<typeof RepoRefsResultSchema>;
 
 export const RetargetMountModeSchema = z.enum(["auto", "reset", "rebase"]);
 export type RetargetMountMode = z.infer<typeof RetargetMountModeSchema>;
+
+export const PushSubscriptionSummarySchema = z.object({
+  id: z.string(),
+  deviceLabel: z.string(),
+  createdAt: z.number().int(),
+  lastSentAt: z.number().int().nullable(),
+});
+export type PushSubscriptionSummary = z.infer<typeof PushSubscriptionSummarySchema>;
+
+export const PushStatusSchema = z.object({
+  vapidPublicKey: z.string(),
+  subscriptionCount: z.number().int().nonnegative(),
+  subscribed: z.boolean(),
+  subscriptions: z.array(PushSubscriptionSummarySchema).default([]),
+});
+export type PushStatus = z.infer<typeof PushStatusSchema>;
+
+export const PushTestResultSchema = z.object({
+  sent: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  removed: z.number().int().nonnegative(),
+});
+export type PushTestResult = z.infer<typeof PushTestResultSchema>;

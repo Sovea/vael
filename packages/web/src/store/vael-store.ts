@@ -24,6 +24,11 @@ import {
 import { create } from "zustand";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
+import {
+  isWebPushSubscribedInSession,
+  syncBrowserAppBadge,
+  syncThemeColorMeta,
+} from "../lib/pwa.js";
 
 export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "preferences";
 export type NavSection =
@@ -246,6 +251,28 @@ interface PersistedRoute {
   draftMode: boolean;
 }
 
+function loadInitialSharedPrompt(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const parts = [params.get("shareTitle"), params.get("shareText"), params.get("shareUrl")]
+      .map((v) => v?.trim() ?? "")
+      .filter(Boolean);
+    if (parts.length === 0) return null;
+    // Strip share query params from address bar so reloads don't re-seed
+    const url = new URL(window.location.href);
+    url.searchParams.delete("shareTitle");
+    url.searchParams.delete("shareText");
+    url.searchParams.delete("shareUrl");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+    return parts.join("\n");
+  } catch {
+    return null;
+  }
+}
+
+const initialSharedPrompt = loadInitialSharedPrompt();
+
 function loadInitialRoute(): PersistedRoute {
   const fallback: PersistedRoute = {
     nav: "tasks",
@@ -256,9 +283,12 @@ function loadInitialRoute(): PersistedRoute {
   if (typeof window === "undefined") return fallback;
 
   try {
+    if (initialSharedPrompt) {
+      return { nav: "tasks", settingsTab: "providers", selectedTaskId: null, draftMode: true };
+    }
     const params = new URLSearchParams(window.location.search);
     const view = params.get("view");
-    const taskParam = params.get("task");
+    const taskParam = params.get("task") ?? params.get("taskId");
     const tabParam = params.get("tab");
 
     if (view === "settings") {
@@ -376,6 +406,7 @@ interface VaelStoreState {
   selectedTaskId: string | null;
   draftMode: boolean;
   draftSeedRepos: string[];
+  draftSeedPrompt: string | null;
   selectedProviderNodeId: string | null;
   uiPreferences: UiPreferences;
   inspectorTabs: InspectorTabInstance[];
@@ -420,6 +451,7 @@ interface VaelStoreState {
   openNewTaskDraft: () => void;
   openNewTaskDraftWithRepos: (repoSlugs: string[]) => void;
   consumeDraftSeedRepos: () => void;
+  consumeDraftSeedPrompt: () => void;
   setSelectedProviderNodeId: (nodeId: string | null) => Promise<void>;
   clearError: () => void;
 
@@ -503,16 +535,20 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
 
   if (typeof window === "undefined" || !("Notification" in window)) return;
+  // Avoid duplicate OS notifications when Service Worker Web Push is already subscribed
+  if (isWebPushSubscribedInSession()) return;
   if (Notification.permission === "granted") {
     new Notification(title, { body });
   }
 }
 
-function syncTrayBadge(tasks: TaskDetail[]): void {
+function syncTrayBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
+  const needsDecisionCount = tasks.filter((t) => t.status === "needs_decision").length;
+  syncBrowserAppBadge(needsDecisionCount + pendingPermissionsCount);
   const desktop = getDesktopBridge();
   if (!desktop) return;
   desktop.setTrayBadge({
-    needsDecisionCount: tasks.filter((t) => t.status === "needs_decision").length,
+    needsDecisionCount,
     readyReviewCount: tasks.filter((t) => t.status === "ready_for_review").length,
     activeCount: tasks.filter((t) => t.status === "active").length,
   });
@@ -528,6 +564,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
+  draftSeedPrompt: initialSharedPrompt,
   selectedProviderNodeId: null,
   uiPreferences: initialUiPreferences,
   inspectorTabs: initialInspectorState.tabs,
@@ -565,6 +602,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   setTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
+    syncThemeColorMeta(theme);
     set({ theme });
   },
 
@@ -767,6 +805,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ draftSeedRepos: [] });
   },
 
+  consumeDraftSeedPrompt() {
+    set({ draftSeedPrompt: null });
+  },
+
   async setSelectedProviderNodeId(nodeId) {
     set({ selectedProviderNodeId: nodeId });
     await get().refreshAgents(false, nodeId ?? undefined);
@@ -848,7 +890,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
-      syncTrayBadge(mergedTasks);
+      syncTrayBadge(mergedTasks, get().pendingPermissions.length);
 
       // Load active task detail if not already preloaded in critical batch, plus active task events
       if (nextSelected) {
@@ -1179,7 +1221,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
     });
-    syncTrayBadge(get().tasks);
+    syncTrayBadge(get().tasks, get().pendingPermissions.length);
   },
 
   async refreshRepos() {

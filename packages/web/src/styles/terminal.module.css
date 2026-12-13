@@ -324,7 +324,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    padding: 6px 8px max(6px, calc(var(--safe-bottom) - 10px));
     border-top: 1px solid var(--border-hairline);
     background: var(--bg-rail);
     overflow-x: auto;

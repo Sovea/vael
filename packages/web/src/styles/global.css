@@ -4,13 +4,38 @@
   box-sizing: border-box;
 }
 
+:root {
+  --app-height: 100dvh;
+  --app-offset-top: 0px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root {
+    --app-height: 100vh;
+  }
+}
+
+html[data-keyboard-open="true"] {
+  --safe-bottom: 0px;
+}
+
 html,
-body,
-#root {
-  height: 100dvh;
+body {
+  height: var(--app-height);
   margin: 0;
   padding: 0;
   overscroll-behavior: none;
+}
+
+#root {
+  position: fixed;
+  top: var(--app-offset-top);
+  left: 0;
+  right: 0;
+  width: 100%;
+  height: var(--app-height);
+  overflow: hidden;
 }
 
 body {

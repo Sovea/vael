@@ -62,6 +62,10 @@ import {
   type ProcessGroupRecord,
   type ProviderSessionRecord,
   type PublishArtifactInput,
+  type PushStatus,
+  type PushSubscribeInput,
+  type PushSubscriptionSummary,
+  type PushTestResult,
   portRangeForSlot,
   type ReadTaskFileInput,
   type RegisterRepoInput,
@@ -147,6 +151,7 @@ import {
   type VaelDrizzleDb,
   vaelSettings,
 } from "./db/index.js";
+import { type PushNotificationPayload, type PushSender, VaelPushService } from "./push.js";
 
 export type EventListener = (event: VaelEvent) => void;
 export type TransientListener = (msg: { method: string; params: unknown }) => void;
@@ -169,6 +174,7 @@ export interface ControlPlaneOptions {
   mcpBinPath?: string;
   logger?: Logger;
   enableMockAgent?: boolean;
+  pushSender?: PushSender;
 }
 
 interface RunIngestionContext {
@@ -285,6 +291,7 @@ export class VaelControlPlane {
   readonly db: VaelDrizzleDb;
   readonly dataDir: string;
   readonly logger: Logger;
+  readonly pushService: VaelPushService;
 
   private readonly taskLock = new KeyedAsyncLock();
   private readonly outboxLock = new KeyedAsyncLock();
@@ -327,6 +334,12 @@ export class VaelControlPlane {
         name: "vaeld",
         level: process.env.VAEL_LOG_LEVEL ?? "silent",
       });
+    this.pushService = new VaelPushService({
+      db: this.db,
+      sqlite: this.sqlite,
+      logger: this.logger,
+      sender: options.pushSender,
+    });
 
     if (this.disableLocalNode) {
       this.localNodeId = "node_local";
@@ -594,7 +607,84 @@ export class VaelControlPlane {
           this.logger.error({ err, seq: ev.seq, type: ev.type }, "Event listener failed");
         }
       }
+      this.maybeDispatchWebPushForEvent(ev);
     }
+  }
+
+  private computeAttentionBadgeCount(): number {
+    if (!this.sqlite.open) return 0;
+    const decisionRow = this.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM tasks WHERE status = 'needs_decision'")
+      .get() as { cnt: number } | undefined;
+    return (decisionRow?.cnt ?? 0) + this.pendingPermissions.size;
+  }
+
+  private dispatchPushAsync(payload: PushNotificationPayload): void {
+    void this.pushService
+      .sendNotification({
+        ...payload,
+        badgeCount: payload.badgeCount ?? this.computeAttentionBadgeCount(),
+      })
+      .catch((err) => {
+        this.logger.warn({ err, title: payload.title }, "Web Push dispatch failed");
+      });
+  }
+
+  private maybeDispatchWebPushForEvent(ev: VaelEvent): void {
+    let title: string | null = null;
+    let body = "";
+    let tag: string | undefined;
+
+    if (ev.type === "decision.requested") {
+      title = "Vael — Decision needed";
+      body = String(ev.payload.title ?? "An agent is waiting for your decision.");
+      tag = `vael-decision-${ev.taskId ?? ev.seq}`;
+    } else if (ev.type === "task.ready_for_review") {
+      title = "Vael — Ready for review";
+      const taskTitle = String(ev.payload.title ?? "Task ready for review");
+      const rawSummary =
+        typeof ev.payload.reviewSummaryMd === "string"
+          ? stripMarkdownToPlainText(ev.payload.reviewSummaryMd, 120)
+          : "";
+      body = rawSummary ? `${taskTitle} — ${rawSummary}` : taskTitle;
+      tag = `vael-review-${ev.taskId ?? ev.seq}`;
+    } else if (ev.type === "run.failed") {
+      title = "Vael — Run failed";
+      body = String(ev.payload.error ?? "An agent run encountered an error.");
+      tag = `vael-failed-${ev.taskId ?? ev.seq}`;
+    }
+
+    if (!title) return;
+    this.dispatchPushAsync({
+      title,
+      body,
+      taskId: ev.taskId ?? null,
+      tag,
+    });
+  }
+
+  // --- Web Push Subscriptions ---
+
+  getPushStatus(currentEndpoint?: string): PushStatus {
+    return this.pushService.getStatus(currentEndpoint);
+  }
+
+  subscribePush(input: PushSubscribeInput, userAgent?: string): PushSubscriptionSummary {
+    return this.pushService.upsertSubscription(input, userAgent ?? "");
+  }
+
+  unsubscribePush(endpoint: string): { removed: boolean } {
+    return { removed: this.pushService.removeSubscription(endpoint) };
+  }
+
+  sendTestPush(): Promise<PushTestResult> {
+    return this.pushService.sendNotification({
+      title: "Vael — Push notifications active",
+      body: "Background alerts are connected. Tap to return to Vael.",
+      tag: "vael-test",
+      badgeCount: this.computeAttentionBadgeCount(),
+      url: "/",
+    });
   }
 
   private insertEventInTx(input: {
@@ -4984,6 +5074,12 @@ export class VaelControlPlane {
     }
     this.pendingPermissions.set(req.requestId, req);
     this.emitTransient("vael.permissionRequest", req);
+    this.dispatchPushAsync({
+      title: "Vael — Permission requested",
+      body: req.toolTitle || req.toolKind || "An agent requested approval to run an action.",
+      taskId: req.taskId,
+      tag: `vael-perm-${req.taskId}`,
+    });
   }
 
   /**

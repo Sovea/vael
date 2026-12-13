@@ -696,6 +696,8 @@
   min-width: 0;
   height: 100%;
   overflow: hidden;
+  background: var(--bg-canvas);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
 /* Signature Forged Brass Attention Triage Bar (clean surface + 2px left brass edge) */
@@ -798,12 +800,14 @@
   .shell,
   .shell[data-sidebar-collapsed="true"] {
     grid-template-columns: minmax(0, 1fr);
-    height: 100dvh;
+    height: 100%;
   }
 
   .rail {
     position: fixed;
-    inset: 0 auto 0 0;
+    top: var(--app-offset-top);
+    left: 0;
+    height: var(--app-height);
     width: min(304px, 88vw);
     z-index: 45;
     border-right: 1px solid var(--border-subtle);
@@ -819,7 +823,8 @@
   .railInner {
     width: 100%;
     min-width: 0;
-    padding: calc(14px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));
+    padding: calc(14px + env(safe-area-inset-top)) 12px max(12px, var(--safe-bottom))
+      calc(12px + env(safe-area-inset-left));
     gap: 10px;
   }
 
@@ -881,7 +886,7 @@
   }
 
   .draftTopBar {
-    padding: calc(10px + env(safe-area-inset-top)) 12px 0;
+    padding: 10px 12px 0;
   }
 
   .attentionBar {
@@ -891,7 +896,7 @@
   }
 
   .fullPage {
-    padding: 16px 14px calc(24px + env(safe-area-inset-bottom));
+    padding: 16px 14px calc(18px + var(--safe-bottom));
     gap: 16px;
   }
 

@@ -2091,19 +2091,26 @@ export function ChatComposer({
               <button
                 type="button"
                 className={styles.stopBtn}
+                aria-label="Stop current run"
+                title="Stop current run"
                 onClick={() => void onCancelRun(activeRunId)}
               >
-                <Square size={12} /> Stop
+                <Square size={12} />
+                <span className={styles.sendBtnLabel}>Stop</span>
               </button>
             ) : (
               <button
                 type="button"
                 className={styles.sendBtn}
+                aria-label={mode === "draft" ? "Start task" : "Send message"}
+                title={mode === "draft" ? "Start task" : "Send message"}
                 disabled={!canSend}
                 onClick={() => void submitMessage()}
               >
-                <ArrowUp size={14} />
-                {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+                <ArrowUp size={15} />
+                <span className={styles.sendBtnLabel}>
+                  {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+                </span>
               </button>
             )}
           </div>

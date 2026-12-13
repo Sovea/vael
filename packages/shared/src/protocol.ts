@@ -202,6 +202,21 @@ export const RetargetTaskMountInputSchema = z.object({
 });
 export type RetargetTaskMountInput = z.infer<typeof RetargetTaskMountInputSchema>;
 
+export const PushSubscribeInputSchema = z.object({
+  endpoint: z.string().url(),
+  keys: z.object({
+    p256dh: z.string().min(1),
+    auth: z.string().min(1),
+  }),
+  deviceLabel: z.string().max(120).optional(),
+});
+export type PushSubscribeInput = z.infer<typeof PushSubscribeInputSchema>;
+
+export const PushUnsubscribeInputSchema = z.object({
+  endpoint: z.string().min(1),
+});
+export type PushUnsubscribeInput = z.infer<typeof PushUnsubscribeInputSchema>;
+
 export const CloseTaskInputSchema = z.object({
   mode: z.enum(["completed", "killed"]),
   reason: z.string().optional(),
