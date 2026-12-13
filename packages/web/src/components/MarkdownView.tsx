@@ -3,14 +3,18 @@ import { everforestDark, everforestLight } from "@pierre/highlights/themes";
 import { createHighlightsPlugin } from "@pierre/words/highlights";
 import { Markdown } from "@pierre/words/react";
 import { useEffect, useMemo, useRef } from "react";
+import {
+  isExternalHref,
+  type ParsedFileReference,
+  parseFileReference,
+  safeMarkdownUrlTransform,
+  VAEL_FILE_HASH_PREFIX,
+} from "../lib/markdown-file-links.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/markdown.module.css";
 
-export interface ParsedFileReference {
-  path: string;
-  startLine?: number;
-  endLine?: number;
-}
+export type { ParsedFileReference };
+export { parseFileReference };
 
 export interface MarkdownViewProps {
   content: string;
@@ -21,74 +25,6 @@ export interface MarkdownViewProps {
   knownFileRefs?: ReadonlySet<string>;
   /** Active mount slugs for explicit `repos/<slug>/...` inline code references */
   mountedSlugs?: readonly string[];
-}
-
-function isExternalHref(raw: string): boolean {
-  return /^(https?:|mailto:|tel:)/i.test(raw.trim());
-}
-
-function safeMarkdownUrlTransform(url: string, key: "href" | "src"): string | null {
-  const trimmed = url.trim();
-  if (!trimmed) return null;
-  if (/^(javascript|vbscript|data):/i.test(trimmed)) {
-    return null;
-  }
-  if (key === "src" && /^file:/i.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
-}
-
-export function parseFileReference(rawInput: string): ParsedFileReference | null {
-  let raw = rawInput.trim();
-  if (!raw || isExternalHref(raw) || raw.startsWith("#")) return null;
-
-  let startLine: number | undefined;
-  let endLine: number | undefined;
-
-  // Match #L10 or #L10-L25 or #L10-25
-  const hashLineMatch = /#L(\d+)(?:-L?(\d+))?$/i.exec(raw);
-  if (hashLineMatch?.[1]) {
-    startLine = Number.parseInt(hashLineMatch[1], 10);
-    if (hashLineMatch[2]) {
-      endLine = Number.parseInt(hashLineMatch[2], 10);
-    }
-    raw = raw.slice(0, hashLineMatch.index);
-  } else {
-    // Strip any non-line hash fragment
-    const hashIdx = raw.indexOf("#");
-    if (hashIdx !== -1) {
-      raw = raw.slice(0, hashIdx);
-    }
-    // Match trailing :42 or :42-58 (avoiding Windows drive letter like C:\)
-    const colonLineMatch = /:(\d+)(?:-(\d+))?$/.exec(raw);
-    if (colonLineMatch?.[1] && colonLineMatch.index > 1) {
-      startLine = Number.parseInt(colonLineMatch[1], 10);
-      if (colonLineMatch[2]) {
-        endLine = Number.parseInt(colonLineMatch[2], 10);
-      }
-      raw = raw.slice(0, colonLineMatch.index);
-    }
-  }
-
-  if (raw.startsWith("file://")) {
-    try {
-      raw = decodeURIComponent(raw.replace(/^file:\/\//i, ""));
-    } catch {
-      raw = raw.replace(/^file:\/\//i, "");
-    }
-  }
-
-  raw = raw.trim();
-  if (!raw) return null;
-
-  if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
-    const tmp = startLine;
-    startLine = endLine;
-    endLine = tmp;
-  }
-
-  return { path: raw, startLine, endLine };
 }
 
 function isVerifiedInlineFileRef(
@@ -130,6 +66,7 @@ export function MarkdownView({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
+  const canOpenFile = Boolean(onOpenFile);
 
   const plugins = useMemo(
     () => ({
@@ -140,13 +77,16 @@ export function MarkdownView({
     [theme],
   );
 
+  const urlTransform = useMemo(
+    () => (url: string, key: "href" | "src") => safeMarkdownUrlTransform(url, key, canOpenFile),
+    [canOpenFile],
+  );
+
   // Enhance rendered DOM: mark file links and verified inline file refs
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-enhance rendered DOM whenever markdown content or known refs change
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
-
-    const canOpenFile = Boolean(onOpenFileRef.current);
 
     // 1. Tag file links vs external links
     const links = root.querySelectorAll<HTMLAnchorElement>('a[data-markdown="a"], a[href]');
@@ -156,9 +96,21 @@ export function MarkdownView({
         a.setAttribute("target", "_blank");
         a.setAttribute("rel", "noopener noreferrer");
         a.removeAttribute("data-vael-file-link");
-      } else if (canOpenFile && parseFileReference(href)) {
-        a.setAttribute("data-vael-file-link", "true");
-        a.setAttribute("title", `Open in side panel: ${href}`);
+      } else if (canOpenFile) {
+        const parsed = parseFileReference(href);
+        if (parsed) {
+          a.setAttribute("data-vael-file-link", "true");
+          const lineSuffix = parsed.startLine
+            ? parsed.endLine && parsed.endLine !== parsed.startLine
+              ? `:${parsed.startLine}-${parsed.endLine}`
+              : `:${parsed.startLine}`
+            : "";
+          a.setAttribute("title", `Open in side panel: ${parsed.path}${lineSuffix}`);
+        } else {
+          a.removeAttribute("data-vael-file-link");
+        }
+      } else {
+        a.removeAttribute("data-vael-file-link");
       }
     }
 
@@ -182,7 +134,7 @@ export function MarkdownView({
         el.removeAttribute("tabindex");
       }
     }
-  }, [content, knownFileRefs, mountedSlugs, mode]);
+  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile]);
 
   // Delegated click & keyboard handler for file links and verified inline file refs
   useEffect(() => {
@@ -196,7 +148,10 @@ export function MarkdownView({
       const anchor = target.closest<HTMLAnchorElement>("a[href]");
       if (anchor) {
         const href = anchor.getAttribute("href") ?? "";
-        if (!isExternalHref(href) && onOpenFileRef.current) {
+        const isVaelFileLink =
+          href.startsWith(VAEL_FILE_HASH_PREFIX) ||
+          (!isExternalHref(href) && !href.startsWith("#"));
+        if (isVaelFileLink && onOpenFileRef.current) {
           const parsed = parseFileReference(href);
           if (parsed) {
             e.preventDefault();
@@ -250,7 +205,7 @@ export function MarkdownView({
         cjk={true}
         plugins={plugins}
         controls={{ code: { copy: true, download: false } }}
-        urlTransform={safeMarkdownUrlTransform}
+        urlTransform={urlTransform}
       >
         {content}
       </Markdown>

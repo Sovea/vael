@@ -61,6 +61,14 @@
   --ref-cmd-bg: rgba(242, 239, 233, 0.065);
   --ref-cmd-border: rgba(242, 239, 233, 0.13);
 
+  /* Clickable workspace file preview references (Markdown links & verified inline refs) */
+  --ref-file-fg: #f3d598;
+  --ref-file-fg-hover: #fbe6bb;
+  --ref-file-glyph: #e5a93c;
+  --ref-file-bg: rgba(229, 169, 60, 0.06);
+  --ref-file-hover: rgba(229, 169, 60, 0.14);
+  --ref-file-underline: rgba(229, 169, 60, 0.48);
+
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--border-hairline);
   --shadow-composer: 0 12px 32px rgba(0, 0, 0, 0.38), 0 0 0 1px var(--border-subtle);
   --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-subtle);
@@ -129,6 +137,13 @@
   --ref-cmd-fg: #3e3a33;
   --ref-cmd-bg: rgba(24, 24, 22, 0.06);
   --ref-cmd-border: rgba(24, 24, 22, 0.13);
+
+  --ref-file-fg: #8c590a;
+  --ref-file-fg-hover: #6b4204;
+  --ref-file-glyph: #b87a14;
+  --ref-file-bg: rgba(184, 122, 20, 0.06);
+  --ref-file-hover: rgba(184, 122, 20, 0.14);
+  --ref-file-underline: rgba(184, 122, 20, 0.45);
 
   --shadow-card: 0 1px 2px rgba(24, 24, 22, 0.05), 0 0 0 1px var(--border-subtle);
   --shadow-composer: 0 8px 24px rgba(24, 24, 22, 0.07), 0 0 0 1px var(--border-subtle);

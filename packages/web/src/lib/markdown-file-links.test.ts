@@ -1,0 +1,109 @@
+import { createHtmlRenderer } from "@pierre/words/html";
+import { describe, expect, it } from "vitest";
+import {
+  parseFileReference,
+  resolveRunScopedFileReference,
+  safeMarkdownUrlTransform,
+  VAEL_FILE_HASH_PREFIX,
+} from "./markdown-file-links.js";
+
+describe("markdown file link encoding and @pierre/words compatibility", () => {
+  it("preserves file://, line-numbered, and Windows file links through @pierre/words html renderer", () => {
+    const renderer = createHtmlRenderer({
+      urlTransform: (url, key) => safeMarkdownUrlTransform(url, key, true),
+    });
+    try {
+      const md = [
+        "Updated [AGENTS.md](file:///home/ubuntu/.vael/tasks/tsk_1/workspace/repos/app/AGENTS.md).",
+        "Line ref [AGENTS.md:12-20](AGENTS.md:12-20) and [hash](file:///tmp/my%20file.ts#L5-L9).",
+        "Windows [win](file:///C:/repo/src/index.ts).",
+        "External [GitHub](https://github.com/org/repo) and [anchor](#section-1).",
+        "Blocked [xss](javascript:alert(1)) and [unknown](vscode://file/tmp/a.ts).",
+      ].join("\n");
+
+      const { html } = renderer.render(md, false, false);
+
+      // Extract all rendered href values
+      const hrefs = [...html.matchAll(/<a data-markdown="a"(?: href="([^"]*)")?/g)].map(
+        (m) => m[1] ?? null,
+      );
+
+      // 1. file:// AGENTS.md survives as #vael-file=... and decodes back cleanly
+      expect(hrefs[0]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[0] ?? "")).toEqual({
+        path: "/home/ubuntu/.vael/tasks/tsk_1/workspace/repos/app/AGENTS.md",
+        startLine: undefined,
+        endLine: undefined,
+      });
+
+      // 2. AGENTS.md:12-20 survives and decodes startLine/endLine
+      expect(hrefs[1]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[1] ?? "")).toEqual({
+        path: "AGENTS.md",
+        startLine: 12,
+        endLine: 20,
+      });
+
+      // 3. file:// with spaces & #L5-L9 survives and decodes
+      expect(hrefs[2]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[2] ?? "")).toEqual({
+        path: "/tmp/my file.ts",
+        startLine: 5,
+        endLine: 9,
+      });
+
+      // 4. Windows file:///C:/... normalizes drive letter
+      expect(hrefs[3]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[3] ?? "")).toEqual({
+        path: "C:/repo/src/index.ts",
+        startLine: undefined,
+        endLine: undefined,
+      });
+
+      // 5. External https and normal #anchor stay untouched
+      expect(hrefs[4]).toBe("https://github.com/org/repo");
+      expect(hrefs[5]).toBe("#section-1");
+
+      // 6. Dangerous javascript: and unknown vscode:// schemes are stripped (null href)
+      expect(hrefs[6]).toBeNull();
+      expect(hrefs[7]).toBeNull();
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it("does not rewrite file links when onOpenFile is unavailable", () => {
+    expect(safeMarkdownUrlTransform("file:///tmp/AGENTS.md", "href", false)).toBeNull();
+    expect(safeMarkdownUrlTransform("https://example.com", "href", false)).toBe(
+      "https://example.com",
+    );
+    expect(safeMarkdownUrlTransform("#heading", "href", false)).toBe("#heading");
+  });
+
+  it("prefixes relative links with run cwdScope without touching absolute or workspace-qualified paths", () => {
+    expect(
+      resolveRunScopedFileReference({ path: "AGENTS.md", startLine: 3 }, "repos/zustron"),
+    ).toEqual({ path: "repos/zustron/AGENTS.md", startLine: 3 });
+
+    expect(resolveRunScopedFileReference({ path: "./docs/api.md" }, "repos/zustron")).toEqual({
+      path: "repos/zustron/docs/api.md",
+    });
+
+    expect(
+      resolveRunScopedFileReference(
+        { path: "/home/ubuntu/.vael/tasks/tsk_1/workspace/repos/zustron/AGENTS.md" },
+        "repos/zustron",
+      ),
+    ).toEqual({
+      path: "/home/ubuntu/.vael/tasks/tsk_1/workspace/repos/zustron/AGENTS.md",
+    });
+
+    expect(
+      resolveRunScopedFileReference({ path: "repos/other/README.md" }, "repos/zustron"),
+    ).toEqual({ path: "repos/other/README.md" });
+
+    expect(resolveRunScopedFileReference({ path: "AGENTS.md" }, ".")).toEqual({
+      path: "AGENTS.md",
+    });
+  });
+});

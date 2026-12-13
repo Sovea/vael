@@ -55,6 +55,7 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { vaelApi } from "../api/client.js";
+import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import {
@@ -1337,6 +1338,13 @@ const RunTurn = memo(function RunTurn({
   const safeIdx = Math.min(selectedAttemptIdx, latestIndex);
   const run = attempts[safeIdx] ?? attempts[0];
 
+  const handleOpenRunFile = useCallback(
+    (ref: ParsedFileReference) => {
+      onOpenFile(resolveRunScopedFileReference(ref, run.cwdScope));
+    },
+    [onOpenFile, run.cwdScope],
+  );
+
   const handleCopyPrompt = useCallback(() => {
     if (!navigator.clipboard) return;
     void navigator.clipboard.writeText(run.prompt).then(() => {
@@ -1466,7 +1474,7 @@ const RunTurn = memo(function RunTurn({
               runMountEvents={runMountEvents}
               isStreaming={isStreaming}
               idlePlaceholder="Working..."
-              onOpenFile={onOpenFile}
+              onOpenFile={handleOpenRunFile}
               onOpenToolOutput={onOpenToolOutput}
               onOpenInspectorTool={onOpenInspectorTool}
               knownFileRefs={knownFileRefs}
@@ -1673,7 +1681,7 @@ const RunTurn = memo(function RunTurn({
           runMountEvents={runMountEvents}
           isStreaming={isStreaming}
           idlePlaceholder="Thinking..."
-          onOpenFile={onOpenFile}
+          onOpenFile={handleOpenRunFile}
           onOpenToolOutput={onOpenToolOutput}
           onOpenInspectorTool={onOpenInspectorTool}
           knownFileRefs={knownFileRefs}
