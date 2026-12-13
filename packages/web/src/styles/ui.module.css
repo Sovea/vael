@@ -226,8 +226,8 @@
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: min(560px, calc(100vw - 28px));
-  max-height: calc(100vh - 48px);
+  width: min(560px, calc(100vw - 24px));
+  max-height: calc(100dvh - 36px);
   overflow-y: auto;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
@@ -237,6 +237,14 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+@media (max-width: 640px) {
+  .dialogPopup {
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 24px);
+  }
 }
 
 .dialogTitle {

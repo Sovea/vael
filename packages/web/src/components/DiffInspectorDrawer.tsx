@@ -149,7 +149,21 @@ export function DiffInspectorDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">(uiPreferences.diffDefaultStyle);
+  const [isNarrowDiffViewport, setIsNarrowDiffViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 768px)").matches : false,
+  );
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = (e: MediaQueryListEvent) => setIsNarrowDiffViewport(e.matches);
+    setIsNarrowDiffViewport(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const effectiveDiffStyle: "unified" | "split" = isNarrowDiffViewport ? "unified" : diffStyle;
 
   useEffect(() => {
     setDiffStyle(uiPreferences.diffDefaultStyle);
@@ -311,14 +325,16 @@ export function DiffInspectorDrawer({
               {anyExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
             </button>
           )}
-          <button
-            type="button"
-            className={ui.btn}
-            title={diffStyle === "unified" ? "Switch to split diff" : "Switch to unified diff"}
-            onClick={() => setDiffStyle((s) => (s === "unified" ? "split" : "unified"))}
-          >
-            {diffStyle === "unified" ? <Columns2 size={13} /> : <Rows2 size={13} />}
-          </button>
+          {!isNarrowDiffViewport && (
+            <button
+              type="button"
+              className={ui.btn}
+              title={diffStyle === "unified" ? "Switch to split diff" : "Switch to unified diff"}
+              onClick={() => setDiffStyle((s) => (s === "unified" ? "split" : "unified"))}
+            >
+              {diffStyle === "unified" ? <Columns2 size={13} /> : <Rows2 size={13} />}
+            </button>
+          )}
           <button
             type="button"
             className={ui.btn}
@@ -531,7 +547,7 @@ export function DiffInspectorDrawer({
                             ? () => onOpenFile(`repos/${repo.mountSlug}/${file.path}`)
                             : undefined
                         }
-                        diffStyle={diffStyle}
+                        diffStyle={effectiveDiffStyle}
                         theme={theme}
                       />
                     );

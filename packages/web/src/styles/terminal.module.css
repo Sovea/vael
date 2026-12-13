@@ -212,7 +212,20 @@
   min-width: 0;
   position: relative;
   display: flex;
+  flex-direction: column;
   background: var(--vael-term-bg);
+}
+
+.surfaceCanvas {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  display: flex;
+}
+
+.mobileKeyBar {
+  display: none;
 }
 
 /* Flush Forged Obsidian (dark) ANSI palette */
@@ -299,12 +312,53 @@
   text-size-adjust: 100%;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 900px), (pointer: coarse) {
   .surfaceHost .wtermSurface {
     padding: 8px 10px;
     --term-font-size: 11.5px;
     --term-line-height: 1.4;
     --term-row-height: 16.5px;
+  }
+
+  .mobileKeyBar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border-hairline);
+    background: var(--bg-rail);
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    flex-shrink: 0;
+  }
+
+  .mobileKeyBar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobileKeyBtn {
+    height: 32px;
+    min-width: 36px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 540;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+  }
+
+  .mobileKeyBtn:active {
+    background: var(--bg-surface-hover);
+    border-color: var(--brand-gold);
+    color: var(--brand-gold);
   }
 }
 

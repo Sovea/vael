@@ -340,3 +340,64 @@
   color: var(--text-secondary);
   line-height: 1.45;
 }
+
+.mobileBackBtn {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .drawer {
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    height: 100dvh;
+    border-left: 0;
+    background: var(--bg-canvas);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .tabBar {
+    padding: max(8px, env(safe-area-inset-top)) 10px 0;
+    gap: 6px;
+  }
+
+  .mobileBackBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 9px 0 7px;
+    margin-bottom: 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 560;
+    flex-shrink: 0;
+  }
+
+  .tabStrip {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tabChipMain {
+    min-height: 32px;
+    padding: 5px 8px;
+  }
+
+  .addTabBtn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .scroll {
+    padding: 10px 10px calc(18px + env(safe-area-inset-bottom));
+    gap: 10px;
+  }
+
+  .patchContainer {
+    -webkit-overflow-scrolling: touch;
+    font-size: 11.5px;
+  }
+}

@@ -5,6 +5,7 @@ import ghosttyWasmUrl from "@wterm/ghostty/ghostty-vt.wasm?url";
 import { Terminal, type TerminalHandle } from "@wterm/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getSavedAuthToken } from "../api/client.js";
+import { focusIfFinePointer } from "../lib/input-device.js";
 import styles from "../styles/terminal.module.css";
 
 interface TerminalSurfaceProps {
@@ -19,6 +20,19 @@ interface TerminalSurfaceProps {
  * Backend PTY lifecycle and 256 KB VT replay live in vael-node, so re-mounting or toggling
  * dock position reattaches cleanly without interrupting running processes.
  */
+const MOBILE_TERMINAL_KEYS: ReadonlyArray<{ label: string; seq: string; title: string }> = [
+  { label: "Esc", seq: "\x1b", title: "Escape" },
+  { label: "Tab", seq: "\t", title: "Tab" },
+  { label: "Ctrl+C", seq: "\x03", title: "Interrupt (Ctrl+C)" },
+  { label: "Ctrl+D", seq: "\x04", title: "EOF (Ctrl+D)" },
+  { label: "↑", seq: "\x1b[A", title: "Arrow Up" },
+  { label: "↓", seq: "\x1b[B", title: "Arrow Down" },
+  { label: "←", seq: "\x1b[D", title: "Arrow Left" },
+  { label: "→", seq: "\x1b[C", title: "Arrow Right" },
+  { label: "/", seq: "/", title: "Slash" },
+  { label: "|", seq: "|", title: "Pipe" },
+];
+
 export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalSurfaceProps) {
   const termRef = useRef<TerminalHandle | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -179,7 +193,7 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
     if (!wt) return;
     const frame = window.requestAnimationFrame(() => {
       wt.fit();
-      wt.focus();
+      focusIfFinePointer(wt);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [active, readyToken]);
@@ -215,6 +229,14 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
     setInitError(err instanceof Error ? err.message : String(err));
   }, []);
 
+  const sendVirtualKey = useCallback(
+    (seq: string) => {
+      handleData(seq);
+      focusIfFinePointer(wtRef.current);
+    },
+    [handleData],
+  );
+
   if (initError) {
     return (
       <div className={styles.surfaceHost}>
@@ -230,34 +252,56 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
 
   return (
     <div className={styles.surfaceHost}>
-      {connState === "reconnecting" && <span className={styles.connectingPill}>Reconnecting…</span>}
-      {core ? (
-        <Terminal
-          ref={termRef}
-          core={core}
-          autoResize
-          scrollbackLines={5000}
-          renderingPaused={!active}
-          className={styles.wtermSurface}
-          onKeyDown={(e) => {
-            // Keep terminal keystrokes (arrows, Esc, Ctrl+C, etc.) inside the terminal
-            // while allowing global workspace shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+B, Ctrl+`) to bubble.
-            const isToggleTerminal = e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`";
-            const isGlobalPalette = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
-            const isToggleSidebar = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b";
-            if (!isToggleTerminal && !isGlobalPalette && !isToggleSidebar) {
-              e.stopPropagation();
-            }
-          }}
-          onReady={handleReady}
-          onData={handleData}
-          onBinary={handleBinary}
-          onResize={handleResize}
-          onClipboardWrite={handleClipboardWrite}
-          onError={handleSurfaceError}
-        />
-      ) : (
-        <div className={styles.overlayStatus}>Initializing terminal…</div>
+      <div className={styles.surfaceCanvas}>
+        {connState === "reconnecting" && (
+          <span className={styles.connectingPill}>Reconnecting…</span>
+        )}
+        {core ? (
+          <Terminal
+            ref={termRef}
+            core={core}
+            autoResize
+            scrollbackLines={5000}
+            renderingPaused={!active}
+            className={styles.wtermSurface}
+            onKeyDown={(e) => {
+              // Keep terminal keystrokes (arrows, Esc, Ctrl+C, etc.) inside the terminal
+              // while allowing global workspace shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+B, Ctrl+`) to bubble.
+              const isToggleTerminal = e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`";
+              const isGlobalPalette = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k";
+              const isToggleSidebar = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b";
+              if (!isToggleTerminal && !isGlobalPalette && !isToggleSidebar) {
+                e.stopPropagation();
+              }
+            }}
+            onReady={handleReady}
+            onData={handleData}
+            onBinary={handleBinary}
+            onResize={handleResize}
+            onClipboardWrite={handleClipboardWrite}
+            onError={handleSurfaceError}
+          />
+        ) : (
+          <div className={styles.overlayStatus}>Initializing terminal…</div>
+        )}
+      </div>
+
+      {core && (
+        <div className={styles.mobileKeyBar} role="toolbar" aria-label="Terminal shortcut keys">
+          {MOBILE_TERMINAL_KEYS.map((k) => (
+            <button
+              key={k.label}
+              type="button"
+              className={styles.mobileKeyBtn}
+              title={k.title}
+              aria-label={k.title}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => sendVirtualKey(k.seq)}
+            >
+              {k.label}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

@@ -29,6 +29,7 @@ import {
   TextNode,
 } from "lexical";
 import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import { isCoarsePointerDevice } from "../lib/input-device.js";
 import {
   type PromptReferenceCatalog,
   type PromptReferenceKind,
@@ -503,6 +504,12 @@ function ComposerBridgePlugin({
           return true;
         }
         if (event && !event.shiftKey) {
+          // On coarse-pointer touch devices (phones/tablets without Shift+Enter),
+          // let Enter insert a newline so users can author multi-line prompts comfortably
+          // and tap the explicit Send button when ready.
+          if (isCoarsePointerDevice()) {
+            return false;
+          }
           event.preventDefault();
           onSubmit();
           return true;

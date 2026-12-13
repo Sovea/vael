@@ -327,3 +327,19 @@
   color: var(--text-primary);
   background: var(--bg-surface-hover);
 }
+
+@media (max-width: 640px) {
+  .panel:not(.panelEmbedded) {
+    width: calc(100vw - 16px);
+    max-width: none;
+  }
+
+  .scrollArea {
+    max-height: min(50dvh, 320px);
+  }
+
+  .refRow {
+    min-height: 40px;
+    padding: 8px 10px;
+  }
+}

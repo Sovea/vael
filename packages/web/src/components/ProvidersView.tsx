@@ -9,6 +9,7 @@ import {
   parseShellArgs,
 } from "@vael/shared";
 import {
+  ArrowLeft,
   ArrowRight,
   Bot,
   Check,
@@ -1549,6 +1550,7 @@ export function ProvidersView() {
   const [selectedId, setSelectedId] = useState<string | "defaults">(
     configuredAgents[0]?.id ?? "defaults",
   );
+  const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [leadAgent, setLeadAgent] = useState(settings.defaultLeadAgentId);
   const [leadModel, setLeadModel] = useState(settings.defaultLeadModel);
@@ -1601,7 +1603,7 @@ export function ProvidersView() {
   const selectedLeadEntry = enabledConfiguredAgents.find((a) => a.id === leadAgent);
 
   return (
-    <div className={styles.shell}>
+    <div className={styles.shell} data-mobile-detail={mobileShowDetail ? "true" : "false"}>
       <aside className={styles.listCol}>
         <div className={styles.listHeader}>
           <div className={ui.rowBetween}>
@@ -1651,7 +1653,10 @@ export function ProvidersView() {
                 type="button"
                 className={styles.providerRow}
                 data-selected={selectedId === agent.id}
-                onClick={() => setSelectedId(agent.id)}
+                onClick={() => {
+                  setSelectedId(agent.id);
+                  setMobileShowDetail(true);
+                }}
               >
                 <div className={styles.providerRowLeft}>
                   <span
@@ -1680,7 +1685,10 @@ export function ProvidersView() {
             type="button"
             className={styles.providerRow}
             data-selected={selectedId === "defaults"}
-            onClick={() => setSelectedId("defaults")}
+            onClick={() => {
+              setSelectedId("defaults");
+              setMobileShowDetail(true);
+            }}
           >
             <div className={styles.providerRowLeft}>
               <SlidersHorizontal size={14} color="var(--text-secondary)" />
@@ -1691,12 +1699,25 @@ export function ProvidersView() {
       </aside>
 
       <section className={styles.detailCol}>
+        <div className={styles.mobileBackBar}>
+          <button
+            type="button"
+            className={styles.mobileBackBtn}
+            onClick={() => setMobileShowDetail(false)}
+          >
+            <ArrowLeft size={14} />
+            <span>All providers</span>
+          </button>
+        </div>
         {selectedAgent ? (
           <ProviderDetailPane
             key={selectedAgent.id}
             agent={selectedAgent}
             nodeId={activeNodeId}
-            onRemoved={() => setSelectedId("defaults")}
+            onRemoved={() => {
+              setSelectedId("defaults");
+              setMobileShowDetail(false);
+            }}
           />
         ) : configuredAgents.length === 0 ? (
           <div className={styles.detailInner}>

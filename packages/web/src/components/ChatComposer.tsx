@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
@@ -214,7 +215,7 @@ export function ChatComposer({
   useEffect(() => {
     if (preferredCwdScope) {
       setCwdScope(preferredCwdScope);
-      editorRef.current?.focus();
+      focusIfFinePointer(editorRef.current);
     }
   }, [preferredCwdScope]);
 
@@ -278,7 +279,7 @@ export function ChatComposer({
 
   useEffect(() => {
     if (mode === "draft") {
-      editorRef.current?.focus();
+      focusIfFinePointer(editorRef.current);
     }
   }, [mode]);
 
@@ -287,7 +288,7 @@ export function ChatComposer({
       setPrompt(prefillPrompt);
       editorRef.current?.setText(prefillPrompt);
       onPrefillConsumed?.();
-      editorRef.current?.focus();
+      focusIfFinePointer(editorRef.current);
     }
   }, [prefillPrompt, onPrefillConsumed]);
 
@@ -295,7 +296,7 @@ export function ChatComposer({
     if (prefillRepos && prefillRepos.length > 0) {
       setSelectedRepos((prev) => Array.from(new Set([...prev, ...prefillRepos])));
       onPrefillReposConsumed?.();
-      editorRef.current?.focus();
+      focusIfFinePointer(editorRef.current);
     }
   }, [prefillRepos, onPrefillReposConsumed]);
 
@@ -327,7 +328,7 @@ export function ChatComposer({
       setActiveRailTab(enabledProviders[0].id);
     }
     const raf = requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
+      focusIfFinePointer(searchInputRef.current);
     });
     return () => cancelAnimationFrame(raf);
   }, [pickerOpen, activeProvider, enabledProviders, enabledProfiles.length, selectedProfileId]);
@@ -513,7 +514,7 @@ export function ChatComposer({
       const nextModel = agent.defaultModel || agent.models[0] || "default";
       handleSelectProviderModel(agent, nextModel, false);
     }
-    searchInputRef.current?.focus();
+    focusIfFinePointer(searchInputRef.current);
   }
 
   function handlePermissionChange(nextPerm: PermissionMode) {
@@ -1261,6 +1262,7 @@ export function ChatComposer({
                           <Popover.Popup
                             className={ws.repoPickerPopup}
                             style={{ width: "auto", maxHeight: "none" }}
+                            initialFocus={skipTouchInitialFocus}
                           >
                             <BranchPickerPanel
                               repoRef={repo?.id ?? slug}
@@ -1385,6 +1387,7 @@ export function ChatComposer({
                   <Popover.Popup
                     className={styles.pickerPopup}
                     data-columns={hasInspectorPane ? "3" : "2"}
+                    initialFocus={skipTouchInitialFocus}
                     onKeyDown={handlePickerKeyDown}
                   >
                     <div className={styles.pickerBody}>
@@ -1403,7 +1406,7 @@ export function ChatComposer({
                                 setActiveRailTab("profiles");
                                 setModelSearch("");
                                 setHighlightedIdx(0);
-                                searchInputRef.current?.focus();
+                                focusIfFinePointer(searchInputRef.current);
                               }}
                             >
                               <Layers size={16} />
@@ -1471,7 +1474,7 @@ export function ChatComposer({
                               aria-label="Clear search"
                               onClick={() => {
                                 setModelSearch("");
-                                searchInputRef.current?.focus();
+                                focusIfFinePointer(searchInputRef.current);
                               }}
                             >
                               <X size={12} />
@@ -1899,7 +1902,10 @@ export function ChatComposer({
                 </Popover.Trigger>
                 <Popover.Portal>
                   <Popover.Positioner side="top" align="start" sideOffset={8}>
-                    <Popover.Popup className={ws.repoPickerPopup}>
+                    <Popover.Popup
+                      className={ws.repoPickerPopup}
+                      initialFocus={skipTouchInitialFocus}
+                    >
                       <div className={ws.repoPickerSearch}>
                         <Search size={12} color="var(--text-muted)" />
                         <input

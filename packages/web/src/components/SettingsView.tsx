@@ -73,17 +73,34 @@ export function SettingsView({
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
       <header
         style={{
-          padding: "12px 24px 0",
+          padding: "max(10px, env(safe-area-inset-top)) 14px 0",
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 16,
+          gap: 10,
           flexShrink: 0,
+          minWidth: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            minWidth: 0,
+            flex: 1,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              marginBottom: 8,
+              flexShrink: 0,
+            }}
+          >
             {sidebarCollapsed && onToggleSidebar && (
               <button
                 type="button"
@@ -105,7 +122,17 @@ export function SettingsView({
             </button>
           </div>
 
-          <nav style={{ display: "flex", gap: 4 }}>
+          <nav
+            style={{
+              display: "flex",
+              gap: 4,
+              overflowX: "auto",
+              scrollbarWidth: "none",
+              minWidth: 0,
+              flex: 1,
+              WebkitOverflowScrolling: "touch",
+            }}
+          >
             {tabs.map((tab) => {
               const active = settingsTab === tab.id;
               return (
@@ -118,6 +145,8 @@ export function SettingsView({
                     background: "transparent",
                     color: active ? "var(--text-primary)" : "var(--text-secondary)",
                     borderBottom: active ? "2px solid var(--brand-gold)" : "2px solid transparent",
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
                     padding: "8px 12px 10px",
                     fontSize: 13,
                     fontWeight: active ? 600 : 500,

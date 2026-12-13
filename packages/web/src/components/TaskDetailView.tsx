@@ -31,7 +31,9 @@ import {
   ChevronUp,
   Copy,
   FileCode2,
+  FileDiff,
   FolderGit2,
+  FolderTree,
   GitBranch,
   History,
   Layers,
@@ -55,6 +57,7 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { vaelApi } from "../api/client.js";
+import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
@@ -1805,6 +1808,7 @@ export function TaskDetailView({
   const [closing, setClosing] = useState(false);
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [turnsHistoryOpen, setTurnsHistoryOpen] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
   const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -3179,7 +3183,11 @@ export function TaskDetailView({
                 type="button"
                 className={styles.titleButton}
                 title="Click to rename task"
-                onClick={() => setEditingTitle(true)}
+                onClick={() => {
+                  if (!isCoarsePointerDevice()) {
+                    setEditingTitle(true);
+                  }
+                }}
               >
                 {task.title}
               </button>
@@ -3246,7 +3254,23 @@ export function TaskDetailView({
                 </Popover.Trigger>
                 <Popover.Portal>
                   <Popover.Positioner sideOffset={6} align="end">
-                    <Popover.Popup className={prim.menuPopup} style={{ minWidth: 190 }}>
+                    <Popover.Popup
+                      className={prim.menuPopup}
+                      style={{ minWidth: 190 }}
+                      initialFocus={skipTouchInitialFocus}
+                    >
+                      <button
+                        type="button"
+                        className={prim.menuItem}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setEditingTitle(true);
+                        }}
+                      >
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <Pencil size={13} /> Rename task
+                        </span>
+                      </button>
                       <button
                         type="button"
                         className={prim.menuItem}
@@ -3290,6 +3314,52 @@ export function TaskDetailView({
             )}
           </div>
         </div>
+
+        {/* Mobile one-thumb quick stage switcher (Chat / Diff / Files / Terminal / Turns) */}
+        <nav className={styles.mobileQuickBar} aria-label="Task quick views">
+          <button
+            type="button"
+            className={styles.mobileQuickPill}
+            onClick={() => onOpenInspectorTool("diff")}
+          >
+            <FileDiff size={12} />
+            <span>Diff</span>
+            {diffKnownPaths.length > 0 && (
+              <span className={ui.countPill}>{diffKnownPaths.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={styles.mobileQuickPill}
+            onClick={() => onOpenInspectorTool("files")}
+          >
+            <FolderTree size={12} />
+            <span>Files</span>
+          </button>
+          <button
+            type="button"
+            className={styles.mobileQuickPill}
+            data-active={terminalOpen ? "true" : "false"}
+            onClick={onToggleTerminal}
+          >
+            <Terminal size={12} />
+            <span>Terminal</span>
+            {runningTerminalCount > 0 && (
+              <span className={ui.countPill}>{runningTerminalCount}</span>
+            )}
+          </button>
+          {(scrubberItems.length > 1 || hasMoreRuns) && (
+            <button
+              type="button"
+              className={styles.mobileQuickPill}
+              onClick={() => setTurnsHistoryOpen(true)}
+            >
+              <History size={12} />
+              <span>Turns</span>
+              <span className={ui.countPill}>{task.totalRuns ?? scrubberItems.length}</span>
+            </button>
+          )}
+        </nav>
 
         {/* Live Multi-Repo Workspace Strip */}
         {(activeMounts.length > 0 || (!isClosed && repos.length > 0)) && (
@@ -3367,6 +3437,7 @@ export function TaskDetailView({
                   <Popover.Positioner side="bottom" align="start" sideOffset={6}>
                     <Popover.Popup
                       className={ws.repoPickerPopup}
+                      initialFocus={skipTouchInitialFocus}
                       style={
                         quickMountBranchRepo ? { width: "auto", maxHeight: "none" } : undefined
                       }
@@ -3569,7 +3640,11 @@ export function TaskDetailView({
                 </Popover.Trigger>
                 <Popover.Portal>
                   <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                    <Popover.Popup className={ws.repoPickerPopup} style={{ padding: 12, gap: 10 }}>
+                    <Popover.Popup
+                      className={ws.repoPickerPopup}
+                      style={{ padding: 12, gap: 10 }}
+                      initialFocus={skipTouchInitialFocus}
+                    >
                       <form
                         onSubmit={(e) => void handleSaveStack(e)}
                         style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -4073,6 +4148,79 @@ export function TaskDetailView({
         </Dialog.Portal>
       </Dialog.Root>
 
+      {/* Mobile / Quick Turns History Sheet */}
+      <Dialog.Root open={turnsHistoryOpen} onOpenChange={setTurnsHistoryOpen}>
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup className={ui.dialogPopup} style={{ maxWidth: 460 }}>
+            <Dialog.Title className={ui.dialogTitle}>
+              <History size={15} style={{ marginRight: 6, verticalAlign: "text-bottom" }} />
+              Conversation turns
+            </Dialog.Title>
+            <Dialog.Description className={ui.dialogDesc}>
+              Jump directly to any turn in this task.
+            </Dialog.Description>
+            {hasMoreRuns && (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ width: "100%", justifyContent: "center", marginBottom: 8 }}
+                disabled={loadingOlderRuns}
+                onClick={() => void handleLoadOlder()}
+              >
+                <ChevronUp size={13} />
+                {loadingOlderRuns
+                  ? "Loading earlier turns…"
+                  : remainingOlderCount > 0
+                    ? `Load earlier turns (${remainingOlderCount} more)`
+                    : "Load earlier turns"}
+              </button>
+            )}
+            <div className={styles.turnsSheetList}>
+              {scrubberItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={styles.turnsSheetRow}
+                  data-visible={visibleRunIds.has(item.id) ? "true" : "false"}
+                  onClick={() => {
+                    setTurnsHistoryOpen(false);
+                    handleJumpToRun(item.id);
+                  }}
+                >
+                  <div className={styles.turnsSheetTop}>
+                    <span className={ui.row} style={{ gap: 6 }}>
+                      <span className="mono">#{item.index + 1}</span>
+                      <span>{item.metaLabel}</span>
+                    </span>
+                    {item.badgeLabel && (
+                      <span
+                        className={ui.badge}
+                        data-tone={
+                          item.tone === "decision"
+                            ? "decision"
+                            : item.tone === "failed"
+                              ? "failed"
+                              : item.tone === "active"
+                                ? "active"
+                                : "closed"
+                        }
+                      >
+                        {item.badgeLabel}
+                      </span>
+                    )}
+                  </div>
+                  <span className={styles.turnsSheetHeadline}>{item.headline}</span>
+                </button>
+              ))}
+            </div>
+            <div className={ui.dialogActions}>
+              <Dialog.Close className={ui.btn}>Close</Dialog.Close>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       {/* Mount Repo Dialog */}
       <Dialog.Root
         open={mountOpen}
@@ -4088,7 +4236,7 @@ export function TaskDetailView({
       >
         <Dialog.Portal>
           <Dialog.Backdrop className={ui.dialogBackdrop} />
-          <Dialog.Popup className={ui.dialogPopup}>
+          <Dialog.Popup className={ui.dialogPopup} initialFocus={skipTouchInitialFocus}>
             <Dialog.Title className={ui.dialogTitle}>
               <FolderGit2 size={15} style={{ marginRight: 6, verticalAlign: "text-bottom" }} />
               Mount repository
@@ -4319,6 +4467,7 @@ function MountedRepoChip({
         <Popover.Positioner side="bottom" align="start" sideOffset={6}>
           <Popover.Popup
             className={view === "retarget" ? ws.repoPickerPopup : prim.menuPopup}
+            initialFocus={skipTouchInitialFocus}
             style={
               view === "retarget"
                 ? { width: "auto", maxHeight: "none" }

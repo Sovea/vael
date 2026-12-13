@@ -693,6 +693,39 @@
   color: var(--brand-gold);
 }
 
+@media (max-width: 768px) {
+  .workspaceStrip,
+  .stagedRibbon {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+
+  .workspaceStrip::-webkit-scrollbar,
+  .stagedRibbon::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mountChip,
+  .ghostRepoChip,
+  .stripActionBtn,
+  .stagedChip {
+    flex-shrink: 0;
+    height: 30px;
+  }
+
+  .repoPickerPopup {
+    width: min(360px, calc(100vw - 16px));
+    max-height: min(62dvh, 420px);
+  }
+
+  .repoPickerItem {
+    min-height: 40px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mentionPopup {
     animation: none;

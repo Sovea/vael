@@ -2,6 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import type { TaskDetail, TaskRepoDiff } from "@vael/shared";
 import {
   Activity,
+  ArrowLeft,
   Check,
   ExternalLink,
   FileCode2,
@@ -233,6 +234,15 @@ export function TaskInspectorDrawer({
     <aside className={styles.drawer}>
       {/* Dynamic Multi-Tab Tool Bar */}
       <div className={styles.tabBar}>
+        <button
+          type="button"
+          className={styles.mobileBackBtn}
+          aria-label="Back to chat"
+          onClick={onClose}
+        >
+          <ArrowLeft size={14} />
+          <span>Chat</span>
+        </button>
         <div className={styles.tabStrip}>
           {visibleTabs.length === 0 ? (
             <span

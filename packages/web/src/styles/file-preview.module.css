@@ -108,11 +108,21 @@
 
 .imageCanvas {
   max-width: 100%;
-  max-height: calc(100vh - 220px);
+  max-height: calc(100dvh - 200px);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   object-fit: contain;
+}
+
+@media (max-width: 768px) {
+  .markdownFrame {
+    padding: 14px 14px 24px;
+  }
+
+  .codeFrame {
+    font-size: 11.5px;
+  }
 }
 
 .noticeBanner {

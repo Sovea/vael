@@ -743,23 +743,77 @@
   overflow-y: auto;
 }
 
+.mobileBackBar {
+  display: none;
+}
+
 @media (max-width: 820px) {
   .shell,
   .orchBody {
     grid-template-columns: 1fr;
   }
+
   .listCol {
     border-right: 0;
     border-bottom: 1px solid var(--border-hairline);
     max-height: 220px;
   }
+
   .detailCol {
-    padding: 20px 18px;
+    padding: 14px 14px calc(24px + env(safe-area-inset-bottom));
   }
+
+  .shell[data-mobile-detail="false"] .listCol {
+    max-height: none;
+    height: 100%;
+    border-bottom: 0;
+  }
+
+  .shell[data-mobile-detail="false"] .detailCol {
+    display: none;
+  }
+
+  .shell[data-mobile-detail="true"] .listCol {
+    display: none;
+  }
+
+  .shell[data-mobile-detail="true"] .detailCol {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mobileBackBar {
+    display: flex;
+    align-items: center;
+    padding: 0 0 12px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .mobileBackBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 10px 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 560;
+  }
+
+  .providerRow {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+
   .orchPolicyBar,
   .orchPreviewBar {
-    padding: 10px 16px;
+    padding: 10px 14px;
   }
+
   .orchPermBar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

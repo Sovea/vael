@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { focusIfFinePointer } from "../lib/input-device.js";
 import styles from "../styles/branch-picker.module.css";
 
 export function formatShortBaseRef(baseRef: string, defaultBranch?: string): string {
@@ -136,7 +137,7 @@ export function BranchPickerPanel({
 
   useEffect(() => {
     if (!embedded) {
-      inputRef.current?.focus();
+      focusIfFinePointer(inputRef.current);
     }
   }, [embedded]);
 
