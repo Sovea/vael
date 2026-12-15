@@ -13,7 +13,6 @@ import {
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  KeyedAsyncLock,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -32,6 +31,7 @@ import {
   shortTaskId,
   VaelError,
 } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 
 const execFileAsync = promisify(execFile);
 

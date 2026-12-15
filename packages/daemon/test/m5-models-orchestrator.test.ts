@@ -542,18 +542,18 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
 
       // Terminal-state monotonicity: post-terminal delta events must be ignored even with matching dispatchId
       const lead2Run = cp.listRuns(task.id).find((r) => r.alias === "lead" && r.id !== lead1Id);
-      expect(lead2Run?.currentDispatchId).toBeTruthy();
+      // Terminal runs drop their dispatch fence; replay the dispatch id the run was started with.
+      expect(lead2Run?.currentDispatchId).toBeNull();
+      const lead2DispatchId = cp
+        .listEvents({ runId: lead2Run?.id ?? "", limit: 50 })
+        .find((e) => e.type === "run.started")?.payload.dispatchId;
+      expect(typeof lead2DispatchId).toBe("string");
       const eventsBefore = cp.listEvents({ taskId: task.id, limit: 500 }).length;
-      await cp.handleNodeRunEvent(
-        "node_local",
-        lead2Run?.id ?? "",
-        lead2Run?.currentDispatchId ?? "",
-        {
-          kind: "delta",
-          channel: "assistant",
-          text: "Zombie delta after completion",
-        },
-      );
+      await cp.handleNodeRunEvent("node_local", lead2Run?.id ?? "", String(lead2DispatchId), {
+        kind: "delta",
+        channel: "assistant",
+        text: "Zombie delta after completion",
+      });
       expect(cp.listEvents({ taskId: task.id, limit: 500 }).length).toBe(eventsBefore);
     } finally {
       await wsClient.disconnect();

@@ -37,7 +37,6 @@ import {
   type GlobalSettings,
   GlobalSettingsSchema,
   type GlobalSkillRecord,
-  KeyedAsyncLock,
   type ListTaskFilesInput,
   type MarkTaskReadyInput,
   type MountGitStatus,
@@ -127,6 +126,7 @@ import {
   type VaelEvent,
   type WaitRunsInput,
 } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import pino, { type Logger } from "pino";
@@ -179,6 +179,14 @@ import {
   paginateHistoryText,
 } from "./handoff.js";
 import { type PushNotificationPayload, type PushSender, VaelPushService } from "./push.js";
+import {
+  isClosedTaskStatus,
+  isLiveRunStatus,
+  isTerminalRunStatus,
+  LIVE_RUN_STATUSES,
+  taskStatusAfterRunFailure,
+  terminalRunPatch,
+} from "./run-lifecycle.js";
 
 export type EventListener = (event: VaelEvent) => void;
 export type TransientListener = (msg: { method: string; params: unknown }) => void;
@@ -219,6 +227,13 @@ interface RunIngestionContext {
 
 function hashRunToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+interface StartRunInternalOptions {
+  forkFromSessionId?: string | null;
+  forkCursorId?: string | null;
+  forkFallbackContextMd?: string | null;
+  initialDeltaContextMd?: string | null;
 }
 
 export interface MountTaskRepoDetailedResult {
@@ -321,7 +336,13 @@ export class VaelControlPlane {
   readonly logger: Logger;
   readonly pushService: VaelPushService;
 
-  private readonly taskLock = new KeyedAsyncLock();
+  /**
+   * Per-task lifecycle mutex. Every task-scoped state mutation goes through `withTaskLock` so the
+   * lock key is always `task:<taskId>`. Re-entrant so lifecycle operations can compose
+   * (e.g. rewind -> cancelRun -> startRun) without deadlocking.
+   */
+  private readonly taskLock = new KeyedAsyncLock({ reentrant: true });
+  /** Per-node outbox delivery mutex (key: `node:<nodeId>`). */
   private readonly outboxLock = new KeyedAsyncLock();
   private readonly runIngestLock = new KeyedAsyncLock();
   private readonly executors = new Map<string, NodeExecutor>();
@@ -423,7 +444,22 @@ export class VaelControlPlane {
     return this.hubUrl;
   }
 
+  private withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    return this.taskLock.withLock(`task:${taskId}`, fn);
+  }
+
+  /**
+   * Fire-and-forget background work that must not inherit the caller's lock ownership
+   * (it may need the same task lock and has to queue behind the current critical section).
+   */
+  private runDetached(fn: () => Promise<unknown>): void {
+    void KeyedAsyncLock.detached(fn).catch((err: unknown) => {
+      this.logger.warn({ err }, "Detached control-plane background work failed");
+    });
+  }
+
   async start(): Promise<void> {
+    this.recoverInFlightOutboxCommands();
     this.reconcileOrphanedRunsOnStartup();
     if (!this.disableLocalNode && this.executors.has(this.localNodeId)) {
       await this.reconcileNode(this.localNodeId);
@@ -450,7 +486,7 @@ export class VaelControlPlane {
     const staleRuns = this.db
       .select()
       .from(runs)
-      .where(inArray(runs.status, ["queued", "starting", "running"]))
+      .where(inArray(runs.status, [...LIVE_RUN_STATUSES]))
       .all()
       .filter((r) => !this.activeRunPromises.has(r.id));
 
@@ -494,9 +530,7 @@ export class VaelControlPlane {
       const orphaned = this.db
         .select()
         .from(runs)
-        .where(
-          and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])),
-        )
+        .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
         .all();
       for (const r of orphaned) {
         this.markRunInterrupted(
@@ -523,68 +557,95 @@ export class VaelControlPlane {
   private markRunInterrupted(runId: string, reason: string, message: string): void {
     if (!this.sqlite.open) return;
     const row = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!row || !["queued", "starting", "running"].includes(row.status)) return;
+    if (!row || !isLiveRunStatus(row.status)) return;
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
     const ctx = this.runContexts.get(runId);
     const transcriptJson = ctx ? this.buildTranscriptJson(ctx) : row.transcriptJson;
 
-    this.sqlite.transaction(() => {
+    const event = this.sqlite.transaction(() =>
+      this.settleFailedRunInTx(row, {
+        message,
+        interruptedReason: reason,
+        transcriptJson,
+        payloadExtra: { recoveredOnStartup: true },
+        now,
+      }),
+    )();
+
+    this.releaseRunResources(runId);
+    this.emitEvents([event]);
+    this.runDetached(() => this.maybeWakeWaitingParents(row.taskId));
+  }
+
+  /**
+   * Settles a run as `failed` inside the caller's transaction: applies the shared terminal patch,
+   * the shared task-failure rule, and records `run.failed`. Callers emit the returned event and
+   * call `releaseRunResources` after the transaction commits.
+   */
+  private settleFailedRunInTx(
+    row: typeof runs.$inferSelect,
+    input: {
+      message: string;
+      transcriptJson: string | null;
+      interruptedReason?: string;
+      lastNodeEventSeq?: number;
+      payloadExtra?: Record<string, unknown>;
+      now: number;
+    },
+  ): VaelEvent {
+    this.db
+      .update(runs)
+      .set({
+        ...terminalRunPatch("failed", input.now),
+        errorMessage: input.message,
+        transcriptJson: input.transcriptJson,
+        ...(input.interruptedReason ? { interruptedReason: input.interruptedReason } : {}),
+        ...(input.lastNodeEventSeq !== undefined
+          ? { lastNodeEventSeq: input.lastNodeEventSeq }
+          : {}),
+      })
+      .where(eq(runs.id, row.id))
+      .run();
+
+    const taskRow = this.db
+      .select({ status: tasks.status })
+      .from(tasks)
+      .where(eq(tasks.id, row.taskId))
+      .get();
+    const nextTaskStatus = taskRow
+      ? taskStatusAfterRunFailure({ role: row.role, taskStatus: taskRow.status })
+      : null;
+    if (nextTaskStatus) {
       this.db
-        .update(runs)
-        .set({
-          status: "failed",
-          currentDispatchId: null,
-          runTokenHash: null,
-          interruptedReason: reason,
-          errorMessage: message,
-          transcriptJson,
-          endedAt: now,
-        })
-        .where(eq(runs.id, runId))
+        .update(tasks)
+        .set({ status: nextTaskStatus, updatedAt: input.now })
+        .where(eq(tasks.id, row.taskId))
         .run();
+    }
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId: row.taskId,
-          runId: row.id,
-          nodeId: row.nodeId,
-          type: "run.failed",
-          payload: {
-            runId: row.id,
-            alias: row.alias,
-            error: message,
-            interruptedReason: reason,
-            recoveredOnStartup: true,
-          },
-          now,
-        }),
-      );
+    return this.insertEventInTx({
+      taskId: row.taskId,
+      runId: row.id,
+      nodeId: row.nodeId,
+      type: "run.failed",
+      payload: {
+        runId: row.id,
+        alias: row.alias,
+        error: input.message,
+        ...(input.interruptedReason ? { interruptedReason: input.interruptedReason } : {}),
+        ...(input.payloadExtra ?? {}),
+      },
+      now: input.now,
+    });
+  }
 
-      const taskRow = this.db.select().from(tasks).where(eq(tasks.id, row.taskId)).get();
-      if (taskRow?.status === "active") {
-        const pendingDecs = this.db
-          .select()
-          .from(decisions)
-          .where(and(eq(decisions.taskId, row.taskId), eq(decisions.status, "pending")))
-          .all();
-        if (pendingDecs.length === 0) {
-          this.db
-            .update(tasks)
-            .set({ status: "failed", updatedAt: now })
-            .where(eq(tasks.id, row.taskId))
-            .run();
-        }
-      }
-    })();
-
+  /** Drops every in-memory handle of a settled run (permissions, tokens, context, waiters). */
+  private releaseRunResources(runId: string): void {
     this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
     this.runContexts.delete(runId);
     this.resolveRunWaiters(runId);
-    this.emitEvents(emitted);
-    void this.maybeWakeWaitingParents(row.taskId);
   }
 
   stop(): void {
@@ -750,6 +811,14 @@ export class VaelControlPlane {
     };
   }
 
+  /** Highest committed event seq across the whole log (0 when empty). */
+  getLatestEventSeq(): number {
+    const row = this.sqlite.prepare("SELECT MAX(seq) as maxSeq FROM events").get() as
+      | { maxSeq: number | null }
+      | undefined;
+    return row?.maxSeq ?? 0;
+  }
+
   private getLatestTaskEventSeq(taskId: string): number {
     const row = this.sqlite
       .prepare("SELECT MAX(seq) as maxSeq FROM events WHERE task_id = ?")
@@ -759,8 +828,12 @@ export class VaelControlPlane {
 
   // --- Ephemeral Run-Scoped MCP Token Security ---
 
-  issueRunToken(claims: RunTokenClaims): string {
-    const token = `vrt_${crypto.randomBytes(24).toString("hex")}`;
+  /** Mints a fresh run token value. It is only usable once registered via `issueRunToken`. */
+  private mintRunTokenValue(): string {
+    return `vrt_${crypto.randomBytes(24).toString("hex")}`;
+  }
+
+  issueRunToken(claims: RunTokenClaims, token = this.mintRunTokenValue()): string {
     this.runTokens.set(token, claims);
     return token;
   }
@@ -964,7 +1037,7 @@ export class VaelControlPlane {
     const activeOnNode = this.db
       .select({ id: runs.id })
       .from(runs)
-      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])))
+      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
       .all();
     if (activeOnNode.length > 0) {
       this.scheduleNodeReattachGrace(nodeId, "node_disconnected");
@@ -2749,7 +2822,7 @@ export class VaelControlPlane {
     input: MountTaskRepoInput,
     refs: { runId?: string | null } = {},
   ): Promise<MountTaskRepoDetailedResult> {
-    return this.taskLock.withLock(taskId, async () => {
+    return this.withTaskLock(taskId, async () => {
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -3330,7 +3403,7 @@ export class VaelControlPlane {
     mountSlug: string,
     input: RetargetTaskMountInput,
   ): Promise<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }> {
-    return this.taskLock.withLock(taskId, async () => {
+    return this.withTaskLock(taskId, async () => {
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -3694,7 +3767,7 @@ export class VaelControlPlane {
   }
 
   async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
-    return this.taskLock.withLock(taskId, async () => {
+    return this.withTaskLock(taskId, async () => {
       const mount = this.db
         .select()
         .from(taskRepos)
@@ -4667,316 +4740,454 @@ export class VaelControlPlane {
   async startRun(
     taskId: string,
     input: StartRunInput,
-    internalOptions?: {
-      forkFromSessionId?: string | null;
-      forkCursorId?: string | null;
-      forkFallbackContextMd?: string | null;
-      initialDeltaContextMd?: string | null;
-    },
+    internalOptions?: StartRunInternalOptions,
   ): Promise<RunRecord> {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-    if (task.status === "completed" || task.status === "killed") {
-      throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
-    }
+    // Admission (validation + run row + event) is serialized with every other task lifecycle
+    // mutation, so a task being closed or rewound can never admit a new run concurrently.
+    const admission = await this.withTaskLock(taskId, async () => {
+      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+      if (task.status === "completed" || task.status === "killed") {
+        throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
+      }
 
-    const parentRun = input.parentRunId
-      ? this.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
-      : null;
-    const profile = input.profileId ? this.getProfile(input.profileId) : null;
-    const effectiveRole: RunRole =
-      input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
-    const effectiveTriggerKind: RunTriggerKind =
-      input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
-    const settings = this.getSettings();
-    const resolvedAgentId =
-      input.agentId?.trim() ||
-      profile?.agentId?.trim() ||
-      parentRun?.agentId?.trim() ||
-      task.defaultAgentId?.trim() ||
-      settings.defaultLeadAgentId.trim() ||
-      (this.enableMockAgent ? "mock" : "");
-    if (!resolvedAgentId) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
-      );
-    }
-    const effectiveAgentId = resolvedAgentId;
-    const effectiveModel =
-      input.model ??
-      profile?.model ??
-      (parentRun && parentRun.agentId === effectiveAgentId ? parentRun.model : undefined) ??
-      task.defaultModel ??
-      "default";
-
-    if (parentRun && settings.delegationPolicy === "same_model") {
-      if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
+      const parentRun = input.parentRunId
+        ? this.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
+        : null;
+      const profile = input.profileId ? this.getProfile(input.profileId) : null;
+      const effectiveRole: RunRole =
+        input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
+      const effectiveTriggerKind: RunTriggerKind =
+        input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
+      const settings = this.getSettings();
+      const resolvedAgentId =
+        input.agentId?.trim() ||
+        profile?.agentId?.trim() ||
+        parentRun?.agentId?.trim() ||
+        task.defaultAgentId?.trim() ||
+        settings.defaultLeadAgentId.trim() ||
+        (this.enableMockAgent ? "mock" : "");
+      if (!resolvedAgentId) {
         throw new VaelError(
-          "CONFLICT",
-          `Delegation policy is 'same_model': delegated runs must use the parent's model (${parentRun.agentId}/${parentRun.model}), not ${effectiveAgentId}/${effectiveModel}.`,
+          "VALIDATION_ERROR",
+          "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
         );
       }
-    }
+      const effectiveAgentId = resolvedAgentId;
+      const effectiveModel =
+        input.model ??
+        profile?.model ??
+        (parentRun && parentRun.agentId === effectiveAgentId ? parentRun.model : undefined) ??
+        task.defaultModel ??
+        "default";
 
-    const nodeId = input.nodeId
-      ? this.resolveTargetNodeId(input.nodeId)
-      : profile && profile.nodeTags.length > 0
-        ? this.resolveNodeForProfile(undefined, profile.nodeTags)
-        : this.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
-    const executor = this.getOnlineExecutor(nodeId);
-    const runId = createPrefixedId("run");
-    const dispatchId = createPrefixedId("dsp");
-    const alias = input.alias ?? profile?.id ?? effectiveRole;
-    const now = Date.now();
-
-    const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
-    const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
-    const effectivePermissionMode: PermissionMode =
-      input.permissionMode ??
-      (effectiveReadOnly ? "ask" : profile?.permissionMode) ??
-      (agentCfg?.permissionMode as PermissionMode) ??
-      "auto_edits";
-    const effectiveProviderOptions: Record<string, string> = {
-      ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
-      ...(profile?.providerOptions ?? {}),
-      ...(input.providerOptions ?? {}),
-    };
-
-    let lease!: PortLease;
-    let resumeProviderSessionId: string | null = null;
-    let deltaContextMd: string | null = null;
-    let handoffMeta: ProviderHandoffMetadata | null = null;
-    const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
-    const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
-    if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
-      );
-    }
-    const emitted: VaelEvent[] = [];
-    const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
-    const runTokenHash = hashRunToken(runToken);
-
-    this.sqlite.transaction(() => {
-      // Single-active invariant: never allow concurrent in-flight runs to collide on the same
-      // lead lane or shared provider session within a task.
-      if (effectiveRole === "lead" || input.reuseSession) {
-        const conflicting = this.db
-          .select({ id: runs.id, alias: runs.alias, status: runs.status })
-          .from(runs)
-          .where(
-            and(
-              eq(runs.taskId, taskId),
-              eq(runs.alias, alias),
-              isNull(runs.supersededByRewindId),
-              inArray(runs.status, ["queued", "starting", "running"]),
-            ),
-          )
-          .get();
-        if (conflicting) {
+      if (parentRun && settings.delegationPolicy === "same_model") {
+        if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
           throw new VaelError(
             "CONFLICT",
-            `Run '${conflicting.id}' (alias '${conflicting.alias}') is still '${conflicting.status}'. Wait for it to finish or cancel it before starting another run on the same session.`,
+            `Delegation policy is 'same_model': delegated runs must use the parent's model (${parentRun.agentId}/${parentRun.model}), not ${effectiveAgentId}/${effectiveModel}.`,
           );
         }
       }
 
-      lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+      const nodeId = input.nodeId
+        ? this.resolveTargetNodeId(input.nodeId)
+        : profile && profile.nodeTags.length > 0
+          ? this.resolveNodeForProfile(undefined, profile.nodeTags)
+          : this.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
+      const executor = this.getOnlineExecutor(nodeId);
+      const runId = createPrefixedId("run");
+      const dispatchId = createPrefixedId("dsp");
+      const alias = input.alias ?? profile?.id ?? effectiveRole;
+      const now = Date.now();
 
-      // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
-      if (input.reuseSession && !internalOptions?.forkFromSessionId) {
-        const existingSession = this.db
-          .select()
-          .from(providerSessions)
-          .where(
-            and(
-              eq(providerSessions.taskId, taskId),
-              eq(providerSessions.nodeId, nodeId),
-              eq(providerSessions.alias, alias),
-              eq(providerSessions.agentId, effectiveAgentId),
-              eq(providerSessions.model, effectiveModel),
-            ),
-          )
-          .get();
+      const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
+      const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
+      const effectivePermissionMode: PermissionMode =
+        input.permissionMode ??
+        (effectiveReadOnly ? "ask" : profile?.permissionMode) ??
+        (agentCfg?.permissionMode as PermissionMode) ??
+        "auto_edits";
+      const effectiveProviderOptions: Record<string, string> = {
+        ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
+        ...(profile?.providerOptions ?? {}),
+        ...(input.providerOptions ?? {}),
+      };
 
-        if (existingSession) {
-          resumeProviderSessionId = existingSession.providerSessionId;
-          const delta = this.buildDeltaHandoffForSession(
-            taskId,
-            task.title,
-            existingSession.syncedUntilSeq,
-            runId,
-          );
-          if (delta) {
-            deltaContextMd = delta.markdown;
-            handoffMeta = delta.metadata;
+      let lease!: PortLease;
+      let resumeProviderSessionId: string | null = null;
+      let deltaContextMd: string | null = null;
+      let handoffMeta: ProviderHandoffMetadata | null = null;
+      const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
+      const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
+      if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
+        );
+      }
+      const emitted: VaelEvent[] = [];
+      // Registered in memory only after the admission transaction commits (no leaked tokens).
+      const runToken = this.mintRunTokenValue();
+      const runTokenHash = hashRunToken(runToken);
+
+      this.sqlite.transaction(() => {
+        // Single-active invariant: never allow concurrent in-flight runs to collide on the same
+        // lead lane or shared provider session within a task.
+        if (effectiveRole === "lead" || input.reuseSession) {
+          const conflicting = this.db
+            .select({ id: runs.id, alias: runs.alias, status: runs.status })
+            .from(runs)
+            .where(
+              and(
+                eq(runs.taskId, taskId),
+                eq(runs.alias, alias),
+                isNull(runs.supersededByRewindId),
+                inArray(runs.status, [...LIVE_RUN_STATUSES]),
+              ),
+            )
+            .get();
+          if (conflicting) {
+            throw new VaelError(
+              "CONFLICT",
+              `Run '${conflicting.id}' (alias '${conflicting.alias}') is still '${conflicting.status}'. Wait for it to finish or cancel it before starting another run on the same session.`,
+            );
           }
-        } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
-          // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
-          const fullHandoff = this.buildFullHandoffForTask(taskId, task.title, runId);
-          if (fullHandoff) {
-            deltaContextMd = fullHandoff.markdown;
-            handoffMeta = fullHandoff.metadata;
+        }
+
+        lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+
+        // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
+        if (input.reuseSession && !internalOptions?.forkFromSessionId) {
+          const existingSession = this.db
+            .select()
+            .from(providerSessions)
+            .where(
+              and(
+                eq(providerSessions.taskId, taskId),
+                eq(providerSessions.nodeId, nodeId),
+                eq(providerSessions.alias, alias),
+                eq(providerSessions.agentId, effectiveAgentId),
+                eq(providerSessions.model, effectiveModel),
+              ),
+            )
+            .get();
+
+          if (existingSession) {
+            resumeProviderSessionId = existingSession.providerSessionId;
+            const delta = this.buildDeltaHandoffForSession(
+              taskId,
+              task.title,
+              existingSession.syncedUntilSeq,
+              runId,
+            );
+            if (delta) {
+              deltaContextMd = delta.markdown;
+              handoffMeta = delta.metadata;
+            }
+          } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
+            // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
+            const fullHandoff = this.buildFullHandoffForTask(taskId, task.title, runId);
+            if (fullHandoff) {
+              deltaContextMd = fullHandoff.markdown;
+              handoffMeta = fullHandoff.metadata;
+            }
           }
         }
-      }
 
-      if (!deltaContextMd && internalOptions?.initialDeltaContextMd) {
-        deltaContextMd = internalOptions.initialDeltaContextMd;
-      }
-
-      this.db
-        .insert(runs)
-        .values({
-          id: runId,
-          taskId,
-          nodeId,
-          parentRunId: input.parentRunId ?? null,
-          retriedFromRunId: input.retriedFromRunId ?? null,
-          profileId: profile?.id ?? null,
-          alias,
-          role: effectiveRole,
-          triggerKind: effectiveTriggerKind,
-          agentId: effectiveAgentId,
-          model: effectiveModel,
-          cwdScope: input.cwdScope ?? ".",
-          prompt: input.prompt,
-          permissionMode: effectivePermissionMode,
-          readOnly: effectiveReadOnly ? 1 : 0,
-          providerOptionsJson: JSON.stringify(effectiveProviderOptions),
-          providerSessionId: resumeProviderSessionId,
-          providerCursorBefore: null,
-          supersededByRewindId: null,
-          currentDispatchId: dispatchId,
-          status: "starting",
-          waitingForRunIdsJson: "[]",
-          resumeNote: null,
-          summary: null,
-          errorMessage: null,
-          interruptedReason: null,
-          runTokenHash,
-          lastNodeEventSeq: 0,
-          tokenUsageJson: null,
-          createdAt: now,
-          startedAt: now,
-          endedAt: null,
-        })
-        .run();
-
-      // Bind attachments atomically inside the same transaction as the run creation
-      for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
-        const existingAtt = this.db
-          .select()
-          .from(attachments)
-          .where(eq(attachments.id, attId))
-          .get();
-        if (!existingAtt) {
-          throw new VaelError("NOT_FOUND", `Attachment '${attId}' not found`);
-        }
-        if (existingAtt.taskId !== null && existingAtt.taskId !== taskId) {
-          throw new VaelError(
-            "CONFLICT",
-            `Attachment '${attId}' belongs to a different task and cannot be attached here`,
-          );
+        if (!deltaContextMd && internalOptions?.initialDeltaContextMd) {
+          deltaContextMd = internalOptions.initialDeltaContextMd;
         }
 
-        if (existingAtt.runId === null) {
-          const workspaceRelPath =
-            existingAtt.workspaceRelPath ??
-            buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
-          this.db
-            .update(attachments)
-            .set({
-              taskId,
-              runId,
-              workspaceRelPath,
-            })
-            .where(eq(attachments.id, existingAtt.id))
-            .run();
-          boundAttachments.push({
-            record: this.mapAttachmentRow({
-              ...existingAtt,
-              taskId,
-              runId,
-              workspaceRelPath,
-            }),
-            storageRelPath: existingAtt.storageRelPath,
-          });
-        } else {
-          // Reuse within the same task (e.g. retry or rewind): create a lightweight metadata reference
-          // pointing at the same stored file and workspace path without duplicating bytes on disk.
-          const clonedId = createPrefixedId("att");
-          const workspaceRelPath =
-            existingAtt.workspaceRelPath ??
-            buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
-          const clonedRow = {
-            id: clonedId,
+        this.db
+          .insert(runs)
+          .values({
+            id: runId,
             taskId,
-            runId,
-            kind: existingAtt.kind,
-            source: existingAtt.source,
-            name: existingAtt.name,
-            mimeType: existingAtt.mimeType,
-            sizeBytes: existingAtt.sizeBytes,
-            sha256: existingAtt.sha256,
-            storageRelPath: existingAtt.storageRelPath,
-            workspaceRelPath,
-            lineCount: existingAtt.lineCount,
-            previewText: existingAtt.previewText,
-            createdAt: now + attIdx,
-          };
-          this.db.insert(attachments).values(clonedRow).run();
-          boundAttachments.push({
-            record: this.mapAttachmentRow(clonedRow),
-            storageRelPath: existingAtt.storageRelPath,
-          });
-        }
-      }
-
-      this.db
-        .update(tasks)
-        .set({
-          status: "active",
-          ...(effectiveRole === "lead"
-            ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
-            : {}),
-          updatedAt: now,
-        })
-        .where(eq(tasks.id, taskId))
-        .run();
-
-      emitted.push(
-        this.insertEventInTx({
-          taskId,
-          runId,
-          nodeId,
-          type: "run.started",
-          payload: {
-            runId,
-            dispatchId,
+            nodeId,
             parentRunId: input.parentRunId ?? null,
+            retriedFromRunId: input.retriedFromRunId ?? null,
             profileId: profile?.id ?? null,
             alias,
             role: effectiveRole,
+            triggerKind: effectiveTriggerKind,
             agentId: effectiveAgentId,
             model: effectiveModel,
             cwdScope: input.cwdScope ?? ".",
-            providerOptions: effectiveProviderOptions,
-            resumedSession: resumeProviderSessionId !== null,
-            hasDeltaContext: deltaContextMd !== null,
-            ...(boundAttachments.length > 0
-              ? { attachments: boundAttachments.map((a) => a.record) }
+            prompt: input.prompt,
+            permissionMode: effectivePermissionMode,
+            readOnly: effectiveReadOnly ? 1 : 0,
+            providerOptionsJson: JSON.stringify(effectiveProviderOptions),
+            providerSessionId: resumeProviderSessionId,
+            providerCursorBefore: null,
+            supersededByRewindId: null,
+            currentDispatchId: dispatchId,
+            status: "starting",
+            waitingForRunIdsJson: "[]",
+            resumeNote: null,
+            summary: null,
+            errorMessage: null,
+            interruptedReason: null,
+            runTokenHash,
+            lastNodeEventSeq: 0,
+            tokenUsageJson: null,
+            createdAt: now,
+            startedAt: now,
+            endedAt: null,
+          })
+          .run();
+
+        // Bind attachments atomically inside the same transaction as the run creation
+        for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
+          const existingAtt = this.db
+            .select()
+            .from(attachments)
+            .where(eq(attachments.id, attId))
+            .get();
+          if (!existingAtt) {
+            throw new VaelError("NOT_FOUND", `Attachment '${attId}' not found`);
+          }
+          if (existingAtt.taskId !== null && existingAtt.taskId !== taskId) {
+            throw new VaelError(
+              "CONFLICT",
+              `Attachment '${attId}' belongs to a different task and cannot be attached here`,
+            );
+          }
+
+          if (existingAtt.runId === null) {
+            const workspaceRelPath =
+              existingAtt.workspaceRelPath ??
+              buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+            this.db
+              .update(attachments)
+              .set({
+                taskId,
+                runId,
+                workspaceRelPath,
+              })
+              .where(eq(attachments.id, existingAtt.id))
+              .run();
+            boundAttachments.push({
+              record: this.mapAttachmentRow({
+                ...existingAtt,
+                taskId,
+                runId,
+                workspaceRelPath,
+              }),
+              storageRelPath: existingAtt.storageRelPath,
+            });
+          } else {
+            // Reuse within the same task (e.g. retry or rewind): create a lightweight metadata reference
+            // pointing at the same stored file and workspace path without duplicating bytes on disk.
+            const clonedId = createPrefixedId("att");
+            const workspaceRelPath =
+              existingAtt.workspaceRelPath ??
+              buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+            const clonedRow = {
+              id: clonedId,
+              taskId,
+              runId,
+              kind: existingAtt.kind,
+              source: existingAtt.source,
+              name: existingAtt.name,
+              mimeType: existingAtt.mimeType,
+              sizeBytes: existingAtt.sizeBytes,
+              sha256: existingAtt.sha256,
+              storageRelPath: existingAtt.storageRelPath,
+              workspaceRelPath,
+              lineCount: existingAtt.lineCount,
+              previewText: existingAtt.previewText,
+              createdAt: now + attIdx,
+            };
+            this.db.insert(attachments).values(clonedRow).run();
+            boundAttachments.push({
+              record: this.mapAttachmentRow(clonedRow),
+              storageRelPath: existingAtt.storageRelPath,
+            });
+          }
+        }
+
+        this.db
+          .update(tasks)
+          .set({
+            status: "active",
+            ...(effectiveRole === "lead"
+              ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
               : {}),
-            ...(handoffMeta ? { handoff: handoffMeta } : {}),
-          },
-          now,
-        }),
-      );
-    })();
+            updatedAt: now,
+          })
+          .where(eq(tasks.id, taskId))
+          .run();
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId,
+            runId,
+            nodeId,
+            type: "run.started",
+            payload: {
+              runId,
+              dispatchId,
+              parentRunId: input.parentRunId ?? null,
+              profileId: profile?.id ?? null,
+              alias,
+              role: effectiveRole,
+              agentId: effectiveAgentId,
+              model: effectiveModel,
+              cwdScope: input.cwdScope ?? ".",
+              providerOptions: effectiveProviderOptions,
+              resumedSession: resumeProviderSessionId !== null,
+              hasDeltaContext: deltaContextMd !== null,
+              ...(boundAttachments.length > 0
+                ? { attachments: boundAttachments.map((a) => a.record) }
+                : {}),
+              ...(handoffMeta ? { handoff: handoffMeta } : {}),
+            },
+            now,
+          }),
+        );
+      })();
+
+      return {
+        task,
+        settings,
+        effectiveAgentId,
+        effectiveModel,
+        nodeId,
+        executor,
+        runId,
+        dispatchId,
+        alias,
+        agentCfg,
+        effectiveReadOnly,
+        effectivePermissionMode,
+        effectiveProviderOptions,
+        lease,
+        resumeProviderSessionId,
+        deltaContextMd,
+        boundAttachments,
+        emitted,
+        runToken,
+      };
+    });
+    const {
+      task,
+      settings,
+      effectiveAgentId,
+      effectiveModel,
+      nodeId,
+      executor,
+      runId,
+      dispatchId,
+      alias,
+      agentCfg,
+      effectiveReadOnly,
+      effectivePermissionMode,
+      effectiveProviderOptions,
+      lease,
+      resumeProviderSessionId,
+      deltaContextMd,
+      boundAttachments,
+      emitted,
+      runToken,
+    } = admission;
+    this.issueRunToken({ taskId, runId, dispatchId, nodeId }, runToken);
+    // Broadcast right after commit: the run must be visible even if dispatch fails below.
+    this.emitEvents(emitted);
+
+    try {
+      return await this.dispatchAdmittedRun({
+        taskId,
+        input,
+        internalOptions,
+        task,
+        settings,
+        effectiveAgentId,
+        effectiveModel,
+        nodeId,
+        executor,
+        runId,
+        dispatchId,
+        alias,
+        agentCfg,
+        effectiveReadOnly,
+        effectivePermissionMode,
+        effectiveProviderOptions,
+        lease,
+        resumeProviderSessionId,
+        deltaContextMd,
+        boundAttachments,
+        runToken,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.failRunIfCurrent(runId, dispatchId, `Run dispatch failed: ${msg}`);
+      throw err;
+    }
+  }
+
+  private isDispatchCurrent(runId: string, dispatchId: string): boolean {
+    if (!this.sqlite.open) return false;
+    const row = this.db
+      .select({ currentDispatchId: runs.currentDispatchId, status: runs.status })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .get();
+    return Boolean(row && row.currentDispatchId === dispatchId && !isTerminalRunStatus(row.status));
+  }
+
+  /**
+   * Post-admission dispatch: prepares the workspace, composes the prompt, and hands the run to its
+   * node. Any error thrown here is converted into a failed run by `startRun`.
+   */
+  private async dispatchAdmittedRun(admitted: {
+    taskId: string;
+    input: StartRunInput;
+    internalOptions?: StartRunInternalOptions;
+    task: typeof tasks.$inferSelect;
+    settings: GlobalSettings;
+    effectiveAgentId: string;
+    effectiveModel: string;
+    nodeId: string;
+    executor: NodeExecutor;
+    runId: string;
+    dispatchId: string;
+    alias: string;
+    agentCfg: ReturnType<VaelControlPlane["getAgentConfigRow"]>;
+    effectiveReadOnly: boolean;
+    effectivePermissionMode: PermissionMode;
+    effectiveProviderOptions: Record<string, string>;
+    lease: PortLease;
+    resumeProviderSessionId: string | null;
+    deltaContextMd: string | null;
+    boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }>;
+    runToken: string;
+  }): Promise<RunRecord> {
+    const {
+      taskId,
+      input,
+      internalOptions,
+      task,
+      settings,
+      effectiveAgentId,
+      effectiveModel,
+      nodeId,
+      executor,
+      runId,
+      dispatchId,
+      alias,
+      agentCfg,
+      effectiveReadOnly,
+      effectivePermissionMode,
+      effectiveProviderOptions,
+      lease,
+      resumeProviderSessionId,
+      deltaContextMd,
+      boundAttachments,
+      runToken,
+    } = admitted;
 
     await executor.ensureTaskWorkspace({
       taskId,
@@ -5000,8 +5211,6 @@ export class VaelControlPlane {
         );
       }
     }
-
-    this.emitEvents(emitted);
 
     const env: Record<string, string> = {
       VAEL_TASK_ID: taskId,
@@ -5137,21 +5346,28 @@ export class VaelControlPlane {
       unackedDeltaCount: 0,
     });
 
+    // The run may have been cancelled (e.g. task closed or rewound) while we were preparing.
+    if (!this.isDispatchCurrent(runId, dispatchId)) {
+      return this.getRun(runId);
+    }
+
     if (executor.startRun) {
       // Detached asynchronous execution on WS execution node (survives hub restarts)
-      try {
-        await executor.startRun(runRequest);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await this.failRunIfCurrent(runId, dispatchId, msg);
-        throw err;
+      await executor.startRun(runRequest);
+      if (!this.isDispatchCurrent(runId, dispatchId)) {
+        // Cancelled while the node was accepting the run: stop the freshly started agent.
+        await executor.cancelRun(runId).catch((err: unknown) => {
+          this.logger.warn({ err, runId }, "Failed to stop run cancelled during dispatch");
+        });
       }
     } else {
-      const execPromise = this.driveInProcessRunExecution(executor, runRequest);
+      const execPromise = KeyedAsyncLock.detached(() =>
+        this.driveInProcessRunExecution(executor, runRequest),
+      );
       this.activeRunPromises.set(runId, execPromise);
       void execPromise.finally(() => {
         this.activeRunPromises.delete(runId);
-        void this.maybeWakeWaitingParents(taskId);
+        this.runDetached(() => this.maybeWakeWaitingParents(taskId));
       });
     }
 
@@ -5216,52 +5432,19 @@ export class VaelControlPlane {
       if (
         !current ||
         current.currentDispatchId !== dispatchId ||
-        current.status === "failed" ||
-        current.status === "cancelled" ||
-        current.status === "completed"
+        isTerminalRunStatus(current.status)
       ) {
         return;
       }
       const ctx = this.getOrRehydrateRunContext(current);
       const now = Date.now();
       const transcriptJson = this.buildTranscriptJson(ctx);
-      const emitted: VaelEvent[] = [];
-      this.sqlite.transaction(() => {
-        this.db
-          .update(runs)
-          .set({
-            status: "failed",
-            transcriptJson,
-            errorMessage: msg,
-            runTokenHash: null,
-            endedAt: now,
-          })
-          .where(eq(runs.id, runId))
-          .run();
-        if (current.role === "lead") {
-          this.db
-            .update(tasks)
-            .set({ status: "failed", updatedAt: now })
-            .where(eq(tasks.id, current.taskId))
-            .run();
-        }
-        emitted.push(
-          this.insertEventInTx({
-            taskId: current.taskId,
-            runId: current.id,
-            nodeId: current.nodeId,
-            type: "run.failed",
-            payload: { runId: current.id, alias: current.alias, error: msg },
-            now,
-          }),
-        );
-      })();
-      this.clearPendingPermissionsForRun(runId);
-      this.revokeTokensForRun(runId);
-      this.runContexts.delete(runId);
-      this.resolveRunWaiters(runId);
-      this.emitEvents(emitted);
-      void this.maybeWakeWaitingParents(current.taskId);
+      const event = this.sqlite.transaction(() =>
+        this.settleFailedRunInTx(current, { message: msg, transcriptJson, now }),
+      )();
+      this.releaseRunResources(runId);
+      this.emitEvents([event]);
+      this.runDetached(() => this.maybeWakeWaitingParents(current.taskId));
     });
   }
 
@@ -5508,17 +5691,18 @@ export class VaelControlPlane {
                   ? "waiting_children"
                   : "completed";
 
+          const isSuspended =
+            nextStatus === "waiting_decision" || nextStatus === "waiting_children";
           this.db
             .update(runs)
             .set({
-              status: nextStatus,
+              ...(isSuspended
+                ? { status: nextStatus, runTokenHash: null, endedAt: null }
+                : terminalRunPatch(nextStatus === "cancelled" ? "cancelled" : "completed", now)),
               summary: summary || fresh.summary,
               transcriptJson,
               providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
-              runTokenHash: null,
               ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
-              endedAt:
-                nextStatus === "waiting_decision" || nextStatus === "waiting_children" ? null : now,
             })
             .where(eq(runs.id, runId))
             .run();
@@ -5580,37 +5764,11 @@ export class VaelControlPlane {
           ) {
             return;
           }
-          this.db
-            .update(runs)
-            .set({
-              status: "failed",
-              transcriptJson,
-              errorMessage: ev.message,
-              runTokenHash: null,
-              waitingForRunIdsJson: "[]",
-              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
-              endedAt: now,
-            })
-            .where(eq(runs.id, runId))
-            .run();
-          if (current.role === "lead") {
-            this.db
-              .update(tasks)
-              .set({ status: "failed", updatedAt: now })
-              .where(eq(tasks.id, current.taskId))
-              .run();
-          }
           emitted.push(
-            this.insertEventInTx({
-              taskId: current.taskId,
-              runId,
-              nodeId: current.nodeId,
-              type: "run.failed",
-              payload: {
-                runId,
-                alias: current.alias,
-                error: ev.message,
-              },
+            this.settleFailedRunInTx(fresh, {
+              message: ev.message,
+              transcriptJson,
+              lastNodeEventSeq: nodeEventSeq,
               now,
             }),
           );
@@ -5623,10 +5781,7 @@ export class VaelControlPlane {
       }
 
       if (isSettled) {
-        this.clearPendingPermissionsForRun(runId);
-        this.revokeTokensForRun(runId);
-        this.runContexts.delete(runId);
-        this.resolveRunWaiters(runId);
+        this.releaseRunResources(runId);
       }
 
       this.emitEvents(emitted);
@@ -5649,8 +5804,9 @@ export class VaelControlPlane {
       }
     }
 
-    if (wakeTaskId) {
-      void this.maybeWakeWaitingParents(wakeTaskId);
+    const taskToWake: string | null = wakeTaskId;
+    if (taskToWake) {
+      this.runDetached(() => this.maybeWakeWaitingParents(taskToWake));
     }
   }
 
@@ -5696,7 +5852,7 @@ export class VaelControlPlane {
     const dbActiveRuns = this.db
       .select()
       .from(runs)
-      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, ["queued", "starting", "running"])))
+      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
       .all();
 
     const interruptedRunIds: string[] = [];
@@ -5742,8 +5898,7 @@ export class VaelControlPlane {
           if (executor.ackRunEvents && res.latestEventSeq > 0) {
             const refreshed = this.db.select().from(runs).where(eq(runs.id, dbRun.id)).get();
             const isTerminal =
-              res.status === "finished" ||
-              (refreshed && !["queued", "starting", "running"].includes(refreshed.status));
+              res.status === "finished" || (refreshed && !isLiveRunStatus(refreshed.status));
             await executor
               .ackRunEvents({
                 runId: dbRun.id,
@@ -5775,7 +5930,7 @@ export class VaelControlPlane {
       for (const reported of reportedRuns) {
         if (reported.status !== "finished") continue;
         const dbRun = this.db.select().from(runs).where(eq(runs.id, reported.runId)).get();
-        if (!dbRun || !["queued", "starting", "running"].includes(dbRun.status)) {
+        if (!dbRun || !isLiveRunStatus(dbRun.status)) {
           await executor
             .ackRunEvents({
               runId: reported.runId,
@@ -5795,7 +5950,7 @@ export class VaelControlPlane {
       this.getSettings().autoResumeInterruptedRuns
     ) {
       for (const runId of interruptedRunIds) {
-        void this.maybeAutoResumeInterruptedRun(runId);
+        this.runDetached(() => this.maybeAutoResumeInterruptedRun(runId));
       }
     }
   }
@@ -5921,7 +6076,7 @@ export class VaelControlPlane {
     if (!current) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
-    if (!["queued", "starting", "running"].includes(current.status)) {
+    if (!isLiveRunStatus(current.status)) {
       const attMap = this.getAttachmentsByRunIds([current.id]);
       return this.mapRunRow(current, true, attMap.get(current.id) ?? []);
     }
@@ -5999,52 +6154,53 @@ export class VaelControlPlane {
   }
 
   async cancelRun(runId: string): Promise<RunRecord> {
-    const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!run) {
+    const initial = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!initial) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
-    this.clearPendingPermissionsForRun(runId);
-    this.revokeTokensForRun(runId);
-    const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    const existingCtx =
-      this.runContexts.get(runId) ??
-      (!run.transcriptJson && (run.status === "running" || run.status === "starting")
-        ? this.getOrRehydrateRunContext(run)
-        : null);
-    const transcriptJson = existingCtx ? this.buildTranscriptJson(existingCtx) : run.transcriptJson;
-    this.sqlite.transaction(() => {
-      this.db
-        .update(runs)
-        .set({
-          status: "cancelled",
-          transcriptJson,
-          currentDispatchId: null,
-          runTokenHash: null,
-          endedAt: now,
-        })
-        .where(eq(runs.id, runId))
-        .run();
-      emitted.push(
-        this.insertEventInTx({
+
+    const cancelled = await this.withTaskLock(initial.taskId, async () => {
+      const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
+      // Terminal runs are immutable: cancelling an already settled run is a no-op.
+      if (!run || isTerminalRunStatus(run.status)) return null;
+
+      const now = Date.now();
+      const existingCtx =
+        this.runContexts.get(runId) ??
+        (!run.transcriptJson && (run.status === "running" || run.status === "starting")
+          ? this.getOrRehydrateRunContext(run)
+          : null);
+      const transcriptJson = existingCtx
+        ? this.buildTranscriptJson(existingCtx)
+        : run.transcriptJson;
+      const event = this.sqlite.transaction(() => {
+        this.db
+          .update(runs)
+          .set({ ...terminalRunPatch("cancelled", now), transcriptJson })
+          .where(eq(runs.id, runId))
+          .run();
+        return this.insertEventInTx({
           taskId: run.taskId,
           runId,
           nodeId: run.nodeId,
           type: "run.cancelled",
           payload: { runId },
           now,
-        }),
-      );
-    })();
-    this.runContexts.delete(runId);
-    this.resolveRunWaiters(runId);
-    this.emitEvents(emitted);
+        });
+      })();
+      this.releaseRunResources(runId);
+      this.emitEvents([event]);
+      return run;
+    });
 
-    const executor = this.executors.get(run.nodeId);
-    if (executor) {
-      await executor.cancelRun(runId);
+    if (cancelled) {
+      // Stop the agent process outside the task lock: remote cancellation may take a while.
+      const executor = this.executors.get(cancelled.nodeId);
+      if (executor) {
+        await executor.cancelRun(runId);
+      }
+      this.runDetached(() => this.maybeWakeWaitingParents(cancelled.taskId));
     }
-    void this.maybeWakeWaitingParents(run.taskId);
     return this.getRun(runId);
   }
 
@@ -6599,7 +6755,7 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
 
-    return this.taskLock.withLock(`task:${initialTarget.taskId}`, async () => {
+    return this.withTaskLock(initialTarget.taskId, async () => {
       const target = this.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (!target) {
         throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
@@ -6630,7 +6786,7 @@ export class VaelControlPlane {
           and(
             eq(runs.taskId, task.id),
             isNull(runs.supersededByRewindId),
-            inArray(runs.status, ["queued", "starting", "running"]),
+            inArray(runs.status, [...LIVE_RUN_STATUSES]),
           ),
         )
         .all();
@@ -6839,7 +6995,7 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Rewind '${rewindId}' not found`);
     }
 
-    return this.taskLock.withLock(`task:${initial.taskId}`, async () => {
+    return this.withTaskLock(initial.taskId, async () => {
       const row = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
       if (!row) {
         throw new VaelError("NOT_FOUND", `Rewind '${rewindId}' not found`);
@@ -6860,7 +7016,7 @@ export class VaelControlPlane {
           and(
             eq(runs.taskId, row.taskId),
             isNull(runs.supersededByRewindId),
-            inArray(runs.status, ["queued", "starting", "running"]),
+            inArray(runs.status, [...LIVE_RUN_STATUSES]),
           ),
         )
         .all();
@@ -7094,7 +7250,7 @@ export class VaelControlPlane {
 
   private async maybeWakeWaitingParents(taskId: string): Promise<void> {
     if (!this.sqlite.open) return;
-    await this.taskLock.withLock(`wake:${taskId}`, async () => {
+    await this.withTaskLock(taskId, async () => {
       if (!this.sqlite.open) return;
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task || task.status === "completed" || task.status === "killed") return;
@@ -7137,12 +7293,7 @@ export class VaelControlPlane {
           claimed = true;
           this.db
             .update(runs)
-            .set({
-              status: "completed",
-              waitingForRunIdsJson: "[]",
-              currentDispatchId: null,
-              endedAt: fresh.endedAt ?? now,
-            })
+            .set(terminalRunPatch("completed", fresh.endedAt ?? now))
             .where(eq(runs.id, parent.id))
             .run();
 
@@ -7308,86 +7459,108 @@ export class VaelControlPlane {
     decisionId: string,
     input: RespondDecisionInput,
   ): Promise<{ decision: DecisionRecord; resumedRun: RunRecord | null }> {
-    const existing = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
-    if (!existing) {
+    const initialDecision = this.db
+      .select({ taskId: decisions.taskId })
+      .from(decisions)
+      .where(eq(decisions.id, decisionId))
+      .get();
+    if (!initialDecision) {
       throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
     }
-    if (existing.status !== "pending") {
-      throw new VaelError("CONFLICT", `Decision '${decisionId}' is already '${existing.status}'`);
-    }
-    if (!input.selectedOption && !input.answerText) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "Either selectedOption or answerText must be provided",
-      );
-    }
 
-    const originalRun = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
-    const now = Date.now();
-    const emitted: VaelEvent[] = [];
-
-    this.sqlite.transaction(() => {
-      this.db
-        .update(decisions)
-        .set({
-          status: "answered",
-          selectedOption: input.selectedOption ?? null,
-          answerText: input.answerText ?? null,
-          answeredAt: now,
-        })
-        .where(eq(decisions.id, decisionId))
-        .run();
-
-      const remainingPending = this.db
-        .select()
-        .from(decisions)
-        .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
-        .all();
-
-      if (remainingPending.length === 0) {
-        this.db
-          .update(tasks)
-          .set({ status: "active", updatedAt: now })
-          .where(eq(tasks.id, existing.taskId))
-          .run();
+    // Answer atomically under the task lock so concurrent answers cannot both resume the run.
+    const { existing, originalRun } = await this.withTaskLock(initialDecision.taskId, async () => {
+      const existing = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+      }
+      if (existing.status !== "pending") {
+        throw new VaelError("CONFLICT", `Decision '${decisionId}' is already '${existing.status}'`);
+      }
+      if (!input.selectedOption && !input.answerText) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          "Either selectedOption or answerText must be provided",
+        );
       }
 
-      if (originalRun && originalRun.status === "waiting_decision") {
-        this.db
-          .update(runs)
-          .set({ status: "completed", currentDispatchId: null, endedAt: now })
-          .where(eq(runs.id, originalRun.id))
-          .run();
-      }
+      const originalRun = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
+      const now = Date.now();
+      const emitted: VaelEvent[] = [];
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId: existing.taskId,
-          runId: existing.runId,
-          nodeId: originalRun?.nodeId ?? null,
-          type: "decision.answered",
-          payload: {
-            decisionId,
-            title: existing.title,
+      this.sqlite.transaction(() => {
+        this.db
+          .update(decisions)
+          .set({
+            status: "answered",
             selectedOption: input.selectedOption ?? null,
             answerText: input.answerText ?? null,
-          },
-          now,
-        }),
-      );
-    })();
+            answeredAt: now,
+          })
+          .where(eq(decisions.id, decisionId))
+          .run();
 
-    this.emitEvents(emitted);
+        const remainingPending = this.db
+          .select()
+          .from(decisions)
+          .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
+          .all();
+
+        const taskStatusRow = this.db
+          .select({ status: tasks.status })
+          .from(tasks)
+          .where(eq(tasks.id, existing.taskId))
+          .get();
+        if (
+          remainingPending.length === 0 &&
+          taskStatusRow &&
+          !isClosedTaskStatus(taskStatusRow.status)
+        ) {
+          this.db
+            .update(tasks)
+            .set({ status: "active", updatedAt: now })
+            .where(eq(tasks.id, existing.taskId))
+            .run();
+        }
+
+        if (originalRun && originalRun.status === "waiting_decision") {
+          this.db
+            .update(runs)
+            .set(terminalRunPatch("completed", now))
+            .where(eq(runs.id, originalRun.id))
+            .run();
+        }
+
+        emitted.push(
+          this.insertEventInTx({
+            taskId: existing.taskId,
+            runId: existing.runId,
+            nodeId: originalRun?.nodeId ?? null,
+            type: "decision.answered",
+            payload: {
+              decisionId,
+              title: existing.title,
+              selectedOption: input.selectedOption ?? null,
+              answerText: input.answerText ?? null,
+            },
+            now,
+          }),
+        );
+      })();
+
+      this.emitEvents(emitted);
+      return { existing, originalRun };
+    });
 
     // If the original turn is still winding down (in-process or remote WS node), wait briefly
     // for graceful exit and cancel it if it stayed open so the resumed run never races it.
-    if (originalRun && ["queued", "starting", "running"].includes(originalRun.status)) {
+    if (originalRun && isLiveRunStatus(originalRun.status)) {
       await Promise.race([
         this.waitForRun(existing.runId).catch(() => undefined),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
       ]);
       const latestOriginal = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
-      if (latestOriginal && ["queued", "starting", "running"].includes(latestOriginal.status)) {
+      if (latestOriginal && isLiveRunStatus(latestOriginal.status)) {
         await this.cancelRun(existing.runId);
       }
     } else {
@@ -7562,7 +7735,7 @@ export class VaelControlPlane {
   // --- Close & Burn-After-Use GC ---
 
   async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
-    return this.taskLock.withLock(taskId, async () => {
+    return this.withTaskLock(taskId, async () => {
       const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -7654,13 +7827,7 @@ export class VaelControlPlane {
               : liveRun.transcriptJson;
             this.db
               .update(runs)
-              .set({
-                status: "cancelled",
-                transcriptJson,
-                currentDispatchId: null,
-                runTokenHash: null,
-                endedAt: now,
-              })
+              .set({ ...terminalRunPatch("cancelled", now), transcriptJson })
               .where(eq(runs.id, liveRun.id))
               .run();
             this.runContexts.delete(liveRun.id);
@@ -7748,6 +7915,9 @@ export class VaelControlPlane {
         );
       })();
 
+      for (const liveRun of liveRuns) {
+        this.releaseRunResources(liveRun.id);
+      }
       this.emitEvents(emitted);
       await this.flushOutbox();
       for (const executor of this.executors.values()) {
@@ -7851,14 +8021,56 @@ export class VaelControlPlane {
     }));
   }
 
+  /**
+   * Delivers due outbox commands. Each node has its own delivery lock, so a slow or hung node never
+   * blocks command delivery to other nodes; commands for the same node stay strictly ordered.
+   */
   async flushOutbox(): Promise<number> {
-    return this.outboxLock.withLock("global-outbox", async () => {
+    if (!this.sqlite.open) return 0;
+    const dueNodeIds = this.db
+      .selectDistinct({ nodeId: outboxCommands.nodeId })
+      .from(outboxCommands)
+      .where(
+        and(
+          inArray(outboxCommands.status, ["pending", "failed"]),
+          lte(outboxCommands.nextRetryAt, Date.now()),
+        ),
+      )
+      .all()
+      .map((r) => r.nodeId);
+    const acked = await Promise.all(dueNodeIds.map((nodeId) => this.flushNodeOutbox(nodeId)));
+    return acked.reduce((sum, n) => sum + n, 0);
+  }
+
+  /**
+   * Commands left `in_flight` by a crashed or killed daemon would never be retried, because only
+   * `pending`/`failed` commands are picked up. On startup no delivery can be in progress, so they are
+   * safely re-queued (delivery is at-least-once; node commands are idempotent).
+   */
+  private recoverInFlightOutboxCommands(): number {
+    const now = Date.now();
+    const res = this.db
+      .update(outboxCommands)
+      .set({ status: "pending", nextRetryAt: now, updatedAt: now })
+      .where(eq(outboxCommands.status, "in_flight"))
+      .run();
+    if (res.changes > 0) {
+      this.logger.warn({ count: res.changes }, "Re-queued in-flight outbox commands after restart");
+    }
+    return res.changes;
+  }
+
+  private async flushNodeOutbox(nodeId: string): Promise<number> {
+    return this.outboxLock.withLock(`node:${nodeId}`, async () => {
+      if (!this.sqlite.open) return 0;
       const now = Date.now();
+      // Re-query under the node lock so overlapping flushes never deliver a command twice.
       const pending = this.db
         .select()
         .from(outboxCommands)
         .where(
           and(
+            eq(outboxCommands.nodeId, nodeId),
             inArray(outboxCommands.status, ["pending", "failed"]),
             lte(outboxCommands.nextRetryAt, now),
           ),

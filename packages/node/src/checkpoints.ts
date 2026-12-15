@@ -2,7 +2,6 @@ import { access, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
-  KeyedAsyncLock,
   NodeCaptureCheckpointRequest,
   NodeCaptureCheckpointResult,
   NodeInspectCheckpointDiffRequest,
@@ -13,6 +12,7 @@ import type {
   RewindRepoPreview,
   RunCheckpointRepoSnapshot,
 } from "@vael/shared";
+import type { KeyedAsyncLock } from "@vael/shared/locks";
 import { detectPrimaryRemote, execGit, tryExecGit } from "./git.js";
 import { isGitDirectory } from "./repo-fs.js";
 

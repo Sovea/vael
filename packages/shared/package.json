@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./locks": {
+      "types": "./dist/locks.d.ts",
+      "default": "./dist/locks.js"
     }
   },
   "dependencies": {

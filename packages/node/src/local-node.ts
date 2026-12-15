@@ -8,7 +8,6 @@ import {
   type BrowseDirectoryResult,
   type GlobalSkillRecord,
   type InspectedLocalRepo,
-  KeyedAsyncLock,
   type MountGitStatus,
   type NodeCaptureCheckpointRequest,
   type NodeCaptureCheckpointResult,
@@ -53,6 +52,7 @@ import {
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 import { materializeRunAttachments } from "./attachments.js";
 import {
   captureWorkspaceCheckpoint,
