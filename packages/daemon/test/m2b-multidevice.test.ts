@@ -188,14 +188,9 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       expect(finishedRun.status).toBe("completed");
       expect(finishedRun.summary).toContain("Built iOS app on remote MacBook node!");
 
-      const taskEvents = cp.listEvents({ taskId: task.id });
-      expect(
-        taskEvents.some(
-          (e) =>
-            e.type === "run.delta" &&
-            String(e.payload.text ?? "").includes("Built iOS app on remote MacBook node!"),
-        ),
-      ).toBe(true);
+      expect(finishedRun.transcript?.assistantText).toContain(
+        "Built iOS app on remote MacBook node!",
+      );
 
       // 5. Simulate MacBook lid closed (disconnect) -> kill task -> delayed Outbox GC queued
       await remoteClient.disconnect();

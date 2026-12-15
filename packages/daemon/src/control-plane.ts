@@ -63,6 +63,7 @@ import type {
   RespondPermissionInput,
   RetargetTaskMountInput,
   RewindRunInput,
+  RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
   RunStatus,
@@ -847,6 +848,10 @@ export class VaelControlPlane {
 
   getRun(runId: string): RunRecord {
     return this.services.runs.getRun(runId);
+  }
+
+  getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
+    return this.services.runs.getRunLiveSnapshot(runId);
   }
 
   listRuns(taskId: string): RunRecord[] {

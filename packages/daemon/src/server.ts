@@ -612,6 +612,11 @@ export class VaelServer {
       return c.json({ run }, 201);
     });
 
+    app.get("/api/runs/:runId/live", async (c) => {
+      const snapshot = await this.controlPlane.getRunLiveSnapshot(c.req.param("runId"));
+      return c.json({ snapshot });
+    });
+
     app.post("/api/runs/:runId/cancel", async (c) => {
       const run = await this.controlPlane.cancelRun(c.req.param("runId"));
       return c.json({ run });

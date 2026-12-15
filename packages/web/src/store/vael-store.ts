@@ -14,6 +14,9 @@ import {
   type RepoWithLocations,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RunRecord,
+  type RunStreamMessage,
+  type RunTranscript,
   type StartAgentAuthInput,
   stripMarkdownToPlainText,
   type TaskDetail,
@@ -29,6 +32,7 @@ import {
   syncBrowserAppBadge,
   syncThemeColorMeta,
 } from "../lib/pwa.js";
+import { LiveRunTracker } from "./live-runs.js";
 
 export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "preferences";
 export type NavSection =
@@ -424,6 +428,42 @@ const RUN_EVENTS_MAX_PAGES = 5;
 
 const inFlightRunEventLoads = new Set<string>();
 
+const RUN_SETTLED_EVENT_TYPES = new Set([
+  "run.completed",
+  "run.failed",
+  "run.cancelled",
+  "run.suspended",
+]);
+
+function isLiveRun(run: Pick<RunRecord, "status">): boolean {
+  return run.status === "queued" || run.status === "starting" || run.status === "running";
+}
+
+/** Live run transcripts: `/api/runs/:id/live` snapshots plus `vael.runStream` messages. */
+const liveRuns = new LiveRunTracker({
+  fetchSnapshot: async (runId) => (await vaelApi.getRunLiveSnapshot(runId)).snapshot,
+  publish: (updates) => {
+    useVaelStore.setState((s) => {
+      const next = { ...s.liveTranscripts };
+      for (const [runId, transcript] of Object.entries(updates)) {
+        if (transcript) next[runId] = transcript;
+        else delete next[runId];
+      }
+      return { liveTranscripts: next };
+    });
+  },
+});
+
+/** Drops live transcripts of runs whose record now carries the persisted transcript. */
+function pruneLiveTranscripts(tasks: TaskDetail[], live: Record<string, RunTranscript>): void {
+  if (Object.keys(live).length === 0) return;
+  for (const task of tasks) {
+    for (const run of task.runs) {
+      if (run.transcript && live[run.id]) liveRuns.forget(run.id);
+    }
+  }
+}
+
 function mergeEventsBySeq(existing: VaelEvent[], incoming: VaelEvent[]): VaelEvent[] {
   if (incoming.length === 0) return existing;
   const bySeq = new Map<number, VaelEvent>();
@@ -479,6 +519,8 @@ interface VaelStoreState {
   events: VaelEvent[];
   loadedTaskEvents: Record<string, boolean>;
   loadedRunEvents: Record<string, boolean>;
+  /** Transcripts of live runs (snapshot + stream), keyed by run id. */
+  liveTranscripts: Record<string, RunTranscript>;
   loadedTaskDetails: Record<string, boolean>;
   loadingOlderRuns: Record<string, boolean>;
   targetRunId: string | null;
@@ -517,6 +559,8 @@ interface VaelStoreState {
   loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
   loadRunEvents: (taskId: string, runId: string, options?: { force?: boolean }) => Promise<void>;
+  /** Loads a run's run-scoped events and, while it is live, tracks its streamed transcript. */
+  loadRunDetail: (taskId: string, run: RunRecord, options?: { force?: boolean }) => void;
   loadTaskTerminals: (taskId: string) => Promise<TerminalSessionRecord[]>;
   createTaskTerminal: (
     taskId: string,
@@ -651,6 +695,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   events: [],
   loadedTaskEvents: {},
   loadedRunEvents: {},
+  liveTranscripts: {},
   loadedTaskDetails: {},
   loadingOlderRuns: {},
   targetRunId: initialRoute.runId ?? null,
@@ -1067,9 +1112,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
       const updatedTask = get().tasks.find((t) => t.id === taskId);
       if (updatedTask) {
+        pruneLiveTranscripts([updatedTask], get().liveTranscripts);
         for (const run of updatedTask.runs) {
           if (!run.transcript) {
-            void get().loadRunEvents(taskId, run.id);
+            get().loadRunDetail(taskId, run);
           }
         }
       }
@@ -1117,6 +1163,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  loadRunDetail(taskId, run, options) {
+    void get().loadRunEvents(taskId, run.id, options);
+    if (isLiveRun(run)) {
+      void liveRuns.load(taskId, run.id, options);
+    }
+  },
+
   async loadRunEvents(taskId, runId, options) {
     if (!options?.force && (get().loadedRunEvents[runId] || inFlightRunEventLoads.has(runId))) {
       return;
@@ -1155,7 +1208,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (task) {
       for (const run of task.runs) {
         if (!run.transcript) {
-          void get().loadRunEvents(taskId, run.id);
+          get().loadRunDetail(taskId, run);
         }
       }
     }
@@ -1319,6 +1372,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
     });
+    pruneLiveTranscripts(get().tasks, get().liveTranscripts);
     syncTrayBadge(get().tasks, get().pendingPermissions.length);
   },
 
@@ -1512,11 +1566,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
               if (!activeTask) return;
               for (const run of activeTask.runs) {
-                if (!run.transcript && (run.status === "running" || run.status === "starting")) {
-                  void get().loadRunEvents(activeTask.id, run.id, { force: true });
+                if (!run.transcript && isLiveRun(run)) {
+                  get().loadRunDetail(activeTask.id, run, { force: true });
                 }
               }
             });
+          // Stream messages sent while disconnected are gone: re-snapshot tracked runs.
+          liveRuns.resyncAll();
           void vaelApi
             .listPendingPermissions()
             .then((res) => set({ pendingPermissions: res.permissions }))
@@ -1551,8 +1607,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                     ? get().tasks.find((t) => t.id === activeId)
                     : undefined;
                   for (const run of activeTask?.runs ?? []) {
-                    if (run.status === "running" || run.status === "starting") {
-                      void get().loadRunEvents(activeTask?.id ?? "", run.id, { force: true });
+                    if (isLiveRun(run)) {
+                      get().loadRunDetail(activeTask?.id ?? "", run, { force: true });
                     }
                   }
                 });
@@ -1616,6 +1672,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             }
             return;
           }
+          if (parsed.method === "vael.runStream" && parsed.params) {
+            const message = parsed.params as RunStreamMessage;
+            if (!liveRuns.isTracking(message.runId) && get().loadedTaskDetails[message.taskId]) {
+              // A run we have not snapshotted yet (e.g. just started): the snapshot covers this
+              // message, later ones apply on top of it.
+              void liveRuns.load(message.taskId, message.runId);
+            }
+            liveRuns.handleStream(message);
+            return;
+          }
           if (parsed.method === "vael.event" && parsed.params) {
             const ev = parsed.params as VaelEvent;
             const prevSeq = get().lastSeq;
@@ -1627,6 +1693,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             }));
 
             maybeNotifyUser(ev);
+            if (ev.runId && RUN_SETTLED_EVENT_TYPES.has(ev.type)) {
+              liveRuns.settle(ev.runId);
+            }
 
             if (ev.type.startsWith("repo.")) {
               void get().refreshRepos();

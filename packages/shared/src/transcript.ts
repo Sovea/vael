@@ -1,5 +1,47 @@
 import type { RunToolCallRecord, RunTranscript, RunTranscriptBlock } from "./domain.js";
 
+/**
+ * One transcript-affecting operation of a live run. The hub streams these to clients
+ * (`vael.runStream`) and journals them for crash recovery; both sides fold them with
+ * {@link TranscriptAccumulator.applyStreamOp}.
+ */
+export type RunStreamOp =
+  | { kind: "delta"; channel: "assistant" | "thought"; text: string }
+  | { kind: "tool_use"; toolCallId: string; name: string; input?: unknown }
+  | { kind: "tool_result"; toolCallId: string; status: "completed" | "failed"; output?: unknown };
+
+/** Payload of the `vael.runStream` client notification. */
+export interface RunStreamMessage {
+  taskId: string;
+  runId: string;
+  /** Hub-wide monotonic sequence; a client ignores messages at or below its snapshot's value. */
+  streamSeq: number;
+  ops: RunStreamOp[];
+}
+
+/** Current transcript of a run plus the stream position it already includes. */
+export interface RunLiveSnapshot {
+  runId: string;
+  live: boolean;
+  streamSeq: number;
+  transcript: RunTranscript | null;
+}
+
+/** Appends a delta to an op list, merging it into a trailing delta of the same channel. */
+export function appendDeltaOp(
+  ops: RunStreamOp[],
+  channel: "assistant" | "thought",
+  text: string,
+): void {
+  if (!text) return;
+  const last = ops[ops.length - 1];
+  if (last?.kind === "delta" && last.channel === channel) {
+    last.text += text;
+  } else {
+    ops.push({ kind: "delta", channel, text });
+  }
+}
+
 const MAX_ASSISTANT_CHARS = 200_000;
 const MAX_THOUGHT_CHARS = 100_000;
 const MAX_TOOLS = 200;
@@ -104,6 +146,37 @@ export class TranscriptAccumulator {
       const status = ev.payload.status === "failed" ? "failed" : "completed";
       this.pushToolResult(toolCallId, status, ev.payload.output);
     }
+  }
+
+  applyStreamOp(op: RunStreamOp): void {
+    if (op.kind === "delta") {
+      this.pushDelta(op.channel, op.text);
+    } else if (op.kind === "tool_use") {
+      this.pushToolUse(op.toolCallId, op.name, op.input);
+    } else {
+      this.pushToolResult(op.toolCallId, op.status, op.output);
+    }
+  }
+
+  /** Rebuilds an accumulator from a transcript snapshot so live ops can be appended to it. */
+  static fromTranscript(transcript: RunTranscript | null | undefined): TranscriptAccumulator {
+    const acc = new TranscriptAccumulator();
+    if (!transcript) return acc;
+    for (const block of getTranscriptBlocks(transcript)) {
+      if (block.kind === "tool") {
+        const tool = { ...block.tool };
+        acc.toolMap.set(tool.id, tool);
+        acc.blocks.push({ kind: "tool", tool });
+      } else {
+        acc.blocks.push({ kind: block.kind, text: block.text });
+        if (block.kind === "text") acc.lastDeltaChunks.push(block.text);
+      }
+    }
+    for (const tool of transcript.tools ?? []) {
+      if (!acc.toolMap.has(tool.id)) acc.toolMap.set(tool.id, { ...tool });
+    }
+    acc.lastDeltaChunks = acc.lastDeltaChunks.slice(-50);
+    return acc;
   }
 
   getFallbackSummary(): string {

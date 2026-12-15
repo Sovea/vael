@@ -10,15 +10,19 @@ import type {
   ProviderSessionRecord,
   RespondPermissionInput,
   RunIndexItem,
+  RunLiveSnapshot,
   RunRecord,
   RunRole,
   RunStatus,
+  RunStreamMessage,
+  RunStreamOp,
   RunTranscript,
   RunTriggerKind,
   StartRunInput,
   VaelEvent,
 } from "@vael/shared";
 import {
+  appendDeltaOp,
   createPrefixedId,
   portRangeForSlot,
   stripMarkdownToPlainText,
@@ -38,6 +42,7 @@ import {
   portSlots,
   processGroups,
   providerSessions,
+  runJournal,
   runs,
   tasks,
 } from "../db/index.js";
@@ -54,10 +59,28 @@ import {
 import { deriveRunToken, loadOrCreateRunTokenKey } from "../runtime-security.js";
 import { ControlPlaneService } from "./base.js";
 import type { RunIngestionContext, RunTokenClaims, StartRunInternalOptions } from "./support.js";
-import { hashRunToken, parseJsonArray, parseJsonRecord, parseStringRecord } from "./support.js";
+import {
+  createRunIngestionContext,
+  hashRunToken,
+  parseJsonArray,
+  parseJsonRecord,
+  parseStringRecord,
+} from "./support.js";
+
+/** Live stream ops are coalesced per run for this long before a `vael.runStream` broadcast. */
+const STREAM_COALESCE_MS = 50;
+/** Buffered text deltas are journaled (and acked to the node) at least this often... */
+const JOURNAL_FLUSH_MS = 1_000;
+/** ...or as soon as this many characters are buffered. */
+const JOURNAL_FLUSH_CHARS = 8_000;
 
 export class RunService extends ControlPlaneService {
   private runTokenKey: Buffer | null = null;
+  /**
+   * Hub-wide `vael.runStream` sequence. Seeded from the clock so it keeps increasing across hub
+   * restarts, which lets clients compare it against snapshots taken before a restart.
+   */
+  private streamSeq = Date.now() * 1000;
   private readonly runIngestLock = new KeyedAsyncLock();
 
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
@@ -74,6 +97,16 @@ export class RunService extends ControlPlaneService {
       this.resolveRunWaiters(runId);
     }
     this.runTokens.clear();
+    for (const ctx of this.runContexts.values()) {
+      this.clearRunTimers(ctx);
+      if (this.ctx.sqlite.open) {
+        try {
+          this.flushRunJournal(ctx);
+        } catch (err) {
+          this.ctx.logger.warn({ err, runId: ctx.runId }, "Failed to flush run journal on stop");
+        }
+      }
+    }
     this.runContexts.clear();
   }
 
@@ -130,7 +163,10 @@ export class RunService extends ControlPlaneService {
     if (!row || !isLiveRunStatus(row.status)) return;
 
     const now = Date.now();
-    const ctx = this.runContexts.get(runId);
+    // After a hub crash the partial transcript only survives in the run journal: rehydrate it.
+    const ctx =
+      this.runContexts.get(runId) ??
+      (row.currentDispatchId ? this.getOrRehydrateRunContext(row) : undefined);
     const transcriptJson = ctx ? this.buildTranscriptJson(ctx) : row.transcriptJson;
 
     this.ctx.uow.run((tx) => {
@@ -202,8 +238,196 @@ export class RunService extends ControlPlaneService {
   releaseRunResources(runId: string): void {
     this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
-    this.runContexts.delete(runId);
+    this.dropRunContext(runId);
     this.resolveRunWaiters(runId);
+  }
+
+  private dropRunContext(runId: string): void {
+    const ctx = this.runContexts.get(runId);
+    if (!ctx) return;
+    this.clearRunTimers(ctx);
+    this.runContexts.delete(runId);
+  }
+
+  private clearRunTimers(ctx: RunIngestionContext): void {
+    if (ctx.streamTimer) clearTimeout(ctx.streamTimer);
+    if (ctx.journalTimer) clearTimeout(ctx.journalTimer);
+    ctx.streamTimer = null;
+    ctx.journalTimer = null;
+  }
+
+  // --- Live transcript stream + crash-recovery journal ---
+
+  /** Folds a transcript op into the run and queues it for the client stream and the journal. */
+  private recordRunOp(ctx: RunIngestionContext, op: RunStreamOp, nodeEventSeq?: number): void {
+    ctx.transcript.applyStreamOp(op);
+    if (op.kind === "delta") {
+      appendDeltaOp(ctx.streamPending, op.channel, op.text);
+      appendDeltaOp(ctx.journalPending, op.channel, op.text);
+      ctx.journalPendingChars += op.text.length;
+    } else {
+      ctx.streamPending.push(op);
+      ctx.journalPending.push(op);
+    }
+    if (nodeEventSeq !== undefined) {
+      ctx.journalPendingSeq = nodeEventSeq;
+    }
+  }
+
+  /** Broadcasts buffered ops on `vael.runStream` (transient: clients resync via snapshots). */
+  private flushRunStream(ctx: RunIngestionContext): void {
+    if (ctx.streamTimer) {
+      clearTimeout(ctx.streamTimer);
+      ctx.streamTimer = null;
+    }
+    if (ctx.streamPending.length === 0) return;
+    const ops = ctx.streamPending;
+    ctx.streamPending = [];
+    this.streamSeq += 1;
+    const message: RunStreamMessage = {
+      taskId: ctx.taskId,
+      runId: ctx.runId,
+      streamSeq: this.streamSeq,
+      ops,
+    };
+    this.ctx.emitTransient("vael.runStream", message);
+  }
+
+  private scheduleRunStreamFlush(ctx: RunIngestionContext): void {
+    if (ctx.streamTimer) return;
+    ctx.streamTimer = setTimeout(() => {
+      ctx.streamTimer = null;
+      if (this.runContexts.get(ctx.runId) === ctx) this.flushRunStream(ctx);
+    }, STREAM_COALESCE_MS);
+    ctx.streamTimer.unref?.();
+  }
+
+  /**
+   * Writes buffered ops to `run_journal` and advances `last_node_event_seq` in the caller's
+   * transaction. Returns the node seq that is now durable (safe to ack), if any.
+   */
+  private writeRunJournalInTx(ctx: RunIngestionContext, now: number): number | null {
+    if (ctx.journalTimer) {
+      clearTimeout(ctx.journalTimer);
+      ctx.journalTimer = null;
+    }
+    const durableSeq = ctx.journalPendingSeq;
+    if (ctx.journalPending.length > 0) {
+      this.ctx.db
+        .insert(runJournal)
+        .values(
+          ctx.journalPending.map((op) => ({
+            runId: ctx.runId,
+            dispatchId: ctx.dispatchId,
+            opJson: JSON.stringify(op),
+            createdAt: now,
+          })),
+        )
+        .run();
+    }
+    if (durableSeq !== null) {
+      this.ctx.db
+        .update(runs)
+        .set({ lastNodeEventSeq: durableSeq })
+        .where(eq(runs.id, ctx.runId))
+        .run();
+    }
+    this.discardRunJournal(ctx);
+    return durableSeq;
+  }
+
+  /** Drops buffered journal ops whose content is persisted elsewhere (e.g. the final transcript). */
+  private discardRunJournal(ctx: RunIngestionContext): void {
+    ctx.journalPending = [];
+    ctx.journalPendingChars = 0;
+    ctx.journalPendingSeq = null;
+  }
+
+  /** Flushes the journal in its own transaction; returns the node seq that became durable. */
+  private flushRunJournal(ctx: RunIngestionContext): number | null {
+    if (ctx.journalPending.length === 0 && ctx.journalPendingSeq === null) {
+      if (ctx.journalTimer) {
+        clearTimeout(ctx.journalTimer);
+        ctx.journalTimer = null;
+      }
+      return null;
+    }
+    let durableSeq: number | null = null;
+    this.ctx.uow.run(() => {
+      durableSeq = this.writeRunJournalInTx(ctx, Date.now());
+    });
+    return durableSeq;
+  }
+
+  private scheduleRunJournalFlush(ctx: RunIngestionContext): void {
+    if (ctx.journalTimer) return;
+    ctx.journalTimer = setTimeout(() => {
+      ctx.journalTimer = null;
+      void this.runIngestLock
+        .withLock(ctx.runId, async () => {
+          if (!this.ctx.sqlite.open || this.runContexts.get(ctx.runId) !== ctx) return null;
+          return this.flushRunJournal(ctx);
+        })
+        .then((durableSeq) => {
+          if (durableSeq !== null) {
+            this.sendRunAck(ctx.nodeId, ctx.runId, ctx.dispatchId, durableSeq, false);
+          }
+        })
+        .catch((err: unknown) => {
+          this.ctx.logger.warn({ err, runId: ctx.runId }, "Failed to flush run journal");
+        });
+    }, JOURNAL_FLUSH_MS);
+    ctx.journalTimer.unref?.();
+  }
+
+  private sendRunAck(
+    nodeId: string,
+    runId: string,
+    dispatchId: string,
+    ackedSeq: number,
+    terminalAck: boolean,
+  ): void {
+    const executor = this.ctx.executors.get(nodeId);
+    if (!executor?.ackRunEvents) return;
+    void executor.ackRunEvents({ runId, dispatchId, ackedSeq, terminalAck }).catch(() => {
+      // Node may have disconnected transiently; will re-sync on next register
+    });
+  }
+
+  /**
+   * Current transcript of a run plus the `vael.runStream` position it includes. Clients apply
+   * stream messages with a higher `streamSeq` on top of it.
+   */
+  async getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
+    return this.runIngestLock.withLock(runId, async () => {
+      const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (!row) {
+        throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+      }
+      if (isLiveRunStatus(row.status)) {
+        const ctx =
+          this.runContexts.get(runId) ??
+          (row.currentDispatchId && (row.status === "running" || row.status === "starting")
+            ? this.getOrRehydrateRunContext(row)
+            : null);
+        if (ctx) this.flushRunStream(ctx);
+        return {
+          runId,
+          live: true,
+          streamSeq: this.streamSeq,
+          transcript: ctx ? ctx.transcript.toTranscript() : null,
+        };
+      }
+      let transcript: RunTranscript | null = null;
+      if (row.transcriptJson) {
+        try {
+          transcript = JSON.parse(row.transcriptJson) as RunTranscript;
+        } catch {
+          transcript = null;
+        }
+      }
+      return { runId, live: false, streamSeq: this.streamSeq, transcript };
+    });
   }
 
   // --- Ephemeral Run-Scoped MCP Token Security ---
@@ -941,17 +1165,26 @@ export class RunService extends ControlPlaneService {
       mcpServers,
     };
 
-    this.runContexts.set(runId, {
-      runId,
-      taskId,
-      dispatchId,
-      nodeId,
-      alias,
-      agentId: effectiveAgentId,
-      model: effectiveModel,
-      transcript: new TranscriptAccumulator(),
-      unackedDeltaCount: 0,
-    });
+    if (this.runContexts.get(runId)?.dispatchId !== dispatchId) {
+      this.dropRunContext(runId);
+      this.runContexts.set(
+        runId,
+        createRunIngestionContext(
+          {
+            runId,
+            taskId,
+            dispatchId,
+            nodeId,
+            alias,
+            agentId: effectiveAgentId,
+            model: effectiveModel,
+          },
+          // A redelivered start (hub restart mid-dispatch) resumes from the dispatch's journal.
+          this.replayRunJournal(runId, dispatchId) ?? new TranscriptAccumulator(),
+          0,
+        ),
+      );
+    }
 
     if (executor.startRun) {
       // Detached asynchronous execution on WS execution node (survives hub restarts)
@@ -1002,36 +1235,63 @@ export class RunService extends ControlPlaneService {
       return existing;
     }
 
-    const ctx: RunIngestionContext = {
-      runId: row.id,
-      taskId: row.taskId,
-      dispatchId: row.currentDispatchId ?? "",
-      nodeId: row.nodeId,
-      alias: row.alias,
-      agentId: row.agentId,
-      model: row.model,
-      transcript: new TranscriptAccumulator(),
-      unackedDeltaCount: 0,
-    };
-
-    // Rehydrate partial transcript state from persisted events (survives hub restart mid-run)
-    const pastEvents = this.ctx.db
-      .select()
-      .from(events)
-      .where(eq(events.runId, row.id))
-      .orderBy(asc(events.seq))
-      .all();
-
-    for (const evRow of pastEvents) {
-      ctx.transcript.applyVaelEvent({
-        type: evRow.type,
-        payload: parseJsonRecord(evRow.payloadJson),
-        seq: evRow.seq,
-      });
+    const dispatchId = row.currentDispatchId ?? "";
+    // Rehydrate the partial transcript (survives a hub restart mid-run): from the run journal,
+    // or from the run's legacy `run.delta`/tool events if it started before the journal existed.
+    let transcript = this.replayRunJournal(row.id, dispatchId);
+    if (!transcript) {
+      transcript = new TranscriptAccumulator();
+      const pastEvents = this.ctx.db
+        .select()
+        .from(events)
+        .where(eq(events.runId, row.id))
+        .orderBy(asc(events.seq))
+        .all();
+      for (const evRow of pastEvents) {
+        transcript.applyVaelEvent({
+          type: evRow.type,
+          payload: parseJsonRecord(evRow.payloadJson),
+          seq: evRow.seq,
+        });
+      }
     }
 
+    this.dropRunContext(row.id);
+    const ctx = createRunIngestionContext(
+      {
+        runId: row.id,
+        taskId: row.taskId,
+        dispatchId,
+        nodeId: row.nodeId,
+        alias: row.alias,
+        agentId: row.agentId,
+        model: row.model,
+      },
+      transcript,
+      row.lastNodeEventSeq,
+    );
     this.runContexts.set(row.id, ctx);
     return ctx;
+  }
+
+  /** Rebuilds a dispatch's transcript from its journal, or returns null when it has none. */
+  private replayRunJournal(runId: string, dispatchId: string): TranscriptAccumulator | null {
+    const rows = this.ctx.db
+      .select({ opJson: runJournal.opJson })
+      .from(runJournal)
+      .where(and(eq(runJournal.runId, runId), eq(runJournal.dispatchId, dispatchId)))
+      .orderBy(asc(runJournal.id))
+      .all();
+    if (rows.length === 0) return null;
+    const transcript = new TranscriptAccumulator();
+    for (const row of rows) {
+      try {
+        transcript.applyStreamOp(JSON.parse(row.opJson) as RunStreamOp);
+      } catch (err) {
+        this.ctx.logger.warn({ err, runId }, "Skipping unreadable run journal entry");
+      }
+    }
+    return transcript;
   }
 
   async failRunIfCurrent(runId: string, dispatchId: string, msg: string): Promise<void> {
@@ -1096,7 +1356,43 @@ export class RunService extends ControlPlaneService {
       }
 
       const ctx = this.getOrRehydrateRunContext(current);
+      if (nodeEventSeq !== undefined) {
+        // Deltas are durable only once journaled: skip replays of ones still buffered in memory.
+        if (nodeEventSeq <= ctx.lastSeenNodeSeq) return;
+        ctx.lastSeenNodeSeq = nodeEventSeq;
+      }
       const now = Date.now();
+
+      if (ev.kind === "delta") {
+        this.recordRunOp(
+          ctx,
+          {
+            kind: "delta",
+            channel: ev.channel === "thought" ? "thought" : "assistant",
+            text: ev.text,
+          },
+          nodeEventSeq,
+        );
+        this.scheduleRunStreamFlush(ctx);
+        if (ctx.journalPendingChars >= JOURNAL_FLUSH_CHARS) {
+          const durableSeq = this.flushRunJournal(ctx);
+          if (durableSeq !== null) ackPayload = { ackedSeq: durableSeq, terminalAck: false };
+        } else {
+          this.scheduleRunJournalFlush(ctx);
+        }
+        return;
+      }
+
+      // Every other event is ordered after the buffered deltas: broadcast them first. The
+      // journal is written before (or with) the event, so `last_node_event_seq` never moves past
+      // a delta that is not durable yet.
+      this.flushRunStream(ctx);
+      if (ev.kind === "finished" || ev.kind === "error") {
+        // The settle patch persists the full transcript, which supersedes the journal.
+        this.discardRunJournal(ctx);
+      } else if (ev.kind !== "tool_use" && ev.kind !== "tool_result") {
+        this.flushRunJournal(ctx);
+      }
 
       if (ev.kind === "started") {
         this.ctx.uow.run(() => {
@@ -1177,46 +1473,20 @@ export class RunService extends ControlPlaneService {
         if (nodeEventSeq !== undefined) {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
         }
-      } else if (ev.kind === "delta") {
-        ctx.transcript.pushDelta(ev.channel === "thought" ? "thought" : "assistant", ev.text);
-        this.ctx.uow.run(() => {
-          if (nodeEventSeq !== undefined) {
-            this.ctx.db
-              .update(runs)
-              .set({ lastNodeEventSeq: nodeEventSeq })
-              .where(eq(runs.id, runId))
-              .run();
-          }
-          this.ctx.insertEventInTx({
-            taskId: current.taskId,
-            runId,
-            nodeId: current.nodeId,
-            type: "run.delta",
-            payload: { channel: ev.channel, text: ev.text },
-            now,
-          });
-        });
-        if (nodeEventSeq !== undefined) {
-          ctx.unackedDeltaCount += 1;
-          if (ctx.unackedDeltaCount >= 10) {
-            ctx.unackedDeltaCount = 0;
-            ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
-          }
-        }
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
-        if (ev.kind === "tool_use") {
-          ctx.transcript.pushToolUse(ev.toolCallId, ev.name, ev.input);
-        } else {
-          ctx.transcript.pushToolResult(ev.toolCallId, ev.status, ev.output);
-        }
+        const op: RunStreamOp =
+          ev.kind === "tool_use"
+            ? { kind: "tool_use", toolCallId: ev.toolCallId, name: ev.name, input: ev.input }
+            : {
+                kind: "tool_result",
+                toolCallId: ev.toolCallId,
+                status: ev.status,
+                output: ev.output,
+              };
+        this.recordRunOp(ctx, op, nodeEventSeq);
+        this.flushRunStream(ctx);
         this.ctx.uow.run(() => {
-          if (nodeEventSeq !== undefined) {
-            this.ctx.db
-              .update(runs)
-              .set({ lastNodeEventSeq: nodeEventSeq })
-              .where(eq(runs.id, runId))
-              .run();
-          }
+          this.writeRunJournalInTx(ctx, now);
           this.ctx.insertEventInTx({
             taskId: current.taskId,
             runId,
@@ -1227,7 +1497,6 @@ export class RunService extends ControlPlaneService {
           });
         });
         if (nodeEventSeq !== undefined) {
-          ctx.unackedDeltaCount = 0;
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
         }
       } else if (ev.kind === "usage") {
@@ -1380,19 +1649,7 @@ export class RunService extends ControlPlaneService {
 
     if (ackPayload) {
       const ack = ackPayload as { ackedSeq: number; terminalAck: boolean };
-      const executor = this.ctx.executors.get(nodeId);
-      if (executor?.ackRunEvents) {
-        void executor
-          .ackRunEvents({
-            runId,
-            dispatchId,
-            ackedSeq: ack.ackedSeq,
-            terminalAck: ack.terminalAck,
-          })
-          .catch(() => {
-            // Node may have disconnected transiently; will re-sync on next register
-          });
-      }
+      this.sendRunAck(nodeId, runId, dispatchId, ack.ackedSeq, ack.terminalAck);
     }
 
     const taskToWake: string | null = wakeTaskId;

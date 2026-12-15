@@ -1,0 +1,262 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
+import type { NodeAckRunEventsRequest, RunStreamMessage } from "@vael/shared";
+import { TranscriptAccumulator } from "@vael/shared";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { VaelControlPlane } from "../src/control-plane.js";
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error("waitUntil timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function createGate(): { promise: Promise<void>; open: () => void } {
+  let open = () => {};
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+function journalOps(cp: VaelControlPlane, runId: string): Array<Record<string, unknown>> {
+  const rows = cp.sqlite
+    .prepare("SELECT op_json FROM run_journal WHERE run_id = ? ORDER BY id")
+    .all(runId) as Array<{ op_json: string }>;
+  return rows.map((row) => JSON.parse(row.op_json) as Record<string, unknown>);
+}
+
+function lastNodeEventSeq(cp: VaelControlPlane, runId: string): number {
+  const row = cp.sqlite
+    .prepare("SELECT last_node_event_seq AS seq FROM runs WHERE id = ?")
+    .get(runId) as { seq: number };
+  return row.seq;
+}
+
+describe("Live run stream + run journal", () => {
+  let tmpRoot: string;
+  let dataDir: string;
+  let mockAdapter: MockProviderAdapter;
+  let localNode: LocalInProcessNode;
+  let cp: VaelControlPlane;
+  const extraPlanes: VaelControlPlane[] = [];
+
+  function buildControlPlane(): VaelControlPlane {
+    mockAdapter = new MockProviderAdapter();
+    localNode = new LocalInProcessNode({
+      dataDir,
+      mockAdapter,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+    });
+    return new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
+  }
+
+  beforeEach(async () => {
+    tmpRoot = await mkdtemp(path.join(os.tmpdir(), "vael-run-stream-"));
+    dataDir = path.join(tmpRoot, "vael-data");
+    cp = buildControlPlane();
+    await cp.start();
+  });
+
+  afterEach(async () => {
+    for (const plane of extraPlanes.splice(0)) plane.stop();
+    cp.stop();
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("streams coalesced ops instead of persisting delta events, and snapshots stay consistent", async () => {
+    const task = await cp.createTask({ title: "Stream", defaultAgentId: "mock" });
+    const midRun = createGate();
+    const reachedMid = createGate();
+    mockAdapter.setHandler(async (ctx) => {
+      await ctx.onEvent({ kind: "delta", channel: "assistant", text: "Hello " });
+      await ctx.onEvent({ kind: "delta", channel: "assistant", text: "world" });
+      await ctx.onEvent({ kind: "tool_use", toolCallId: "t1", name: "read", input: { p: 1 } });
+      await ctx.onEvent({
+        kind: "tool_result",
+        toolCallId: "t1",
+        status: "completed",
+        output: "ok",
+      });
+      await ctx.onEvent({ kind: "delta", channel: "assistant", text: "Done" });
+      reachedMid.open();
+      await midRun.promise;
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+
+    const messages: RunStreamMessage[] = [];
+    const unsubscribe = cp.subscribeTransient((msg) => {
+      if (msg.method === "vael.runStream") messages.push(msg.params as RunStreamMessage);
+    });
+
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await reachedMid.promise;
+
+    // The snapshot flushes pending stream ops first, so it covers every message so far.
+    const snapshot = await cp.getRunLiveSnapshot(run.id);
+    expect(snapshot.live).toBe(true);
+    expect(messages.length).toBeGreaterThan(0);
+    const lastMessage = messages[messages.length - 1];
+    expect(lastMessage?.streamSeq).toBe(snapshot.streamSeq);
+    expect(snapshot.transcript?.tools.map((t) => t.id)).toEqual(["t1"]);
+
+    // Folding every stream message reproduces the snapshot exactly.
+    const folded = new TranscriptAccumulator();
+    for (const message of messages) {
+      expect(message.runId).toBe(run.id);
+      expect(message.taskId).toBe(task.id);
+      for (const op of message.ops) folded.applyStreamOp(op);
+    }
+    expect(folded.toTranscript()).toEqual(snapshot.transcript);
+    // Stream sequence numbers are strictly increasing.
+    for (let i = 1; i < messages.length; i += 1) {
+      expect(messages[i]?.streamSeq).toBeGreaterThan(messages[i - 1]?.streamSeq ?? 0);
+    }
+
+    midRun.open();
+    const finished = await cp.waitForRun(run.id);
+    unsubscribe();
+    expect(finished.status).toBe("completed");
+    expect(finished.transcript?.assistantText).toContain("Hello world");
+    expect(finished.transcript?.assistantText).toContain("Done");
+
+    const types = cp.listEvents({ runId: run.id, limit: 100 }).map((e) => e.type);
+    expect(types).not.toContain("run.delta");
+    expect(types).toContain("run.tool_use");
+    expect(types).toContain("run.tool_result");
+    // Settling persists the transcript and drops the journal.
+    expect(journalOps(cp, run.id)).toEqual([]);
+
+    const settled = await cp.getRunLiveSnapshot(run.id);
+    expect(settled.live).toBe(false);
+    expect(settled.transcript?.assistantText).toBe(finished.transcript?.assistantText);
+  });
+
+  it("journals node deltas before acking them and dedupes replays of buffered events", async () => {
+    const task = await cp.createTask({ title: "Journal", defaultAgentId: "mock" });
+    const hold = createGate();
+    mockAdapter.setHandler(async () => {
+      await hold.promise;
+    });
+    const acks: NodeAckRunEventsRequest[] = [];
+    (
+      localNode as unknown as { ackRunEvents: (input: NodeAckRunEventsRequest) => Promise<void> }
+    ).ackRunEvents = async (input) => {
+      acks.push(input);
+    };
+
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await waitUntil(() => cp.getRun(run.id).status === "running");
+    const dispatchId = cp.getRun(run.id).currentDispatchId ?? "";
+    expect(dispatchId).not.toBe("");
+    const baseSeq = lastNodeEventSeq(cp, run.id);
+
+    const send = (seq: number, text: string) =>
+      cp.handleNodeRunEvent(
+        "node_local",
+        run.id,
+        dispatchId,
+        { kind: "delta", channel: "assistant", text },
+        baseSeq + seq,
+      );
+
+    await send(1, "alpha ");
+    await send(2, "beta ");
+    // A replay of a buffered (not yet durable) delta must not be applied twice.
+    await send(1, "alpha ");
+    expect(acks).toEqual([]);
+    expect(journalOps(cp, run.id)).toEqual([]);
+    expect(lastNodeEventSeq(cp, run.id)).toBe(baseSeq);
+
+    // The periodic flush journals the coalesced text, then acks the covered seq.
+    await waitUntil(() => acks.length > 0, 3_000);
+    expect(acks[0]).toMatchObject({ runId: run.id, dispatchId, ackedSeq: baseSeq + 2 });
+    expect(journalOps(cp, run.id)).toEqual([
+      { kind: "delta", channel: "assistant", text: "alpha beta " },
+    ]);
+    expect(lastNodeEventSeq(cp, run.id)).toBe(baseSeq + 2);
+
+    // Tool events are journaled and acked immediately, after the deltas before them.
+    await send(3, "gamma ");
+    await cp.handleNodeRunEvent(
+      "node_local",
+      run.id,
+      dispatchId,
+      { kind: "tool_use", toolCallId: "t9", name: "bash", input: { cmd: "ls" } },
+      baseSeq + 4,
+    );
+    expect(acks[acks.length - 1]?.ackedSeq).toBe(baseSeq + 4);
+    expect(journalOps(cp, run.id).map((op) => op.kind)).toEqual(["delta", "delta", "tool_use"]);
+
+    // A large burst is journaled right away instead of waiting for the timer.
+    await send(5, "x".repeat(9_000));
+    expect(acks[acks.length - 1]?.ackedSeq).toBe(baseSeq + 5);
+
+    // Simulate a hub restart: drop the in-memory context, rehydrate from the journal.
+    const services = (
+      cp as unknown as {
+        services: { runs: { runContexts: Map<string, unknown>; releaseRunResources: unknown } };
+      }
+    ).services;
+    services.runs.runContexts.delete(run.id);
+    await send(2, "beta "); // durable already: ignored
+    const snapshot = await cp.getRunLiveSnapshot(run.id);
+    expect(snapshot.transcript?.assistantText.startsWith("alpha beta gamma")).toBe(true);
+    expect(snapshot.transcript?.tools.map((t) => t.id)).toEqual(["t9"]);
+
+    hold.open();
+    await cp.waitForRun(run.id);
+  });
+
+  it("keeps the journaled partial transcript of runs interrupted by a hub crash", async () => {
+    const task = await cp.createTask({ title: "Crash", defaultAgentId: "mock" });
+    const hold = createGate();
+    mockAdapter.setHandler(async (ctx) => {
+      await ctx.onEvent({ kind: "delta", channel: "assistant", text: "Partial work" });
+      await hold.promise;
+    });
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await waitUntil(() => journalOps(cp, run.id).length > 0, 3_000);
+
+    // A second hub on the same database sees an in-process run it does not own: it marks the
+    // run interrupted, recovering the partial transcript from the journal.
+    const recovered = new VaelControlPlane({
+      dataDir,
+      localNode: new LocalInProcessNode({
+        dataDir,
+        mockAdapter: new MockProviderAdapter(),
+        registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      }),
+      outboxPollIntervalMs: 60_000,
+    });
+    extraPlanes.push(recovered);
+    await recovered.start();
+    await waitUntil(() => recovered.getRun(run.id).status === "failed");
+    const interrupted = recovered.getRun(run.id);
+    expect(interrupted.transcript?.assistantText).toBe("Partial work");
+    expect(journalOps(recovered, run.id)).toEqual([]);
+    hold.open();
+  });
+});

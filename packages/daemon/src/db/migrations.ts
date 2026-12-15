@@ -474,6 +474,22 @@ CREATE INDEX IF NOT EXISTS artifacts_task_created_idx ON artifacts(task_id, crea
 CREATE INDEX IF NOT EXISTS port_slots_task_idx ON port_slots(task_id) WHERE task_id IS NOT NULL;
 `,
   },
+  {
+    version: 20,
+    name: "020_run_journal",
+    // Crash-recovery journal of live runs: coalesced text deltas and full tool calls, replayed
+    // into the transcript after a hub restart and deleted once the run settles.
+    sql: `
+CREATE TABLE IF NOT EXISTS run_journal (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  dispatch_id TEXT NOT NULL,
+  op_json     TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_journal_run_idx ON run_journal(run_id, id);
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

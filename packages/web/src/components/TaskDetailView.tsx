@@ -10,6 +10,7 @@ import {
   type RunRecord,
   type RunRewindPreview,
   type RunToolCallRecord,
+  type RunTranscript,
   type RunTranscriptBlock,
   type RunTriggerKind,
   stripMarkdownToPlainText,
@@ -611,10 +612,15 @@ function formatScrubberHeadline(run: RunRecord): string {
   return fromPrompt;
 }
 
-function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
+function extractRunPreviewText(
+  run: RunRecord,
+  runEvents: VaelEvent[],
+  liveTranscript: RunTranscript | undefined,
+): string {
   let raw = "";
-  if (run.transcript) {
-    raw = run.transcript.assistantText || run.summary || "";
+  const transcript = run.transcript ?? liveTranscript;
+  if (transcript) {
+    raw = transcript.assistantText || run.summary || "";
   } else {
     const liveParts: string[] = [];
     for (const ev of runEvents) {
@@ -1383,6 +1389,7 @@ const RunTurn = memo(function RunTurn({
   }, [run.taskId, run.id]);
   const isLatestAttempt = safeIdx === latestIndex;
   const runEvents = eventsByRun.get(run.id) ?? EMPTY_EVENTS;
+  const liveTranscript = useVaelStore((s) => s.liveTranscripts[run.id]);
   const runMountEvents = mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS;
   const decisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
   const agentDisplayName = agentNameById.get(run.agentId) ?? run.agentId;
@@ -1419,14 +1426,18 @@ const RunTurn = memo(function RunTurn({
             truncated: Boolean(rawHandoff.truncated),
           }
         : null;
+    // Settled runs carry their transcript; live runs are projected from the run stream. Runs
+    // recorded before the stream existed are rebuilt from their `run.delta` events.
     const transcript =
-      run.transcript ?? buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
+      run.transcript ??
+      liveTranscript ??
+      buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
     return {
       blocks: getTranscriptBlocks(transcript, run.summary ?? undefined),
       hasDeltaContext: deltaSynced,
       handoffMeta: handoff,
     };
-  }, [runEvents, run.summary, run.transcript]);
+  }, [runEvents, run.summary, run.transcript, liveTranscript]);
 
   const isStreaming = run.status === "running" || run.status === "starting";
   const isDelegatedChild = Boolean(run.parentRunId);
@@ -1899,6 +1910,7 @@ export function TaskDetailView({
   const repos = useVaelStore((s) => s.repos);
   const tasks = useVaelStore((s) => s.tasks);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
+  const liveTranscripts = useVaelStore((s) => s.liveTranscripts);
   const targetRunId = useVaelStore((s) => s.targetRunId);
   const targetRunNonce = useVaelStore((s) => s.targetRunNonce);
   const clearTargetRunId = useVaelStore((s) => s.clearTargetRunId);
@@ -2306,7 +2318,11 @@ export function TaskDetailView({
         id: run.id,
         index: earlierCount + idx + 1,
         headline: formatScrubberHeadline(run),
-        preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? EMPTY_EVENTS),
+        preview: extractRunPreviewText(
+          run,
+          eventsByRun.get(run.id) ?? EMPTY_EVENTS,
+          liveTranscripts[run.id],
+        ),
         metaLabel,
         tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
         badgeLabel: isFailed
@@ -2333,6 +2349,7 @@ export function TaskDetailView({
     agentNameById,
     profileNameById,
     eventsByRun,
+    liveTranscripts,
   ]);
 
   const handleRetryRun = useCallback(

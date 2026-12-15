@@ -29,6 +29,17 @@ async function waitUntil(
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
 }
 
+/** Concatenated text of a run's journaled deltas. */
+function journalText(cp: VaelControlPlane, runId: string): string {
+  const rows = cp.sqlite
+    .prepare("SELECT op_json FROM run_journal WHERE run_id = ? ORDER BY id")
+    .all(runId) as Array<{ op_json: string }>;
+  return rows
+    .map((row) => JSON.parse(row.op_json) as { kind: string; text?: string })
+    .map((op) => (op.kind === "delta" ? (op.text ?? "") : ""))
+    .join("");
+}
+
 describe("Resilient Decoupled Control Plane & Node Reattach", () => {
   let tmpRoot: string;
   let hubDataDir: string;
@@ -136,12 +147,8 @@ describe("Resilient Decoupled Control Plane & Node Reattach", () => {
       });
 
       await beforeRestartEmitted.promise;
-      // Wait for first delta to be persisted in SQLite before stopping vaeld #1
-      await waitUntil(() =>
-        cp1
-          .listEvents({ taskId: task.id })
-          .some((e) => e.type === "run.delta" && e.payload.text === "Before restart... "),
-      );
+      // Wait for the first delta to be journaled in SQLite before stopping vaeld #1
+      await waitUntil(() => journalText(cp1, run.id).includes("Before restart... "));
 
       // Stop vaeld #1 completely (simulating systemctl restart vaeld)
       await server1.stop();
@@ -165,12 +172,13 @@ describe("Resilient Decoupled Control Plane & Node Reattach", () => {
       });
       await server2.start();
 
-      // Wait for vael-node to auto-reconnect and replay the buffered event
-      await waitUntil(() =>
-        (cp2 as VaelControlPlane)
-          .listEvents({ taskId: task.id })
-          .some((e) => e.type === "run.delta" && e.payload.text === "During restart... "),
-      );
+      // Wait for vael-node to auto-reconnect and replay the buffered event on top of the
+      // transcript rehydrated from the journal
+      const cp2Ref = cp2;
+      await waitUntil(async () => {
+        const snapshot = await cp2Ref.getRunLiveSnapshot(run.id);
+        return snapshot.transcript?.assistantText === "Before restart... During restart...";
+      });
 
       // Run should still be running, NOT marked failed!
       expect(cp2.getRun(run.id).status).toBe("running");
@@ -186,19 +194,16 @@ describe("Resilient Decoupled Control Plane & Node Reattach", () => {
         "Before restart... During restart... After restart!",
       );
 
-      // Verify zero duplicate delta events were persisted
-      const deltas = cp2
-        .listEvents({ taskId: task.id })
-        .filter((e) => e.type === "run.delta")
-        .map((e) => e.payload.text);
-      expect(deltas).toEqual(["Before restart... ", "During restart... ", "After restart!"]);
+      // Deltas stream transiently: no per-delta event rows, and the journal is gone once settled
+      expect(cp2.listEvents({ taskId: task.id }).some((e) => e.type === "run.delta")).toBe(false);
+      expect(journalText(cp2, run.id)).toBe("");
     } finally {
       await nodeClient.disconnect();
       if (server2) {
         await server2.stop();
       }
     }
-  });
+  }, 15_000);
 
   it("replays buffered terminal completion when a run finishes while vaeld is offline", async () => {
     const cp1 = new VaelControlPlane({

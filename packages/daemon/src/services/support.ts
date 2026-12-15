@@ -5,6 +5,7 @@ import type {
   AgentSlashCommand,
   DiscoveredSkill,
   NodeExecutor,
+  RunStreamOp,
   TaskRepoRecord,
   TaskStatus,
   TranscriptAccumulator,
@@ -48,7 +49,37 @@ export interface RunIngestionContext {
   agentId: string;
   model: string;
   transcript: TranscriptAccumulator;
-  unackedDeltaCount: number;
+  /** Highest node event seq folded into `transcript` (durable or still buffered). */
+  lastSeenNodeSeq: number;
+  /** Ops not yet written to `run_journal`, and the highest node seq they cover. */
+  journalPending: RunStreamOp[];
+  journalPendingChars: number;
+  journalPendingSeq: number | null;
+  journalTimer: NodeJS.Timeout | null;
+  /** Ops not yet broadcast on `vael.runStream`. */
+  streamPending: RunStreamOp[];
+  streamTimer: NodeJS.Timeout | null;
+}
+
+export function createRunIngestionContext(
+  base: Pick<
+    RunIngestionContext,
+    "runId" | "taskId" | "dispatchId" | "nodeId" | "alias" | "agentId" | "model"
+  >,
+  transcript: TranscriptAccumulator,
+  lastSeenNodeSeq: number,
+): RunIngestionContext {
+  return {
+    ...base,
+    transcript,
+    lastSeenNodeSeq,
+    journalPending: [],
+    journalPendingChars: 0,
+    journalPendingSeq: null,
+    journalTimer: null,
+    streamPending: [],
+    streamTimer: null,
+  };
 }
 
 export function hashRunToken(token: string): string {

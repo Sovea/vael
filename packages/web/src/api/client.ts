@@ -33,6 +33,7 @@ import type {
   RespondPermissionInput,
   RetargetMountMode,
   RewindRunInput,
+  RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
   ShipMountInput,
@@ -662,6 +663,9 @@ export const vaelApi = {
       deleteBranches,
       force,
     }),
+
+  getRunLiveSnapshot: (runId: string) =>
+    apiFetch<{ snapshot: RunLiveSnapshot }>("GET", `/api/runs/${encodeURIComponent(runId)}/live`),
 
   listEvents: (
     sinceSeq = 0,

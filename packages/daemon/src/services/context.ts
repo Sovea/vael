@@ -7,6 +7,7 @@ import pino, { type Logger } from "pino";
 import {
   events,
   openVaelDatabase,
+  runJournal,
   runs,
   tasks,
   type VaelDatabaseHandle,
@@ -15,7 +16,7 @@ import {
 import { DEFAULT_HANDOFF_MAX_CHARS } from "../handoff.js";
 import type { PushNotificationPayload } from "../push.js";
 import { VaelPushService } from "../push.js";
-import { assertRunTransition, assertTaskTransition } from "../run-lifecycle.js";
+import { assertRunTransition, assertTaskTransition, isLiveRunStatus } from "../run-lifecycle.js";
 import type { UowEventInput } from "../uow.js";
 import { UnitOfWork } from "../uow.js";
 import type { ServiceRegistry } from "./registry.js";
@@ -153,6 +154,10 @@ export class ControlPlaneContext {
         `Run '${run.id}' is no longer '${run.status}'; refusing transition to '${to}'`,
         { runId: run.id, expected: run.status, to },
       );
+    }
+    if (!isLiveRunStatus(to)) {
+      // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete.
+      this.db.delete(runJournal).where(eq(runJournal.runId, run.id)).run();
     }
   }
 

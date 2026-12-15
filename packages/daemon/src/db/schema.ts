@@ -310,6 +310,16 @@ export const events = sqliteTable("events", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const runJournal = sqliteTable("run_journal", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  runId: text("run_id")
+    .notNull()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  dispatchId: text("dispatch_id").notNull(),
+  opJson: text("op_json").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const idempotencyKeys = sqliteTable("idempotency_keys", {
   key: text("key").primaryKey(),
   responseJson: text("response_json").notNull(),
