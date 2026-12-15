@@ -7,6 +7,7 @@ import { OutboxDispatcher } from "./outbox-dispatcher.js";
 import { PromptComposer } from "./prompt-composer.js";
 import { RepoService } from "./repo-service.js";
 import { RewindService } from "./rewind-service.js";
+import { TaskService } from "./task-service.js";
 
 /** Every control-plane service, keyed by the accessor used in `this.services.<key>`. */
 export interface ServiceRegistry {
@@ -18,6 +19,7 @@ export interface ServiceRegistry {
   readonly prompts: PromptComposer;
   readonly rewind: RewindService;
   readonly decisions: DecisionService;
+  readonly tasks: TaskService;
 }
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
@@ -30,5 +32,6 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     prompts: new PromptComposer(ctx),
     rewind: new RewindService(ctx),
     decisions: new DecisionService(ctx),
+    tasks: new TaskService(ctx),
   };
 }

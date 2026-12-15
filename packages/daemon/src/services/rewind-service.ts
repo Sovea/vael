@@ -890,7 +890,7 @@ export class RewindService extends ControlPlaneService {
         rewind: updated
           ? this.mapTaskRewindRow(updated)
           : this.mapTaskRewindRow({ ...row, undoneAt: now }),
-        task: this.cp.getTask(row.taskId),
+        task: this.services.tasks.getTask(row.taskId),
       };
     });
   }

@@ -2,65 +2,31 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
 import {
-  type ArtifactRecord,
   type AttachmentRecord,
-  type CloseTaskInput,
-  type CreateTaskInput,
-  type CreateTerminalInput,
   createPrefixedId,
-  createTaskId,
-  type DiscoveredSkill,
-  type ListTaskFilesInput,
-  type MarkTaskReadyInput,
-  type MountGitStatus,
-  type MountTaskRepoInput,
-  type NodeCleanupTaskRequest,
   type NodeExecutor,
-  type NodeListTaskFilesResult,
   type NodeManagedRunSummary,
   type NodeMcpServerSpec,
-  type NodeReadTaskFileResult,
-  type NodeRetargetMountResult,
   type NodeRunAttachment,
-  type NodeShipMountResult,
-  type NodeTerminalAttachResult,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   type PermissionMode,
-  type PortLease,
-  type ProcessGroupRecord,
   type ProviderSessionRecord,
-  type PublishArtifactInput,
   type PushStatus,
   type PushSubscribeInput,
   type PushSubscriptionSummary,
   type PushTestResult,
   portRangeForSlot,
-  type ReadTaskFileInput,
-  type RepoMountKind,
-  type RepoRefEntry,
-  type RepoRefsResult,
-  type RepoWithLocations,
   type RespondPermissionInput,
-  type RetargetTaskMountInput,
   type RunIndexItem,
   type RunRecord,
   type RunRole,
   type RunStatus,
   type RunTranscript,
   type RunTriggerKind,
-  type ShipMountInput,
   type StartRunInput,
-  slugify,
   stripMarkdownToPlainText,
-  type TaskDetail,
-  type TaskRecord,
-  type TaskRepoDiff,
-  type TaskRepoRecord,
-  type TaskStatus,
-  type TerminalSessionRecord,
   TranscriptAccumulator,
-  type UpdateTaskInput,
   VaelError,
   type VaelEvent,
 } from "@vael/shared";
@@ -70,21 +36,17 @@ import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import type { Logger } from "pino";
 import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "./attachments.js";
 import {
-  artifacts,
   attachments,
   decisions,
   events,
-  idempotencyKeys,
   nodeAgentConfigs,
   nodeRepos,
   nodes,
-  outboxCommands,
+  type outboxCommands,
   portSlots,
   processGroups,
   providerSessions,
-  repos,
   runs,
-  taskRepos,
   tasks,
   type VaelDrizzleDb,
 } from "./db/index.js";
@@ -113,10 +75,7 @@ import type { RewindService } from "./services/rewind-service.js";
 import {
   ACTIVE_TASK_STATUSES,
   type ControlPlaneOptions,
-  deriveTaskTitleFromPrompt,
   hashRunToken,
-  type MountTaskRepoDetailedResult,
-  normalizeRemoteUrl,
   parseJsonArray,
   parseJsonRecord,
   parseStringRecord,
@@ -124,6 +83,7 @@ import {
   type RunTokenClaims,
   type StartRunInternalOptions,
 } from "./services/support.js";
+import type { TaskService } from "./services/task-service.js";
 
 export type {
   ControlPlaneOptions,
@@ -153,9 +113,8 @@ export class VaelControlPlane {
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
   readonly activeRunPromises = new Map<string, Promise<void>>();
-  private readonly runContexts = new Map<string, RunIngestionContext>();
+  readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
-  private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
 
   private readonly autoResumedRunIds = new Set<string>();
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
@@ -170,7 +129,7 @@ export class VaelControlPlane {
     this.services.outbox.registerHandler("start_run", (cmd, ex) => this.deliverStartRun(cmd, ex));
     this.services.outbox.registerHandler("cancel_run", (cmd, ex) => this.deliverCancelRun(cmd, ex));
     this.services.outbox.registerHandler("cleanup_task", (cmd, ex) =>
-      this.deliverCleanupTask(cmd, ex),
+      this.services.tasks.deliverCleanupTask(cmd, ex),
     );
     this.dataDir = this.ctx.dataDir;
     this.sqlite = this.ctx.sqlite;
@@ -378,7 +337,7 @@ export class VaelControlPlane {
   }
 
   /** Drops every in-memory handle of a settled run (permissions, tokens, context, waiters). */
-  private releaseRunResources(runId: string): void {
+  releaseRunResources(runId: string): void {
     this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
     this.runContexts.delete(runId);
@@ -684,1282 +643,95 @@ export class VaelControlPlane {
     return this.services.repos.searchReposWithTopology(...args);
   }
 
-  // --- Port Lease Helper ---
-
-  private ensurePortLeaseInTx(nodeId: string, taskId: string, now: number): PortLease {
-    const existing = this.db
-      .select()
-      .from(portSlots)
-      .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.taskId, taskId)))
-      .get();
-    if (existing && existing.leasedAt !== null) {
-      const range = portRangeForSlot(existing.slotId);
-      return {
-        nodeId,
-        slotId: existing.slotId,
-        taskId,
-        portBase: range.portBase,
-        portEnd: range.portEnd,
-        leasedAt: existing.leasedAt,
-      };
-    }
-
-    const freeSlot = this.db
-      .select()
-      .from(portSlots)
-      .where(and(eq(portSlots.nodeId, nodeId), isNull(portSlots.taskId)))
-      .orderBy(asc(portSlots.slotId))
-      .get();
-
-    if (!freeSlot) {
-      throw new VaelError("SLOT_EXHAUSTED", `No available port slots on node '${nodeId}'`, {
-        nodeId,
-      });
-    }
-
-    this.db
-      .update(portSlots)
-      .set({ taskId, leasedAt: now })
-      .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.slotId, freeSlot.slotId)))
-      .run();
-
-    const range = portRangeForSlot(freeSlot.slotId);
-    return {
-      nodeId,
-      slotId: freeSlot.slotId,
-      taskId,
-      portBase: range.portBase,
-      portEnd: range.portEnd,
-      leasedAt: now,
-    };
+  createTask(
+    ...args: Parameters<TaskService["createTask"]>
+  ): ReturnType<TaskService["createTask"]> {
+    return this.services.tasks.createTask(...args);
+  }
+  updateTask(
+    ...args: Parameters<TaskService["updateTask"]>
+  ): ReturnType<TaskService["updateTask"]> {
+    return this.services.tasks.updateTask(...args);
+  }
+  getTask(...args: Parameters<TaskService["getTask"]>): ReturnType<TaskService["getTask"]> {
+    return this.services.tasks.getTask(...args);
+  }
+  listTasks(...args: Parameters<TaskService["listTasks"]>): ReturnType<TaskService["listTasks"]> {
+    return this.services.tasks.listTasks(...args);
+  }
+  getInbox(...args: Parameters<TaskService["getInbox"]>): ReturnType<TaskService["getInbox"]> {
+    return this.services.tasks.getInbox(...args);
+  }
+  mountTaskRepoDetailed(
+    ...args: Parameters<TaskService["mountTaskRepoDetailed"]>
+  ): ReturnType<TaskService["mountTaskRepoDetailed"]> {
+    return this.services.tasks.mountTaskRepoDetailed(...args);
   }
 
-  // --- Tasks ---
-
-  async createTask(input: CreateTaskInput): Promise<TaskDetail> {
-    if (input.clientRequestId) {
-      const cached = this.db
-        .select()
-        .from(idempotencyKeys)
-        .where(eq(idempotencyKeys.key, `createTask:${input.clientRequestId}`))
-        .get();
-      if (cached) {
-        const parsed = JSON.parse(cached.responseJson) as { taskId: string };
-        return this.getTask(parsed.taskId);
-      }
-    }
-
-    const rawPrompt = input.prompt?.trim() ?? "";
-    const pendingAttachmentNames =
-      (input.attachmentIds?.length ?? 0) > 0
-        ? this.db
-            .select({ id: attachments.id, name: attachments.name })
-            .from(attachments)
-            .where(inArray(attachments.id, input.attachmentIds ?? []))
-            .all()
-            .map((r) => r.name)
-        : [];
-    const attachmentTitleFallback =
-      pendingAttachmentNames.length === 1
-        ? `Attached: ${pendingAttachmentNames[0]}`
-        : pendingAttachmentNames.length > 1
-          ? `Attached ${pendingAttachmentNames.length} files`
-          : "";
-    const resolvedTitle =
-      input.title?.trim() ||
-      deriveTaskTitleFromPrompt(rawPrompt) ||
-      attachmentTitleFallback ||
-      "Untitled Task";
-    const resolvedSpecMd = input.specMd?.trim() ? input.specMd : rawPrompt;
-    const launchPrompt =
-      rawPrompt ||
-      (pendingAttachmentNames.length > 0
-        ? ""
-        : resolvedSpecMd.trim().length > 0 && resolvedSpecMd.trim() !== resolvedTitle
-          ? `${resolvedTitle}\n\n${resolvedSpecMd}`
-          : resolvedTitle);
-
-    const initialProfile = input.profileId
-      ? this.services.agents.getProfile(input.profileId)
-      : null;
-    const nodeId = input.preferredNodeId
-      ? this.services.nodes.resolveTargetNodeId(input.preferredNodeId)
-      : initialProfile && initialProfile.nodeTags.length > 0
-        ? this.services.agents.resolveNodeForProfile(undefined, initialProfile.nodeTags)
-        : this.services.nodes.resolveTargetNodeId(undefined);
-    const executor = this.services.nodes.getOnlineExecutor(nodeId);
-    const taskId = createTaskId();
-    const now = Date.now();
-
-    let lease!: PortLease;
-
-    this.ctx.uow.run(() => {
-      this.db
-        .insert(tasks)
-        .values({
-          id: taskId,
-          title: resolvedTitle,
-          specMd: resolvedSpecMd,
-          status: "active",
-          preferredNodeId: input.preferredNodeId ?? nodeId,
-          defaultAgentId: input.defaultAgentId ?? initialProfile?.agentId ?? null,
-          defaultModel: input.defaultModel ?? initialProfile?.model ?? null,
-          reviewSummaryMd: null,
-          createdAt: now,
-          updatedAt: now,
-          closedAt: null,
-        })
-        .run();
-
-      lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
-
-      if (input.clientRequestId) {
-        this.db
-          .insert(idempotencyKeys)
-          .values({
-            key: `createTask:${input.clientRequestId}`,
-            responseJson: JSON.stringify({ taskId }),
-            createdAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId,
-        nodeId,
-        type: "task.created",
-        payload: {
-          taskId,
-          title: resolvedTitle,
-          nodeId,
-          portSlot: {
-            slotId: lease.slotId,
-            portBase: lease.portBase,
-            portEnd: lease.portEnd,
-          },
-        },
-        now,
-      });
-    });
-
-    await executor.ensureTaskWorkspace({
-      taskId,
-      specMd: resolvedSpecMd,
-      portSlot: {
-        slotId: lease.slotId,
-        portBase: lease.portBase,
-        portEnd: lease.portEnd,
-      },
-    });
-
-    // Mount any optional initial repositories chosen in the draft composer
-    for (const repoSpec of input.initialRepos ?? []) {
-      if (typeof repoSpec === "string") {
-        await this.mountTaskRepo(taskId, { repoRef: repoSpec, nodeId });
-      } else {
-        await this.mountTaskRepo(taskId, {
-          repoRef: repoSpec.repoRef,
-          nodeId,
-          baseRef: repoSpec.baseRef,
-          mountSlug: repoSpec.mountSlug,
-          fetchRemote: repoSpec.fetchRemote,
-        });
-      }
-    }
-
-    if (input.autoStart) {
-      const settings = this.services.agents.getSettings();
-      await this.startRun(taskId, {
-        profileId: initialProfile?.id,
-        role: "lead",
-        alias: initialProfile?.id ?? "lead",
-        nodeId,
-        agentId: input.defaultAgentId ?? initialProfile?.agentId ?? settings.defaultLeadAgentId,
-        model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
-        cwdScope: input.cwdScope ?? ".",
-        prompt: launchPrompt,
-        attachmentIds: input.attachmentIds,
-        permissionMode: input.permissionMode,
-        providerOptions: input.providerOptions ?? {},
-        reuseSession: true,
-      });
-    }
-
-    return this.getTask(taskId);
+  listTaskFiles(
+    ...args: Parameters<TaskService["listTaskFiles"]>
+  ): ReturnType<TaskService["listTaskFiles"]> {
+    return this.services.tasks.listTaskFiles(...args);
   }
-
-  updateTask(taskId: string, input: UpdateTaskInput): TaskDetail {
-    const existing = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-    const now = Date.now();
-    const nextTitle = input.title?.trim() || existing.title;
-    const nextAgentId = input.defaultAgentId ?? existing.defaultAgentId;
-    const nextModel = input.defaultModel ?? existing.defaultModel;
-
-    this.ctx.uow.run(() => {
-      this.db
-        .update(tasks)
-        .set({
-          title: nextTitle,
-          defaultAgentId: nextAgentId,
-          defaultModel: nextModel,
-          updatedAt: now,
-        })
-        .where(eq(tasks.id, taskId))
-        .run();
-
-      this.ctx.insertEventInTx({
-        taskId,
-        type: "task.updated",
-        payload: {
-          taskId,
-          title: nextTitle,
-          defaultAgentId: nextAgentId,
-          defaultModel: nextModel,
-        },
-        now,
-      });
-    });
-
-    return this.getTask(taskId);
+  readTaskFile(
+    ...args: Parameters<TaskService["readTaskFile"]>
+  ): ReturnType<TaskService["readTaskFile"]> {
+    return this.services.tasks.readTaskFile(...args);
   }
-
-  getTask(
-    taskId: string,
-    options?: {
-      runLimit?: number;
-      includeRunIndex?: boolean;
-      summary?: boolean;
-    },
-  ): TaskDetail {
-    const row = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-    const mounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(eq(taskRepos.taskId, taskId))
-      .orderBy(asc(taskRepos.mountedAt))
-      .all()
-      .map((m) => this.mapTaskRepoRow(m));
-
-    const leases = this.db
-      .select()
-      .from(portSlots)
-      .where(eq(portSlots.taskId, taskId))
-      .all()
-      .map((l) => {
-        const range = portRangeForSlot(l.slotId);
-        return {
-          nodeId: l.nodeId,
-          slotId: l.slotId,
-          taskId,
-          portBase: range.portBase,
-          portEnd: range.portEnd,
-          leasedAt: l.leasedAt ?? row.createdAt,
-        };
-      });
-
-    const allRunRows = this.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
-      .orderBy(asc(runs.createdAt), asc(runs.id))
-      .all();
-    const totalRuns = allRunRows.length;
-    const taskDecisions = this.services.decisions.listDecisions(taskId);
-    const activeRewinds = options?.summary
-      ? []
-      : this.services.rewind.listActiveTaskRewinds(taskId);
-
-    if (options?.summary) {
-      const activeOrLatestIds = new Set<string>();
-      for (const r of allRunRows) {
-        if (r.status === "running" || r.status === "starting" || r.status === "waiting_decision") {
-          activeOrLatestIds.add(r.id);
-        }
-      }
-      const lastRow = allRunRows[allRunRows.length - 1];
-      if (lastRow) activeOrLatestIds.add(lastRow.id);
-      const selectedSummaryRows = allRunRows.filter((r) => activeOrLatestIds.has(r.id));
-      const summaryAttMap = this.services.attachments.getAttachmentsByRunIds(
-        selectedSummaryRows.map((r) => r.id),
-      );
-      const summaryRuns = selectedSummaryRows.map((r) =>
-        this.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
-      );
-
-      return {
-        ...this.mapTaskRow(row),
-        mounts,
-        portLeases: leases,
-        runs: summaryRuns,
-        decisions: taskDecisions.filter((d) => d.status === "pending"),
-        artifacts: [],
-        rewinds: [],
-        totalRuns,
-        hasMoreRuns: totalRuns > summaryRuns.length,
-      };
-    }
-
-    const limit =
-      options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
-    const selectedRunRows = limit && totalRuns > limit ? allRunRows.slice(-limit) : allRunRows;
-    const selectedAttMap = this.services.attachments.getAttachmentsByRunIds(
-      selectedRunRows.map((r) => r.id),
-    );
-    const taskRuns = selectedRunRows.map((r) =>
-      this.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
-    );
-    const hasMoreRuns = totalRuns > selectedRunRows.length;
-    const taskArtifacts = this.listArtifacts(taskId);
-
-    const decisionRunIds = new Set(taskDecisions.map((d) => d.runId));
-    const runIndex =
-      options?.includeRunIndex || limit !== undefined
-        ? allRunRows.map((r) => this.mapRunIndexRow(r, decisionRunIds.has(r.id)))
-        : undefined;
-
-    return {
-      ...this.mapTaskRow(row),
-      mounts,
-      portLeases: leases,
-      runs: taskRuns,
-      decisions: taskDecisions,
-      artifacts: taskArtifacts,
-      rewinds: activeRewinds,
-      totalRuns,
-      hasMoreRuns,
-      ...(runIndex ? { runIndex } : {}),
-    };
+  openTaskTerminal(
+    ...args: Parameters<TaskService["openTaskTerminal"]>
+  ): ReturnType<TaskService["openTaskTerminal"]> {
+    return this.services.tasks.openTaskTerminal(...args);
   }
-
-  listTasks(status?: TaskStatus, options?: { summary?: boolean }): TaskDetail[] {
-    const rows = status
-      ? this.db
-          .select()
-          .from(tasks)
-          .where(eq(tasks.status, status))
-          .orderBy(desc(tasks.updatedAt))
-          .all()
-      : this.db.select().from(tasks).orderBy(desc(tasks.updatedAt)).all();
-
-    return rows.map((r) => this.getTask(r.id, options?.summary ? { summary: true } : undefined));
+  listTaskTerminals(
+    ...args: Parameters<TaskService["listTaskTerminals"]>
+  ): ReturnType<TaskService["listTaskTerminals"]> {
+    return this.services.tasks.listTaskTerminals(...args);
   }
-
-  getInbox(): {
-    needsDecision: TaskDetail[];
-    readyForReview: TaskDetail[];
-    failed: TaskDetail[];
-    active: TaskDetail[];
-    idle: TaskDetail[];
-  } {
-    const all = this.listTasks();
-    return {
-      needsDecision: all.filter((t) => t.status === "needs_decision"),
-      readyForReview: all.filter((t) => t.status === "ready_for_review"),
-      failed: all.filter((t) => t.status === "failed"),
-      active: all.filter((t) => t.status === "active"),
-      idle: all.filter((t) => t.status === "idle"),
-    };
+  resolveTerminalExecutor(
+    ...args: Parameters<TaskService["resolveTerminalExecutor"]>
+  ): ReturnType<TaskService["resolveTerminalExecutor"]> {
+    return this.services.tasks.resolveTerminalExecutor(...args);
   }
-
-  async mountTaskRepoDetailed(
-    taskId: string,
-    input: MountTaskRepoInput,
-    refs: { runId?: string | null } = {},
-  ): Promise<MountTaskRepoDetailedResult> {
-    return this.ctx.withTaskLock(taskId, async () => {
-      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot mount repo on closed task '${taskId}'`);
-      }
-
-      let repo: RepoWithLocations;
-      const byIdOrSlug =
-        this.db.select().from(repos).where(eq(repos.id, input.repoRef)).get() ??
-        this.db.select().from(repos).where(eq(repos.slug, input.repoRef)).get() ??
-        this.db
-          .select()
-          .from(repos)
-          .where(eq(repos.remoteUrl, normalizeRemoteUrl(input.repoRef) ?? ""))
-          .get();
-
-      const isRemoteUrlRef = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(input.repoRef);
-      const isLocalPathRef =
-        path.isAbsolute(input.repoRef) ||
-        input.repoRef.startsWith("~/") ||
-        /^[A-Za-z]:[\\/]/.test(input.repoRef);
-
-      if (byIdOrSlug) {
-        repo = this.services.repos.getRepo(byIdOrSlug.id);
-      } else if (isRemoteUrlRef) {
-        repo = this.services.repos.registerRepo({
-          remoteUrl: input.repoRef,
-          nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
-        });
-      } else if (isLocalPathRef) {
-        repo = await this.services.repos.registerLocalOrRemoteRepo({
-          localPath: input.repoRef,
-          nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
-        });
-      } else {
-        throw new VaelError("NOT_FOUND", `Repo '${input.repoRef}' not found in registry`);
-      }
-
-      const localLoc = repo.locations.find(
-        (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
-      );
-      const targetNodeId = this.services.nodes.resolveTargetNodeId(
-        input.nodeId ?? localLoc?.nodeId ?? task.preferredNodeId,
-      );
-      const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
-
-      const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
-      const sourceMode =
-        nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
-      const mountSlug = slugify(input.mountSlug ?? repo.slug);
-
-      const now = Date.now();
-      let lease!: PortLease;
-      this.ctx.uow.run(() => {
-        lease = this.ensurePortLeaseInTx(targetNodeId, taskId, now);
-      });
-
-      const existingTaskMounts = this.db
-        .select()
-        .from(taskRepos)
-        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-        .all();
-      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos([
-        ...existingTaskMounts.map((m) => m.repoId),
-        repo.id,
-      ]);
-
-      const settings = this.services.agents.getSettings();
-      const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
-
-      const mountResult = await executor.mountRepo({
-        taskId,
-        specMd: task.specMd,
-        repoId: repo.id,
-        repoSlug: repo.slug,
-        mountSlug,
-        vcsKind: repo.vcsKind,
-        sourceMode,
-        localPath: nodeLoc?.localPath ?? null,
-        barePath: nodeLoc?.barePath ?? null,
-        remoteUrl: repo.remoteUrl,
-        defaultBranch: repo.defaultBranch,
-        baseRef: input.baseRef,
-        baseStrategy: settings.defaultBaseStrategy,
-        envCopyPatterns: repo.envCopyPatterns,
-        fetchRemote: shouldFetchRemote,
-        crossRepoContracts,
-        portSlot: {
-          slotId: lease.slotId,
-          portBase: lease.portBase,
-          portEnd: lease.portEnd,
-        },
-      });
-
-      const mountId = createPrefixedId("mnt");
-      const mountedAt = Date.now();
-
-      this.ctx.uow.run(() => {
-        if (mountResult.barePath) {
-          const existingNodeRepo = this.db
-            .select()
-            .from(nodeRepos)
-            .where(and(eq(nodeRepos.nodeId, targetNodeId), eq(nodeRepos.repoId, repo.id)))
-            .get();
-          if (existingNodeRepo) {
-            this.db
-              .update(nodeRepos)
-              .set({ barePath: mountResult.barePath })
-              .where(eq(nodeRepos.id, existingNodeRepo.id))
-              .run();
-          } else {
-            this.db
-              .insert(nodeRepos)
-              .values({
-                id: createPrefixedId("nrepo"),
-                nodeId: targetNodeId,
-                repoId: repo.id,
-                sourceMode: "bare_pool",
-                localPath: null,
-                barePath: mountResult.barePath,
-                lastIndexedAt: mountedAt,
-              })
-              .run();
-          }
-        }
-
-        // Clear any previous unmounted row for the same (task, node, slug) so re-mounting succeeds cleanly
-        this.db
-          .delete(taskRepos)
-          .where(
-            and(
-              eq(taskRepos.taskId, taskId),
-              eq(taskRepos.nodeId, targetNodeId),
-              eq(taskRepos.mountSlug, mountSlug),
-              eq(taskRepos.status, "unmounted"),
-            ),
-          )
-          .run();
-
-        const resolvedMountKind: RepoMountKind = mountResult.mountKind ?? "worktree";
-        if (resolvedMountKind === "worktree" && repo.vcsKind === "none") {
-          this.db
-            .update(repos)
-            .set({
-              vcsKind: "git",
-              defaultBranch: mountResult.baseRef || "main",
-              updatedAt: mountedAt,
-            })
-            .where(eq(repos.id, repo.id))
-            .run();
-        } else if (resolvedMountKind === "direct" && repo.vcsKind === "git") {
-          this.db
-            .update(repos)
-            .set({ vcsKind: "none", updatedAt: mountedAt })
-            .where(eq(repos.id, repo.id))
-            .run();
-        }
-
-        this.db
-          .insert(taskRepos)
-          .values({
-            id: mountId,
-            taskId,
-            nodeId: targetNodeId,
-            repoId: repo.id,
-            mountSlug,
-            mountKind: resolvedMountKind,
-            worktreePath: mountResult.worktreePath,
-            branchName: mountResult.branchName,
-            baseRef: mountResult.baseRef,
-            status: "mounted",
-            discoveredInstructionsJson: JSON.stringify(mountResult.discoveredInstructions ?? []),
-            discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
-            mountedAt,
-            unmountedAt: null,
-          })
-          .run();
-
-        this.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
-
-        this.ctx.insertEventInTx({
-          taskId,
-          runId: refs.runId ?? null,
-          nodeId: targetNodeId,
-          type: "task.repo.mounted",
-          payload: {
-            mountId,
-            repoId: repo.id,
-            mountSlug,
-            mountKind: resolvedMountKind,
-            worktreePath: mountResult.worktreePath,
-            branchName: mountResult.branchName,
-            baseRef: mountResult.baseRef,
-            sourceMode,
-            discoveredInstructions: mountResult.discoveredInstructions,
-            discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
-            injectedContracts: crossRepoContracts,
-          },
-          now: mountedAt,
-        });
-      });
-
-      const row = this.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
-      if (!row) {
-        throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
-      }
-      return {
-        mount: this.mapTaskRepoRow(row),
-        discoveredInstructions: mountResult.discoveredInstructions,
-        discoveredSkills: mountResult.discoveredSkills,
-      };
-    });
+  attachTaskTerminal(
+    ...args: Parameters<TaskService["attachTaskTerminal"]>
+  ): ReturnType<TaskService["attachTaskTerminal"]> {
+    return this.services.tasks.attachTaskTerminal(...args);
   }
-
-  private resolveTaskFileNodeIds(
-    taskId: string,
-    pathHint: string,
-    explicitNodeId?: string,
-  ): string[] {
-    if (explicitNodeId) return [explicitNodeId];
-
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-
-    const ordered: string[] = [];
-    const pushUnique = (id: string | null | undefined) => {
-      if (id && !ordered.includes(id)) ordered.push(id);
-    };
-
-    const normalizedHint = pathHint.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-    const repoPrefixMatch = /^repos\/([^/]+)(?:\/|$)/.exec(normalizedHint);
-    if (repoPrefixMatch?.[1]) {
-      const matchedMount = activeMounts.find((m) => m.mountSlug === repoPrefixMatch[1]);
-      if (matchedMount) pushUnique(matchedMount.nodeId);
-    }
-
-    pushUnique(task.preferredNodeId);
-    for (const m of activeMounts) {
-      pushUnique(m.nodeId);
-    }
-    pushUnique(this.services.nodes.resolveTargetNodeId(undefined));
-    return ordered;
+  closeTaskTerminal(
+    ...args: Parameters<TaskService["closeTaskTerminal"]>
+  ): ReturnType<TaskService["closeTaskTerminal"]> {
+    return this.services.tasks.closeTaskTerminal(...args);
   }
-
-  async listTaskFiles(taskId: string, input: ListTaskFilesInput): Promise<NodeListTaskFilesResult> {
-    const candidateNodes = this.resolveTaskFileNodeIds(
-      taskId,
-      input.relativeDir ?? "",
-      input.nodeId,
-    );
-    const targetNodeId =
-      candidateNodes.find((id) => this.ctx.executors.has(id)) ?? candidateNodes[0];
-    if (!targetNodeId) {
-      throw new VaelError(
-        "NODE_OFFLINE",
-        `No online execution node available for task '${taskId}'`,
-      );
-    }
-    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
-    if (!executor.listTaskFiles) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${targetNodeId}' does not support task file browsing`,
-      );
-    }
-    return executor.listTaskFiles({
-      taskId,
-      relativeDir: input.relativeDir ?? "",
-      showHidden: Boolean(input.showHidden),
-    });
+  mountTaskRepo(
+    ...args: Parameters<TaskService["mountTaskRepo"]>
+  ): ReturnType<TaskService["mountTaskRepo"]> {
+    return this.services.tasks.mountTaskRepo(...args);
   }
-
-  async readTaskFile(taskId: string, input: ReadTaskFileInput): Promise<NodeReadTaskFileResult> {
-    const candidateNodes = this.resolveTaskFileNodeIds(taskId, input.filePath, input.nodeId);
-    let lastNotFoundErr: unknown = null;
-
-    for (const nodeId of candidateNodes) {
-      const executor = this.ctx.executors.get(nodeId);
-      if (!executor?.readTaskFile) continue;
-      try {
-        return await executor.readTaskFile({
-          taskId,
-          filePath: input.filePath,
-          maxBytes: input.maxBytes,
-        });
-      } catch (err) {
-        if (err instanceof VaelError && err.code === "NOT_FOUND") {
-          lastNotFoundErr = err;
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (lastNotFoundErr) {
-      throw lastNotFoundErr;
-    }
-    throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+  listRepoRefs(
+    ...args: Parameters<TaskService["listRepoRefs"]>
+  ): ReturnType<TaskService["listRepoRefs"]> {
+    return this.services.tasks.listRepoRefs(...args);
   }
-
-  async openTaskTerminal(
-    taskId: string,
-    input: CreateTerminalInput,
-  ): Promise<TerminalSessionRecord> {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-    const cwdScope = input.cwdScope || ".";
-    const candidateNodes = this.resolveTaskFileNodeIds(taskId, cwdScope, input.nodeId);
-    const targetNodeId =
-      candidateNodes.find((id) => this.ctx.executors.has(id)) ?? candidateNodes[0];
-    if (!targetNodeId) {
-      throw new VaelError(
-        "NODE_OFFLINE",
-        `No online execution node available for task '${taskId}'`,
-      );
-    }
-    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
-    if (!executor.openTerminal) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${targetNodeId}' does not support interactive terminals`,
-      );
-    }
-
-    const lease = this.ctx.uow.run(() =>
-      this.ensurePortLeaseInTx(targetNodeId, taskId, Date.now()),
-    );
-    await executor.ensureTaskWorkspace({
-      taskId,
-      specMd: task.specMd,
-      portSlot: {
-        slotId: lease.slotId,
-        portBase: lease.portBase,
-        portEnd: lease.portEnd,
-      },
-    });
-
-    const sessionId = createPrefixedId("term");
-    const session = await executor.openTerminal({
-      sessionId,
-      taskId,
-      cwdScope,
-      title: input.title,
-      cols: input.cols,
-      rows: input.rows,
-    });
-    this.terminalSessionRoutes.set(session.id, { taskId, nodeId: targetNodeId });
-    return session;
+  retargetTaskMount(
+    ...args: Parameters<TaskService["retargetTaskMount"]>
+  ): ReturnType<TaskService["retargetTaskMount"]> {
+    return this.services.tasks.retargetTaskMount(...args);
   }
-
-  async listTaskTerminals(taskId: string): Promise<TerminalSessionRecord[]> {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-    const results: TerminalSessionRecord[] = [];
-    for (const [nodeId, executor] of this.ctx.executors.entries()) {
-      if (!executor.listTerminals) continue;
-      try {
-        const list = await executor.listTerminals(taskId);
-        for (const item of list) {
-          this.terminalSessionRoutes.set(item.id, { taskId, nodeId });
-          results.push(item);
-        }
-      } catch {
-        // Skip transiently unreachable remote nodes
-      }
-    }
-    results.sort((a, b) => a.createdAt - b.createdAt);
-    return results;
+  getTaskDiff(
+    ...args: Parameters<TaskService["getTaskDiff"]>
+  ): ReturnType<TaskService["getTaskDiff"]> {
+    return this.services.tasks.getTaskDiff(...args);
   }
-
-  async resolveTerminalExecutor(
-    taskId: string,
-    sessionId: string,
-  ): Promise<{ nodeId: string; executor: NodeExecutor }> {
-    const cached = this.terminalSessionRoutes.get(sessionId);
-    if (cached) {
-      if (cached.taskId !== taskId) {
-        throw new VaelError(
-          "FORBIDDEN",
-          `Terminal '${sessionId}' does not belong to task '${taskId}'`,
-        );
-      }
-      const executor = this.ctx.executors.get(cached.nodeId);
-      if (executor) {
-        return { nodeId: cached.nodeId, executor };
-      }
-    }
-
-    // Rediscover across online executors (handles hub restarts where vael-node kept PTYs alive)
-    const discovered = await this.listTaskTerminals(taskId);
-    const match = discovered.find((s) => s.id === sessionId);
-    if (match) {
-      const executor = this.ctx.executors.get(match.nodeId);
-      if (executor) {
-        return { nodeId: match.nodeId, executor };
-      }
-    }
-
-    throw new VaelError(
-      "NOT_FOUND",
-      `Terminal session '${sessionId}' not found for task '${taskId}'`,
-    );
+  getTaskShipStatus(
+    ...args: Parameters<TaskService["getTaskShipStatus"]>
+  ): ReturnType<TaskService["getTaskShipStatus"]> {
+    return this.services.tasks.getTaskShipStatus(...args);
   }
-
-  async attachTaskTerminal(
-    taskId: string,
-    sessionId: string,
-  ): Promise<{ attach: NodeTerminalAttachResult; executor: NodeExecutor }> {
-    const { nodeId, executor } = await this.resolveTerminalExecutor(taskId, sessionId);
-    if (!executor.attachTerminal) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${nodeId}' does not support interactive terminals`,
-      );
-    }
-    const attach = await executor.attachTerminal(sessionId);
-    return { attach, executor };
-  }
-
-  async closeTaskTerminal(taskId: string, sessionId: string): Promise<void> {
-    try {
-      const { executor } = await this.resolveTerminalExecutor(taskId, sessionId);
-      await executor.closeTerminal?.(sessionId);
-    } catch (err) {
-      if (!(err instanceof VaelError && err.code === "NOT_FOUND")) {
-        throw err;
-      }
-    } finally {
-      this.terminalSessionRoutes.delete(sessionId);
-    }
-  }
-
-  async mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
-    const detailed = await this.mountTaskRepoDetailed(taskId, input);
-    return detailed.mount;
-  }
-
-  async listRepoRefs(
-    repoRef: string,
-    options: { nodeId?: string; fetchRemote?: boolean; excludeTaskId?: string } = {},
-  ): Promise<RepoRefsResult> {
-    const repoRow =
-      this.db.select().from(repos).where(eq(repos.id, repoRef)).get() ??
-      this.db.select().from(repos).where(eq(repos.slug, repoRef)).get();
-    if (!repoRow) {
-      throw new VaelError("NOT_FOUND", `Repo '${repoRef}' not found in registry`);
-    }
-    const repo = this.services.repos.getRepo(repoRow.id);
-    const localLoc = repo.locations.find(
-      (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
-    );
-    const targetNodeId = this.services.nodes.resolveTargetNodeId(
-      options.nodeId ?? localLoc?.nodeId,
-    );
-    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
-    if (!executor.listRepoRefs) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${targetNodeId}' does not support listing Git refs`,
-      );
-    }
-
-    const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
-    const sourceMode = nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
-
-    const result = await executor.listRepoRefs({
-      repoId: repo.id,
-      repoSlug: repo.slug,
-      vcsKind: repo.vcsKind,
-      sourceMode,
-      localPath: nodeLoc?.localPath ?? null,
-      barePath: nodeLoc?.barePath ?? null,
-      remoteUrl: repo.remoteUrl,
-      defaultBranch: repo.defaultBranch,
-      fetchRemote: Boolean(options.fetchRemote),
-    });
-
-    if (result.vcsKind === "none") {
-      return result;
-    }
-
-    // Enrich with active Vael task worktree branches for this repo so users and agents
-    // can branch directly off another live task by readable title rather than raw branch IDs.
-    const activeTaskMountRows = this.db
-      .select({
-        mount: taskRepos,
-        taskTitle: tasks.title,
-        taskStatus: tasks.status,
-      })
-      .from(taskRepos)
-      .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
-      .where(and(eq(taskRepos.repoId, repo.id), eq(taskRepos.status, "mounted")))
-      .all()
-      .filter(
-        (row) =>
-          row.taskStatus !== "completed" &&
-          row.taskStatus !== "killed" &&
-          row.mount.mountKind !== "direct" &&
-          Boolean(row.mount.branchName) &&
-          row.mount.taskId !== options.excludeTaskId,
-      );
-
-    const rawByRef = new Map<string, RepoRefEntry>();
-    for (const r of result.refs) {
-      rawByRef.set(r.ref, r);
-    }
-
-    const activeBranchNames = new Set<string>();
-    const activeEntries: RepoRefEntry[] = await Promise.all(
-      activeTaskMountRows.map(async (row) => {
-        activeBranchNames.add(row.mount.branchName);
-        const existing = rawByRef.get(row.mount.branchName);
-        let dirtyFilesCount = 0;
-        let headSha = existing?.sha ?? null;
-
-        const mountExecutor = this.ctx.executors.get(row.mount.nodeId);
-        if (mountExecutor?.getMountGitStatus) {
-          try {
-            const st = await mountExecutor.getMountGitStatus({
-              mountId: row.mount.id,
-              mountSlug: row.mount.mountSlug,
-              nodeId: row.mount.nodeId,
-              mountKind: "worktree",
-              worktreePath: row.mount.worktreePath,
-              branchName: row.mount.branchName,
-              baseRef: row.mount.baseRef,
-            });
-            dirtyFilesCount = st.dirtyFilesCount;
-            if (st.headSha) headSha = st.headSha;
-          } catch {
-            // Ignore transient status failures on individual task worktrees
-          }
-        }
-
-        return {
-          ref: row.mount.branchName,
-          name: row.mount.branchName,
-          kind: "active_task" as const,
-          sha: headSha,
-          subject: existing?.subject ?? null,
-          committedAt: existing?.committedAt ?? row.mount.mountedAt,
-          isDefault: false,
-          isCurrentLocalHead: false,
-          dirty: dirtyFilesCount > 0,
-          dirtyFilesCount,
-          taskId: row.mount.taskId,
-          taskTitle: row.taskTitle,
-          taskBaseRef: row.mount.baseRef,
-        };
-      }),
-    );
-
-    activeEntries.sort((a, b) => (b.committedAt ?? 0) - (a.committedAt ?? 0));
-
-    const remainingRefs = result.refs.filter((r) => !activeBranchNames.has(r.ref));
-    return {
-      ...result,
-      refs: [...activeEntries, ...remainingRefs],
-    };
-  }
-
-  async retargetTaskMount(
-    taskId: string,
-    mountSlug: string,
-    input: RetargetTaskMountInput,
-  ): Promise<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }> {
-    return this.ctx.withTaskLock(taskId, async () => {
-      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot switch base branch on closed task '${taskId}'`);
-      }
-
-      const mount = this.db
-        .select()
-        .from(taskRepos)
-        .where(
-          and(
-            eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
-            eq(taskRepos.status, "mounted"),
-          ),
-        )
-        .get();
-      if (!mount) {
-        throw new VaelError(
-          "NOT_FOUND",
-          `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
-        );
-      }
-
-      const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
-      if (!executor.retargetMount) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          `Node '${mount.nodeId}' does not support retargeting worktree base branches`,
-        );
-      }
-
-      const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
-      const settings = this.services.agents.getSettings();
-      const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
-
-      const now = Date.now();
-      let lease!: PortLease;
-      this.ctx.uow.run(() => {
-        lease = this.ensurePortLeaseInTx(mount.nodeId, taskId, now);
-      });
-
-      const activeMounts = this.db
-        .select()
-        .from(taskRepos)
-        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-        .all();
-      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos(
-        activeMounts.map((m) => m.repoId),
-      );
-
-      const retargetResult = await executor.retargetMount({
-        taskId,
-        specMd: task.specMd,
-        repoId: mount.repoId,
-        mountSlug: mount.mountSlug,
-        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
-        sourceGitDir,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        currentBaseRef: mount.baseRef,
-        targetBaseRef: input.baseRef.trim(),
-        mode: input.mode,
-        fetchRemote: shouldFetchRemote,
-        crossRepoContracts,
-        portSlot: {
-          slotId: lease.slotId,
-          portBase: lease.portBase,
-          portEnd: lease.portEnd,
-        },
-      });
-
-      const updatedAt = Date.now();
-      this.ctx.uow.run(() => {
-        this.db
-          .update(taskRepos)
-          .set({
-            baseRef: retargetResult.baseRef,
-            discoveredInstructionsJson: JSON.stringify(retargetResult.discoveredInstructions ?? []),
-            discoveredSkillsJson: JSON.stringify(retargetResult.discoveredSkills ?? []),
-          })
-          .where(eq(taskRepos.id, mount.id))
-          .run();
-
-        this.db.update(tasks).set({ updatedAt }).where(eq(tasks.id, taskId)).run();
-
-        this.ctx.insertEventInTx({
-          taskId,
-          nodeId: mount.nodeId,
-          type: "task.repo.retargeted",
-          payload: {
-            mountId: mount.id,
-            repoId: mount.repoId,
-            mountSlug: mount.mountSlug,
-            branchName: mount.branchName,
-            previousBaseRef: mount.baseRef,
-            baseRef: retargetResult.baseRef,
-            headSha: retargetResult.headSha,
-            strategyUsed: retargetResult.strategyUsed,
-            aheadCountBefore: retargetResult.aheadCountBefore,
-          },
-          now: updatedAt,
-        });
-      });
-
-      const updatedRow = this.db.select().from(taskRepos).where(eq(taskRepos.id, mount.id)).get();
-      if (!updatedRow) {
-        throw new VaelError("INTERNAL_ERROR", "Mounted repo row missing after retarget");
-      }
-      return {
-        mount: this.mapTaskRepoRow(updatedRow),
-        result: retargetResult,
-      };
-    });
-  }
-
-  async getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .orderBy(asc(taskRepos.mountedAt))
-      .all();
-
-    return Promise.all(
-      activeMounts.map(async (mount) => {
-        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
-        const executor = this.ctx.executors.get(mount.nodeId);
-        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
-        if (!executor || !nodeRow || nodeRow.status !== "online") {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            mountKind,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            worktreePath: mount.worktreePath,
-            totalAdditions: 0,
-            totalDeletions: 0,
-            files: [],
-            error: `Execution node '${mount.nodeId}' is offline`,
-          };
-        }
-
-        try {
-          return await executor.getRepoDiff({
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            mountKind,
-            worktreePath: mount.worktreePath,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-          });
-        } catch (err) {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            mountKind,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            worktreePath: mount.worktreePath,
-            totalAdditions: 0,
-            totalDeletions: 0,
-            files: [],
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }),
-    );
-  }
-
-  async getTaskShipStatus(taskId: string): Promise<MountGitStatus[]> {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .orderBy(asc(taskRepos.mountedAt))
-      .all();
-
-    return Promise.all(
-      activeMounts.map(async (mount) => {
-        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
-        const executor = this.ctx.executors.get(mount.nodeId);
-        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
-        if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            mountKind,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            dirtyFilesCount: 0,
-            stagedCount: 0,
-            untrackedCount: 0,
-            aheadCount: 0,
-            hasUpstream: false,
-            headSha: null,
-            error: `Execution node '${mount.nodeId}' is offline`,
-          };
-        }
-        return executor.getMountGitStatus({
-          mountId: mount.id,
-          mountSlug: mount.mountSlug,
-          nodeId: mount.nodeId,
-          mountKind,
-          worktreePath: mount.worktreePath,
-          branchName: mount.branchName,
-          baseRef: mount.baseRef,
-        });
-      }),
-    );
-  }
-
-  async shipTaskMount(
-    taskId: string,
-    mountId: string,
-    input: ShipMountInput,
-  ): Promise<NodeShipMountResult> {
-    const mount = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.id, mountId)))
-      .get();
-    if (mount?.status !== "mounted") {
-      throw new VaelError("NOT_FOUND", `Mounted repository '${mountId}' not found on task`);
-    }
-    const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
-    if (!executor.shipMount) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${mount.nodeId}' does not support Git shipping`,
-      );
-    }
-
-    const result = await executor.shipMount({
-      repoId: mount.repoId,
-      mountId: mount.id,
-      mountSlug: mount.mountSlug,
-      mountKind: (mount.mountKind as RepoMountKind) || "worktree",
-      worktreePath: mount.worktreePath,
-      branchName: mount.branchName,
-      baseRef: mount.baseRef,
-      action: input.action,
-      commitMessage: input.commitMessage,
-      prTitle: input.prTitle,
-      prBody: input.prBody,
-      draft: input.draft,
-    });
-
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.ctx.insertEventInTx({
-        taskId,
-        nodeId: mount.nodeId,
-        type: "task.repo.shipped",
-        payload: {
-          mountId: mount.id,
-          mountSlug: mount.mountSlug,
-          action: result.action,
-          branchName: result.branchName,
-          committed: result.committed,
-          commitSha: result.commitSha,
-          pushed: result.pushed,
-          prUrl: result.prUrl,
-          message: result.message,
-        },
-        now,
-      });
-    });
-
-    if (result.prUrl) {
-      this.publishArtifact(
-        taskId,
-        {
-          kind: "pr",
-          title: input.prTitle?.trim() || `PR: ${mount.mountSlug} (${mount.branchName})`,
-          status: "info",
-          pathOrUrl: result.prUrl,
-          metadata: {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            branchName: mount.branchName,
-            commitSha: result.commitSha,
-          },
-        },
-        { nodeId: mount.nodeId },
-      );
-    }
-
-    return result;
+  shipTaskMount(
+    ...args: Parameters<TaskService["shipTaskMount"]>
+  ): ReturnType<TaskService["shipTaskMount"]> {
+    return this.services.tasks.shipTaskMount(...args);
   }
 
   listPendingPermissions(taskId?: string): PendingPermissionRequest[] {
@@ -1996,7 +768,7 @@ export class VaelControlPlane {
     return { ok: true };
   }
 
-  private clearPendingPermissionsForRun(runId: string): void {
+  clearPendingPermissionsForRun(runId: string): void {
     for (const [reqId, req] of this.pendingPermissions.entries()) {
       if (req.runId !== runId) continue;
       this.pendingPermissions.delete(reqId);
@@ -2007,56 +779,10 @@ export class VaelControlPlane {
       });
     }
   }
-
-  async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
-    return this.ctx.withTaskLock(taskId, async () => {
-      const mount = this.db
-        .select()
-        .from(taskRepos)
-        .where(
-          and(
-            eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
-            eq(taskRepos.status, "mounted"),
-          ),
-        )
-        .get();
-      if (!mount) {
-        throw new VaelError(
-          "NOT_FOUND",
-          `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
-        );
-      }
-
-      const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
-      const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
-      await executor.unmountRepo({
-        taskId,
-        repoId: mount.repoId,
-        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
-        sourceGitDir,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        deleteBranch,
-      });
-
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.db
-          .update(taskRepos)
-          .set({ status: "unmounted", unmountedAt: now })
-          .where(eq(taskRepos.id, mount.id))
-          .run();
-        this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-        this.ctx.insertEventInTx({
-          taskId,
-          nodeId: mount.nodeId,
-          type: "task.repo.unmounted",
-          payload: { mountId: mount.id, mountSlug, branchName: mount.branchName },
-          now,
-        });
-      });
-    });
+  unmountTaskRepo(
+    ...args: Parameters<TaskService["unmountTaskRepo"]>
+  ): ReturnType<TaskService["unmountTaskRepo"]> {
+    return this.services.tasks.unmountTaskRepo(...args);
   }
 
   listProfiles(
@@ -2264,7 +990,7 @@ export class VaelControlPlane {
           }
         }
 
-        this.ensurePortLeaseInTx(nodeId, taskId, now);
+        this.services.tasks.ensurePortLeaseInTx(nodeId, taskId, now);
 
         // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
         if (input.reuseSession && !internalOptions?.forkFromSessionId) {
@@ -2806,7 +1532,7 @@ export class VaelControlPlane {
     await executor.cancelRun(payload.runId);
   }
 
-  private buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
+  buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
     return JSON.stringify(ctx.transcript.toTranscript(fallbackSummary));
   }
 
@@ -3712,352 +2438,28 @@ export class VaelControlPlane {
   ): ReturnType<DecisionService["respondDecision"]> {
     return this.services.decisions.respondDecision(...args);
   }
-
-  // --- Evidence Artifacts & Ready-for-Review ---
-
   publishArtifact(
-    taskId: string,
-    input: PublishArtifactInput,
-    refs: { runId?: string | null; nodeId?: string | null } = {},
-  ): ArtifactRecord {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-
-    const id = createPrefixedId("art");
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.db
-        .insert(artifacts)
-        .values({
-          id,
-          taskId,
-          runId: refs.runId ?? null,
-          nodeId: refs.nodeId ?? null,
-          kind: input.kind,
-          title: input.title,
-          status: input.status ?? null,
-          pathOrUrl: input.pathOrUrl ?? null,
-          metadataJson: JSON.stringify(input.metadata ?? {}),
-          createdAt: now,
-        })
-        .run();
-
-      this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-
-      this.ctx.insertEventInTx({
-        taskId,
-        runId: refs.runId ?? null,
-        nodeId: refs.nodeId ?? null,
-        type: "artifact.published",
-        payload: {
-          artifactId: id,
-          kind: input.kind,
-          title: input.title,
-          status: input.status ?? null,
-          pathOrUrl: input.pathOrUrl ?? null,
-        },
-        now,
-      });
-    });
-
-    const row = this.db.select().from(artifacts).where(eq(artifacts.id, id)).get();
-    if (!row) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted artifact '${id}'`);
-    }
-    return this.mapArtifactRow(row);
+    ...args: Parameters<TaskService["publishArtifact"]>
+  ): ReturnType<TaskService["publishArtifact"]> {
+    return this.services.tasks.publishArtifact(...args);
   }
-
-  listArtifacts(taskId: string): ArtifactRecord[] {
-    return this.db
-      .select()
-      .from(artifacts)
-      .where(eq(artifacts.taskId, taskId))
-      .orderBy(asc(artifacts.createdAt))
-      .all()
-      .map((r) => this.mapArtifactRow(r));
+  listArtifacts(
+    ...args: Parameters<TaskService["listArtifacts"]>
+  ): ReturnType<TaskService["listArtifacts"]> {
+    return this.services.tasks.listArtifacts(...args);
   }
-
   markTaskReady(
-    taskId: string,
-    input: MarkTaskReadyInput,
-    refs: { runId?: string | null; nodeId?: string | null } = {},
-  ): TaskDetail {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    if (task.status === "completed" || task.status === "killed") {
-      throw new VaelError("CONFLICT", `Task '${taskId}' is already closed`);
-    }
-
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.ctx.transitionTaskInTx(taskId, "ready_for_review", {
-        reviewSummaryMd: input.reviewSummaryMd,
-        updatedAt: now,
-      });
-
-      this.db
-        .insert(artifacts)
-        .values({
-          id: createPrefixedId("art"),
-          taskId,
-          runId: refs.runId ?? null,
-          nodeId: refs.nodeId ?? null,
-          kind: "brief",
-          title: "Decision Brief",
-          status: "info",
-          pathOrUrl: null,
-          metadataJson: JSON.stringify({ markdown: input.reviewSummaryMd }),
-          createdAt: now,
-        })
-        .run();
-
-      this.ctx.insertEventInTx({
-        taskId,
-        runId: refs.runId ?? null,
-        nodeId: refs.nodeId ?? null,
-        type: "task.ready_for_review",
-        payload: {
-          taskId,
-          title: task.title,
-          reviewSummaryMd: input.reviewSummaryMd,
-        },
-        now,
-      });
-    });
-
-    return this.getTask(taskId);
+    ...args: Parameters<TaskService["markTaskReady"]>
+  ): ReturnType<TaskService["markTaskReady"]> {
+    return this.services.tasks.markTaskReady(...args);
   }
-
-  // --- Close & Burn-After-Use GC ---
-
-  async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
-    return this.ctx.withTaskLock(taskId, async () => {
-      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        return this.getTask(taskId);
-      }
-
-      // Guard against silently discarding uncommitted worktree edits when completing a task
-      if (input.mode === "completed" && !input.force) {
-        const statuses = await this.getTaskShipStatus(taskId);
-        const dirtyMounts = statuses.filter((s) => s.dirtyFilesCount > 0);
-        if (dirtyMounts.length > 0) {
-          const summary = dirtyMounts
-            .map((m) => `${m.mountSlug} (${m.dirtyFilesCount} uncommitted)`)
-            .join(", ");
-          throw new VaelError(
-            "CONFLICT",
-            `Cannot clean up completed task while worktrees have uncommitted changes: ${summary}. Commit/push in Diff Inspector first, or pass force=true to discard.`,
-            { dirtyMounts },
-          );
-        }
-      }
-
-      // Cancel any in-flight runs first
-      const liveRuns = this.db
-        .select()
-        .from(runs)
-        .where(
-          and(
-            eq(runs.taskId, taskId),
-            inArray(runs.status, [
-              "queued",
-              "starting",
-              "running",
-              "waiting_decision",
-              "waiting_children",
-            ]),
-          ),
-        )
-        .all();
-      for (const r of liveRuns) {
-        this.clearPendingPermissionsForRun(r.id);
-        this.revokeTokensForRun(r.id);
-        const exec = this.ctx.executors.get(r.nodeId);
-        if (exec) {
-          await exec.cancelRun(r.id);
-        }
-      }
-
-      // Best-effort prune of hidden checkpoint refs before worktrees are removed
-      const mountedForPrune = this.db
-        .select()
-        .from(taskRepos)
-        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-        .all();
-      const pruneByNode = new Map<string, string[]>();
-      for (const m of mountedForPrune) {
-        const list = pruneByNode.get(m.nodeId) ?? [];
-        list.push(m.worktreePath);
-        pruneByNode.set(m.nodeId, list);
-      }
-      for (const [nodeId, worktreePaths] of pruneByNode.entries()) {
-        const execForPrune = this.ctx.executors.get(nodeId);
-        if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
-          await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
-        }
-      }
-
-      const now = Date.now();
-
-      const cleanupNodeIds = this.ctx.uow.run((tx) => {
-        tx.afterCommit(() => {
-          for (const liveRun of liveRuns) {
-            this.releaseRunResources(liveRun.id);
-          }
-        });
-        this.ctx.transitionTaskInTx(taskId, input.mode, { closedAt: now, updatedAt: now });
-
-        // Re-read inside the transaction: runs may have settled during the awaits above.
-        for (const liveRun of liveRuns) {
-          const fresh = this.db.select().from(runs).where(eq(runs.id, liveRun.id)).get();
-          if (!fresh || isTerminalRunStatus(fresh.status)) continue;
-          const existingCtx = this.runContexts.get(fresh.id);
-          const transcriptJson = existingCtx
-            ? this.buildTranscriptJson(existingCtx)
-            : fresh.transcriptJson;
-          this.ctx.transitionRunInTx(fresh, "cancelled", {
-            ...terminalRunPatch("cancelled", now),
-            transcriptJson,
-          });
-        }
-
-        const mounts = this.db
-          .select()
-          .from(taskRepos)
-          .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-          .all();
-
-        // Compounding memory: record co-change weights across repositories worked on together
-        if (input.mode === "completed" && mounts.length >= 2) {
-          this.services.repos.recordCoChangeEdgesInTx(
-            taskId,
-            mounts.map((m) => m.repoId),
-            now,
-          );
-        }
-        const leases = this.db.select().from(portSlots).where(eq(portSlots.taskId, taskId)).all();
-        const pgs = this.db
-          .select()
-          .from(processGroups)
-          .where(and(eq(processGroups.taskId, taskId), eq(processGroups.alive, 1)))
-          .all();
-
-        const nodeIds = new Set<string>();
-        for (const m of mounts) nodeIds.add(m.nodeId);
-        for (const l of leases) nodeIds.add(l.nodeId);
-        for (const p of pgs) nodeIds.add(p.nodeId);
-
-        for (const nodeId of nodeIds) {
-          const nodeMounts = mounts
-            .filter((m) => m.nodeId === nodeId)
-            .map((m) => ({
-              repoId: m.repoId,
-              mountKind: (m.mountKind as RepoMountKind) || "worktree",
-              sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
-              worktreePath: m.worktreePath,
-              branchName: m.branchName,
-            }));
-          const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
-
-          const payload: NodeCleanupTaskRequest = {
-            taskId,
-            mode: input.mode,
-            deleteBranches: input.deleteBranches,
-            mounts: nodeMounts,
-            pgids: nodePgids,
-          };
-
-          tx.enqueue({
-            nodeId,
-            taskId,
-            commandType: "cleanup_task",
-            payload,
-            now,
-          });
-        }
-
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.closed",
-          payload: {
-            taskId,
-            mode: input.mode,
-            reason: input.reason ?? null,
-            cleanupNodes: Array.from(nodeIds),
-          },
-          now,
-        });
-        return [...nodeIds];
-      });
-
-      // Flush under each node's outbox lock: a post-commit kick may already be delivering the
-      // cleanup command, and callers expect cleanup to have been attempted when this returns.
-      for (const nodeId of cleanupNodeIds) {
-        await this.services.outbox.flushNodeOutbox(nodeId);
-      }
-      for (const executor of this.ctx.executors.values()) {
-        try {
-          await executor.closeTaskTerminals?.(taskId);
-        } catch {
-          // Non-fatal: task cleanup also reaps terminal processes
-        }
-      }
-      for (const [sid, route] of this.terminalSessionRoutes.entries()) {
-        if (route.taskId === taskId) {
-          this.terminalSessionRoutes.delete(sid);
-        }
-      }
-      return this.getTask(taskId);
-    });
+  closeTask(...args: Parameters<TaskService["closeTask"]>): ReturnType<TaskService["closeTask"]> {
+    return this.services.tasks.closeTask(...args);
   }
-
-  // --- Process Groups & Dispatch Fencing ---
-
-  registerProcessGroup(input: {
-    taskId: string;
-    nodeId?: string;
-    runId?: string | null;
-    pgid: number;
-    label: string;
-  }): ProcessGroupRecord {
-    const nodeId = input.nodeId ?? this.ctx.localNodeId;
-    const id = createPrefixedId("pg");
-    const now = Date.now();
-    this.db
-      .insert(processGroups)
-      .values({
-        id,
-        taskId: input.taskId,
-        nodeId,
-        runId: input.runId ?? null,
-        pgid: input.pgid,
-        label: input.label,
-        alive: 1,
-        startedAt: now,
-        endedAt: null,
-      })
-      .run();
-    const row = this.db.select().from(processGroups).where(eq(processGroups.id, id)).get();
-    if (!row) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted process group '${id}'`);
-    }
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      nodeId: row.nodeId,
-      runId: row.runId,
-      pgid: row.pgid,
-      label: row.label,
-      alive: row.alive === 1,
-      startedAt: row.startedAt,
-      endedAt: row.endedAt,
-    };
+  registerProcessGroup(
+    ...args: Parameters<TaskService["registerProcessGroup"]>
+  ): ReturnType<TaskService["registerProcessGroup"]> {
+    return this.services.tasks.registerProcessGroup(...args);
   }
 
   verifyDispatchFence(runId: string, dispatchId: string): void {
@@ -4082,68 +2484,6 @@ export class VaelControlPlane {
     ...args: Parameters<OutboxDispatcher["flushOutbox"]>
   ): ReturnType<OutboxDispatcher["flushOutbox"]> {
     return this.services.outbox.flushOutbox(...args);
-  }
-
-  /** Delivers an outbox `cleanup_task` command and records the cleanup atomically. */
-  async deliverCleanupTask(
-    cmd: typeof outboxCommands.$inferSelect,
-    executor: NodeExecutor,
-  ): Promise<void> {
-    const payload = JSON.parse(cmd.payloadJson) as NodeCleanupTaskRequest;
-    const cleanupRes = await executor.cleanupTask(payload);
-    const doneAt = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.db
-        .update(outboxCommands)
-        .set({ status: "acked", lastError: null, updatedAt: doneAt })
-        .where(eq(outboxCommands.id, cmd.id))
-        .run();
-
-      if (cmd.taskId) {
-        this.db
-          .update(taskRepos)
-          .set({ status: "unmounted", unmountedAt: doneAt })
-          .where(
-            and(
-              eq(taskRepos.taskId, cmd.taskId),
-              eq(taskRepos.nodeId, cmd.nodeId),
-              eq(taskRepos.status, "mounted"),
-            ),
-          )
-          .run();
-
-        this.db
-          .update(processGroups)
-          .set({ alive: 0, endedAt: doneAt })
-          .where(
-            and(
-              eq(processGroups.taskId, cmd.taskId),
-              eq(processGroups.nodeId, cmd.nodeId),
-              eq(processGroups.alive, 1),
-            ),
-          )
-          .run();
-
-        this.db
-          .update(portSlots)
-          .set({ taskId: null, leasedAt: null })
-          .where(and(eq(portSlots.nodeId, cmd.nodeId), eq(portSlots.taskId, cmd.taskId)))
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId: cmd.taskId,
-        nodeId: cmd.nodeId,
-        type: "task.cleaned",
-        payload: {
-          outboxCommandId: cmd.id,
-          dispatchId: cmd.dispatchId,
-          ...cleanupRes,
-        },
-        now: doneAt,
-      });
-    });
   }
 
   // --- Crash Recovery Reconciliation ---
@@ -4269,49 +2609,7 @@ export class VaelControlPlane {
     }));
   }
 
-  private mapTaskRow(row: typeof tasks.$inferSelect): TaskRecord {
-    return {
-      id: row.id,
-      title: row.title,
-      specMd: row.specMd,
-      status: row.status as TaskStatus,
-      preferredNodeId: row.preferredNodeId,
-      defaultAgentId: row.defaultAgentId,
-      defaultModel: row.defaultModel,
-      reviewSummaryMd: row.reviewSummaryMd,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-      closedAt: row.closedAt,
-    };
-  }
-
-  private mapTaskRepoRow(row: typeof taskRepos.$inferSelect): TaskRepoRecord {
-    let discoveredSkills: DiscoveredSkill[] = [];
-    try {
-      const parsed = JSON.parse(row.discoveredSkillsJson) as unknown;
-      if (Array.isArray(parsed)) discoveredSkills = parsed as DiscoveredSkill[];
-    } catch {
-      discoveredSkills = [];
-    }
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      nodeId: row.nodeId,
-      repoId: row.repoId,
-      mountSlug: row.mountSlug,
-      mountKind: (row.mountKind as RepoMountKind) || "worktree",
-      worktreePath: row.worktreePath,
-      branchName: row.branchName,
-      baseRef: row.baseRef,
-      status: row.status as TaskRepoRecord["status"],
-      discoveredInstructions: parseJsonArray(row.discoveredInstructionsJson),
-      discoveredSkills,
-      mountedAt: row.mountedAt,
-      unmountedAt: row.unmountedAt,
-    };
-  }
-
-  private mapRunIndexRow(row: typeof runs.$inferSelect, hasDecision: boolean): RunIndexItem {
+  mapRunIndexRow(row: typeof runs.$inferSelect, hasDecision: boolean): RunIndexItem {
     let replyRaw = row.summary ?? "";
     if (!replyRaw && row.transcriptJson) {
       try {
@@ -4345,7 +2643,7 @@ export class VaelControlPlane {
     };
   }
 
-  private mapRunRow(
+  mapRunRow(
     row: typeof runs.$inferSelect,
     includeTranscript = true,
     runAttachments: AttachmentRecord[] = [],
@@ -4390,21 +2688,6 @@ export class VaelControlPlane {
       createdAt: row.createdAt,
       startedAt: row.startedAt,
       endedAt: row.endedAt,
-    };
-  }
-
-  private mapArtifactRow(row: typeof artifacts.$inferSelect): ArtifactRecord {
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      runId: row.runId,
-      nodeId: row.nodeId,
-      kind: row.kind as ArtifactRecord["kind"],
-      title: row.title,
-      status: row.status as ArtifactRecord["status"],
-      pathOrUrl: row.pathOrUrl,
-      metadata: parseJsonRecord(row.metadataJson),
-      createdAt: row.createdAt,
     };
   }
 }
