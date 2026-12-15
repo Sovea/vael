@@ -97,6 +97,20 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
   return payload;
 }
 
+/**
+ * Returns query parameters that authenticate a `/ws/*` connection. Browsers cannot send an
+ * `Authorization` header on a WebSocket handshake, so the saved token is exchanged for a
+ * short-lived single-use ticket instead of being placed in the URL.
+ */
+export async function buildWsAuthParams(): Promise<Record<string, string>> {
+  if (!getSavedAuthToken()) return {};
+  const { ticket } = await apiFetch<{ ticket: string; expiresAt: number }>(
+    "POST",
+    "/api/ws-tickets",
+  );
+  return { ticket };
+}
+
 const attachmentBlobUrlCache = new Map<string, string>();
 const attachmentBlobInflight = new Map<string, Promise<string>>();
 

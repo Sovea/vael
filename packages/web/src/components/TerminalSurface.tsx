@@ -4,7 +4,7 @@ import { GhosttyCore } from "@wterm/ghostty";
 import ghosttyWasmUrl from "@wterm/ghostty/ghostty-vt.wasm?url";
 import { Terminal, type TerminalHandle } from "@wterm/react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSavedAuthToken } from "../api/client.js";
+import { buildWsAuthParams } from "../api/client.js";
 import { focusIfFinePointer } from "../lib/input-device.js";
 import styles from "../styles/terminal.module.css";
 
@@ -99,14 +99,22 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let hasConnectedOnce = false;
 
-    const connect = () => {
+    const connect = async () => {
+      if (closedByCleanup) return;
+      setConnState(hasConnectedOnce ? "reconnecting" : "connecting");
+      let authParams: Record<string, string>;
+      try {
+        authParams = await buildWsAuthParams();
+      } catch {
+        if (closedByCleanup) return;
+        setConnState("reconnecting");
+        retryTimer = setTimeout(() => void connect(), 1_500);
+        return;
+      }
       if (closedByCleanup) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const params = new URLSearchParams({ taskId, sessionId });
-      const token = getSavedAuthToken();
-      if (token) params.set("token", token);
+      const params = new URLSearchParams({ taskId, sessionId, ...authParams });
 
-      setConnState(hasConnectedOnce ? "reconnecting" : "connecting");
       const ws = new WebSocket(
         `${proto}//${window.location.host}/ws/terminal?${params.toString()}`,
       );
@@ -166,7 +174,7 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
         }
         setConnState("reconnecting");
         const delayMs = ev.code === 1012 ? 350 : 1_500;
-        retryTimer = setTimeout(connect, delayMs);
+        retryTimer = setTimeout(() => void connect(), delayMs);
       });
 
       ws.addEventListener("error", () => {
@@ -174,7 +182,7 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
       });
     };
 
-    connect();
+    void connect();
 
     return () => {
       closedByCleanup = true;

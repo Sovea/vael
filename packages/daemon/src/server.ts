@@ -65,6 +65,7 @@ import { ClientEventSync, type HelloParams } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
+import { constantTimeEquals, parseBearerToken, WsTicketStore } from "./ws-tickets.js";
 
 export interface VaelServerOptions {
   host?: string;
@@ -123,6 +124,7 @@ export class VaelServer {
   private readonly host: string;
   private readonly port: number;
   private readonly authToken?: string;
+  private readonly wsTickets = new WsTicketStore();
   private readonly webDistDir: string | null;
   private readonly wsPingIntervalMs?: number;
   private readonly wsPongTimeoutMs?: number;
@@ -168,14 +170,18 @@ export class VaelServer {
         await next();
         return;
       }
-      if (this.authToken) {
-        const header = c.req.header("authorization") ?? "";
-        if (header !== `Bearer ${this.authToken}`) {
-          return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
-        }
+      if (
+        this.authToken &&
+        !constantTimeEquals(parseBearerToken(c.req.header("authorization")), this.authToken)
+      ) {
+        return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
       }
       await next();
     });
+
+    // Browsers cannot send headers on a WebSocket handshake: they trade their bearer token for a
+    // short-lived single-use ticket here and connect with `?ticket=` instead of the token itself.
+    app.post("/api/ws-tickets", (c) => c.json(this.wsTickets.issue(), 201));
 
     app.onError((err, c) => {
       if (isVaelError(err)) {
@@ -1033,9 +1039,13 @@ export class VaelServer {
       }
 
       if (this.authToken) {
-        const tokenFromQuery = reqUrl.searchParams.get("token");
-        const tokenFromHeader = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-        if (tokenFromQuery !== this.authToken && tokenFromHeader !== this.authToken) {
+        // Headers (nodes, CLI) or a single-use ticket (browsers). The long-lived token is never
+        // accepted in the URL, where it would end up in logs and browser history.
+        const headerToken = parseBearerToken(req.headers.authorization);
+        const authorized = headerToken
+          ? constantTimeEquals(headerToken, this.authToken)
+          : this.wsTickets.consume(reqUrl.searchParams.get("ticket"));
+        if (!authorized) {
           socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
           socket.destroy();
           return;

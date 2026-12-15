@@ -85,7 +85,8 @@
 ### Security Boundary (Credentials Never Enter the Sandbox)
 
 - Global Hub auth tokens, node pairing tokens, webhook secrets, and per-node agent API keys (`node_agent_configs.env_json`) remain strictly on the Control Plane / Node host and are **never written into `.env.task`** or returned in API responses (catalog endpoints expose `envKeys` only).
-- Each dispatched Run receives an ephemeral, run-scoped `VAEL_RUN_TOKEN` bound to `(taskId, runId, dispatchId)` and revoked immediately on completion or cancellation.
+- Each dispatched Run receives an ephemeral, run-scoped `VAEL_RUN_TOKEN` bound to `(taskId, runId, dispatchId)` and revoked immediately on completion or cancellation. The token is derived as `HMAC(run-token.key, runId, dispatchId)` from a hub-local `0600` key in the data dir, so redelivering the same dispatch (after a lost response or a hub restart) hands the node the same token; only its SHA-256 hash is stored in `runs.run_token_hash`.
+- Hub auth tokens are compared in constant time. The long-lived token is never accepted in a URL: nodes and the CLI send `Authorization: Bearer`, and browsers exchange it via `POST /api/ws-tickets` for a 30-second, single-use `?ticket=` to open `/ws/client` or `/ws/terminal`.
 
 ---
 

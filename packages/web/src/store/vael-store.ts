@@ -22,7 +22,7 @@ import {
   type VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
-import { getSavedAuthToken, vaelApi } from "../api/client.js";
+import { buildWsAuthParams, vaelApi } from "../api/client.js";
 import { getDesktopBridge } from "../bridge/desktop.js";
 import {
   isWebPushSubscribedInSession,
@@ -1468,14 +1468,26 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }, 120);
     };
 
-    const connect = () => {
+    const scheduleReconnect = (delayMs: number) => {
+      set({ connection: "reconnecting" });
+      retryTimer = setTimeout(() => void connect(), delayMs);
+    };
+
+    const connect = async () => {
+      if (closedByCleanup) return;
+      set({ connection: get().lastSeq > 0 ? "reconnecting" : "connecting" });
+      let authParams: Record<string, string>;
+      try {
+        authParams = await buildWsAuthParams();
+      } catch {
+        if (!closedByCleanup) scheduleReconnect(2_000);
+        return;
+      }
       if (closedByCleanup) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const token = getSavedAuthToken();
-      const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-      const wsUrl = `${proto}//${window.location.host}/ws/client${qs}`;
+      const qs = new URLSearchParams(authParams).toString();
+      const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
 
-      set({ connection: get().lastSeq > 0 ? "reconnecting" : "connecting" });
       socket = new WebSocket(wsUrl);
 
       socket.addEventListener("open", () => {
@@ -1640,9 +1652,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       socket.addEventListener("close", (ev) => {
         if (closedByCleanup) return;
-        set({ connection: "reconnecting" });
-        const delayMs = ev.code === 1012 ? 350 : 2_000;
-        retryTimer = setTimeout(connect, delayMs);
+        scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
       });
 
       socket.addEventListener("error", () => {
@@ -1650,7 +1660,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
     };
 
-    connect();
+    void connect();
 
     return () => {
       closedByCleanup = true;

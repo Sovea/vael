@@ -348,7 +348,9 @@ describe("Vael M0 End-to-End Integration", () => {
       expect(createRes.status).toBe(201);
 
       // Connect WS client and test JSON-RPC hello replay + live push
-      const ws = new WebSocket(`${bound.wsUrl}?token=secret-token-123`);
+      const ws = new WebSocket(bound.wsUrl, {
+        headers: { Authorization: "Bearer secret-token-123" },
+      });
       await new Promise<void>((resolve, reject) => {
         ws.once("open", () => resolve());
         ws.once("error", reject);
