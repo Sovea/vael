@@ -137,6 +137,7 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 - **Migration 003–005**: Configured-provider isolation (`configured`, `discovered_config_options_json`, `discovered_auth_methods_json`, `supports_logout`), per-provider/task `permission_mode` (`ask` / `auto_edits` / `full_auto`) and `provider_options_json`, and persisted `discovered_instructions_json` / `discovered_skills_json` on `task_repos`.
 - **Migration 006**: Universal Models Orchestrator (`agent_profiles` capability profiles with `node_tags_json`, `read_only`, `instructions`, and `runs.profile_id` / `waiting_for_run_ids_json` / `resume_note` for race-free reactive parent wakeup).
 - **Migration 007**: Persisted structured `runs.transcript_json` (full assistant text, reasoning text, and tool call inputs/outputs surviving page refreshes and high event volume).
+- **Migration 019**: Hot-path SQLite indexes across `runs`, `decisions`, `task_repos`, `process_groups`, `outbox_commands`, `tasks`, `artifacts`, and leased `port_slots` to eliminate full table scans on task loading, reconciliation, and per-node outbox delivery.
 
 ---
 

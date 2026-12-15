@@ -455,6 +455,25 @@ CREATE INDEX IF NOT EXISTS attachments_run_idx ON attachments(run_id, created_at
 CREATE INDEX IF NOT EXISTS attachments_orphan_idx ON attachments(created_at) WHERE task_id IS NULL AND run_id IS NULL;
 `,
   },
+  {
+    version: 19,
+    name: "019_hot_path_indexes",
+    sql: `
+CREATE INDEX IF NOT EXISTS runs_task_created_idx ON runs(task_id, created_at, id);
+CREATE INDEX IF NOT EXISTS runs_status_idx ON runs(status);
+CREATE INDEX IF NOT EXISTS runs_node_status_idx ON runs(node_id, status);
+CREATE INDEX IF NOT EXISTS decisions_task_status_idx ON decisions(task_id, status);
+CREATE INDEX IF NOT EXISTS decisions_run_status_idx ON decisions(run_id, status);
+CREATE INDEX IF NOT EXISTS task_repos_task_status_idx ON task_repos(task_id, status, mounted_at);
+CREATE INDEX IF NOT EXISTS task_repos_repo_status_idx ON task_repos(repo_id, status);
+CREATE INDEX IF NOT EXISTS process_groups_task_alive_idx ON process_groups(task_id, alive);
+CREATE INDEX IF NOT EXISTS process_groups_node_alive_idx ON process_groups(node_id, alive);
+CREATE INDEX IF NOT EXISTS outbox_commands_node_status_retry_idx ON outbox_commands(node_id, status, next_retry_at);
+CREATE INDEX IF NOT EXISTS tasks_status_updated_idx ON tasks(status, updated_at);
+CREATE INDEX IF NOT EXISTS artifacts_task_created_idx ON artifacts(task_id, created_at);
+CREATE INDEX IF NOT EXISTS port_slots_task_idx ON port_slots(task_id) WHERE task_id IS NOT NULL;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {
