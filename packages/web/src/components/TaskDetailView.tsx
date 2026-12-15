@@ -1370,15 +1370,40 @@ const RunTurn = memo(function RunTurn({
   const profileDisplayName = run.profileId
     ? (profileNameById.get(run.profileId) ?? run.profileId)
     : null;
-  const { blocks, hasDeltaContext } = useMemo(() => {
-    const deltaSynced = runEvents.some(
-      (ev) => ev.type === "run.started" && ev.payload.hasDeltaContext === true,
-    );
+  const { blocks, hasDeltaContext, handoffMeta } = useMemo(() => {
+    const startedEvent = runEvents.find((ev) => ev.type === "run.started");
+    const deltaSynced = startedEvent?.payload.hasDeltaContext === true;
+    const rawHandoff = startedEvent?.payload.handoff as
+      | {
+          mode?: "full" | "delta";
+          totalPriorTurns?: number;
+          includedTurnNumbers?: number[];
+          omittedTurnCount?: number;
+          eventCount?: number;
+          charCount?: number;
+          truncated?: boolean;
+        }
+      | undefined;
+    const handoff =
+      rawHandoff && (rawHandoff.mode === "full" || rawHandoff.mode === "delta")
+        ? {
+            mode: rawHandoff.mode,
+            totalPriorTurns: rawHandoff.totalPriorTurns ?? 0,
+            includedTurnNumbers: Array.isArray(rawHandoff.includedTurnNumbers)
+              ? rawHandoff.includedTurnNumbers
+              : [],
+            omittedTurnCount: rawHandoff.omittedTurnCount ?? 0,
+            eventCount: rawHandoff.eventCount ?? 0,
+            charCount: rawHandoff.charCount ?? 0,
+            truncated: Boolean(rawHandoff.truncated),
+          }
+        : null;
     const transcript =
       run.transcript ?? buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
     return {
       blocks: getTranscriptBlocks(transcript, run.summary ?? undefined),
       hasDeltaContext: deltaSynced,
+      handoffMeta: handoff,
     };
   }, [runEvents, run.summary, run.transcript]);
 
@@ -1515,13 +1540,76 @@ const RunTurn = memo(function RunTurn({
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {showHandoffDivider && (
         <div className={styles.handoffDivider}>
-          <span className={styles.handoffBadge}>
-            <ArrowRightLeft size={11} color="var(--brand-gold)" />
-            {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
-            {profileDisplayName
-              ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
-              : (modelDisplayName ?? agentDisplayName)}
-          </span>
+          {handoffMeta ? (
+            <Popover.Root>
+              <Popover.Trigger className={styles.handoffBadgeBtn}>
+                <ArrowRightLeft size={11} color="var(--brand-gold)" />
+                <span>
+                  {handoffMeta.mode === "full" ? "Handed off to" : "Context synced to"}{" "}
+                  {profileDisplayName
+                    ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                    : (modelDisplayName ?? agentDisplayName)}
+                </span>
+                <span className={styles.handoffMetaPill}>
+                  {handoffMeta.includedTurnNumbers.length > 0
+                    ? handoffMeta.omittedTurnCount > 0
+                      ? `${handoffMeta.includedTurnNumbers.length}/${handoffMeta.includedTurnNumbers.length + handoffMeta.omittedTurnCount} turns`
+                      : `${handoffMeta.includedTurnNumbers.length} turn${handoffMeta.includedTurnNumbers.length === 1 ? "" : "s"}`
+                    : `${handoffMeta.eventCount} event${handoffMeta.eventCount === 1 ? "" : "s"}`}
+                </span>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner sideOffset={6} align="center">
+                  <Popover.Popup
+                    className={styles.handoffPopup}
+                    initialFocus={skipTouchInitialFocus}
+                  >
+                    <div className={styles.handoffPopupTitle}>
+                      {handoffMeta.mode === "full"
+                        ? "Provider context handoff"
+                        : "Incremental delta sync"}
+                    </div>
+                    <div className={styles.handoffPopupRow}>
+                      <span>Included turns</span>
+                      <span className="mono">
+                        {handoffMeta.includedTurnNumbers.length > 0
+                          ? handoffMeta.includedTurnNumbers.map((n) => `#${n}`).join(", ")
+                          : "None"}
+                      </span>
+                    </div>
+                    {handoffMeta.omittedTurnCount > 0 && (
+                      <div className={styles.handoffPopupRow}>
+                        <span>Omitted (on-demand via MCP)</span>
+                        <span className="mono">{handoffMeta.omittedTurnCount}</span>
+                      </div>
+                    )}
+                    {handoffMeta.eventCount > 0 && (
+                      <div className={styles.handoffPopupRow}>
+                        <span>Workspace events</span>
+                        <span className="mono">{handoffMeta.eventCount}</span>
+                      </div>
+                    )}
+                    <div className={styles.handoffPopupRow}>
+                      <span>Payload size</span>
+                      <span className="mono">
+                        {handoffMeta.charCount >= 1000
+                          ? `${(handoffMeta.charCount / 1000).toFixed(1)}k chars`
+                          : `${handoffMeta.charCount} chars`}
+                      </span>
+                    </div>
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+          ) : (
+            <span className={styles.handoffBadge}>
+              <ArrowRightLeft size={11} color="var(--brand-gold)" />
+              {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
+              {profileDisplayName
+                ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                : (modelDisplayName ?? agentDisplayName)}
+            </span>
+          )}
         </div>
       )}
 

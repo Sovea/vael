@@ -580,13 +580,18 @@ interface ActiveAuthFlow {
 }
 
 function composeEffectivePrompt(prompt: string, deltaContextMd: string | null): string {
-  if (!deltaContextMd || deltaContextMd.trim().length === 0) {
+  const trimmedContext = deltaContextMd?.trim() ?? "";
+  if (trimmedContext.length === 0) {
     return prompt;
+  }
+  const hasOwnHeading = /^#{1,3}\s+/m.test(trimmedContext.split(/\r?\n/, 1)[0] ?? "");
+  if (hasOwnHeading) {
+    return [trimmedContext, "", "## New Instruction", "", prompt].join("\n");
   }
   return [
     "## Cross-Model Context Delta (events occurred since your last turn)",
     "",
-    deltaContextMd.trim(),
+    trimmedContext,
     "",
     "## New Instruction",
     "",

@@ -440,6 +440,65 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
+  // 10. vael_read_task_history
+  server.registerTool(
+    "vael_read_task_history",
+    {
+      title: "Read Prior Task Turns (On-Demand Handoff Recovery)",
+      description:
+        "List prior turns in the current task (omit runId) or recover the full prompt, assistant reply, and optional tool inputs/outputs of a specific omitted/truncated runId. Paginate long responses with textOffset=nextTextOffset until null.",
+      inputSchema: {
+        runId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Specific runId from a Provider Context Handoff or turn index; omit to list turns",
+          ),
+        field: z
+          .enum(["all", "prompt", "assistant", "tools"])
+          .optional()
+          .describe("Which slice of the run to read (default: 'all')"),
+        includeTools: z
+          .boolean()
+          .optional()
+          .describe("When field='all', include full tool call inputs and outputs"),
+        textOffset: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Character offset for reading the next chunk of a long turn"),
+        maxChars: z
+          .number()
+          .int()
+          .min(500)
+          .max(24000)
+          .optional()
+          .describe("Max characters to return per call (default: 8000)"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("Max turns to list when runId is omitted (default: 50)"),
+      },
+    },
+    async ({ runId, field, includeTools, textOffset, maxChars, limit }) => {
+      const params = new URLSearchParams();
+      if (runId) params.set("runId", runId);
+      if (field) params.set("field", field);
+      if (includeTools) params.set("includeTools", "1");
+      if (textOffset !== undefined) params.set("textOffset", String(textOffset));
+      if (maxChars !== undefined) params.set("maxChars", String(maxChars));
+      if (limit !== undefined) params.set("limit", String(limit));
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const data = await callHubMcpEndpoint(options, "GET", `/api/mcp/task/history${qs}`);
+      return asTextResult(data);
+    },
+  );
+
   return server;
 }
 

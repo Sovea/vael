@@ -151,6 +151,17 @@ import {
   type VaelDrizzleDb,
   vaelSettings,
 } from "./db/index.js";
+import {
+  type BuiltProviderHandoff,
+  buildDeltaProviderHandoff,
+  buildFullProviderHandoff,
+  DEFAULT_HANDOFF_MAX_CHARS,
+  formatTurnHistoryForRead,
+  type HistoryReadField,
+  indexActiveTopLevelTurns,
+  type ProviderHandoffMetadata,
+  paginateHistoryText,
+} from "./handoff.js";
 import { type PushNotificationPayload, type PushSender, VaelPushService } from "./push.js";
 
 export type EventListener = (event: VaelEvent) => void;
@@ -175,6 +186,7 @@ export interface ControlPlaneOptions {
   logger?: Logger;
   enableMockAgent?: boolean;
   pushSender?: PushSender;
+  handoffMaxChars?: number;
 }
 
 interface RunIngestionContext {
@@ -314,6 +326,7 @@ export class VaelControlPlane {
   private readonly outboxPollIntervalMs: number;
   private readonly mcpBinPath: string;
   private readonly enableMockAgent: boolean;
+  private readonly handoffMaxChars: number;
   private hubUrl: string | null;
   private hubDraining = false;
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
@@ -328,6 +341,7 @@ export class VaelControlPlane {
     this.disableLocalNode = Boolean(options.disableLocalNode && !options.localNode);
     this.hubUrl = options.hubUrl ?? null;
     this.mcpBinPath = options.mcpBinPath ?? defaultMcpBinPath();
+    this.handoffMaxChars = options.handoffMaxChars ?? DEFAULT_HANDOFF_MAX_CHARS;
     this.logger =
       options.logger ??
       pino({
@@ -4013,51 +4027,130 @@ export class VaelControlPlane {
     };
   }
 
-  // --- Runs & Dual-Layer ProviderSession Delta Sync ---
+  // --- Runs & Dual-Layer Provider Context Handoff ---
 
-  private buildDeltaContextMd(taskId: string, syncedUntilSeq: number): string | null {
-    const DELTA_SYNC_EVENT_TYPES = new Set([
-      "task.repo.mounted",
-      "task.repo.retargeted",
-      "task.repo.unmounted",
-      "task.repo.shipped",
-      "run.completed",
-      "run.failed",
-      "run.cancelled",
-      "decision.requested",
-      "decision.answered",
-      "artifact.published",
-      "task.ready_for_review",
-    ]);
-    const missed = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 }).filter((e) =>
-      DELTA_SYNC_EVENT_TYPES.has(e.type),
-    );
-    if (missed.length === 0) return null;
+  private buildFullHandoffForTask(
+    taskId: string,
+    taskTitle: string,
+    excludeRunId: string,
+  ): BuiltProviderHandoff | null {
+    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    const activeMounts = this.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+    const taskDecisions = this.db
+      .select()
+      .from(decisions)
+      .where(eq(decisions.taskId, taskId))
+      .orderBy(asc(decisions.createdAt))
+      .all();
+    const taskArtifacts = this.db
+      .select()
+      .from(artifacts)
+      .where(eq(artifacts.taskId, taskId))
+      .orderBy(asc(artifacts.createdAt))
+      .all();
 
-    const lines = missed.map((ev) => {
-      const p = ev.payload;
-      switch (ev.type) {
-        case "task.repo.mounted":
-          return `- [seq=${ev.seq}] Mounted repo \`${String(p.mountSlug)}\` on branch \`${String(p.branchName)}\`${p.baseRef ? ` (based on \`${String(p.baseRef)}\`)` : ""}`;
-        case "task.repo.retargeted":
-          return `- [seq=${ev.seq}] Retargeted repo \`${String(p.mountSlug)}\` from \`${String(p.previousBaseRef)}\` to \`${String(p.baseRef)}\` (${String(p.strategyUsed ?? "reset")}${p.headSha ? `, HEAD ${String(p.headSha)}` : ""})`;
-        case "task.repo.shipped":
-          return `- [seq=${ev.seq}] Shipped repo \`${String(p.mountSlug ?? p.branchName ?? "repo")}\` (${String(p.action ?? "ship")}): ${String(p.message ?? "done")}`;
-        case "run.completed":
-          return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` (${String(p.agentId)}/${String(p.model)}) completed: ${String(p.summary ?? "done")}`;
-        case "run.failed":
-          return `- [seq=${ev.seq}] Run \`${String(p.alias ?? ev.runId)}\` failed: ${String(p.error ?? "unknown")}`;
-        case "run.cancelled":
-          return `- [seq=${ev.seq}] Run \`${String(p.runId ?? ev.runId)}\` was cancelled`;
-        case "decision.answered":
-          return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")} text=${String(p.answerText ?? "")}`;
-        case "artifact.published":
-          return `- [seq=${ev.seq}] Artifact published [${String(p.kind)}]: ${String(p.title)}`;
-        default:
-          return `- [seq=${ev.seq}] ${ev.type}: ${JSON.stringify(p)}`;
-      }
+    return buildFullProviderHandoff({
+      taskId,
+      taskTitle,
+      allRuns: taskRunRows,
+      excludeRunId,
+      mounts: activeMounts,
+      decisions: taskDecisions,
+      artifacts: taskArtifacts,
+      maxChars: this.handoffMaxChars,
     });
-    return lines.join("\n");
+  }
+
+  private buildDeltaHandoffForSession(
+    taskId: string,
+    taskTitle: string,
+    syncedUntilSeq: number,
+    excludeRunId: string,
+  ): BuiltProviderHandoff | null {
+    const missedEvents = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
+    if (missedEvents.length === 0) return null;
+    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    return buildDeltaProviderHandoff({
+      taskId,
+      taskTitle,
+      syncedUntilSeq,
+      missedEvents,
+      allRuns: taskRunRows,
+      excludeRunId,
+      maxChars: this.handoffMaxChars,
+    });
+  }
+
+  readTaskHistory(
+    taskId: string,
+    options: {
+      runId?: string;
+      field?: HistoryReadField;
+      includeTools?: boolean;
+      textOffset?: number;
+      maxChars?: number;
+      limit?: number;
+    } = {},
+  ) {
+    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    const indexed = indexActiveTopLevelTurns(taskRunRows);
+
+    if (options.runId) {
+      const targetRow = this.db.select().from(runs).where(eq(runs.id, options.runId)).get();
+      if (!targetRow) {
+        throw new VaelError("NOT_FOUND", `Run '${options.runId}' not found`);
+      }
+      if (targetRow.taskId !== taskId) {
+        throw new VaelError("UNAUTHORIZED", "Cannot inspect a run belonging to another task");
+      }
+
+      const matched =
+        indexed.find((t) => t.run.id === targetRow.id) ?? indexActiveTopLevelTurns([targetRow])[0];
+      if (!matched) {
+        throw new VaelError("NOT_FOUND", `Run '${options.runId}' has no readable history yet`);
+      }
+      const field: HistoryReadField = options.field ?? "all";
+      const fullText = formatTurnHistoryForRead(matched, {
+        field,
+        includeTools: Boolean(options.includeTools),
+      });
+      const page = paginateHistoryText(fullText, options.textOffset, options.maxChars);
+      return {
+        taskId,
+        runId: targetRow.id,
+        turnNumber: matched.turnNumber,
+        agentId: targetRow.agentId,
+        model: targetRow.model,
+        status: targetRow.status,
+        field,
+        ...page,
+      };
+    }
+
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 50)));
+    const slice = indexed.slice(-limit);
+    return {
+      taskId,
+      totalTurns: indexed.length,
+      turns: slice.map((t) => ({
+        turnNumber: t.turnNumber,
+        runId: t.run.id,
+        agentId: t.run.agentId,
+        model: t.run.model,
+        status: t.run.status,
+        promptPreview:
+          t.run.prompt.length > 160 ? `${t.run.prompt.slice(0, 157)}...` : t.run.prompt,
+        promptChars: t.run.prompt.length,
+        assistantChars: t.assistantText.length,
+        toolCount: t.tools.length,
+        createdAt: t.run.createdAt,
+        endedAt: t.run.endedAt,
+      })),
+    };
   }
 
   /**
@@ -4283,6 +4376,7 @@ export class VaelControlPlane {
     let lease!: PortLease;
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
+    let handoffMeta: ProviderHandoffMetadata | null = null;
     const emitted: VaelEvent[] = [];
     const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
     const runTokenHash = hashRunToken(runToken);
@@ -4313,7 +4407,7 @@ export class VaelControlPlane {
 
       lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
 
-      // Dual-Layer Thread lookup: reuse existing provider session + compute delta events
+      // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
       if (input.reuseSession && !internalOptions?.forkFromSessionId) {
         const existingSession = this.db
           .select()
@@ -4331,9 +4425,27 @@ export class VaelControlPlane {
 
         if (existingSession) {
           resumeProviderSessionId = existingSession.providerSessionId;
-          deltaContextMd = this.buildDeltaContextMd(taskId, existingSession.syncedUntilSeq);
+          const delta = this.buildDeltaHandoffForSession(
+            taskId,
+            task.title,
+            existingSession.syncedUntilSeq,
+            runId,
+          );
+          if (delta) {
+            deltaContextMd = delta.markdown;
+            handoffMeta = delta.metadata;
+          }
+        } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
+          // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
+          const fullHandoff = this.buildFullHandoffForTask(taskId, task.title, runId);
+          if (fullHandoff) {
+            deltaContextMd = fullHandoff.markdown;
+            handoffMeta = fullHandoff.metadata;
+          }
         }
-      } else if (internalOptions?.initialDeltaContextMd) {
+      }
+
+      if (!deltaContextMd && internalOptions?.initialDeltaContextMd) {
         deltaContextMd = internalOptions.initialDeltaContextMd;
       }
 
@@ -4406,6 +4518,7 @@ export class VaelControlPlane {
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
             hasDeltaContext: deltaContextMd !== null,
+            ...(handoffMeta ? { handoff: handoffMeta } : {}),
           },
           now,
         }),

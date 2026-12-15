@@ -712,6 +712,39 @@ export class VaelServer {
       });
     });
 
+    app.get("/api/mcp/task/history", (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const runId = c.req.query("runId") || undefined;
+      const rawField = c.req.query("field");
+      const field =
+        rawField === "prompt" ||
+        rawField === "assistant" ||
+        rawField === "tools" ||
+        rawField === "all"
+          ? rawField
+          : undefined;
+      const includeTools =
+        c.req.query("includeTools") === "true" || c.req.query("includeTools") === "1";
+      const textOffsetRaw = c.req.query("textOffset");
+      const maxCharsRaw = c.req.query("maxChars");
+      const limitRaw = c.req.query("limit");
+      const textOffset = textOffsetRaw !== undefined ? Number(textOffsetRaw) : undefined;
+      const maxChars = maxCharsRaw !== undefined ? Number(maxCharsRaw) : undefined;
+      const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+
+      return c.json(
+        this.controlPlane.readTaskHistory(claims.taskId, {
+          runId,
+          field,
+          includeTools,
+          textOffset:
+            textOffset !== undefined && Number.isFinite(textOffset) ? textOffset : undefined,
+          maxChars: maxChars !== undefined && Number.isFinite(maxChars) ? maxChars : undefined,
+          limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+        }),
+      );
+    });
+
     app.post("/api/mcp/request-decision", async (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"));
       const body = RequestDecisionInputSchema.parse(await c.req.json());
