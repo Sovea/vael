@@ -1363,6 +1363,10 @@ export function App() {
                       onToggleTerminal={toggleTerminal}
                       onOpenInspectorTool={openInspectorTool}
                       onOpenPreview={openPreviewInInspector}
+                      onTaskClosed={() => {
+                        setInspectorOpen(false);
+                        setBottomTerminalOpen(false);
+                      }}
                       mountOpen={mountOpen}
                       setMountOpen={setMountOpen}
                     />

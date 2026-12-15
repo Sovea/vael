@@ -1741,6 +1741,7 @@ export function TaskDetailView({
   onToggleTerminal,
   onOpenInspectorTool,
   onOpenPreview,
+  onTaskClosed,
   mountOpen,
   setMountOpen,
 }: {
@@ -1754,6 +1755,7 @@ export function TaskDetailView({
   onToggleTerminal: () => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
   onOpenPreview: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
+  onTaskClosed?: () => void;
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
@@ -1764,6 +1766,7 @@ export function TaskDetailView({
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
@@ -1813,6 +1816,7 @@ export function TaskDetailView({
   const [closing, setClosing] = useState(false);
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [turnsHistoryOpen, setTurnsHistoryOpen] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
   const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -2999,6 +3003,8 @@ export function TaskDetailView({
 
     if (taskChanged) {
       pendingJumpRunIdRef.current = null;
+      setKillConfirmOpen(false);
+      setCloseWarning(null);
       enterFollowing({ twoPass: true });
       return;
     }
@@ -3120,10 +3126,13 @@ export function TaskDetailView({
 
   async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
+    setKillConfirmOpen(false);
     setClosing(true);
     setCloseWarning(null);
     try {
       await vaelApi.closeTask(task.id, mode, mode === "killed", force);
+      openNewTaskDraft();
+      onTaskClosed?.();
       await refreshTasks();
     } catch (err) {
       setCloseWarning(err instanceof Error ? err.message : String(err));
@@ -3199,21 +3208,82 @@ export function TaskDetailView({
             )}
           </div>
 
-          <div className={ui.row} style={{ gap: 6 }}>
-            {!isClosed && task.status === "ready_for_review" && (
-              <button
-                type="button"
-                className={`${ui.btn} ${ui.btnPrimary}`}
-                disabled={closing}
-                onClick={() => void handleClose("completed")}
-              >
-                <CheckCircle2 size={14} /> Approve & clean up
-              </button>
+          <div className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+            {!isClosed && (
+              <>
+                <div className={styles.headerLifecycleGroup}>
+                  <button
+                    type="button"
+                    className={
+                      task.status === "ready_for_review"
+                        ? `${ui.btn} ${ui.btnPrimary}`
+                        : `${ui.btn} ${styles.headerApproveBtn}`
+                    }
+                    title="Approve task and clean up worktrees"
+                    aria-label="Approve and clean up"
+                    disabled={closing}
+                    onClick={() => void handleClose("completed")}
+                  >
+                    <CheckCircle2
+                      size={14}
+                      color={
+                        task.status === "ready_for_review" ? "currentColor" : "var(--status-review)"
+                      }
+                    />
+                    <span className={styles.headerBtnLabel}>Approve</span>
+                  </button>
+
+                  <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
+                    <Popover.Trigger
+                      className={`${ui.btn} ${styles.headerKillBtn}`}
+                      title="Kill task and discard worktrees"
+                      aria-label="Kill and discard"
+                      disabled={closing}
+                    >
+                      <Skull size={14} />
+                      <span className={styles.headerBtnLabel}>Kill</span>
+                    </Popover.Trigger>
+                    <Popover.Portal>
+                      <Popover.Positioner sideOffset={6} align="end">
+                        <Popover.Popup
+                          className={styles.killConfirmPopup}
+                          initialFocus={skipTouchInitialFocus}
+                        >
+                          <div className={styles.killConfirmTitle}>Kill &amp; discard task?</div>
+                          <div className={styles.killConfirmDesc}>
+                            Stops active runs and removes temporary worktrees and task branches.
+                          </div>
+                          <div className={styles.killConfirmActions}>
+                            <button
+                              type="button"
+                              className={`${ui.btn} ${ui.btnGhost}`}
+                              onClick={() => setKillConfirmOpen(false)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className={`${ui.btn} ${ui.btnDanger}`}
+                              disabled={closing}
+                              onClick={() => void handleClose("killed")}
+                            >
+                              <Skull size={13} />
+                              <span>{closing ? "Killing..." : "Kill & discard"}</span>
+                            </button>
+                          </div>
+                        </Popover.Popup>
+                      </Popover.Positioner>
+                    </Popover.Portal>
+                  </Popover.Root>
+                </div>
+
+                <span className={styles.headerDivider} aria-hidden="true" />
+              </>
             )}
 
             <button
               type="button"
-              className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost}`}
+              className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
               title="Toggle terminal (Ctrl+`)"
               onClick={onToggleTerminal}
             >
@@ -3226,7 +3296,7 @@ export function TaskDetailView({
 
             <button
               type="button"
-              className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost}`}
+              className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
               title={inspectorOpen ? "Hide side panel" : "Show side panel"}
               onClick={onToggleInspector}
             >
@@ -3253,7 +3323,7 @@ export function TaskDetailView({
                 <Popover.Trigger
                   className={`${ui.btn} ${ui.btnGhost}`}
                   style={{ padding: "6px 7px" }}
-                  aria-label="Task actions"
+                  aria-label="More task actions"
                 >
                   <MoreHorizontal size={15} />
                 </Popover.Trigger>
@@ -3261,7 +3331,7 @@ export function TaskDetailView({
                   <Popover.Positioner sideOffset={6} align="end">
                     <Popover.Popup
                       className={prim.menuPopup}
-                      style={{ minWidth: 190 }}
+                      style={{ minWidth: 184 }}
                       initialFocus={skipTouchInitialFocus}
                     >
                       <button
@@ -3286,30 +3356,6 @@ export function TaskDetailView({
                       >
                         <span className={ui.row} style={{ gap: 8 }}>
                           <Plus size={13} /> Mount repository
-                        </span>
-                      </button>
-                      {task.status !== "ready_for_review" && (
-                        <button
-                          type="button"
-                          className={prim.menuItem}
-                          disabled={closing}
-                          onClick={() => void handleClose("completed")}
-                        >
-                          <span className={ui.row} style={{ gap: 8 }}>
-                            <CheckCircle2 size={13} color="var(--status-review)" /> Approve & clean
-                            up
-                          </span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        style={{ color: "var(--status-failed)" }}
-                        disabled={closing}
-                        onClick={() => void handleClose("killed")}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <Skull size={13} /> Kill & discard
                         </span>
                       </button>
                     </Popover.Popup>

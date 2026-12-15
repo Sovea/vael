@@ -1045,6 +1045,77 @@
   flex-shrink: 0;
 }
 
+.headerLifecycleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.headerApproveBtn {
+  border: 1px solid color-mix(in srgb, var(--status-review) 28%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-review-bg) 70%, transparent);
+  color: var(--text-primary);
+}
+
+.headerApproveBtn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--status-review) 55%, var(--border-subtle));
+  background: var(--status-review-bg);
+}
+
+.headerKillBtn {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.headerKillBtn:hover:not(:disabled),
+.headerKillBtn[data-popup-open] {
+  border-color: color-mix(in srgb, var(--status-failed) 34%, var(--border-subtle));
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+}
+
+.headerDivider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-hairline);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.killConfirmPopup {
+  width: 256px;
+  max-width: calc(100vw - 24px);
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  padding: 12px 13px;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.killConfirmTitle {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text-primary);
+}
+
+.killConfirmDesc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.killConfirmActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 .mobileQuickBar {
   display: none;
 }
@@ -2067,6 +2138,11 @@
     gap: 6px;
   }
 
+  .headerDesktopViewBtn,
+  .headerDivider {
+    display: none;
+  }
+
   .squadStrip {
     padding: 6px 12px;
   }
@@ -2251,5 +2327,9 @@
   .capsuleEffortLabel,
   .headerBtnLabel {
     display: none;
+  }
+
+  .headerLifecycleGroup button {
+    padding: 6px 8px;
   }
 }
