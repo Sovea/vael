@@ -182,6 +182,14 @@
   background: var(--ref-stack-hover);
 }
 
+.vref[data-kind="task"] {
+  color: var(--ref-stack-fg);
+}
+
+.vref[data-kind="task"]:hover {
+  background: var(--ref-stack-hover);
+}
+
 .vref[data-kind="command"] {
   color: var(--ref-cmd-fg);
   background: var(--ref-cmd-bg);

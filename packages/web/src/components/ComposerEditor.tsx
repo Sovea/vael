@@ -221,7 +221,7 @@ function detectTriggerInSelection(): ComposerTriggerMatch | null {
 
   const offset = selection.anchor.offset;
   const textBefore = anchorNode.getTextContent().slice(0, offset);
-  const match = textBefore.match(/(?:^|[\s([{"'])([@/$])([a-zA-Z0-9._-]*)$/);
+  const match = textBefore.match(/(?:^|[\s([{"'])([@/$])([\p{L}\p{N}._-]*)$/u);
   if (!match?.[1]) return null;
 
   const trigger = match[1] as ComposerTriggerPrefix;

@@ -4,7 +4,85 @@ export interface ParsedFileReference {
   endLine?: number;
 }
 
+export interface ParsedTaskLink {
+  taskId: string;
+  runId?: string;
+}
+
 export const VAEL_FILE_HASH_PREFIX = "#vael-file=";
+export const VAEL_TASK_HASH_PREFIX = "#vael-task=";
+
+const VAEL_TASK_ID_REGEX = /^tsk_\d{8}_[a-z0-9]{6,16}$/i;
+
+export function isVaelTaskId(raw: string): boolean {
+  return VAEL_TASK_ID_REGEX.test(raw.trim());
+}
+
+export function encodeVaelTaskHref(ref: ParsedTaskLink): string {
+  const params = new URLSearchParams();
+  params.set("task", ref.taskId);
+  if (ref.runId) params.set("run", ref.runId);
+  return `${VAEL_TASK_HASH_PREFIX}${encodeURIComponent(params.toString())}`;
+}
+
+export function parseVaelTaskLink(rawHref: string, currentOrigin?: string): ParsedTaskLink | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith(VAEL_TASK_HASH_PREFIX)) {
+    const rawPayload = trimmed.slice(VAEL_TASK_HASH_PREFIX.length);
+    let decoded = rawPayload;
+    try {
+      decoded = decodeURIComponent(rawPayload);
+    } catch {
+      decoded = rawPayload;
+    }
+    const params = new URLSearchParams(decoded);
+    const taskId = (params.get("task") ?? params.get("taskId") ?? "").trim();
+    if (!taskId || !isVaelTaskId(taskId)) return null;
+    const runId = (params.get("run") ?? params.get("runId") ?? "").trim() || undefined;
+    return { taskId, runId };
+  }
+
+  // Relative in-app deep link: /?task=tsk_...(&run=run_...) or ?task=tsk_...
+  if (trimmed.startsWith("/?") || trimmed.startsWith("?")) {
+    const query = trimmed.startsWith("/?") ? trimmed.slice(2) : trimmed.slice(1);
+    const params = new URLSearchParams(query.split("#")[0] ?? "");
+    const taskId = (params.get("task") ?? params.get("taskId") ?? "").trim();
+    if (!taskId || !isVaelTaskId(taskId)) return null;
+    const runId = (params.get("run") ?? params.get("runId") ?? "").trim() || undefined;
+    return { taskId, runId };
+  }
+
+  // Same-origin full URL deep link: https://<current-host>/?task=tsk_...(&run=run_...)
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const originToMatch =
+        currentOrigin ?? (typeof window !== "undefined" ? window.location.origin : undefined);
+      if (originToMatch && parsed.origin !== originToMatch) {
+        return null;
+      }
+      if (parsed.pathname !== "/" && parsed.pathname !== "") {
+        return null;
+      }
+      const taskId = (
+        parsed.searchParams.get("task") ??
+        parsed.searchParams.get("taskId") ??
+        ""
+      ).trim();
+      if (!taskId || !isVaelTaskId(taskId)) return null;
+      const runId =
+        (parsed.searchParams.get("run") ?? parsed.searchParams.get("runId") ?? "").trim() ||
+        undefined;
+      return { taskId, runId };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
 
 export function isExternalHref(raw: string): boolean {
   return /^(https?:|ftp:|mailto:|tel:|xmpp:)/i.test(raw.trim());
@@ -135,6 +213,10 @@ export function safeMarkdownUrlTransform(
     return trimmed;
   }
 
+  const taskLink = parseVaelTaskLink(trimmed);
+  if (taskLink) {
+    return encodeVaelTaskHref(taskLink);
+  }
   if (isExternalHref(trimmed)) {
     return trimmed;
   }

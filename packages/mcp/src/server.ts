@@ -440,14 +440,67 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 10. vael_read_task_history
+  // 10. vael_list_tasks
+  server.registerTool(
+    "vael_list_tasks",
+    {
+      title: "Search & List Vael Tasks (Read-Only)",
+      description:
+        "Search or list Vael tasks (active, ready for review, or completed) by keyword, repo slug, or status. Returns lightweight summaries and clickable in-app markdown links. Use vael_read_task_history(taskId=...) to read a task's turns.",
+      inputSchema: {
+        query: z
+          .string()
+          .optional()
+          .describe("Optional keyword filter across task ID, title, spec, summary, and repo slugs"),
+        repo: z.string().optional().describe("Optional mounted repo slug filter (e.g. 'vael')"),
+        status: z
+          .enum([
+            "active",
+            "needs_decision",
+            "ready_for_review",
+            "idle",
+            "failed",
+            "completed",
+            "killed",
+          ])
+          .optional()
+          .describe("Optional task status filter"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Max tasks to return (default: 20)"),
+      },
+    },
+    async ({ query, repo, status, limit }) => {
+      const params = new URLSearchParams();
+      if (query) params.set("q", query);
+      if (repo) params.set("repo", repo);
+      if (status) params.set("status", status);
+      if (limit !== undefined) params.set("limit", String(limit));
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const data = await callHubMcpEndpoint(options, "GET", `/api/mcp/tasks${qs}`);
+      return asTextResult(data);
+    },
+  );
+
+  // 11. vael_read_task_history
   server.registerTool(
     "vael_read_task_history",
     {
-      title: "Read Prior Task Turns (On-Demand Handoff Recovery)",
+      title: "Read Task Turns (Current or Cross-Task Read-Only)",
       description:
-        "List prior turns in the current task (omit runId) or recover the full prompt, assistant reply, and optional tool inputs/outputs of a specific omitted/truncated runId. Paginate long responses with textOffset=nextTextOffset until null.",
+        "List turns in the current task or another Vael task (pass optional taskId) when runId is omitted, or recover the full prompt, assistant reply, and optional tool inputs/outputs of a specific runId. Paginate long responses with textOffset=nextTextOffset until null. When referencing another task in your reply, cite it using its returned markdown `link` verbatim.",
       inputSchema: {
+        taskId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Optional Vael taskId (e.g. 'tsk_20261213_gnudpbtl') to inspect another task read-only; omit for the current task",
+          ),
         runId: z
           .string()
           .min(1)
@@ -485,8 +538,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
           .describe("Max turns to list when runId is omitted (default: 50)"),
       },
     },
-    async ({ runId, field, includeTools, textOffset, maxChars, limit }) => {
+    async ({ taskId, runId, field, includeTools, textOffset, maxChars, limit }) => {
       const params = new URLSearchParams();
+      if (taskId) params.set("taskId", taskId);
       if (runId) params.set("runId", runId);
       if (field) params.set("field", field);
       if (includeTools) params.set("includeTools", "1");

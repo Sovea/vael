@@ -4314,6 +4314,84 @@ export class VaelControlPlane {
     });
   }
 
+  listTasksForMcp(
+    options: { query?: string; repoSlug?: string; status?: string; limit?: number } = {},
+  ) {
+    const allTasks = this.db.select().from(tasks).orderBy(desc(tasks.updatedAt)).all();
+    const allMounts = this.db
+      .select({
+        taskId: taskRepos.taskId,
+        mountSlug: taskRepos.mountSlug,
+        status: taskRepos.status,
+      })
+      .from(taskRepos)
+      .all();
+    const reposByTask = new Map<string, Set<string>>();
+    for (const m of allMounts) {
+      const set = reposByTask.get(m.taskId) ?? new Set<string>();
+      set.add(m.mountSlug);
+      reposByTask.set(m.taskId, set);
+    }
+
+    const allTopLevelRuns = this.db
+      .select({
+        taskId: runs.taskId,
+      })
+      .from(runs)
+      .where(and(isNull(runs.parentRunId), isNull(runs.supersededByRewindId)))
+      .all();
+    const turnCountByTask = new Map<string, number>();
+    for (const r of allTopLevelRuns) {
+      turnCountByTask.set(r.taskId, (turnCountByTask.get(r.taskId) ?? 0) + 1);
+    }
+
+    const q = options.query?.trim().toLowerCase() ?? "";
+    const repoFilter = options.repoSlug?.trim().toLowerCase() ?? "";
+    const statusFilter = options.status?.trim().toLowerCase() ?? "";
+
+    const filtered = allTasks.filter((t) => {
+      if (statusFilter && t.status.toLowerCase() !== statusFilter) return false;
+      const taskRepoList = [...(reposByTask.get(t.id) ?? [])];
+      if (repoFilter && !taskRepoList.some((slug) => slug.toLowerCase() === repoFilter)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        t.id.toLowerCase().includes(q) ||
+        t.title.toLowerCase().includes(q) ||
+        t.specMd.toLowerCase().includes(q) ||
+        (t.reviewSummaryMd?.toLowerCase().includes(q) ?? false) ||
+        taskRepoList.some((slug) => slug.toLowerCase().includes(q))
+      );
+    });
+
+    const limit = Math.min(50, Math.max(1, Math.floor(options.limit ?? 20)));
+    const slice = filtered.slice(0, limit);
+    return {
+      totalMatching: filtered.length,
+      tasks: slice.map((t) => {
+        const urlPath = `/?task=${encodeURIComponent(t.id)}`;
+        const safeTitle = t.title.replace(/[[\]]/g, "");
+        return {
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          urlPath,
+          link: `[${safeTitle || t.id}](${urlPath})`,
+          repos: [...(reposByTask.get(t.id) ?? [])],
+          turnCount: turnCountByTask.get(t.id) ?? 0,
+          reviewSummaryPreview: t.reviewSummaryMd
+            ? t.reviewSummaryMd.length > 320
+              ? `${t.reviewSummaryMd.slice(0, 317)}...`
+              : t.reviewSummaryMd
+            : null,
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+        };
+      }),
+    };
+  }
+
   readTaskHistory(
     taskId: string,
     options: {
@@ -4325,9 +4403,17 @@ export class VaelControlPlane {
       limit?: number;
     } = {},
   ) {
+    const taskRow = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!taskRow) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
     const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
     const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
     const indexed = indexActiveTopLevelTurns(enrichedRuns);
+    const taskUrlPath = `/?task=${encodeURIComponent(taskId)}`;
+    const safeTitle = taskRow.title.replace(/[[\]]/g, "");
+    const taskLink = `[${safeTitle || taskId}](${taskUrlPath})`;
 
     if (options.runId) {
       const targetRow = this.db.select().from(runs).where(eq(runs.id, options.runId)).get();
@@ -4351,8 +4437,14 @@ export class VaelControlPlane {
         includeTools: Boolean(options.includeTools),
       });
       const page = paginateHistoryText(fullText, options.textOffset, options.maxChars);
+      const runUrlPath = `/?task=${encodeURIComponent(taskId)}&run=${encodeURIComponent(targetRow.id)}`;
       return {
         taskId,
+        taskTitle: taskRow.title,
+        taskStatus: taskRow.status,
+        link: taskLink,
+        runUrlPath,
+        runLink: `[${safeTitle || taskId} · Turn ${matched.turnNumber}](${runUrlPath})`,
         runId: targetRow.id,
         turnNumber: matched.turnNumber,
         agentId: targetRow.agentId,
@@ -4363,14 +4455,32 @@ export class VaelControlPlane {
       };
     }
 
+    const taskRepoSlugs = [
+      ...new Set(
+        this.db
+          .select({ mountSlug: taskRepos.mountSlug })
+          .from(taskRepos)
+          .where(eq(taskRepos.taskId, taskId))
+          .all()
+          .map((m) => m.mountSlug),
+      ),
+    ];
+
     const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 50)));
     const slice = indexed.slice(-limit);
     return {
       taskId,
+      taskTitle: taskRow.title,
+      taskStatus: taskRow.status,
+      urlPath: taskUrlPath,
+      link: taskLink,
+      repos: taskRepoSlugs,
+      reviewSummaryMd: taskRow.reviewSummaryMd ?? null,
       totalTurns: indexed.length,
       turns: slice.map((t) => ({
         turnNumber: t.turnNumber,
         runId: t.run.id,
+        urlPath: `/?task=${encodeURIComponent(taskId)}&run=${encodeURIComponent(t.run.id)}`,
         agentId: t.run.agentId,
         model: t.run.model,
         status: t.run.status,
@@ -4383,6 +4493,36 @@ export class VaelControlPlane {
         endedAt: t.run.endedAt,
       })),
     };
+  }
+
+  /**
+   * Detects explicit cross-task references (`@tsk_...` or bare `tsk_YYYYMMDD_xxxxxxxx`)
+   * in the user's prompt so the agent immediately knows their titles/statuses and how to
+   * read them on demand via `vael_read_task_history(taskId=...)`.
+   */
+  private buildReferencedTasksBlock(currentTaskId: string, prompt: string): string | null {
+    if (!prompt.includes("tsk_")) return null;
+    const matches = prompt.match(/(?<![a-zA-Z0-9_])tsk_\d{8}_[a-z0-9]{6,16}\b/g);
+    if (!matches || matches.length === 0) return null;
+
+    const uniqueIds = [...new Set(matches)].filter((id) => id !== currentTaskId).slice(0, 8);
+    if (uniqueIds.length === 0) return null;
+
+    const rows = this.db.select().from(tasks).where(inArray(tasks.id, uniqueIds)).all();
+    if (rows.length === 0) return null;
+
+    const lines = [
+      "[Vael Referenced Tasks]",
+      "The user referenced the following other Vael tasks. Inspect them on demand via MCP tool `vael_read_task_history`:",
+    ];
+    for (const row of rows) {
+      const urlPath = `/?task=${encodeURIComponent(row.id)}`;
+      const safeTitle = row.title.replace(/[[\]]/g, "");
+      lines.push(
+        `- \`${row.id}\` ("${row.title}", status=${row.status}) — call \`vael_read_task_history(taskId="${row.id}")\`; cite in replies as \`[${safeTitle || row.id}](${urlPath})\``,
+      );
+    }
+    return lines.join("\n");
   }
 
   /**
@@ -4927,6 +5067,11 @@ export class VaelControlPlane {
     );
     if (referencedSkillsBlock) {
       prefixBlocks.push(referencedSkillsBlock);
+    }
+
+    const referencedTasksBlock = this.buildReferencedTasksBlock(taskId, input.prompt);
+    if (referencedTasksBlock) {
+      prefixBlocks.push(referencedTasksBlock);
     }
 
     const trimmedUserPrompt = input.prompt.trim();

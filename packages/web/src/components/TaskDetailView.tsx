@@ -1349,6 +1349,7 @@ const RunTurn = memo(function RunTurn({
   const latestIndex = attempts.length - 1;
   const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [copiedRunLink, setCopiedRunLink] = useState(false);
 
   useEffect(() => {
     setSelectedAttemptIdx(latestIndex);
@@ -1371,6 +1372,15 @@ const RunTurn = memo(function RunTurn({
       window.setTimeout(() => setCopiedPrompt(false), 1500);
     });
   }, [run.prompt]);
+
+  const handleCopyRunLink = useCallback(() => {
+    if (!navigator.clipboard) return;
+    const url = `${window.location.origin}/?task=${encodeURIComponent(run.taskId)}&run=${encodeURIComponent(run.id)}`;
+    void navigator.clipboard.writeText(url).then(() => {
+      setCopiedRunLink(true);
+      window.setTimeout(() => setCopiedRunLink(false), 1500);
+    });
+  }, [run.taskId, run.id]);
   const isLatestAttempt = safeIdx === latestIndex;
   const runEvents = eventsByRun.get(run.id) ?? EMPTY_EVENTS;
   const runMountEvents = mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS;
@@ -1702,7 +1712,7 @@ const RunTurn = memo(function RunTurn({
 
             <div
               className={styles.userTurnActions}
-              data-visible={copiedPrompt ? "true" : undefined}
+              data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
             >
               {canEditFromHere && (
                 <button
@@ -1715,6 +1725,16 @@ const RunTurn = memo(function RunTurn({
                   <Pencil size={13} />
                 </button>
               )}
+              <button
+                type="button"
+                className={styles.userTurnIconBtn}
+                data-copied={copiedRunLink ? "true" : undefined}
+                title={copiedRunLink ? "Link copied" : "Copy turn link"}
+                aria-label="Copy turn link"
+                onClick={handleCopyRunLink}
+              >
+                {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
+              </button>
               <button
                 type="button"
                 className={styles.userTurnIconBtn}
@@ -1877,6 +1897,11 @@ export function TaskDetailView({
   setMountOpen: (open: boolean) => void;
 }) {
   const repos = useVaelStore((s) => s.repos);
+  const tasks = useVaelStore((s) => s.tasks);
+  const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
+  const targetRunId = useVaelStore((s) => s.targetRunId);
+  const targetRunNonce = useVaelStore((s) => s.targetRunNonce);
+  const clearTargetRunId = useVaelStore((s) => s.clearTargetRunId);
   const settings = useVaelStore((s) => s.settings);
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
@@ -1901,11 +1926,13 @@ export function TaskDetailView({
       mountedRepos: task.mounts,
       repos,
       repoStacks,
+      tasks,
       globalSkills,
       slashCommands,
     };
-  }, [task.mounts, repos, repoStacks, globalSkills, agents]);
+  }, [task.mounts, repos, repoStacks, tasks, globalSkills, agents]);
 
+  const [copiedTaskLink, setCopiedTaskLink] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [selectedSquadKey, setSelectedSquadKey] = useState<string>("all");
@@ -3126,7 +3153,9 @@ export function TaskDetailView({
       pendingJumpRunIdRef.current = null;
       setKillConfirmOpen(false);
       setCloseWarning(null);
-      enterFollowing({ twoPass: true });
+      if (!useVaelStore.getState().targetRunId) {
+        enterFollowing({ twoPass: true });
+      }
       return;
     }
 
@@ -3151,6 +3180,26 @@ export function TaskDetailView({
     getDistanceFromBottom,
     syncVisibleRunIds,
   ]);
+
+  // Deep-link run jump (?task=<id>&run=<runId>)
+  useEffect(() => {
+    if (!targetRunId || selectedTaskId !== task.id) return;
+    if (targetRunNonce < 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      handleJumpToRun(targetRunId);
+      clearTargetRunId();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [task.id, selectedTaskId, targetRunId, targetRunNonce, handleJumpToRun, clearTargetRunId]);
+
+  const handleCopyTaskLink = useCallback(() => {
+    if (!navigator.clipboard) return;
+    const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
+    void navigator.clipboard.writeText(url).then(() => {
+      setCopiedTaskLink(true);
+      window.setTimeout(() => setCopiedTaskLink(false), 1500);
+    });
+  }, [task.id]);
 
   const renderTimelineItem = useCallback(
     (item: (typeof timelineItems)[number]) => {
@@ -3401,6 +3450,17 @@ export function TaskDetailView({
                 <span className={styles.headerDivider} aria-hidden="true" />
               </>
             )}
+
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost}`}
+              style={{ padding: "6px 7px" }}
+              title={copiedTaskLink ? "Task link copied" : "Copy task link"}
+              aria-label="Copy task link"
+              onClick={handleCopyTaskLink}
+            >
+              {copiedTaskLink ? <Check size={14} color="var(--brand-gold)" /> : <Link2 size={14} />}
+            </button>
 
             <button
               type="button"

@@ -249,6 +249,48 @@ interface PersistedRoute {
   settingsTab: SettingsTab;
   selectedTaskId: string | null;
   draftMode: boolean;
+  runId?: string | null;
+}
+
+function parseRouteFromSearch(search: string): PersistedRoute | null {
+  const params = new URLSearchParams(search);
+  const view = params.get("view");
+  const taskParam = (params.get("task") ?? params.get("taskId") ?? "").trim() || null;
+  const runParam = (params.get("run") ?? params.get("runId") ?? "").trim() || null;
+  const tabParam = params.get("tab");
+
+  if (view === "settings") {
+    const settingsTab: SettingsTab =
+      tabParam && VALID_SETTINGS_TABS.has(tabParam as SettingsTab)
+        ? (tabParam as SettingsTab)
+        : "providers";
+    return {
+      nav: "settings",
+      settingsTab,
+      selectedTaskId: taskParam,
+      draftMode: false,
+      runId: null,
+    };
+  }
+  if (view === "new") {
+    return {
+      nav: "tasks",
+      settingsTab: "providers",
+      selectedTaskId: null,
+      draftMode: true,
+      runId: null,
+    };
+  }
+  if (taskParam) {
+    return {
+      nav: "tasks",
+      settingsTab: "providers",
+      selectedTaskId: taskParam,
+      draftMode: false,
+      runId: runParam,
+    };
+  }
+  return null;
 }
 
 function loadInitialSharedPrompt(): string | null {
@@ -284,30 +326,17 @@ function loadInitialRoute(): PersistedRoute {
 
   try {
     if (initialSharedPrompt) {
-      return { nav: "tasks", settingsTab: "providers", selectedTaskId: null, draftMode: true };
-    }
-    const params = new URLSearchParams(window.location.search);
-    const view = params.get("view");
-    const taskParam = params.get("task") ?? params.get("taskId");
-    const tabParam = params.get("tab");
-
-    if (view === "settings") {
-      const settingsTab: SettingsTab =
-        tabParam && VALID_SETTINGS_TABS.has(tabParam as SettingsTab)
-          ? (tabParam as SettingsTab)
-          : "providers";
-      return { nav: "settings", settingsTab, selectedTaskId: taskParam || null, draftMode: false };
-    }
-    if (view === "new") {
-      return { nav: "tasks", settingsTab: "providers", selectedTaskId: null, draftMode: true };
-    }
-    if (taskParam && taskParam.trim().length > 0) {
       return {
         nav: "tasks",
         settingsTab: "providers",
-        selectedTaskId: taskParam.trim(),
-        draftMode: false,
+        selectedTaskId: null,
+        draftMode: true,
+        runId: null,
       };
+    }
+    const fromUrl = parseRouteFromSearch(window.location.search);
+    if (fromUrl) {
+      return fromUrl;
     }
 
     const raw = window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
@@ -323,22 +352,34 @@ function loadInitialRoute(): PersistedRoute {
         ? parsed.selectedTaskId.trim()
         : null;
     const draftMode = nav === "tasks" && !selectedTaskId && Boolean(parsed.draftMode);
-    return { nav, settingsTab, selectedTaskId, draftMode };
+    return { nav, settingsTab, selectedTaskId, draftMode, runId: null };
   } catch {
     return fallback;
   }
 }
 
-function syncRoute(route: PersistedRoute): void {
+function syncRoute(route: PersistedRoute, historyMode: "push" | "replace" = "push"): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(LAST_ROUTE_STORAGE_KEY, JSON.stringify(route));
+    window.localStorage.setItem(
+      LAST_ROUTE_STORAGE_KEY,
+      JSON.stringify({
+        nav: route.nav,
+        settingsTab: route.settingsTab,
+        selectedTaskId: route.selectedTaskId,
+        draftMode: route.draftMode,
+      }),
+    );
   } catch {
     // Ignore storage quota errors
   }
   try {
     const url = new URL(window.location.href);
+    const prevFull = `${url.pathname}${url.search}${url.hash}`;
     url.searchParams.delete("task");
+    url.searchParams.delete("taskId");
+    url.searchParams.delete("run");
+    url.searchParams.delete("runId");
     url.searchParams.delete("view");
     url.searchParams.delete("tab");
     if (route.nav === "settings") {
@@ -353,10 +394,18 @@ function syncRoute(route: PersistedRoute): void {
       url.searchParams.set("view", "new");
     } else {
       url.searchParams.set("task", route.selectedTaskId);
+      if (route.runId) {
+        url.searchParams.set("run", route.runId);
+      }
     }
     const nextSearch = url.searchParams.toString();
     const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
-    window.history.replaceState(null, "", nextUrl);
+    if (nextUrl === prevFull) return;
+    if (historyMode === "push") {
+      window.history.pushState(null, "", nextUrl);
+    } else {
+      window.history.replaceState(null, "", nextUrl);
+    }
   } catch {
     // Ignore history restrictions in embedded environments
   }
@@ -431,6 +480,8 @@ interface VaelStoreState {
   loadedRunEvents: Record<string, boolean>;
   loadedTaskDetails: Record<string, boolean>;
   loadingOlderRuns: Record<string, boolean>;
+  targetRunId: string | null;
+  targetRunNonce: number;
   terminalsByTask: Record<string, TerminalSessionRecord[]>;
   activeTerminalIdByTask: Record<string, string | null>;
   errorBanner: string | null;
@@ -447,7 +498,12 @@ interface VaelStoreState {
   resetInspectorTabs: () => void;
   setNav: (nav: NavSection) => void;
   openSettings: (tab?: SettingsTab) => void;
-  selectTask: (taskId: string | null) => void;
+  selectTask: (
+    taskId: string | null,
+    options?: { runId?: string | null; replace?: boolean },
+  ) => void;
+  clearTargetRunId: () => void;
+  syncFromBrowserLocation: () => void;
   openNewTaskDraft: () => void;
   openNewTaskDraftWithRepos: (repoSlugs: string[]) => void;
   consumeDraftSeedRepos: () => void;
@@ -596,6 +652,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   loadedRunEvents: {},
   loadedTaskDetails: {},
   loadingOlderRuns: {},
+  targetRunId: initialRoute.runId ?? null,
+  targetRunNonce: initialRoute.runId ? 1 : 0,
   terminalsByTask: {},
   activeTerminalIdByTask: {},
   errorBanner: null,
@@ -758,17 +816,50 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ nav: "settings", settingsTab: tab });
   },
 
-  selectTask(taskId) {
-    syncRoute({
+  selectTask(taskId, options) {
+    const runId = options?.runId ?? null;
+    syncRoute(
+      {
+        nav: "tasks",
+        settingsTab: get().settingsTab,
+        selectedTaskId: taskId,
+        draftMode: taskId === null,
+        runId,
+      },
+      options?.replace ? "replace" : "push",
+    );
+    set((s) => ({
       nav: "tasks",
-      settingsTab: get().settingsTab,
       selectedTaskId: taskId,
       draftMode: taskId === null,
-    });
-    set({ nav: "tasks", selectedTaskId: taskId, draftMode: taskId === null });
+      targetRunId: runId,
+      targetRunNonce: runId ? s.targetRunNonce + 1 : s.targetRunNonce,
+    }));
     if (taskId) {
       void get().loadTaskDetail(taskId);
       void get().loadTaskEvents(taskId);
+    }
+  },
+
+  clearTargetRunId() {
+    set({ targetRunId: null });
+  },
+
+  syncFromBrowserLocation() {
+    if (typeof window === "undefined") return;
+    const parsed = parseRouteFromSearch(window.location.search);
+    if (!parsed) return;
+    set((s) => ({
+      nav: parsed.nav,
+      settingsTab: parsed.settingsTab,
+      selectedTaskId: parsed.selectedTaskId,
+      draftMode: parsed.draftMode,
+      targetRunId: parsed.runId ?? null,
+      targetRunNonce: parsed.runId ? s.targetRunNonce + 1 : s.targetRunNonce,
+    }));
+    if (parsed.nav === "tasks" && parsed.selectedTaskId) {
+      void get().loadTaskDetail(parsed.selectedTaskId);
+      void get().loadTaskEvents(parsed.selectedTaskId);
     }
   },
 
@@ -873,12 +964,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         return t;
       });
 
-      syncRoute({
-        nav: requestedNav === "settings" ? "settings" : "tasks",
-        settingsTab: requestedSettingsTab,
-        selectedTaskId: nextSelected,
-        draftMode: nextDraftMode,
-      });
+      const requestedRunId = requestedStillExists ? (get().targetRunId ?? null) : null;
+      syncRoute(
+        {
+          nav: requestedNav === "settings" ? "settings" : "tasks",
+          settingsTab: requestedSettingsTab,
+          selectedTaskId: nextSelected,
+          draftMode: nextDraftMode,
+          runId: requestedRunId,
+        },
+        "replace",
+      );
 
       set({
         tasks: mergedTasks,
@@ -886,6 +982,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         nodes: nodesRes.nodes,
         selectedTaskId: nextSelected,
         draftMode: nextDraftMode,
+        targetRunId: requestedRunId,
         loadedTaskDetails,
         bootstrapped: true,
         errorBanner: null,

@@ -171,6 +171,7 @@ export function App() {
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const syncFromBrowserLocation = useVaelStore((s) => s.syncFromBrowserLocation);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
   const errorBanner = useVaelStore((s) => s.errorBanner);
@@ -541,6 +542,15 @@ export function App() {
     nav === "preferences";
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
+
+  // Sync browser Back/Forward navigation (popstate) with in-app SPA routes
+  useEffect(() => {
+    const onPopState = () => {
+      syncFromBrowserLocation();
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [syncFromBrowserLocation]);
 
   // Discover any live PTY terminals on vael-node whenever the active task changes
   useEffect(() => {

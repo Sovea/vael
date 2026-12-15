@@ -7,7 +7,7 @@ import type {
   TaskRepoRecord,
 } from "@vael/shared";
 
-export type PromptReferenceKind = "skill" | "repo" | "stack" | "command";
+export type PromptReferenceKind = "skill" | "repo" | "stack" | "command" | "task";
 
 export interface PromptTextSegment {
   kind: "text";
@@ -27,6 +27,8 @@ export interface PromptReferenceSegment {
   workspaceFilePath?: string;
   /** Mounted repo slug when clickable to open the repo tree in Files */
   mountedRepoSlug?: string;
+  /** Referenced Vael task ID when clickable to navigate to another task */
+  taskId?: string;
 }
 
 export type PromptSegment = PromptTextSegment | PromptReferenceSegment;
@@ -36,6 +38,7 @@ export interface PromptReferenceCatalog {
   repos?: RepoWithLocations[];
   repoStacks?: RepoStackRecord[];
   globalSkills?: GlobalSkillRecord[];
+  tasks?: Array<{ id: string; title: string; status: string }>;
   slashCommands?: AgentSlashCommand[];
   builtinCommands?: Array<{ name: string; description: string }>;
 }
@@ -100,6 +103,11 @@ export function tokenizePromptReferences(
   const repoMap = new Map<string, RepoWithLocations>();
   for (const r of catalog.repos ?? []) {
     repoMap.set(r.slug.toLowerCase(), r);
+  }
+
+  const taskMap = new Map<string, { id: string; title: string; status: string }>();
+  for (const t of catalog.tasks ?? []) {
+    taskMap.set(t.id.toLowerCase(), t);
   }
 
   const commandMap = new Map<string, string>();
@@ -224,6 +232,21 @@ export function tokenizePromptReferences(
             tooltip:
               repo?.summary || (isMounted ? `Mounted at repos/${slug}` : `Repository ${slug}`),
             mountedRepoSlug: isMounted ? slug : undefined,
+          };
+        } else if (/^tsk_\d{8}_[a-z0-9]{6,16}$/i.test(trimmedBody)) {
+          const matchedTask = taskMap.get(lower);
+          const taskId = matchedTask?.id ?? trimmedBody;
+          resolved = {
+            kind: "task",
+            start: startIdx,
+            raw,
+            sigil: "@",
+            name: matchedTask ? matchedTask.title : trimmedBody,
+            label: matchedTask ? matchedTask.title : trimmedBody,
+            tooltip: matchedTask
+              ? `Task: ${matchedTask.title} (${matchedTask.id} · ${matchedTask.status})`
+              : `Task ${taskId}`,
+            taskId,
           };
         }
       }

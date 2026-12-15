@@ -730,8 +730,26 @@ export class VaelServer {
       });
     });
 
+    app.get("/api/mcp/tasks", (c) => {
+      this.authenticateMcpHeader(c.req.header("authorization"));
+      const query = c.req.query("q") || undefined;
+      const repoSlug = c.req.query("repo") || undefined;
+      const status = c.req.query("status") || undefined;
+      const limitRaw = c.req.query("limit");
+      const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+      return c.json(
+        this.controlPlane.listTasksForMcp({
+          query,
+          repoSlug,
+          status,
+          limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+        }),
+      );
+    });
+
     app.get("/api/mcp/task/history", (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const targetTaskId = c.req.query("taskId")?.trim() || claims.taskId;
       const runId = c.req.query("runId") || undefined;
       const rawField = c.req.query("field");
       const field =
@@ -751,7 +769,7 @@ export class VaelServer {
       const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
 
       return c.json(
-        this.controlPlane.readTaskHistory(claims.taskId, {
+        this.controlPlane.readTaskHistory(targetTaskId, {
           runId,
           field,
           includeTools,

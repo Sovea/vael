@@ -54,6 +54,22 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
       </svg>
     );
   }
+  if (kind === "task") {
+    return (
+      <svg
+        className={styles.vrefIcon}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3 3.2h10a1.3 1.3 0 0 1 1.3 1.3v6.2A1.3 1.3 0 0 1 13 12H6.4L3 14.3V4.5A1.3 1.3 0 0 1 4.3 3.2Z" />
+      </svg>
+    );
+  }
   return null;
 }
 

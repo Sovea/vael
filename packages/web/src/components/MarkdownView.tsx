@@ -5,10 +5,13 @@ import { Markdown } from "@pierre/words/react";
 import { useEffect, useMemo, useRef } from "react";
 import {
   isExternalHref,
+  isVaelTaskId,
   type ParsedFileReference,
   parseFileReference,
+  parseVaelTaskLink,
   safeMarkdownUrlTransform,
   VAEL_FILE_HASH_PREFIX,
+  VAEL_TASK_HASH_PREFIX,
 } from "../lib/markdown-file-links.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/markdown.module.css";
@@ -88,15 +91,29 @@ export function MarkdownView({
     const root = containerRef.current;
     if (!root) return;
 
-    // 1. Tag file links vs external links
+    // 1. Tag in-app task deep links, file links, and external links
     const links = root.querySelectorAll<HTMLAnchorElement>('a[data-markdown="a"], a[href]');
     for (const a of links) {
       const href = a.getAttribute("href") ?? "";
-      if (isExternalHref(href)) {
+      const taskLink = parseVaelTaskLink(href);
+      if (taskLink) {
+        a.removeAttribute("target");
+        a.removeAttribute("rel");
+        a.removeAttribute("data-vael-file-link");
+        a.setAttribute("data-vael-task-link", "true");
+        a.setAttribute(
+          "title",
+          taskLink.runId
+            ? `Open task ${taskLink.taskId} at turn ${taskLink.runId}`
+            : `Open task ${taskLink.taskId}`,
+        );
+      } else if (isExternalHref(href)) {
         a.setAttribute("target", "_blank");
         a.setAttribute("rel", "noopener noreferrer");
         a.removeAttribute("data-vael-file-link");
+        a.removeAttribute("data-vael-task-link");
       } else if (canOpenFile) {
+        a.removeAttribute("data-vael-task-link");
         const parsed = parseFileReference(href);
         if (parsed) {
           a.setAttribute("data-vael-file-link", "true");
@@ -111,14 +128,24 @@ export function MarkdownView({
         }
       } else {
         a.removeAttribute("data-vael-file-link");
+        a.removeAttribute("data-vael-task-link");
       }
     }
 
-    // 2. Tag strictly verified inline code file references (outside fenced code blocks)
+    // 2. Tag strictly verified inline code task IDs and file references (outside fenced code blocks)
     const codeEls = root.querySelectorAll<HTMLElement>('[data-markdown="code"]');
     for (const el of codeEls) {
       if (el.closest('[data-markdown="code-block"], pre, a')) continue;
       const text = (el.textContent ?? "").trim();
+      if (isVaelTaskId(text)) {
+        el.removeAttribute("data-vael-file-ref");
+        el.setAttribute("data-vael-task-ref", text);
+        el.setAttribute("role", "button");
+        el.setAttribute("tabindex", "0");
+        el.setAttribute("title", `Open task ${text}`);
+        continue;
+      }
+      el.removeAttribute("data-vael-task-ref");
       const verified =
         canOpenFile && text.length > 0 && text.length < 240
           ? isVerifiedInlineFileRef(text, knownFileRefs, mountedSlugs)
@@ -148,6 +175,16 @@ export function MarkdownView({
       const anchor = target.closest<HTMLAnchorElement>("a[href]");
       if (anchor) {
         const href = anchor.getAttribute("href") ?? "";
+        const taskLink =
+          href.startsWith(VAEL_TASK_HASH_PREFIX) || parseVaelTaskLink(href)
+            ? parseVaelTaskLink(href)
+            : null;
+        if (taskLink) {
+          e.preventDefault();
+          e.stopPropagation();
+          useVaelStore.getState().selectTask(taskLink.taskId, { runId: taskLink.runId ?? null });
+          return;
+        }
         const isVaelFileLink =
           href.startsWith(VAEL_FILE_HASH_PREFIX) ||
           (!isExternalHref(href) && !href.startsWith("#"));
@@ -158,6 +195,17 @@ export function MarkdownView({
             e.stopPropagation();
             onOpenFileRef.current(parsed);
           }
+        }
+        return;
+      }
+
+      const taskRefEl = target.closest<HTMLElement>("[data-vael-task-ref]");
+      if (taskRefEl) {
+        const refTaskId = taskRefEl.getAttribute("data-vael-task-ref") ?? "";
+        if (isVaelTaskId(refTaskId)) {
+          e.preventDefault();
+          e.stopPropagation();
+          useVaelStore.getState().selectTask(refTaskId);
         }
         return;
       }
@@ -177,6 +225,15 @@ export function MarkdownView({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Enter" && e.key !== " ") return;
       const target = e.target as HTMLElement | null;
+      const taskRefEl = target?.closest<HTMLElement>("[data-vael-task-ref]");
+      if (taskRefEl) {
+        const refTaskId = taskRefEl.getAttribute("data-vael-task-ref") ?? "";
+        if (isVaelTaskId(refTaskId)) {
+          e.preventDefault();
+          useVaelStore.getState().selectTask(refTaskId);
+        }
+        return;
+      }
       const fileCode = target?.closest<HTMLElement>("[data-vael-file-ref]");
       if (fileCode && onOpenFileRef.current) {
         const parsed = parseFileReference(fileCode.getAttribute("data-vael-file-ref") ?? "");

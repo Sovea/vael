@@ -19,6 +19,7 @@ import {
   GitBranch,
   Layers,
   Lock,
+  MessageSquare,
   Paperclip,
   Plus,
   Search,
@@ -116,13 +117,22 @@ export interface ChatComposerSubmitPayload {
 
 interface TriggerCandidate {
   section: string;
-  kind: "stack" | "repo" | "profile" | "vael_cmd" | "acp_cmd" | "repo_skill" | "global_skill";
+  kind:
+    | "stack"
+    | "repo"
+    | "task"
+    | "profile"
+    | "vael_cmd"
+    | "acp_cmd"
+    | "repo_skill"
+    | "global_skill";
   key: string;
   token: string;
   title: string;
   subtitle: string;
   badge: string;
   repoSlugs?: string[];
+  taskTitle?: string;
   profile?: AgentProfile;
   vaelAction?: "model" | "mount" | "diff" | "new";
 }
@@ -174,6 +184,8 @@ export function ChatComposer({
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const repoStacks = useVaelStore((s) => s.repoStacks);
+  const tasks = useVaelStore((s) => s.tasks);
+  const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const nodes = useVaelStore((s) => s.nodes);
   const settings = useVaelStore((s) => s.settings);
@@ -550,10 +562,11 @@ export function ChatComposer({
       mountedRepos,
       repos,
       repoStacks,
+      tasks,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
     }),
-    [mountedRepos, repos, repoStacks, globalSkills, activeProvider?.commands],
+    [mountedRepos, repos, repoStacks, tasks, globalSkills, activeProvider?.commands],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -971,6 +984,30 @@ export function ChatComposer({
           repoSlugs: [r.slug],
         }));
 
+      const taskItems: TriggerCandidate[] = tasks
+        .filter((t) => !(mode === "reply" && selectedTaskId && t.id === selectedTaskId))
+        .filter(
+          (t) =>
+            !q ||
+            t.id.toLowerCase().includes(q) ||
+            t.title.toLowerCase().includes(q) ||
+            t.status.toLowerCase().includes(q),
+        )
+        .slice(0, 5)
+        .map((t) => {
+          const shortTitle = t.title.length > 48 ? `${t.title.slice(0, 47).trimEnd()}…` : t.title;
+          return {
+            section: "Recent tasks",
+            kind: "task",
+            key: `task:${t.id}`,
+            token: `@${t.id}`,
+            title: shortTitle,
+            subtitle: t.id,
+            badge: t.status.replace(/_/g, " "),
+            taskTitle: shortTitle,
+          };
+        });
+
       const profileItems: TriggerCandidate[] = enabledProfiles
         .filter(
           (p) =>
@@ -994,7 +1031,7 @@ export function ChatComposer({
           };
         });
 
-      return [...stackItems, ...repoItems, ...profileItems].slice(0, 12);
+      return [...stackItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -1073,6 +1110,8 @@ export function ChatComposer({
     globalSkills,
     repoStacks,
     repos,
+    tasks,
+    selectedTaskId,
     enabledProfiles,
     enabledProviders.length,
     activeProvider,
@@ -1149,16 +1188,24 @@ export function ChatComposer({
           ? "stack"
           : candidate.kind === "repo"
             ? "repo"
-            : "command";
+            : candidate.kind === "task"
+              ? "task"
+              : "command";
     const sigil = (candidate.token[0] ?? "$") as "$" | "@" | "/";
-    const name = candidate.token.slice(1);
+    const name =
+      candidate.kind === "task" && candidate.taskTitle
+        ? candidate.taskTitle
+        : candidate.token.slice(1);
 
     editorRef.current?.insertReference(currentMatch, {
       kind: refKind,
       raw: candidate.token,
       sigil,
       name,
-      tooltip: candidate.subtitle,
+      tooltip:
+        candidate.kind === "task"
+          ? `${candidate.title} (${candidate.token.slice(1)})`
+          : candidate.subtitle,
     });
 
     if ((candidate.kind === "stack" || candidate.kind === "repo") && candidate.repoSlugs) {
@@ -1356,7 +1403,7 @@ export function ChatComposer({
               <span className={ws.mentionTriggerChar}>{triggerState.trigger}</span>
               <span>
                 {triggerState.trigger === "@"
-                  ? "Repos, stacks & profiles"
+                  ? "Repos, stacks, tasks & presets"
                   : triggerState.trigger === "/"
                     ? "Commands & skills"
                     : "Skills"}
@@ -1371,9 +1418,9 @@ export function ChatComposer({
             <div className={ws.mentionEmpty}>
               <span>
                 {triggerState.trigger === "@"
-                  ? repos.length === 0
-                    ? "No repositories indexed yet."
-                    : "No matching repos, stacks, or profiles."
+                  ? repos.length === 0 && tasks.length === 0
+                    ? "No repositories or tasks yet."
+                    : "No matching repos, stacks, tasks, or presets."
                   : triggerState.trigger === "$"
                     ? "No skills found in mounted repos or ~/.agents/skills."
                     : "No matching commands or skills."}
@@ -1418,6 +1465,8 @@ export function ChatComposer({
                           <Layers size={14} color="var(--ref-stack-fg)" />
                         ) : cand.kind === "repo" ? (
                           <FolderGit2 size={14} color="var(--ref-repo-fg)" />
+                        ) : cand.kind === "task" ? (
+                          <MessageSquare size={14} color="var(--ref-stack-fg)" />
                         ) : cand.kind === "profile" ||
                           cand.kind === "repo_skill" ||
                           cand.kind === "global_skill" ? (

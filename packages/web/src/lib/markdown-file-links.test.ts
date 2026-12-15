@@ -1,10 +1,13 @@
 import { createHtmlRenderer } from "@pierre/words/html";
 import { describe, expect, it } from "vitest";
 import {
+  isVaelTaskId,
   parseFileReference,
+  parseVaelTaskLink,
   resolveRunScopedFileReference,
   safeMarkdownUrlTransform,
   VAEL_FILE_HASH_PREFIX,
+  VAEL_TASK_HASH_PREFIX,
 } from "./markdown-file-links.js";
 
 describe("markdown file link encoding and @pierre/words compatibility", () => {
@@ -105,5 +108,65 @@ describe("markdown file link encoding and @pierre/words compatibility", () => {
     expect(resolveRunScopedFileReference({ path: "AGENTS.md" }, ".")).toEqual({
       path: "AGENTS.md",
     });
+  });
+
+  it("validates task IDs and parses relative, same-origin, and encoded Vael task deep links", () => {
+    expect(isVaelTaskId("tsk_20261215_ab12cd34")).toBe(true);
+    expect(isVaelTaskId("tsk_bad")).toBe(false);
+    expect(isVaelTaskId("run_20261215_ab12cd34")).toBe(false);
+
+    expect(parseVaelTaskLink("/?task=tsk_20261215_ab12cd34")).toEqual({
+      taskId: "tsk_20261215_ab12cd34",
+      runId: undefined,
+    });
+    expect(parseVaelTaskLink("/?task=tsk_20261215_ab12cd34&run=run_20261215_99887766")).toEqual({
+      taskId: "tsk_20261215_ab12cd34",
+      runId: "run_20261215_99887766",
+    });
+    expect(
+      parseVaelTaskLink(
+        "https://vael.local/?task=tsk_20261215_ab12cd34&run=run_20261215_99887766",
+        "https://vael.local",
+      ),
+    ).toEqual({
+      taskId: "tsk_20261215_ab12cd34",
+      runId: "run_20261215_99887766",
+    });
+    // Cross-origin URLs are NOT treated as internal Vael deep links
+    expect(
+      parseVaelTaskLink("https://evil.example/?task=tsk_20261215_ab12cd34", "https://vael.local"),
+    ).toBeNull();
+    expect(parseVaelTaskLink("/?task=not-a-task")).toBeNull();
+  });
+
+  it("preserves Vael task deep links through @pierre/words html renderer even when file links are disabled", () => {
+    const renderer = createHtmlRenderer({
+      urlTransform: (url, key) => safeMarkdownUrlTransform(url, key, false),
+    });
+    try {
+      const md = [
+        "See [Auth refactor](/?task=tsk_20261215_ab12cd34).",
+        "Jump to [Turn 3](/?task=tsk_20261215_ab12cd34&run=run_20261215_11223344).",
+      ].join("\n");
+
+      const { html } = renderer.render(md, false, false);
+      const hrefs = [...html.matchAll(/<a data-markdown="a"(?: href="([^"]*)")?/g)].map(
+        (m) => m[1] ?? null,
+      );
+
+      expect(hrefs[0]?.startsWith(VAEL_TASK_HASH_PREFIX)).toBe(true);
+      expect(parseVaelTaskLink(hrefs[0] ?? "")).toEqual({
+        taskId: "tsk_20261215_ab12cd34",
+        runId: undefined,
+      });
+
+      expect(hrefs[1]?.startsWith(VAEL_TASK_HASH_PREFIX)).toBe(true);
+      expect(parseVaelTaskLink(hrefs[1] ?? "")).toEqual({
+        taskId: "tsk_20261215_ab12cd34",
+        runId: "run_20261215_11223344",
+      });
+    } finally {
+      renderer.dispose();
+    }
   });
 });
