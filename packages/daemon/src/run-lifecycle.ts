@@ -1,4 +1,4 @@
-import type { RunRole, RunStatus, TaskStatus } from "@vael/shared";
+import { type RunRole, type RunStatus, type TaskStatus, VaelError } from "@vael/shared";
 
 /**
  * Single source of truth for Run / Task lifecycle rules shared by every code path that settles a
@@ -75,4 +75,80 @@ export function taskStatusAfterRunFailure(input: {
   if (input.role !== "lead") return null;
   if (input.taskStatus !== "active") return null;
   return "failed";
+}
+
+const RUN_ACTIVE_TARGETS = [
+  "running",
+  "waiting_decision",
+  "waiting_children",
+  "completed",
+  "failed",
+  "cancelled",
+] as const satisfies RunStatus[];
+
+/**
+ * Legal run status transitions. Terminal statuses have no outgoing edges; self-edges are only
+ * allowed where a duplicate signal is expected (a repeated `started` while already running).
+ */
+export const RUN_TRANSITIONS: Readonly<Record<RunStatus, readonly RunStatus[]>> = {
+  queued: ["starting", "running", "failed", "cancelled"],
+  starting: RUN_ACTIVE_TARGETS,
+  running: RUN_ACTIVE_TARGETS,
+  waiting_decision: ["completed", "failed", "cancelled"],
+  waiting_children: ["completed", "failed", "cancelled"],
+  waiting_node: ["queued", "starting", "failed", "cancelled"],
+  completed: [],
+  failed: [],
+  cancelled: [],
+};
+
+const OPEN_TASK_STATUSES = [
+  "active",
+  "needs_decision",
+  "ready_for_review",
+  "idle",
+  "failed",
+] as const satisfies TaskStatus[];
+const ANY_TASK_TARGET = [...OPEN_TASK_STATUSES, "completed", "killed"] as const;
+
+/**
+ * Legal task status transitions. A task's attention status moves freely while it is open (agents
+ * and humans can always re-activate, ask, or hand back for review); closing is final.
+ */
+export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
+  active: ANY_TASK_TARGET,
+  needs_decision: ANY_TASK_TARGET,
+  ready_for_review: ANY_TASK_TARGET,
+  idle: ANY_TASK_TARGET,
+  failed: ANY_TASK_TARGET,
+  completed: [],
+  killed: [],
+};
+
+export function canTransitionRun(from: string, to: RunStatus): boolean {
+  return (RUN_TRANSITIONS[from as RunStatus] ?? []).includes(to);
+}
+
+export function canTransitionTask(from: string, to: TaskStatus): boolean {
+  return (TASK_TRANSITIONS[from as TaskStatus] ?? []).includes(to);
+}
+
+export function assertRunTransition(runId: string, from: string, to: RunStatus): void {
+  if (!canTransitionRun(from, to)) {
+    throw new VaelError(
+      "INVALID_TRANSITION",
+      `Run '${runId}' cannot transition from '${from}' to '${to}'`,
+      { runId, from, to },
+    );
+  }
+}
+
+export function assertTaskTransition(taskId: string, from: string, to: TaskStatus): void {
+  if (!canTransitionTask(from, to)) {
+    throw new VaelError(
+      "INVALID_TRANSITION",
+      `Task '${taskId}' cannot transition from '${from}' to '${to}'`,
+      { taskId, from, to },
+    );
+  }
 }

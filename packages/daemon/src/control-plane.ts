@@ -180,6 +180,9 @@ import {
 } from "./handoff.js";
 import { type PushNotificationPayload, type PushSender, VaelPushService } from "./push.js";
 import {
+  assertRunTransition,
+  assertTaskTransition,
+  canTransitionRun,
   isClosedTaskStatus,
   isLiveRunStatus,
   isTerminalRunStatus,
@@ -588,6 +591,52 @@ export class VaelControlPlane {
   }
 
   /**
+   * The only way to change `runs.status`: enforces the run state machine and compare-and-sets on
+   * the status the caller observed, so a concurrent transition can never be silently overwritten.
+   */
+  private transitionRunInTx(
+    run: { id: string; status: string },
+    to: RunStatus,
+    patch: Partial<typeof runs.$inferInsert> = {},
+  ): void {
+    assertRunTransition(run.id, run.status, to);
+    const res = this.db
+      .update(runs)
+      .set({ ...patch, status: to })
+      .where(and(eq(runs.id, run.id), eq(runs.status, run.status)))
+      .run();
+    if (res.changes !== 1) {
+      throw new VaelError(
+        "CONFLICT",
+        `Run '${run.id}' is no longer '${run.status}'; refusing transition to '${to}'`,
+        { runId: run.id, expected: run.status, to },
+      );
+    }
+  }
+
+  /** The only way to change `tasks.status`: enforces the task state machine. */
+  private transitionTaskInTx(
+    taskId: string,
+    to: TaskStatus,
+    patch: Partial<typeof tasks.$inferInsert> = {},
+  ): void {
+    const current = this.db
+      .select({ status: tasks.status })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .get();
+    if (!current) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    assertTaskTransition(taskId, current.status, to);
+    this.db
+      .update(tasks)
+      .set({ updatedAt: Date.now(), ...patch, status: to })
+      .where(eq(tasks.id, taskId))
+      .run();
+  }
+
+  /**
    * Settles a run as `failed` inside the caller's transaction: applies the shared terminal patch,
    * the shared task-failure rule, and records `run.failed`. Callers emit the returned event and
    * call `releaseRunResources` after the transaction commits.
@@ -603,19 +652,13 @@ export class VaelControlPlane {
       now: number;
     },
   ): VaelEvent {
-    this.db
-      .update(runs)
-      .set({
-        ...terminalRunPatch("failed", input.now),
-        errorMessage: input.message,
-        transcriptJson: input.transcriptJson,
-        ...(input.interruptedReason ? { interruptedReason: input.interruptedReason } : {}),
-        ...(input.lastNodeEventSeq !== undefined
-          ? { lastNodeEventSeq: input.lastNodeEventSeq }
-          : {}),
-      })
-      .where(eq(runs.id, row.id))
-      .run();
+    this.transitionRunInTx(row, "failed", {
+      ...terminalRunPatch("failed", input.now),
+      errorMessage: input.message,
+      transcriptJson: input.transcriptJson,
+      ...(input.interruptedReason ? { interruptedReason: input.interruptedReason } : {}),
+      ...(input.lastNodeEventSeq !== undefined ? { lastNodeEventSeq: input.lastNodeEventSeq } : {}),
+    });
 
     const taskRow = this.db
       .select({ status: tasks.status })
@@ -626,11 +669,7 @@ export class VaelControlPlane {
       ? taskStatusAfterRunFailure({ role: row.role, taskStatus: taskRow.status })
       : null;
     if (nextTaskStatus) {
-      this.db
-        .update(tasks)
-        .set({ status: nextTaskStatus, updatedAt: input.now })
-        .where(eq(tasks.id, row.taskId))
-        .run();
+      this.transitionTaskInTx(row.taskId, nextTaskStatus, { updatedAt: input.now });
     }
 
     return this.insertEventInTx({
@@ -4899,17 +4938,12 @@ export class VaelControlPlane {
           }
         }
 
-        this.db
-          .update(tasks)
-          .set({
-            status: "active",
-            ...(effectiveRole === "lead"
-              ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
-              : {}),
-            updatedAt: now,
-          })
-          .where(eq(tasks.id, taskId))
-          .run();
+        this.transitionTaskInTx(taskId, "active", {
+          ...(effectiveRole === "lead"
+            ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
+            : {}),
+          updatedAt: now,
+        });
 
         this.insertEventInTx({
           taskId,
@@ -5375,15 +5409,16 @@ export class VaelControlPlane {
 
       if (ev.kind === "started") {
         this.uow.run(() => {
-          this.db
-            .update(runs)
-            .set({
-              providerSessionId: ev.providerSessionId,
-              status: "running",
-              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
-            })
-            .where(eq(runs.id, runId))
-            .run();
+          const startedPatch = {
+            providerSessionId: ev.providerSessionId,
+            ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
+          };
+          if (canTransitionRun(current.status, "running")) {
+            this.transitionRunInTx(current, "running", startedPatch);
+          } else {
+            // Late/duplicate `started` for a run that already moved on: keep its status.
+            this.db.update(runs).set(startedPatch).where(eq(runs.id, runId)).run();
+          }
 
           if (ev.pgid) {
             this.db
@@ -5571,19 +5606,15 @@ export class VaelControlPlane {
 
           const isSuspended =
             nextStatus === "waiting_decision" || nextStatus === "waiting_children";
-          this.db
-            .update(runs)
-            .set({
-              ...(isSuspended
-                ? { status: nextStatus, runTokenHash: null, endedAt: null }
-                : terminalRunPatch(nextStatus === "cancelled" ? "cancelled" : "completed", now)),
-              summary: summary || fresh.summary,
-              transcriptJson,
-              providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
-              ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
-            })
-            .where(eq(runs.id, runId))
-            .run();
+          this.transitionRunInTx(fresh, nextStatus, {
+            ...(isSuspended
+              ? { runTokenHash: null, endedAt: null }
+              : terminalRunPatch(nextStatus === "cancelled" ? "cancelled" : "completed", now)),
+            summary: summary || fresh.summary,
+            transcriptJson,
+            providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
+            ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
+          });
 
           this.insertEventInTx({
             taskId: current.taskId,
@@ -6043,11 +6074,10 @@ export class VaelControlPlane {
         ? this.buildTranscriptJson(existingCtx)
         : run.transcriptJson;
       this.uow.run((tx) => {
-        this.db
-          .update(runs)
-          .set({ ...terminalRunPatch("cancelled", now), transcriptJson })
-          .where(eq(runs.id, runId))
-          .run();
+        this.transitionRunInTx(run, "cancelled", {
+          ...terminalRunPatch("cancelled", now),
+          transcriptJson,
+        });
         this.insertEventInTx({
           taskId: run.taskId,
           runId,
@@ -7145,11 +7175,11 @@ export class VaelControlPlane {
             return;
           }
           claimed = true;
-          this.db
-            .update(runs)
-            .set(terminalRunPatch("completed", fresh.endedAt ?? now))
-            .where(eq(runs.id, parent.id))
-            .run();
+          this.transitionRunInTx(
+            fresh,
+            "completed",
+            terminalRunPatch("completed", fresh.endedAt ?? now),
+          );
 
           this.insertEventInTx({
             taskId,
@@ -7249,11 +7279,7 @@ export class VaelControlPlane {
 
       // Leave runs.status as "running" while the turn is still executing; it will transition
       // cleanly to "waiting_decision" when the ACP turn emits "finished".
-      this.db
-        .update(tasks)
-        .set({ status: "needs_decision", updatedAt: now })
-        .where(eq(tasks.id, taskId))
-        .run();
+      this.transitionTaskInTx(taskId, "needs_decision", { updatedAt: now });
 
       this.insertEventInTx({
         taskId,
@@ -7362,19 +7388,11 @@ export class VaelControlPlane {
           taskStatusRow &&
           !isClosedTaskStatus(taskStatusRow.status)
         ) {
-          this.db
-            .update(tasks)
-            .set({ status: "active", updatedAt: now })
-            .where(eq(tasks.id, existing.taskId))
-            .run();
+          this.transitionTaskInTx(existing.taskId, "active", { updatedAt: now });
         }
 
         if (originalRun && originalRun.status === "waiting_decision") {
-          this.db
-            .update(runs)
-            .set(terminalRunPatch("completed", now))
-            .where(eq(runs.id, originalRun.id))
-            .run();
+          this.transitionRunInTx(originalRun, "completed", terminalRunPatch("completed", now));
         }
 
         this.insertEventInTx({
@@ -7524,15 +7542,10 @@ export class VaelControlPlane {
     const now = Date.now();
 
     this.uow.run(() => {
-      this.db
-        .update(tasks)
-        .set({
-          status: "ready_for_review",
-          reviewSummaryMd: input.reviewSummaryMd,
-          updatedAt: now,
-        })
-        .where(eq(tasks.id, taskId))
-        .run();
+      this.transitionTaskInTx(taskId, "ready_for_review", {
+        reviewSummaryMd: input.reviewSummaryMd,
+        updatedAt: now,
+      });
 
       this.db
         .insert(artifacts)
@@ -7648,29 +7661,20 @@ export class VaelControlPlane {
             this.releaseRunResources(liveRun.id);
           }
         });
-        this.db
-          .update(tasks)
-          .set({
-            status: input.mode,
-            closedAt: now,
-            updatedAt: now,
-          })
-          .where(eq(tasks.id, taskId))
-          .run();
+        this.transitionTaskInTx(taskId, input.mode, { closedAt: now, updatedAt: now });
 
-        if (liveRuns.length > 0) {
-          for (const liveRun of liveRuns) {
-            const existingCtx = this.runContexts.get(liveRun.id);
-            const transcriptJson = existingCtx
-              ? this.buildTranscriptJson(existingCtx)
-              : liveRun.transcriptJson;
-            this.db
-              .update(runs)
-              .set({ ...terminalRunPatch("cancelled", now), transcriptJson })
-              .where(eq(runs.id, liveRun.id))
-              .run();
-            this.runContexts.delete(liveRun.id);
-          }
+        // Re-read inside the transaction: runs may have settled during the awaits above.
+        for (const liveRun of liveRuns) {
+          const fresh = this.db.select().from(runs).where(eq(runs.id, liveRun.id)).get();
+          if (!fresh || isTerminalRunStatus(fresh.status)) continue;
+          const existingCtx = this.runContexts.get(fresh.id);
+          const transcriptJson = existingCtx
+            ? this.buildTranscriptJson(existingCtx)
+            : fresh.transcriptJson;
+          this.transitionRunInTx(fresh, "cancelled", {
+            ...terminalRunPatch("cancelled", now),
+            transcriptJson,
+          });
         }
 
         const mounts = this.db
