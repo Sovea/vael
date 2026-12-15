@@ -15,6 +15,23 @@ export async function execGit(
   timeoutMs = 60_000,
   extraEnv?: Record<string, string>,
 ): Promise<GitExecResult> {
+  return runGit(args, cwd, { timeoutMs, extraEnv, trim: true });
+}
+
+/**
+ * Like {@link execGit} but keeps stdout byte-exact. Use it for column-sensitive output such as
+ * `git status --porcelain`, where a leading space is significant.
+ */
+export async function execGitRaw(args: string[], cwd: string): Promise<GitExecResult> {
+  return runGit(args, cwd, { timeoutMs: 60_000, trim: false });
+}
+
+async function runGit(
+  args: string[],
+  cwd: string,
+  options: { timeoutMs: number; extraEnv?: Record<string, string>; trim: boolean },
+): Promise<GitExecResult> {
+  const { timeoutMs, extraEnv } = options;
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd,
@@ -26,7 +43,7 @@ export async function execGit(
         ...extraEnv,
       },
     });
-    return { stdout: stdout.trim(), stderr: stderr.trim() };
+    return { stdout: options.trim ? stdout.trim() : stdout, stderr: stderr.trim() };
   } catch (err) {
     const e = err as Error & { stderr?: string; stdout?: string; code?: number | string };
     const stderr = (e.stderr ?? "").trim();

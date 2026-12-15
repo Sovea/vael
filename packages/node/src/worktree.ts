@@ -38,6 +38,7 @@ const execFileAsync = promisify(execFile);
 import {
   detectPrimaryRemote,
   execGit,
+  execGitRaw,
   hasGitRef,
   listGitRefs,
   listWorktrees,
@@ -646,10 +647,8 @@ export class WorktreeManager {
     }
 
     try {
-      const statusRes = await execGit(["status", "--porcelain=v1"], input.worktreePath);
-      const lines = statusRes.stdout
-        ? statusRes.stdout.split("\n").filter((l) => l.trim().length > 0)
-        : [];
+      const statusRes = await execGitRaw(["status", "--porcelain=v1"], input.worktreePath);
+      const lines = statusRes.stdout.split("\n").filter((l) => l.trim().length > 0);
       let stagedCount = 0;
       let untrackedCount = 0;
       for (const line of lines) {

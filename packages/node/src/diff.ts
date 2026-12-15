@@ -96,68 +96,53 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
 
   // 1. Tracked changes (committed on task branch + staged + unstaged relative to baseRef)
   const [nameStatusRes, numstatRes, untrackedRes] = await Promise.all([
-    tryExecGit(["diff", "--name-status", compareRef], input.worktreePath),
-    tryExecGit(["diff", "--numstat", compareRef], input.worktreePath),
+    tryExecGit(["diff", "-z", "--name-status", compareRef], input.worktreePath),
+    tryExecGit(["diff", "-z", "--numstat", compareRef], input.worktreePath),
     tryExecGit(["ls-files", "--others", "--exclude-standard"], input.worktreePath),
   ]);
 
   const statusMap = new Map<string, TaskDiffFileStatus>();
-  if (nameStatusRes?.stdout) {
-    for (const line of nameStatusRes.stdout.split("\n")) {
-      const parts = line.split("\t");
-      const code = parts[0];
-      const filePath = parts[2] ?? parts[1];
-      if (code && filePath) {
-        statusMap.set(filePath, mapGitStatusLetter(code));
-      }
-    }
+  for (const entry of parseNameStatusZ(nameStatusRes?.stdout ?? "")) {
+    statusMap.set(entry.path, mapGitStatusLetter(entry.code));
   }
 
   const files: TaskDiffFile[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
 
-  if (numstatRes?.stdout) {
-    for (const line of numstatRes.stdout.split("\n")) {
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const addStr = parts[0] ?? "0";
-      const delStr = parts[1] ?? "0";
-      const filePath = parts[2] ?? "";
-      if (!filePath) continue;
+  for (const entry of parseNumstatZ(numstatRes?.stdout ?? "")) {
+    const { addStr, delStr, path: filePath, oldPath } = entry;
+    const isBinary = addStr === "-" || delStr === "-";
+    const additions = isBinary ? 0 : Number.parseInt(addStr, 10) || 0;
+    const deletions = isBinary ? 0 : Number.parseInt(delStr, 10) || 0;
+    totalAdditions += additions;
+    totalDeletions += deletions;
 
-      const isBinary = addStr === "-" || delStr === "-";
-      const additions = isBinary ? 0 : Number.parseInt(addStr, 10) || 0;
-      const deletions = isBinary ? 0 : Number.parseInt(delStr, 10) || 0;
-      totalAdditions += additions;
-      totalDeletions += deletions;
-
-      let patch = "";
-      let truncated = false;
-      if (!isBinary) {
-        const patchRes = await tryExecGit(
-          ["diff", "--no-color", compareRef, "--", filePath],
-          input.worktreePath,
-        );
-        const rawPatch = patchRes?.stdout ? `${patchRes.stdout}\n` : "";
-        if (rawPatch.length > MAX_FILE_PATCH_BYTES) {
-          patch = `${rawPatch.slice(0, MAX_FILE_PATCH_BYTES)}\n`;
-          truncated = true;
-        } else {
-          patch = rawPatch;
-        }
+    let patch = "";
+    let truncated = false;
+    if (!isBinary) {
+      const patchRes = await tryExecGit(
+        ["diff", "--no-color", compareRef, "--", ...(oldPath ? [oldPath] : []), filePath],
+        input.worktreePath,
+      );
+      const rawPatch = patchRes?.stdout ? `${patchRes.stdout}\n` : "";
+      if (rawPatch.length > MAX_FILE_PATCH_BYTES) {
+        patch = `${rawPatch.slice(0, MAX_FILE_PATCH_BYTES)}\n`;
+        truncated = true;
+      } else {
+        patch = rawPatch;
       }
-
-      files.push({
-        path: filePath,
-        status: statusMap.get(filePath) ?? "modified",
-        additions,
-        deletions,
-        isBinary,
-        truncated,
-        patch,
-      });
     }
+
+    files.push({
+      path: filePath,
+      status: statusMap.get(filePath) ?? "modified",
+      additions,
+      deletions,
+      isBinary,
+      truncated,
+      patch,
+    });
   }
 
   // 2. Untracked new files -> synthesize valid unified diff patches for @pierre/diffs
@@ -225,4 +210,56 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     files,
     error: null,
   };
+}
+
+interface NumstatEntry {
+  addStr: string;
+  delStr: string;
+  path: string;
+  /** Source path when Git detected a rename or copy. */
+  oldPath: string | null;
+}
+
+/** Parses `git diff -z --numstat`, where renames are `add\tdel\t\0old\0new\0`. */
+export function parseNumstatZ(stdout: string): NumstatEntry[] {
+  const tokens = stdout.split("\0");
+  const entries: NumstatEntry[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const head = tokens[i] ?? "";
+    i += 1;
+    if (!head.trim()) continue;
+    const parts = head.split("\t");
+    const addStr = parts[0] ?? "0";
+    const delStr = parts[1] ?? "0";
+    const inlinePath = parts.slice(2).join("\t");
+    if (inlinePath) {
+      entries.push({ addStr, delStr, path: inlinePath, oldPath: null });
+      continue;
+    }
+    const oldPath = tokens[i] ?? "";
+    const newPath = tokens[i + 1] ?? "";
+    i += 2;
+    if (newPath) {
+      entries.push({ addStr, delStr, path: newPath, oldPath: oldPath || null });
+    }
+  }
+  return entries;
+}
+
+/** Parses `git diff -z --name-status`, where renames/copies are `R100\0old\0new\0`. */
+export function parseNameStatusZ(stdout: string): Array<{ code: string; path: string }> {
+  const tokens = stdout.split("\0");
+  const entries: Array<{ code: string; path: string }> = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const code = (tokens[i] ?? "").trim();
+    i += 1;
+    if (!code) continue;
+    const hasSource = code.startsWith("R") || code.startsWith("C");
+    const filePath = hasSource ? tokens[i + 1] : tokens[i];
+    i += hasSource ? 2 : 1;
+    if (filePath) entries.push({ code, path: filePath });
+  }
+  return entries;
 }

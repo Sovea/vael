@@ -802,11 +802,8 @@ describe("WorktreeManager", () => {
     expect(await hasGitRef(bareRemote, `refs/heads/${mount.branchName}`)).toBe(true);
   });
 
-  // BUG: In packages/node/src/git.ts:29, `execGit` calls `stdout.trim()`, which strips the leading
-  // space from the first line of `git status --porcelain=v1` (e.g. " M file.txt" -> "M file.txt").
-  // In packages/node/src/worktree.ts:658, `getMountGitStatus` inspects `line[0] !== " "` to count
-  // staged files, so an unstaged modification on the first porcelain line is miscounted as staged.
-  it.skip("getMountGitStatus reports stagedCount=0 when only unstaged modifications exist", async () => {
+  // Regression: porcelain output must not be trimmed, or a leading ' ' (unstaged) is lost.
+  it("getMountGitStatus reports stagedCount=0 when only unstaged modifications exist", async () => {
     const repoDir = path.join(tmpRoot, "repo-unstaged");
     await initTempGitRepo(repoDir, { "a.txt": "before\n" });
 

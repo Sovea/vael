@@ -198,11 +198,8 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     expect(catalogNoMock.find((c) => c.id === "overridden")?.source).toBe("acp_registry");
   });
 
-  // BUG: In packages/node/src/providers/acp/registry.ts:61-77, `compareVersionStringsDesc` splits
-  // versions on `[.-]` and treats a longer array as newer (`if (vb === undefined) return -1`).
-  // When both "1.2.0" and "1.2.0-beta.1" are installed on disk and the registry bumps to "2.0.0",
-  // the fallback picks prerelease "1.2.0-beta.1" instead of stable release "1.2.0".
-  it.skip("prefers stable release over prerelease of the same version during binary fallback", async () => {
+  // Regression: a release must outrank its own prereleases (SemVer precedence).
+  it("prefers stable release over prerelease of the same version during binary fallback", async () => {
     const platKey = currentAcpPlatformKey();
     await writeDiskRegistryCache({
       agents: [

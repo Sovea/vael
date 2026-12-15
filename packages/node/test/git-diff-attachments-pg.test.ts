@@ -233,13 +233,8 @@ describe("collectWorktreeDiff", () => {
     expect(diff.files.map((f) => f.path)).toEqual([...diff.files.map((f) => f.path)].sort());
   });
 
-  // BUG: In packages/node/src/diff.ts:120-161, `git diff --numstat` outputs renamed paths
-  // in brace/arrow format (e.g. "old-name.txt => new-name.txt") while `git diff --name-status`
-  // keys `statusMap` by the destination path ("new-name.txt"). As a result, a pure or edited
-  // rename gets `path: "old-name.txt => new-name.txt"`, loses its "renamed" status (falls back
-  // to "modified"), and produces an empty patch because `git diff ... -- "old-name.txt => new-name.txt"`
-  // matches no path.
-  it.skip("reports renamed tracked files with status 'renamed' and a non-empty patch", async () => {
+  // Regression: renames must be keyed by the destination path (`-z` numstat/name-status).
+  it("reports renamed tracked files with status 'renamed' and a non-empty patch", async () => {
     const repoDir = path.join(tmpRoot, "repo-rename");
     await initTempGitRepo(repoDir, {
       "old-name.txt": "same content line 1\nsame content line 2\n",

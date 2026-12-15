@@ -58,22 +58,50 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
+/** Sorts version strings newest-first using SemVer precedence (a release outranks its prereleases). */
 function compareVersionStringsDesc(a: string, b: string): number {
-  const pa = a.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s));
-  const pb = b.split(/[.-]/).map((s) => (/^\d+$/.test(s) ? Number(s) : s));
-  const len = Math.max(pa.length, pb.length);
+  return compareSemverAsc(b, a);
+}
+
+function compareSemverAsc(a: string, b: string): number {
+  const [coreA, preA] = splitVersion(a);
+  const [coreB, preB] = splitVersion(b);
+  const len = Math.max(coreA.length, coreB.length);
   for (let i = 0; i < len; i++) {
-    const va = pa[i];
-    const vb = pb[i];
-    if (va === vb) continue;
-    if (va === undefined) return 1;
-    if (vb === undefined) return -1;
-    if (typeof va === "number" && typeof vb === "number") {
-      return vb - va;
-    }
-    return String(vb).localeCompare(String(va));
+    const diff = compareIdentifiers(coreA[i] ?? "0", coreB[i] ?? "0");
+    if (diff !== 0) return diff;
+  }
+  if (preA.length === 0 || preB.length === 0) {
+    // A version without a prerelease tag has higher precedence than one with it.
+    return preB.length - preA.length;
+  }
+  const preLen = Math.max(preA.length, preB.length);
+  for (let i = 0; i < preLen; i++) {
+    const ia = preA[i];
+    const ib = preB[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const diff = compareIdentifiers(ia, ib);
+    if (diff !== 0) return diff;
   }
   return 0;
+}
+
+function splitVersion(version: string): [string[], string[]] {
+  const withoutBuild = version.replace(/^v/, "").split("+")[0] ?? "";
+  const dash = withoutBuild.indexOf("-");
+  const core = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
+  const pre = dash === -1 ? "" : withoutBuild.slice(dash + 1);
+  return [core.split("."), pre ? pre.split(".") : []];
+}
+
+function compareIdentifiers(a: string, b: string): number {
+  const numA = /^\d+$/.test(a);
+  const numB = /^\d+$/.test(b);
+  if (numA && numB) return Number(a) - Number(b);
+  if (numA) return -1;
+  if (numB) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function extractNpmPackageName(pkgSpec: string): string {
