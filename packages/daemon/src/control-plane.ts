@@ -187,6 +187,7 @@ import {
   taskStatusAfterRunFailure,
   terminalRunPatch,
 } from "./run-lifecycle.js";
+import { UnitOfWork, type UowEventInput } from "./uow.js";
 
 export type EventListener = (event: VaelEvent) => void;
 export type TransientListener = (msg: { method: string; params: unknown }) => void;
@@ -331,6 +332,7 @@ function defaultMcpBinPath(): string {
 export class VaelControlPlane {
   private readonly dbHandle: VaelDatabaseHandle;
   readonly sqlite: Database.Database;
+  private readonly uow: UnitOfWork;
   readonly db: VaelDrizzleDb;
   readonly dataDir: string;
   readonly logger: Logger;
@@ -385,6 +387,15 @@ export class VaelControlPlane {
         name: "vaeld",
         level: process.env.VAEL_LOG_LEVEL ?? "silent",
       });
+    this.uow = new UnitOfWork(this.sqlite, {
+      logger: this.logger,
+      publish: (committed) => this.emitEvents(committed),
+      kickOutbox: (nodeIds) => {
+        for (const nodeId of nodeIds) {
+          this.runDetached(() => this.flushNodeOutbox(nodeId));
+        }
+      },
+    });
     this.pushService = new VaelPushService({
       db: this.db,
       sqlite: this.sqlite,
@@ -563,18 +574,16 @@ export class VaelControlPlane {
     const ctx = this.runContexts.get(runId);
     const transcriptJson = ctx ? this.buildTranscriptJson(ctx) : row.transcriptJson;
 
-    const event = this.sqlite.transaction(() =>
+    this.uow.run((tx) => {
       this.settleFailedRunInTx(row, {
         message,
         interruptedReason: reason,
         transcriptJson,
         payloadExtra: { recoveredOnStartup: true },
         now,
-      }),
-    )();
-
-    this.releaseRunResources(runId);
-    this.emitEvents([event]);
+      });
+      tx.afterCommit(() => this.releaseRunResources(runId));
+    });
     this.runDetached(() => this.maybeWakeWaitingParents(row.taskId));
   }
 
@@ -778,37 +787,14 @@ export class VaelControlPlane {
     });
   }
 
-  private insertEventInTx(input: {
-    taskId?: string | null;
-    runId?: string | null;
-    nodeId?: string | null;
-    type: string;
-    payload: Record<string, unknown>;
-    now?: number;
-  }): VaelEvent {
-    const createdAt = input.now ?? Date.now();
-    const res = this.sqlite
-      .prepare(
-        `INSERT INTO events (task_id, run_id, node_id, type, payload_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.taskId ?? null,
-        input.runId ?? null,
-        input.nodeId ?? null,
-        input.type,
-        JSON.stringify(input.payload),
-        createdAt,
-      );
-    return {
-      seq: Number(res.lastInsertRowid),
-      taskId: input.taskId ?? null,
-      runId: input.runId ?? null,
-      nodeId: input.nodeId ?? null,
-      type: input.type,
-      payload: input.payload,
-      createdAt,
-    };
+  /**
+   * Appends an event to the log as part of the current unit of work (or a single-statement one).
+   * The event is broadcast automatically once that unit of work commits.
+   */
+  private insertEventInTx(input: UowEventInput): VaelEvent {
+    return this.uow.inTransaction
+      ? this.uow.requireTx().event(input)
+      : this.uow.run((tx) => tx.event(input));
   }
 
   /** Highest committed event seq across the whole log (0 when empty). */
@@ -885,8 +871,7 @@ export class VaelControlPlane {
     this.executors.set(desc.id, executor);
     this.clearNodeReattachGrace(desc.id);
 
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing = this.db.select().from(nodes).where(eq(nodes.id, desc.id)).get();
       if (existing) {
         this.db
@@ -934,24 +919,20 @@ export class VaelControlPlane {
         insertSlot.run(desc.id, slot);
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          nodeId: desc.id,
-          type: nextStatus === "draining" ? "node.draining" : "node.online",
-          payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        nodeId: desc.id,
+        type: nextStatus === "draining" ? "node.draining" : "node.online",
+        payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getNode(desc.id);
   }
 
   setNodeDraining(nodeId: string): NodeRecord {
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
       if (!existing) {
         throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
@@ -961,16 +942,13 @@ export class VaelControlPlane {
         .set({ status: "draining", updatedAt: now })
         .where(eq(nodes.id, nodeId))
         .run();
-      emitted.push(
-        this.insertEventInTx({
-          nodeId,
-          type: "node.draining",
-          payload: { nodeId },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        nodeId,
+        type: "node.draining",
+        payload: { nodeId },
+        now,
+      });
+    });
     return this.getNode(nodeId);
   }
 
@@ -1010,8 +988,7 @@ export class VaelControlPlane {
 
   setNodeOffline(nodeId: string): NodeRecord {
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run((tx) => {
       const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
       if (!existing) {
         throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
@@ -1021,17 +998,14 @@ export class VaelControlPlane {
         .set({ status: "offline", updatedAt: now })
         .where(eq(nodes.id, nodeId))
         .run();
-      emitted.push(
-        this.insertEventInTx({
-          nodeId,
-          type: "node.offline",
-          payload: { nodeId },
-          now,
-        }),
-      );
-    })();
-    this.executors.delete(nodeId);
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        nodeId,
+        type: "node.offline",
+        payload: { nodeId },
+        now,
+      });
+      tx.afterCommit(() => this.executors.delete(nodeId));
+    });
 
     // Give disconnected WS nodes a grace window to reconnect and reattach active runs
     const activeOnNode = this.db
@@ -1083,8 +1057,7 @@ export class VaelControlPlane {
       ...patch,
     });
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing = this.db
         .select()
         .from(vaelSettings)
@@ -1102,15 +1075,12 @@ export class VaelControlPlane {
           .values({ key: "global", valueJson: JSON.stringify(merged), updatedAt: now })
           .run();
       }
-      emitted.push(
-        this.insertEventInTx({
-          type: "settings.updated",
-          payload: merged,
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        type: "settings.updated",
+        payload: merged,
+        now,
+      });
+    });
     return merged;
   }
 
@@ -1186,9 +1156,8 @@ export class VaelControlPlane {
   configureAgent(agentId: string, input: AgentConfigInput): { nodeId: string; agentId: string } {
     const nodeId = this.resolveTargetNodeId(input.nodeId);
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing = this.getAgentConfigRow(nodeId, agentId);
       const existingEnv = existing ? parseJsonRecord(existing.envJson) : {};
       const nextEnv: Record<string, string> = {};
@@ -1277,32 +1246,28 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
+      this.insertEventInTx({
+        nodeId,
+        type: "agent.configured",
+        payload: {
           nodeId,
-          type: "agent.configured",
-          payload: {
-            nodeId,
-            agentId,
-            enabled: enabled === 1,
-            defaultModel,
-            envKeys: Object.keys(nextEnv),
-          },
-          now,
-        }),
-      );
-    })();
+          agentId,
+          enabled: enabled === 1,
+          defaultModel,
+          envKeys: Object.keys(nextEnv),
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return { nodeId, agentId };
   }
 
   unconfigureAgent(agentId: string, nodeId?: string): { nodeId: string; agentId: string } {
     const resolvedNodeId = this.resolveTargetNodeId(nodeId);
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .delete(nodeAgentConfigs)
         .where(
@@ -1310,17 +1275,14 @@ export class VaelControlPlane {
         )
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
-          nodeId: resolvedNodeId,
-          type: "agent.unconfigured",
-          payload: { nodeId: resolvedNodeId, agentId },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        nodeId: resolvedNodeId,
+        type: "agent.unconfigured",
+        payload: { nodeId: resolvedNodeId, agentId },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return { nodeId: resolvedNodeId, agentId };
   }
 
@@ -1342,24 +1304,20 @@ export class VaelControlPlane {
       throw err;
     }
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
-      emitted.push(
-        this.insertEventInTx({
+    this.uow.run(() => {
+      this.insertEventInTx({
+        nodeId: resolvedNodeId,
+        type: "agent.installed",
+        payload: {
           nodeId: resolvedNodeId,
-          type: "agent.installed",
-          payload: {
-            nodeId: resolvedNodeId,
-            agentId,
-            version: result.version,
-            binaryPath: result.binaryPath,
-            sha256Verified: result.sha256Verified,
-          },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+          agentId,
+          version: result.version,
+          binaryPath: result.binaryPath,
+          sha256Verified: result.sha256Verified,
+        },
+        now,
+      });
+    });
     return result;
   }
 
@@ -1387,8 +1345,7 @@ export class VaelControlPlane {
 
     if (cfg) {
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         this.db
           .update(nodeAgentConfigs)
           .set({
@@ -1414,21 +1371,18 @@ export class VaelControlPlane {
           )
           .run();
 
-        emitted.push(
-          this.insertEventInTx({
+        this.insertEventInTx({
+          nodeId: resolvedNodeId,
+          type: "agent.probed",
+          payload: {
             nodeId: resolvedNodeId,
-            type: "agent.probed",
-            payload: {
-              nodeId: resolvedNodeId,
-              agentId,
-              status: result.status,
-              modelsCount: result.models.length,
-            },
-            now,
-          }),
-        );
-      })();
-      this.emitEvents(emitted);
+            agentId,
+            status: result.status,
+            modelsCount: result.models.length,
+          },
+          now,
+        });
+      });
     }
 
     this.emitTransient("vael.agentProgress", {
@@ -1830,9 +1784,8 @@ export class VaelControlPlane {
     const now = Date.now();
 
     let repoId!: string;
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing =
         (normRemote
           ? this.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
@@ -1908,26 +1861,22 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          nodeId,
-          type: "repo.registered",
-          payload: { repoId, slug, sourceMode },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        nodeId,
+        type: "repo.registered",
+        payload: { repoId, slug, sourceMode },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getRepo(repoId);
   }
 
   updateRepo(repoIdOrSlug: string, input: UpdateRepoInput): RepoWithLocations {
     const existing = this.getRepo(repoIdOrSlug);
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .update(repos)
         .set({
@@ -1947,16 +1896,13 @@ export class VaelControlPlane {
         .where(eq(repos.id, existing.id))
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
-          type: "repo.updated",
-          payload: { repoId: existing.id, slug: existing.slug },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        type: "repo.updated",
+        payload: { repoId: existing.id, slug: existing.slug },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getRepo(existing.id);
   }
 
@@ -1975,21 +1921,17 @@ export class VaelControlPlane {
     }
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       // Remove historical unmounted/cleaned mount records so FK constraints do not block repo removal
       this.db.delete(taskRepos).where(eq(taskRepos.repoId, existing.id)).run();
       this.db.delete(repos).where(eq(repos.id, existing.id)).run();
-      emitted.push(
-        this.insertEventInTx({
-          type: "repo.deleted",
-          payload: { repoId: existing.id, slug: existing.slug },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        type: "repo.deleted",
+        payload: { repoId: existing.id, slug: existing.slug },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return { deleted: true, id: existing.id };
   }
 
@@ -2099,10 +2041,9 @@ export class VaelControlPlane {
     const now = Date.now();
     const origin: RepoEdgeOrigin = input.origin ?? "manual";
     const note = input.note.trim();
-    const emitted: VaelEvent[] = [];
     let edgeId = "";
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       const existing = this.db
         .select()
         .from(repoEdges)
@@ -2147,24 +2088,21 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId: context?.taskId,
-          type: "repo.edge.upserted",
-          payload: {
-            edgeId,
-            sourceSlug: src.slug,
-            targetSlug: tgt.slug,
-            relation: input.relation,
-            origin,
-            note,
-          },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        taskId: context?.taskId,
+        type: "repo.edge.upserted",
+        payload: {
+          edgeId,
+          sourceSlug: src.slug,
+          targetSlug: tgt.slug,
+          relation: input.relation,
+          origin,
+          note,
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     const saved = this.listRepoEdges().find((e) => e.id === edgeId);
     if (!saved) {
       throw new VaelError("INTERNAL_ERROR", `Failed to load repo edge '${edgeId}'`);
@@ -2178,18 +2116,14 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Repo relation '${edgeId}' not found`);
     }
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db.delete(repoEdges).where(eq(repoEdges.id, edgeId)).run();
-      emitted.push(
-        this.insertEventInTx({
-          type: "repo.edge.deleted",
-          payload: { edgeId },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        type: "repo.edge.deleted",
+        payload: { edgeId },
+        now,
+      });
+    });
     return { deleted: true, id: edgeId };
   }
 
@@ -2304,10 +2238,9 @@ export class VaelControlPlane {
 
     const now = Date.now();
     const baseSlug = slugify(input.slug ?? input.name);
-    const emitted: VaelEvent[] = [];
     let targetId = stackId ?? "";
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       if (stackId) {
         const existing = this.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
         if (!existing) {
@@ -2347,17 +2280,14 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId: input.sourceTaskId,
-          type: "repo.stack.upserted",
-          payload: { stackId: targetId, name: input.name.trim(), repoCount: uniqueRepoIds.length },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        taskId: input.sourceTaskId,
+        type: "repo.stack.upserted",
+        payload: { stackId: targetId, name: input.name.trim(), repoCount: uniqueRepoIds.length },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     const saved = this.listRepoStacks().find((s) => s.id === targetId);
     if (!saved) {
       throw new VaelError("INTERNAL_ERROR", `Failed to load repo stack '${targetId}'`);
@@ -2371,18 +2301,14 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
     }
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db.delete(repoStacks).where(eq(repoStacks.id, stackId)).run();
-      emitted.push(
-        this.insertEventInTx({
-          type: "repo.stack.deleted",
-          payload: { stackId, slug: existing.slug },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        type: "repo.stack.deleted",
+        payload: { stackId, slug: existing.slug },
+        now,
+      });
+    });
     return { deleted: true, id: stackId };
   }
 
@@ -2539,9 +2465,8 @@ export class VaelControlPlane {
     const now = Date.now();
 
     let lease!: PortLease;
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .insert(tasks)
         .values({
@@ -2572,25 +2497,23 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
+      this.insertEventInTx({
+        taskId,
+        nodeId,
+        type: "task.created",
+        payload: {
           taskId,
+          title: resolvedTitle,
           nodeId,
-          type: "task.created",
-          payload: {
-            taskId,
-            title: resolvedTitle,
-            nodeId,
-            portSlot: {
-              slotId: lease.slotId,
-              portBase: lease.portBase,
-              portEnd: lease.portEnd,
-            },
+          portSlot: {
+            slotId: lease.slotId,
+            portBase: lease.portBase,
+            portEnd: lease.portEnd,
           },
-          now,
-        }),
-      );
-    })();
+        },
+        now,
+      });
+    });
 
     await executor.ensureTaskWorkspace({
       taskId,
@@ -2601,8 +2524,6 @@ export class VaelControlPlane {
         portEnd: lease.portEnd,
       },
     });
-
-    this.emitEvents(emitted);
 
     // Mount any optional initial repositories chosen in the draft composer
     for (const repoSpec of input.initialRepos ?? []) {
@@ -2649,9 +2570,8 @@ export class VaelControlPlane {
     const nextTitle = input.title?.trim() || existing.title;
     const nextAgentId = input.defaultAgentId ?? existing.defaultAgentId;
     const nextModel = input.defaultModel ?? existing.defaultModel;
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .update(tasks)
         .set({
@@ -2663,22 +2583,19 @@ export class VaelControlPlane {
         .where(eq(tasks.id, taskId))
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
+      this.insertEventInTx({
+        taskId,
+        type: "task.updated",
+        payload: {
           taskId,
-          type: "task.updated",
-          payload: {
-            taskId,
-            title: nextTitle,
-            defaultAgentId: nextAgentId,
-            defaultModel: nextModel,
-          },
-          now,
-        }),
-      );
-    })();
+          title: nextTitle,
+          defaultAgentId: nextAgentId,
+          defaultModel: nextModel,
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getTask(taskId);
   }
 
@@ -2878,9 +2795,9 @@ export class VaelControlPlane {
 
       const now = Date.now();
       let lease!: PortLease;
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         lease = this.ensurePortLeaseInTx(targetNodeId, taskId, now);
-      })();
+      });
 
       const existingTaskMounts = this.db
         .select()
@@ -2921,9 +2838,8 @@ export class VaelControlPlane {
 
       const mountId = createPrefixedId("mnt");
       const mountedAt = Date.now();
-      const emitted: VaelEvent[] = [];
 
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         if (mountResult.barePath) {
           const existingNodeRepo = this.db
             .select()
@@ -3006,31 +2922,28 @@ export class VaelControlPlane {
 
         this.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId,
-            runId: refs.runId ?? null,
-            nodeId: targetNodeId,
-            type: "task.repo.mounted",
-            payload: {
-              mountId,
-              repoId: repo.id,
-              mountSlug,
-              mountKind: resolvedMountKind,
-              worktreePath: mountResult.worktreePath,
-              branchName: mountResult.branchName,
-              baseRef: mountResult.baseRef,
-              sourceMode,
-              discoveredInstructions: mountResult.discoveredInstructions,
-              discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
-              injectedContracts: crossRepoContracts,
-            },
-            now: mountedAt,
-          }),
-        );
-      })();
+        this.insertEventInTx({
+          taskId,
+          runId: refs.runId ?? null,
+          nodeId: targetNodeId,
+          type: "task.repo.mounted",
+          payload: {
+            mountId,
+            repoId: repo.id,
+            mountSlug,
+            mountKind: resolvedMountKind,
+            worktreePath: mountResult.worktreePath,
+            branchName: mountResult.branchName,
+            baseRef: mountResult.baseRef,
+            sourceMode,
+            discoveredInstructions: mountResult.discoveredInstructions,
+            discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
+            injectedContracts: crossRepoContracts,
+          },
+          now: mountedAt,
+        });
+      });
 
-      this.emitEvents(emitted);
       const row = this.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
       if (!row) {
         throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
@@ -3161,9 +3074,7 @@ export class VaelControlPlane {
       );
     }
 
-    const lease = this.sqlite.transaction(() =>
-      this.ensurePortLeaseInTx(targetNodeId, taskId, Date.now()),
-    )();
+    const lease = this.uow.run(() => this.ensurePortLeaseInTx(targetNodeId, taskId, Date.now()));
     await executor.ensureTaskWorkspace({
       taskId,
       specMd: task.specMd,
@@ -3444,9 +3355,9 @@ export class VaelControlPlane {
 
       const now = Date.now();
       let lease!: PortLease;
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         lease = this.ensurePortLeaseInTx(mount.nodeId, taskId, now);
-      })();
+      });
 
       const activeMounts = this.db
         .select()
@@ -3479,8 +3390,7 @@ export class VaelControlPlane {
       });
 
       const updatedAt = Date.now();
-      const emitted: VaelEvent[] = [];
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         this.db
           .update(taskRepos)
           .set({
@@ -3493,28 +3403,25 @@ export class VaelControlPlane {
 
         this.db.update(tasks).set({ updatedAt }).where(eq(tasks.id, taskId)).run();
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId,
-            nodeId: mount.nodeId,
-            type: "task.repo.retargeted",
-            payload: {
-              mountId: mount.id,
-              repoId: mount.repoId,
-              mountSlug: mount.mountSlug,
-              branchName: mount.branchName,
-              previousBaseRef: mount.baseRef,
-              baseRef: retargetResult.baseRef,
-              headSha: retargetResult.headSha,
-              strategyUsed: retargetResult.strategyUsed,
-              aheadCountBefore: retargetResult.aheadCountBefore,
-            },
-            now: updatedAt,
-          }),
-        );
-      })();
+        this.insertEventInTx({
+          taskId,
+          nodeId: mount.nodeId,
+          type: "task.repo.retargeted",
+          payload: {
+            mountId: mount.id,
+            repoId: mount.repoId,
+            mountSlug: mount.mountSlug,
+            branchName: mount.branchName,
+            previousBaseRef: mount.baseRef,
+            baseRef: retargetResult.baseRef,
+            headSha: retargetResult.headSha,
+            strategyUsed: retargetResult.strategyUsed,
+            aheadCountBefore: retargetResult.aheadCountBefore,
+          },
+          now: updatedAt,
+        });
+      });
 
-      this.emitEvents(emitted);
       const updatedRow = this.db.select().from(taskRepos).where(eq(taskRepos.id, mount.id)).get();
       if (!updatedRow) {
         throw new VaelError("INTERNAL_ERROR", "Mounted repo row missing after retarget");
@@ -3674,29 +3581,25 @@ export class VaelControlPlane {
     });
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
-      emitted.push(
-        this.insertEventInTx({
-          taskId,
-          nodeId: mount.nodeId,
-          type: "task.repo.shipped",
-          payload: {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            action: result.action,
-            branchName: result.branchName,
-            committed: result.committed,
-            commitSha: result.commitSha,
-            pushed: result.pushed,
-            prUrl: result.prUrl,
-            message: result.message,
-          },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+    this.uow.run(() => {
+      this.insertEventInTx({
+        taskId,
+        nodeId: mount.nodeId,
+        type: "task.repo.shipped",
+        payload: {
+          mountId: mount.id,
+          mountSlug: mount.mountSlug,
+          action: result.action,
+          branchName: result.branchName,
+          committed: result.committed,
+          commitSha: result.commitSha,
+          pushed: result.pushed,
+          prUrl: result.prUrl,
+          message: result.message,
+        },
+        now,
+      });
+    });
 
     if (result.prUrl) {
       this.publishArtifact(
@@ -3799,25 +3702,21 @@ export class VaelControlPlane {
       });
 
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         this.db
           .update(taskRepos)
           .set({ status: "unmounted", unmountedAt: now })
           .where(eq(taskRepos.id, mount.id))
           .run();
         this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-        emitted.push(
-          this.insertEventInTx({
-            taskId,
-            nodeId: mount.nodeId,
-            type: "task.repo.unmounted",
-            payload: { mountId: mount.id, mountSlug, branchName: mount.branchName },
-            now,
-          }),
-        );
-      })();
-      this.emitEvents(emitted);
+        this.insertEventInTx({
+          taskId,
+          nodeId: mount.nodeId,
+          type: "task.repo.unmounted",
+          payload: { mountId: mount.id, mountSlug, branchName: mount.branchName },
+          now,
+        });
+      });
     });
   }
 
@@ -3864,9 +3763,8 @@ export class VaelControlPlane {
     const id = slugify(input.id?.trim() || input.name);
     const now = Date.now();
     const existing = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, id)).get();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       if (existing) {
         this.db
           .update(agentProfiles)
@@ -3912,16 +3810,13 @@ export class VaelControlPlane {
           .run();
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          type: "profile.upserted",
-          payload: { id, name: input.name.trim(), role: input.role, agentId: input.agentId },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        type: "profile.upserted",
+        payload: { id, name: input.name.trim(), role: input.role, agentId: input.agentId },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getProfile(id);
   }
 
@@ -3935,18 +3830,14 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Agent profile '${profileId}' not found`);
     }
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db.delete(agentProfiles).where(eq(agentProfiles.id, profileId)).run();
-      emitted.push(
-        this.insertEventInTx({
-          type: "profile.deleted",
-          payload: { id: profileId },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+      this.insertEventInTx({
+        type: "profile.deleted",
+        payload: { id: profileId },
+        now,
+      });
+    });
     return { deleted: true, id: profileId };
   }
 
@@ -4828,12 +4719,11 @@ export class VaelControlPlane {
           `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
         );
       }
-      const emitted: VaelEvent[] = [];
       // Registered in memory only after the admission transaction commits (no leaked tokens).
       const runToken = this.mintRunTokenValue();
       const runTokenHash = hashRunToken(runToken);
 
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         // Single-active invariant: never allow concurrent in-flight runs to collide on the same
         // lead lane or shared provider session within a task.
         if (effectiveRole === "lead" || input.reuseSession) {
@@ -5021,34 +4911,32 @@ export class VaelControlPlane {
           .where(eq(tasks.id, taskId))
           .run();
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId,
+        this.insertEventInTx({
+          taskId,
+          runId,
+          nodeId,
+          type: "run.started",
+          payload: {
             runId,
-            nodeId,
-            type: "run.started",
-            payload: {
-              runId,
-              dispatchId,
-              parentRunId: input.parentRunId ?? null,
-              profileId: profile?.id ?? null,
-              alias,
-              role: effectiveRole,
-              agentId: effectiveAgentId,
-              model: effectiveModel,
-              cwdScope: input.cwdScope ?? ".",
-              providerOptions: effectiveProviderOptions,
-              resumedSession: resumeProviderSessionId !== null,
-              hasDeltaContext: deltaContextMd !== null,
-              ...(boundAttachments.length > 0
-                ? { attachments: boundAttachments.map((a) => a.record) }
-                : {}),
-              ...(handoffMeta ? { handoff: handoffMeta } : {}),
-            },
-            now,
-          }),
-        );
-      })();
+            dispatchId,
+            parentRunId: input.parentRunId ?? null,
+            profileId: profile?.id ?? null,
+            alias,
+            role: effectiveRole,
+            agentId: effectiveAgentId,
+            model: effectiveModel,
+            cwdScope: input.cwdScope ?? ".",
+            providerOptions: effectiveProviderOptions,
+            resumedSession: resumeProviderSessionId !== null,
+            hasDeltaContext: deltaContextMd !== null,
+            ...(boundAttachments.length > 0
+              ? { attachments: boundAttachments.map((a) => a.record) }
+              : {}),
+            ...(handoffMeta ? { handoff: handoffMeta } : {}),
+          },
+          now,
+        });
+      });
 
       return {
         task,
@@ -5068,7 +4956,6 @@ export class VaelControlPlane {
         resumeProviderSessionId,
         deltaContextMd,
         boundAttachments,
-        emitted,
         runToken,
       };
     });
@@ -5090,12 +4977,9 @@ export class VaelControlPlane {
       resumeProviderSessionId,
       deltaContextMd,
       boundAttachments,
-      emitted,
       runToken,
     } = admission;
     this.issueRunToken({ taskId, runId, dispatchId, nodeId }, runToken);
-    // Broadcast right after commit: the run must be visible even if dispatch fails below.
-    this.emitEvents(emitted);
 
     try {
       return await this.dispatchAdmittedRun({
@@ -5439,11 +5323,10 @@ export class VaelControlPlane {
       const ctx = this.getOrRehydrateRunContext(current);
       const now = Date.now();
       const transcriptJson = this.buildTranscriptJson(ctx);
-      const event = this.sqlite.transaction(() =>
-        this.settleFailedRunInTx(current, { message: msg, transcriptJson, now }),
-      )();
-      this.releaseRunResources(runId);
-      this.emitEvents([event]);
+      this.uow.run((tx) => {
+        this.settleFailedRunInTx(current, { message: msg, transcriptJson, now });
+        tx.afterCommit(() => this.releaseRunResources(runId));
+      });
       this.runDetached(() => this.maybeWakeWaitingParents(current.taskId));
     });
   }
@@ -5489,11 +5372,9 @@ export class VaelControlPlane {
 
       const ctx = this.getOrRehydrateRunContext(current);
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
-      let isSettled = false;
 
       if (ev.kind === "started") {
-        this.sqlite.transaction(() => {
+        this.uow.run(() => {
           this.db
             .update(runs)
             .set({
@@ -5566,13 +5447,13 @@ export class VaelControlPlane {
                 .run();
             }
           }
-        })();
+        });
         if (nodeEventSeq !== undefined) {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
         }
       } else if (ev.kind === "delta") {
         ctx.transcript.pushDelta(ev.channel === "thought" ? "thought" : "assistant", ev.text);
-        this.sqlite.transaction(() => {
+        this.uow.run(() => {
           if (nodeEventSeq !== undefined) {
             this.db
               .update(runs)
@@ -5580,17 +5461,15 @@ export class VaelControlPlane {
               .where(eq(runs.id, runId))
               .run();
           }
-          emitted.push(
-            this.insertEventInTx({
-              taskId: current.taskId,
-              runId,
-              nodeId: current.nodeId,
-              type: "run.delta",
-              payload: { channel: ev.channel, text: ev.text },
-              now,
-            }),
-          );
-        })();
+          this.insertEventInTx({
+            taskId: current.taskId,
+            runId,
+            nodeId: current.nodeId,
+            type: "run.delta",
+            payload: { channel: ev.channel, text: ev.text },
+            now,
+          });
+        });
         if (nodeEventSeq !== undefined) {
           ctx.unackedDeltaCount += 1;
           if (ctx.unackedDeltaCount >= 10) {
@@ -5604,7 +5483,7 @@ export class VaelControlPlane {
         } else {
           ctx.transcript.pushToolResult(ev.toolCallId, ev.status, ev.output);
         }
-        this.sqlite.transaction(() => {
+        this.uow.run(() => {
           if (nodeEventSeq !== undefined) {
             this.db
               .update(runs)
@@ -5612,17 +5491,15 @@ export class VaelControlPlane {
               .where(eq(runs.id, runId))
               .run();
           }
-          emitted.push(
-            this.insertEventInTx({
-              taskId: current.taskId,
-              runId,
-              nodeId: current.nodeId,
-              type: ev.kind === "tool_use" ? "run.tool_use" : "run.tool_result",
-              payload: ev,
-              now,
-            }),
-          );
-        })();
+          this.insertEventInTx({
+            taskId: current.taskId,
+            runId,
+            nodeId: current.nodeId,
+            type: ev.kind === "tool_use" ? "run.tool_use" : "run.tool_result",
+            payload: ev,
+            now,
+          });
+        });
         if (nodeEventSeq !== undefined) {
           ctx.unackedDeltaCount = 0;
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: false };
@@ -5662,7 +5539,7 @@ export class VaelControlPlane {
       } else if (ev.kind === "finished") {
         const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
         const transcriptJson = this.buildTranscriptJson(ctx, summary);
-        this.sqlite.transaction(() => {
+        this.uow.run((tx) => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
           if (
             !fresh ||
@@ -5671,6 +5548,7 @@ export class VaelControlPlane {
           ) {
             return;
           }
+          tx.afterCommit(() => this.releaseRunResources(runId));
 
           const hasPendingDecision = Boolean(
             this.db
@@ -5707,32 +5585,30 @@ export class VaelControlPlane {
             .where(eq(runs.id, runId))
             .run();
 
-          emitted.push(
-            this.insertEventInTx({
-              taskId: current.taskId,
+          this.insertEventInTx({
+            taskId: current.taskId,
+            runId,
+            nodeId: current.nodeId,
+            type:
+              nextStatus === "waiting_decision" || nextStatus === "waiting_children"
+                ? "run.suspended"
+                : "run.completed",
+            payload: {
               runId,
-              nodeId: current.nodeId,
-              type:
-                nextStatus === "waiting_decision" || nextStatus === "waiting_children"
-                  ? "run.suspended"
-                  : "run.completed",
-              payload: {
-                runId,
-                alias: current.alias,
-                agentId: current.agentId,
-                model: current.model,
-                stopReason: ev.stopReason,
-                waitingReason:
-                  nextStatus === "waiting_decision"
-                    ? "decision"
-                    : nextStatus === "waiting_children"
-                      ? "children"
-                      : null,
-                summary,
-              },
-              now,
-            }),
-          );
+              alias: current.alias,
+              agentId: current.agentId,
+              model: current.model,
+              stopReason: ev.stopReason,
+              waitingReason:
+                nextStatus === "waiting_decision"
+                  ? "decision"
+                  : nextStatus === "waiting_children"
+                    ? "children"
+                    : null,
+              summary,
+            },
+            now,
+          });
 
           const finalSessionId = ev.providerSessionId ?? fresh.providerSessionId;
           if (finalSessionId) {
@@ -5747,15 +5623,14 @@ export class VaelControlPlane {
               now,
             });
           }
-        })();
-        isSettled = true;
+        });
         wakeTaskId = current.taskId;
         if (nodeEventSeq !== undefined) {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
         }
       } else if (ev.kind === "error") {
         const transcriptJson = this.buildTranscriptJson(ctx);
-        this.sqlite.transaction(() => {
+        this.uow.run((tx) => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
           if (
             !fresh ||
@@ -5764,27 +5639,21 @@ export class VaelControlPlane {
           ) {
             return;
           }
-          emitted.push(
-            this.settleFailedRunInTx(fresh, {
-              message: ev.message,
-              transcriptJson,
-              lastNodeEventSeq: nodeEventSeq,
-              now,
-            }),
-          );
-        })();
-        isSettled = true;
+          tx.afterCommit(() => this.releaseRunResources(runId));
+          this.settleFailedRunInTx(fresh, {
+            message: ev.message,
+            transcriptJson,
+            lastNodeEventSeq: nodeEventSeq,
+            now,
+          });
+        });
         wakeTaskId = current.taskId;
         if (nodeEventSeq !== undefined) {
           ackPayload = { ackedSeq: nodeEventSeq, terminalAck: true };
         }
       }
 
-      if (isSettled) {
-        this.releaseRunResources(runId);
-      }
-
-      this.emitEvents(emitted);
+      // Settled runs release their in-memory handles via afterCommit hooks (before broadcast).
     });
 
     if (ackPayload) {
@@ -6173,13 +6042,13 @@ export class VaelControlPlane {
       const transcriptJson = existingCtx
         ? this.buildTranscriptJson(existingCtx)
         : run.transcriptJson;
-      const event = this.sqlite.transaction(() => {
+      this.uow.run((tx) => {
         this.db
           .update(runs)
           .set({ ...terminalRunPatch("cancelled", now), transcriptJson })
           .where(eq(runs.id, runId))
           .run();
-        return this.insertEventInTx({
+        this.insertEventInTx({
           taskId: run.taskId,
           runId,
           nodeId: run.nodeId,
@@ -6187,9 +6056,8 @@ export class VaelControlPlane {
           payload: { runId },
           now,
         });
-      })();
-      this.releaseRunResources(runId);
-      this.emitEvents([event]);
+        tx.afterCommit(() => this.releaseRunResources(runId));
+      });
       return run;
     });
 
@@ -6854,9 +6722,8 @@ export class VaelControlPlane {
 
       const rewindId = createPrefixedId("rw");
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
 
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         if (supersededRunIds.length > 0) {
           this.db
             .update(runs)
@@ -6908,25 +6775,21 @@ export class VaelControlPlane {
           })
           .run();
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId: task.id,
-            runId: target.id,
-            nodeId: target.nodeId,
-            type: "task.rewound",
-            payload: {
-              rewindId,
-              targetRunId: target.id,
-              supersededCount: supersededRunIds.length,
-              codeRestored,
-              sessionMode,
-            },
-            now,
-          }),
-        );
-      })();
-
-      this.emitEvents(emitted);
+        this.insertEventInTx({
+          taskId: task.id,
+          runId: target.id,
+          nodeId: target.nodeId,
+          type: "task.rewound",
+          payload: {
+            rewindId,
+            targetRunId: target.id,
+            supersededCount: supersededRunIds.length,
+            codeRestored,
+            sessionMode,
+          },
+          now,
+        });
+      });
 
       const replacementRun = await this.startRun(
         task.id,
@@ -7050,7 +6913,6 @@ export class VaelControlPlane {
 
       const now = Date.now();
       const undoMarker = `undo_${rewindId}`;
-      const emitted: VaelEvent[] = [];
 
       let savedSessions: Array<typeof providerSessions.$inferSelect> = [];
       try {
@@ -7062,7 +6924,7 @@ export class VaelControlPlane {
         savedSessions = [];
       }
 
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         // Archive runs created by or after this rewind
         const postRewindRuns = this.db
           .select()
@@ -7118,23 +6980,20 @@ export class VaelControlPlane {
           .where(eq(taskRewinds.id, rewindId))
           .run();
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId: row.taskId,
-            runId: row.targetRunId,
-            nodeId: null,
-            type: "task.rewind_undone",
-            payload: {
-              rewindId,
-              targetRunId: row.targetRunId,
-              codeRestored: restoredCodeOnUndo,
-            },
-            now,
-          }),
-        );
-      })();
+        this.insertEventInTx({
+          taskId: row.taskId,
+          runId: row.targetRunId,
+          nodeId: null,
+          type: "task.rewind_undone",
+          payload: {
+            rewindId,
+            targetRunId: row.targetRunId,
+            codeRestored: restoredCodeOnUndo,
+          },
+          now,
+        });
+      });
 
-      this.emitEvents(emitted);
       const updated = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
       return {
         rewind: updated
@@ -7209,8 +7068,7 @@ export class VaelControlPlane {
     }
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       // Record the wait intent without mutating status out of "running".
       // The run transitions to "waiting_children" only once its ACP turn truly exits ("finished").
       this.db
@@ -7222,22 +7080,19 @@ export class VaelControlPlane {
         .where(eq(runs.id, parentRunId))
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId,
+      this.insertEventInTx({
+        taskId,
+        runId: parentRunId,
+        nodeId: parent.nodeId,
+        type: "run.waiting_children",
+        payload: {
           runId: parentRunId,
-          nodeId: parent.nodeId,
-          type: "run.waiting_children",
-          payload: {
-            runId: parentRunId,
-            waitingForRunIds: uniqueRunIds,
-            note: input.note?.trim() || null,
-          },
-          now,
-        }),
-      );
-    })();
-    this.emitEvents(emitted);
+          waitingForRunIds: uniqueRunIds,
+          note: input.note?.trim() || null,
+        },
+        now,
+      });
+    });
 
     return {
       status: "waiting",
@@ -7279,10 +7134,9 @@ export class VaelControlPlane {
         if (!children.every((c) => terminal.has(c.status))) continue;
 
         const now = Date.now();
-        const emitted: VaelEvent[] = [];
         let claimed = false;
 
-        this.sqlite.transaction(() => {
+        this.uow.run(() => {
           const fresh = this.db.select().from(runs).where(eq(runs.id, parent.id)).get();
           if (
             fresh?.status !== "waiting_children" ||
@@ -7297,23 +7151,20 @@ export class VaelControlPlane {
             .where(eq(runs.id, parent.id))
             .run();
 
-          emitted.push(
-            this.insertEventInTx({
-              taskId,
-              runId: parent.id,
-              nodeId: parent.nodeId,
-              type: "run.children_settled",
-              payload: {
-                parentRunId: parent.id,
-                settledRunIds: waitIds,
-              },
-              now,
-            }),
-          );
-        })();
+          this.insertEventInTx({
+            taskId,
+            runId: parent.id,
+            nodeId: parent.nodeId,
+            type: "run.children_settled",
+            payload: {
+              parentRunId: parent.id,
+              settledRunIds: waitIds,
+            },
+            now,
+          });
+        });
 
         if (!claimed) continue;
-        this.emitEvents(emitted);
 
         const resultLines = children.map((c) => {
           const label = c.profileId ? `${c.alias} [profile:${c.profileId}]` : c.alias;
@@ -7376,9 +7227,8 @@ export class VaelControlPlane {
 
     const decisionId = createPrefixedId("dec");
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .insert(decisions)
         .values({
@@ -7405,23 +7255,20 @@ export class VaelControlPlane {
         .where(eq(tasks.id, taskId))
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId,
-          runId,
-          nodeId: run.nodeId,
-          type: "decision.requested",
-          payload: {
-            decisionId,
-            title: input.title,
-            options: input.options,
-          },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        taskId,
+        runId,
+        nodeId: run.nodeId,
+        type: "decision.requested",
+        payload: {
+          decisionId,
+          title: input.title,
+          options: input.options,
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return {
       decision: this.getDecision(decisionId),
       status: "pending",
@@ -7486,9 +7333,8 @@ export class VaelControlPlane {
 
       const originalRun = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
 
-      this.sqlite.transaction(() => {
+      this.uow.run(() => {
         this.db
           .update(decisions)
           .set({
@@ -7531,24 +7377,21 @@ export class VaelControlPlane {
             .run();
         }
 
-        emitted.push(
-          this.insertEventInTx({
-            taskId: existing.taskId,
-            runId: existing.runId,
-            nodeId: originalRun?.nodeId ?? null,
-            type: "decision.answered",
-            payload: {
-              decisionId,
-              title: existing.title,
-              selectedOption: input.selectedOption ?? null,
-              answerText: input.answerText ?? null,
-            },
-            now,
-          }),
-        );
-      })();
+        this.insertEventInTx({
+          taskId: existing.taskId,
+          runId: existing.runId,
+          nodeId: originalRun?.nodeId ?? null,
+          type: "decision.answered",
+          payload: {
+            decisionId,
+            title: existing.title,
+            selectedOption: input.selectedOption ?? null,
+            answerText: input.answerText ?? null,
+          },
+          now,
+        });
+      });
 
-      this.emitEvents(emitted);
       return { existing, originalRun };
     });
 
@@ -7614,9 +7457,8 @@ export class VaelControlPlane {
 
     const id = createPrefixedId("art");
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .insert(artifacts)
         .values({
@@ -7635,25 +7477,22 @@ export class VaelControlPlane {
 
       this.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
 
-      emitted.push(
-        this.insertEventInTx({
-          taskId,
-          runId: refs.runId ?? null,
-          nodeId: refs.nodeId ?? null,
-          type: "artifact.published",
-          payload: {
-            artifactId: id,
-            kind: input.kind,
-            title: input.title,
-            status: input.status ?? null,
-            pathOrUrl: input.pathOrUrl ?? null,
-          },
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        taskId,
+        runId: refs.runId ?? null,
+        nodeId: refs.nodeId ?? null,
+        type: "artifact.published",
+        payload: {
+          artifactId: id,
+          kind: input.kind,
+          title: input.title,
+          status: input.status ?? null,
+          pathOrUrl: input.pathOrUrl ?? null,
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     const row = this.db.select().from(artifacts).where(eq(artifacts.id, id)).get();
     if (!row) {
       throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted artifact '${id}'`);
@@ -7683,9 +7522,8 @@ export class VaelControlPlane {
     }
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       this.db
         .update(tasks)
         .set({
@@ -7712,23 +7550,20 @@ export class VaelControlPlane {
         })
         .run();
 
-      emitted.push(
-        this.insertEventInTx({
+      this.insertEventInTx({
+        taskId,
+        runId: refs.runId ?? null,
+        nodeId: refs.nodeId ?? null,
+        type: "task.ready_for_review",
+        payload: {
           taskId,
-          runId: refs.runId ?? null,
-          nodeId: refs.nodeId ?? null,
-          type: "task.ready_for_review",
-          payload: {
-            taskId,
-            title: task.title,
-            reviewSummaryMd: input.reviewSummaryMd,
-          },
-          now,
-        }),
-      );
-    })();
+          title: task.title,
+          reviewSummaryMd: input.reviewSummaryMd,
+        },
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return this.getTask(taskId);
   }
 
@@ -7806,9 +7641,13 @@ export class VaelControlPlane {
       }
 
       const now = Date.now();
-      const emitted: VaelEvent[] = [];
 
-      this.sqlite.transaction(() => {
+      this.uow.run((tx) => {
+        tx.afterCommit(() => {
+          for (const liveRun of liveRuns) {
+            this.releaseRunResources(liveRun.id);
+          }
+        });
         this.db
           .update(tasks)
           .set({
@@ -7880,45 +7719,28 @@ export class VaelControlPlane {
             pgids: nodePgids,
           };
 
-          this.db
-            .insert(outboxCommands)
-            .values({
-              id: createPrefixedId("cmd"),
-              nodeId,
-              taskId,
-              runId: null,
-              dispatchId: createPrefixedId("dsp"),
-              commandType: "cleanup_task",
-              payloadJson: JSON.stringify(payload),
-              status: "pending",
-              attempts: 0,
-              nextRetryAt: now,
-              lastError: null,
-              createdAt: now,
-              updatedAt: now,
-            })
-            .run();
+          tx.enqueue({
+            nodeId,
+            taskId,
+            commandType: "cleanup_task",
+            payload,
+            now,
+          });
         }
 
-        emitted.push(
-          this.insertEventInTx({
+        this.insertEventInTx({
+          taskId,
+          type: "task.closed",
+          payload: {
             taskId,
-            type: "task.closed",
-            payload: {
-              taskId,
-              mode: input.mode,
-              reason: input.reason ?? null,
-              cleanupNodes: Array.from(nodeIds),
-            },
-            now,
-          }),
-        );
-      })();
+            mode: input.mode,
+            reason: input.reason ?? null,
+            cleanupNodes: Array.from(nodeIds),
+          },
+          now,
+        });
+      });
 
-      for (const liveRun of liveRuns) {
-        this.releaseRunResources(liveRun.id);
-      }
-      this.emitEvents(emitted);
       await this.flushOutbox();
       for (const executor of this.executors.values()) {
         try {
@@ -8103,9 +7925,8 @@ export class VaelControlPlane {
             const payload = JSON.parse(cmd.payloadJson) as NodeCleanupTaskRequest;
             const cleanupRes = await executor.cleanupTask(payload);
             const doneAt = Date.now();
-            const emitted: VaelEvent[] = [];
 
-            this.sqlite.transaction(() => {
+            this.uow.run(() => {
               this.db
                 .update(outboxCommands)
                 .set({ status: "acked", lastError: null, updatedAt: doneAt })
@@ -8144,22 +7965,19 @@ export class VaelControlPlane {
                   .run();
               }
 
-              emitted.push(
-                this.insertEventInTx({
-                  taskId: cmd.taskId,
-                  nodeId: cmd.nodeId,
-                  type: "task.cleaned",
-                  payload: {
-                    outboxCommandId: cmd.id,
-                    dispatchId: cmd.dispatchId,
-                    ...cleanupRes,
-                  },
-                  now: doneAt,
-                }),
-              );
-            })();
+              this.insertEventInTx({
+                taskId: cmd.taskId,
+                nodeId: cmd.nodeId,
+                type: "task.cleaned",
+                payload: {
+                  outboxCommandId: cmd.id,
+                  dispatchId: cmd.dispatchId,
+                  ...cleanupRes,
+                },
+                now: doneAt,
+              });
+            });
 
-            this.emitEvents(emitted);
             ackedCount += 1;
           } else {
             const errMsg = `Unsupported outbox command type '${cmd.commandType}'`;
@@ -8238,9 +8056,8 @@ export class VaelControlPlane {
     });
 
     const now = Date.now();
-    const emitted: VaelEvent[] = [];
 
-    this.sqlite.transaction(() => {
+    this.uow.run(() => {
       if (result.deadProcessGroupIds.length > 0) {
         this.db
           .update(processGroups)
@@ -8266,17 +8083,14 @@ export class VaelControlPlane {
         }
       }
 
-      emitted.push(
-        this.insertEventInTx({
-          nodeId,
-          type: "node.reconciled",
-          payload: result,
-          now,
-        }),
-      );
-    })();
+      this.insertEventInTx({
+        nodeId,
+        type: "node.reconciled",
+        payload: result,
+        now,
+      });
+    });
 
-    this.emitEvents(emitted);
     return result;
   }
 
