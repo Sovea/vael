@@ -705,7 +705,13 @@ export function App() {
         <div className={layout.railInner}>
           <div className={layout.brandRow}>
             <div className={layout.brand}>
-              <span className={layout.brandMark}>V</span>
+              <img
+                src="/icons/icon.svg?v=3"
+                alt=""
+                className={layout.brandMark}
+                width={22}
+                height={22}
+              />
               <span>Vael</span>
             </div>
             <div className={layout.brandActions}>

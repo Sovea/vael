@@ -113,13 +113,9 @@
 .brandMark {
   width: 22px;
   height: 22px;
-  border-radius: 6px;
-  background: var(--accent);
-  color: var(--accent-fg);
-  display: grid;
-  place-items: center;
-  font-weight: 800;
-  font-size: 12px;
+  display: block;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .meshPill {

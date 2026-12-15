@@ -923,11 +923,21 @@ export class VaelServer {
 
       const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
       const resolvedRoot = path.resolve(this.webDistDir);
-      let candidate = path.resolve(resolvedRoot, relPath);
+
+      // Serve any root-level iOS apple-touch-icon probe (e.g. /apple-touch-icon-180x180-precomposed.png)
+      // directly with the real PNG instead of falling through to SPA index.html.
+      const isRootAppleTouchIconProbe = /^apple-touch-icon(?:-[a-z0-9x]+)*\.png$/i.test(relPath);
+      let candidate = isRootAppleTouchIconProbe
+        ? path.resolve(resolvedRoot, "icons/apple-touch-icon-v3.png")
+        : path.resolve(resolvedRoot, relPath);
       if (
         (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) ||
         !existsSync(candidate)
       ) {
+        // Never serve HTML for missing static image/icon probes
+        if (/\.(?:png|ico|svg|jpg|jpeg|webp|gif|avif|webmanifest)$/i.test(relPath)) {
+          return c.text("Not found", 404);
+        }
         candidate = path.join(resolvedRoot, "index.html");
       }
 
@@ -943,7 +953,12 @@ export class VaelServer {
       if (base === "sw.js") {
         headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
         headers["Service-Worker-Allowed"] = "/";
-      } else if (base === "manifest.webmanifest") {
+      } else if (
+        base === "manifest.webmanifest" ||
+        base === "index.html" ||
+        relPath.startsWith("icons/") ||
+        isRootAppleTouchIconProbe
+      ) {
         headers["Cache-Control"] = "no-cache";
       }
       return c.body(body, 200, headers);

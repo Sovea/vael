@@ -1,7 +1,13 @@
 /* Vael Service Worker — App Shell Cache + Web Push + Deep-Link Routing */
 
-const CACHE_NAME = "vael-shell-v1";
-const SHELL_URLS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
+const CACHE_NAME = "vael-shell-v5";
+const SHELL_URLS = [
+  "/",
+  "/manifest.webmanifest",
+  "/icons/icon.svg",
+  "/icons/icon-192-v2.png",
+  "/icons/icon-512-v2.png",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -55,8 +61,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Hashed static assets & icons: cache-first with background network fallback
-  if (url.pathname.startsWith("/assets/") || url.pathname.startsWith("/icons/")) {
+  // Hashed static assets: cache-first with background network fallback
+  if (url.pathname.startsWith("/assets/")) {
     event.respondWith(
       caches.match(req).then(
         (cached) =>
@@ -69,6 +75,22 @@ self.addEventListener("fetch", (event) => {
             return res;
           }),
       ),
+    );
+    return;
+  }
+
+  // Icons: network-first so updated app icons propagate immediately (especially on iOS Safari)
+  if (url.pathname.startsWith("/icons/") || url.pathname === "/apple-touch-icon.png") {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req) || Response.error()),
     );
   }
 });
@@ -122,8 +144,8 @@ self.addEventListener("push", (event) => {
 
       await self.registration.showNotification(payload.title || "Vael", {
         body: payload.body || "",
-        icon: "/icons/icon-192.png",
-        badge: "/icons/icon-192.png",
+        icon: "/icons/icon-192-v2.png",
+        badge: "/icons/icon-192-v2.png",
         tag: payload.tag || "vael-general",
         renotify: true,
         data: {
