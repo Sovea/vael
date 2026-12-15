@@ -85,7 +85,7 @@ export class ControlPlaneContext {
       publish: (committed) => this.emitEvents(committed),
       kickOutbox: (nodeIds) => {
         for (const nodeId of nodeIds) {
-          this.runDetached(() => this.cp.flushNodeOutbox(nodeId));
+          this.runDetached(() => this.services.outbox.flushNodeOutbox(nodeId));
         }
       },
     });

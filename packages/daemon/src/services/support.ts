@@ -68,13 +68,6 @@ export interface MountTaskRepoDetailedResult {
   discoveredSkills: DiscoveredSkill[];
 }
 
-/** Outbox command types this control plane knows how to deliver; anything else is dead on arrival. */
-export const SUPPORTED_OUTBOX_COMMAND_TYPES: ReadonlySet<string> = new Set([
-  "start_run",
-  "cancel_run",
-  "cleanup_task",
-]);
-
 export const ACTIVE_TASK_STATUSES: TaskStatus[] = [
   "active",
   "needs_decision",

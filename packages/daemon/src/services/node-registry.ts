@@ -22,7 +22,7 @@ export class NodeRegistry extends ControlPlaneService {
       // If node reconnected before grace expired, reattach already handled it
       if (this.ctx.executors.has(nodeId)) return;
 
-      const undelivered = this.cp.runIdsWithUndeliveredStart();
+      const undelivered = this.services.outbox.runIdsWithUndeliveredStart();
       const orphaned = this.ctx.db
         .select()
         .from(runs)

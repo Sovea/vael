@@ -69,8 +69,10 @@ describe("Run dispatch through the transactional outbox (start_run / cancel_run)
     const task = await cp.createTask({ title: "Crash after admission", defaultAgentId: "mock" });
 
     // Simulate a crash right after the admission transaction: nothing gets delivered.
-    const internals = cp as unknown as { flushNodeOutbox: (nodeId: string) => Promise<number> };
-    internals.flushNodeOutbox = async () => 0;
+    const internals = cp as unknown as {
+      services: { outbox: { flushNodeOutbox: (nodeId: string) => Promise<number> } };
+    };
+    internals.services.outbox.flushNodeOutbox = async () => 0;
     const admitted = await cp.startRun(task.id, {
       agentId: "mock",
       prompt: "survive the crash",

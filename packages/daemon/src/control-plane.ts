@@ -31,7 +31,6 @@ import {
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
   type OrchestratorReadyAgent,
-  type OutboxCommandRecord,
   type PendingPermissionRequest,
   type PermissionMode,
   type PortLease,
@@ -85,7 +84,7 @@ import {
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
-import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import type { Logger } from "pino";
 import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "./attachments.js";
 import {
@@ -120,14 +119,7 @@ import {
   paginateHistoryText,
 } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
-import {
-  type CancelRunCommandPayload,
-  isDispatchOverdue,
-  isTransientDeliveryError,
-  RUN_DISPATCH_DEADLINE_MS,
-  runCommandRetryDelayMs,
-  type StartRunCommandPayload,
-} from "./run-dispatcher.js";
+import type { CancelRunCommandPayload, StartRunCommandPayload } from "./run-dispatcher.js";
 import {
   canTransitionRun,
   isClosedTaskStatus,
@@ -142,6 +134,7 @@ import type { AgentCatalogService } from "./services/agent-catalog.js";
 import type { AttachmentService } from "./services/attachment-service.js";
 import { ControlPlaneContext } from "./services/context.js";
 import type { NodeRegistry } from "./services/node-registry.js";
+import type { OutboxDispatcher } from "./services/outbox-dispatcher.js";
 import { createServices, type ServiceRegistry } from "./services/registry.js";
 import type { RepoService } from "./services/repo-service.js";
 import {
@@ -157,7 +150,6 @@ import {
   type RunIngestionContext,
   type RunTokenClaims,
   type StartRunInternalOptions,
-  SUPPORTED_OUTBOX_COMMAND_TYPES,
 } from "./services/support.js";
 
 export type {
@@ -182,8 +174,6 @@ export class VaelControlPlane {
 
   private readonly ctx: ControlPlaneContext;
 
-  /** Per-node outbox delivery mutex (key: `node:<nodeId>`). */
-  private readonly outboxLock = new KeyedAsyncLock();
   private runTokenKey: Buffer | null = null;
   private readonly runIngestLock = new KeyedAsyncLock();
 
@@ -204,6 +194,11 @@ export class VaelControlPlane {
       disableLocalNode: Boolean(options.disableLocalNode && !options.localNode),
     });
     this.ctx.bind(this, createServices(this.ctx));
+    this.services.outbox.registerHandler("start_run", (cmd, ex) => this.deliverStartRun(cmd, ex));
+    this.services.outbox.registerHandler("cancel_run", (cmd, ex) => this.deliverCancelRun(cmd, ex));
+    this.services.outbox.registerHandler("cleanup_task", (cmd, ex) =>
+      this.deliverCleanupTask(cmd, ex),
+    );
     this.dataDir = this.ctx.dataDir;
     this.sqlite = this.ctx.sqlite;
     this.db = this.ctx.db;
@@ -271,16 +266,16 @@ export class VaelControlPlane {
   }
 
   async start(): Promise<void> {
-    this.recoverInFlightOutboxCommands();
+    this.services.outbox.recoverInFlightOutboxCommands();
     this.reconcileOrphanedRunsOnStartup();
     if (!this.ctx.disableLocalNode && this.ctx.executors.has(this.ctx.localNodeId)) {
       await this.reconcileNode(this.ctx.localNodeId);
     }
-    await this.flushOutbox();
+    await this.services.outbox.flushOutbox();
 
     if (!this.outboxTimer) {
       this.outboxTimer = setInterval(() => {
-        void this.flushOutbox().catch((err) => {
+        void this.services.outbox.flushOutbox().catch((err) => {
           this.logger.error({ err }, "Outbox periodic flush failed");
         });
       }, this.ctx.outboxPollIntervalMs);
@@ -297,7 +292,7 @@ export class VaelControlPlane {
   private reconcileOrphanedRunsOnStartup(): void {
     // Runs whose start was never accepted by a node are still owned by the outbox: it re-delivers
     // them after restart, so they are not orphans.
-    const undelivered = this.runIdsWithUndeliveredStart();
+    const undelivered = this.services.outbox.runIdsWithUndeliveredStart();
     const staleRuns = this.db
       .select()
       .from(runs)
@@ -3006,7 +3001,7 @@ export class VaelControlPlane {
     // Deliver now (the commit already kicked delivery; this waits for the first attempt) so
     // callers still see deterministic dispatch failures as errors. Transient failures (node
     // briefly unreachable) stay queued in the outbox and are retried until the dispatch deadline.
-    await this.flushNodeOutbox(admission.nodeId);
+    await this.services.outbox.flushNodeOutbox(admission.nodeId);
     const dispatchError = this.takeDispatchError(admission.runId);
     if (dispatchError) {
       throw dispatchError;
@@ -3017,7 +3012,7 @@ export class VaelControlPlane {
   private readonly dispatchErrors = new Map<string, { error: unknown; at: number }>();
 
   /** Remembers a deterministic dispatch failure so a waiting `startRun` caller can rethrow it. */
-  private recordDispatchError(runId: string, error: unknown): void {
+  recordDispatchError(runId: string, error: unknown): void {
     const now = Date.now();
     for (const [id, entry] of this.dispatchErrors) {
       if (now - entry.at > 60_000) this.dispatchErrors.delete(id);
@@ -3058,7 +3053,7 @@ export class VaelControlPlane {
    * idempotent: settled, superseded, or already-running runs are skipped, remote nodes de-duplicate
    * on (runId, dispatchId), and the pre-run checkpoint is captured once.
    */
-  private async deliverStartRun(
+  async deliverStartRun(
     cmd: typeof outboxCommands.$inferSelect,
     executor: NodeExecutor,
   ): Promise<void> {
@@ -3333,7 +3328,7 @@ export class VaelControlPlane {
   }
 
   /** Delivers an outbox `cancel_run` command: stops the agent process on its node. */
-  private async deliverCancelRun(
+  async deliverCancelRun(
     cmd: typeof outboxCommands.$inferSelect,
     executor: NodeExecutor,
   ): Promise<void> {
@@ -3392,7 +3387,7 @@ export class VaelControlPlane {
     return ctx;
   }
 
-  private async failRunIfCurrent(runId: string, dispatchId: string, msg: string): Promise<void> {
+  async failRunIfCurrent(runId: string, dispatchId: string, msg: string): Promise<void> {
     await this.runIngestLock.withLock(runId, async () => {
       if (!this.sqlite.open) return;
       const current = this.db.select().from(runs).where(eq(runs.id, runId)).get();
@@ -3800,7 +3795,7 @@ export class VaelControlPlane {
 
     // Runs the node never accepted (start still queued in the outbox) are delivered by the outbox
     // after reconnect; they must not be mistaken for runs lost by a node restart.
-    const undelivered = this.runIdsWithUndeliveredStart();
+    const undelivered = this.services.outbox.runIdsWithUndeliveredStart();
     const dbActiveRuns = this.db
       .select()
       .from(runs)
@@ -4160,7 +4155,7 @@ export class VaelControlPlane {
     if (cancelled) {
       // Wait (outside the task lock) for the first delivery attempt so callers such as rewind can
       // rely on the agent process being stopped when the node is reachable.
-      await this.flushNodeOutbox(cancelled.nodeId);
+      await this.services.outbox.flushNodeOutbox(cancelled.nodeId);
       this.ctx.runDetached(() => this.maybeWakeWaitingParents(cancelled.taskId));
     }
     return this.getRun(runId);
@@ -5824,7 +5819,7 @@ export class VaelControlPlane {
       // Flush under each node's outbox lock: a post-commit kick may already be delivering the
       // cleanup command, and callers expect cleanup to have been attempted when this returns.
       for (const nodeId of cleanupNodeIds) {
-        await this.flushNodeOutbox(nodeId);
+        await this.services.outbox.flushNodeOutbox(nodeId);
       }
       for (const executor of this.ctx.executors.values()) {
         try {
@@ -5898,252 +5893,19 @@ export class VaelControlPlane {
       );
     }
   }
-
-  // --- Transactional Outbox Dispatcher ---
-
-  listOutboxCommands(status?: string): OutboxCommandRecord[] {
-    const rows = status
-      ? this.db
-          .select()
-          .from(outboxCommands)
-          .where(eq(outboxCommands.status, status))
-          .orderBy(asc(outboxCommands.createdAt))
-          .all()
-      : this.db.select().from(outboxCommands).orderBy(asc(outboxCommands.createdAt)).all();
-    return rows.map((r) => ({
-      id: r.id,
-      nodeId: r.nodeId,
-      taskId: r.taskId,
-      runId: r.runId,
-      dispatchId: r.dispatchId,
-      commandType: r.commandType as OutboxCommandRecord["commandType"],
-      payload: parseJsonRecord(r.payloadJson),
-      status: r.status as OutboxCommandRecord["status"],
-      attempts: r.attempts,
-      nextRetryAt: r.nextRetryAt,
-      lastError: r.lastError,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    }));
+  listOutboxCommands(
+    ...args: Parameters<OutboxDispatcher["listOutboxCommands"]>
+  ): ReturnType<OutboxDispatcher["listOutboxCommands"]> {
+    return this.services.outbox.listOutboxCommands(...args);
   }
-
-  /**
-   * Delivers due outbox commands. Each node has its own delivery lock, so a slow or hung node never
-   * blocks command delivery to other nodes; commands for the same node stay strictly ordered.
-   */
-  async flushOutbox(): Promise<number> {
-    if (!this.sqlite.open) return 0;
-    await this.expireOverdueRunStarts();
-    const dueNodeIds = this.db
-      .selectDistinct({ nodeId: outboxCommands.nodeId })
-      .from(outboxCommands)
-      .where(
-        and(
-          inArray(outboxCommands.status, ["pending", "failed"]),
-          lte(outboxCommands.nextRetryAt, Date.now()),
-        ),
-      )
-      .all()
-      .map((r) => r.nodeId);
-    const acked = await Promise.all(dueNodeIds.map((nodeId) => this.flushNodeOutbox(nodeId)));
-    return acked.reduce((sum, n) => sum + n, 0);
-  }
-
-  /**
-   * Commands left `in_flight` by a crashed or killed daemon would never be retried, because only
-   * `pending`/`failed` commands are picked up. On startup no delivery can be in progress, so they are
-   * safely re-queued (delivery is at-least-once; node commands are idempotent).
-   */
-  private recoverInFlightOutboxCommands(): number {
-    const now = Date.now();
-    const res = this.db
-      .update(outboxCommands)
-      .set({ status: "pending", nextRetryAt: now, updatedAt: now })
-      .where(eq(outboxCommands.status, "in_flight"))
-      .run();
-    if (res.changes > 0) {
-      this.logger.warn({ count: res.changes }, "Re-queued in-flight outbox commands after restart");
-    }
-    return res.changes;
-  }
-
-  /**
-   * `start_run` commands that could not be delivered within the dispatch deadline (typically the
-   * node went offline right after admission) fail their run instead of waiting forever.
-   */
-  private async expireOverdueRunStarts(): Promise<void> {
-    const cutoff = Date.now() - RUN_DISPATCH_DEADLINE_MS;
-    const overdue = this.db
-      .select()
-      .from(outboxCommands)
-      .where(
-        and(
-          eq(outboxCommands.commandType, "start_run"),
-          inArray(outboxCommands.status, ["pending", "failed"]),
-          lte(outboxCommands.createdAt, cutoff),
-        ),
-      )
-      .all();
-    for (const cmd of overdue) {
-      const reason = `Run could not be dispatched to node '${cmd.nodeId}' within ${Math.round(
-        RUN_DISPATCH_DEADLINE_MS / 1000,
-      )}s${cmd.lastError ? ` (last error: ${cmd.lastError})` : ""}`;
-      await this.failRunCommand(cmd, reason, null);
-    }
-  }
-
-  /** Marks a run command dead and fails its run (if that dispatch is still current). */
-  private async failRunCommand(
-    cmd: typeof outboxCommands.$inferSelect,
-    message: string,
-    error: unknown,
-  ): Promise<void> {
-    this.db
-      .update(outboxCommands)
-      .set({ status: "dead", lastError: message, updatedAt: Date.now() })
-      .where(eq(outboxCommands.id, cmd.id))
-      .run();
-    if (cmd.commandType !== "start_run" || !cmd.runId || !cmd.dispatchId) return;
-    if (error !== null) {
-      this.recordDispatchError(cmd.runId, error);
-    }
-    await this.failRunIfCurrent(cmd.runId, cmd.dispatchId, `Run dispatch failed: ${message}`);
-  }
-
-  /** Run ids whose `start_run` has not been accepted by their node yet. */
-  runIdsWithUndeliveredStart(): Set<string> {
-    return new Set(
-      this.db
-        .select({ runId: outboxCommands.runId })
-        .from(outboxCommands)
-        .where(
-          and(
-            eq(outboxCommands.commandType, "start_run"),
-            inArray(outboxCommands.status, ["pending", "in_flight", "failed"]),
-          ),
-        )
-        .all()
-        .flatMap((r) => (r.runId ? [r.runId] : [])),
-    );
-  }
-
-  async flushNodeOutbox(nodeId: string): Promise<number> {
-    return this.outboxLock.withLock(`node:${nodeId}`, async () => {
-      if (!this.sqlite.open) return 0;
-      const now = Date.now();
-      // Re-query under the node lock so overlapping flushes never deliver a command twice.
-      const pending = this.db
-        .select()
-        .from(outboxCommands)
-        .where(
-          and(
-            eq(outboxCommands.nodeId, nodeId),
-            inArray(outboxCommands.status, ["pending", "failed"]),
-            lte(outboxCommands.nextRetryAt, now),
-          ),
-        )
-        .orderBy(asc(outboxCommands.createdAt))
-        .all();
-
-      let ackedCount = 0;
-
-      for (const cmd of pending) {
-        if (!this.sqlite.open) break;
-        const nodeRow = this.db.select().from(nodes).where(eq(nodes.id, cmd.nodeId)).get();
-        const executor = this.ctx.executors.get(cmd.nodeId);
-        if (!executor || !nodeRow || nodeRow.status !== "online") {
-          continue;
-        }
-
-        this.db
-          .update(outboxCommands)
-          .set({ status: "in_flight", attempts: cmd.attempts + 1, updatedAt: Date.now() })
-          .where(eq(outboxCommands.id, cmd.id))
-          .run();
-
-        try {
-          await this.deliverOutboxCommand(cmd, executor);
-          if (!this.sqlite.open) break;
-          this.db
-            .update(outboxCommands)
-            .set({ status: "acked", lastError: null, updatedAt: Date.now() })
-            .where(eq(outboxCommands.id, cmd.id))
-            .run();
-          ackedCount += 1;
-        } catch (err) {
-          if (!this.sqlite.open) break;
-          await this.handleOutboxDeliveryFailure({ ...cmd, attempts: cmd.attempts + 1 }, err);
-        }
-      }
-
-      return ackedCount;
-    });
-  }
-
-  private async deliverOutboxCommand(
-    cmd: typeof outboxCommands.$inferSelect,
-    executor: NodeExecutor,
-  ): Promise<void> {
-    switch (cmd.commandType) {
-      case "start_run":
-        return this.deliverStartRun(cmd, executor);
-      case "cancel_run":
-        return this.deliverCancelRun(cmd, executor);
-      case "cleanup_task":
-        return this.deliverCleanupTask(cmd, executor);
-      default:
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          `Unsupported outbox command type '${cmd.commandType}'`,
-        );
-    }
-  }
-
-  private async handleOutboxDeliveryFailure(
-    cmd: typeof outboxCommands.$inferSelect,
-    err: unknown,
-  ): Promise<void> {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    const transient = isTransientDeliveryError(err);
-    const isRunCommand = cmd.commandType === "start_run" || cmd.commandType === "cancel_run";
-    this.logger.warn(
-      { err, commandId: cmd.id, commandType: cmd.commandType, nodeId: cmd.nodeId, transient },
-      "Outbox command delivery failed",
-    );
-
-    if (
-      cmd.commandType === "start_run" &&
-      (!transient || isDispatchOverdue(cmd.createdAt, Date.now()))
-    ) {
-      await this.failRunCommand(cmd, errMsg, err);
-      return;
-    }
-    if ((isRunCommand && !transient) || !SUPPORTED_OUTBOX_COMMAND_TYPES.has(cmd.commandType)) {
-      this.db
-        .update(outboxCommands)
-        .set({ status: "dead", lastError: errMsg, updatedAt: Date.now() })
-        .where(eq(outboxCommands.id, cmd.id))
-        .run();
-      return;
-    }
-
-    const backoffMs = isRunCommand
-      ? runCommandRetryDelayMs(cmd.attempts)
-      : Math.min(60_000, 1_000 * 2 ** Math.min(cmd.attempts, 6));
-    this.db
-      .update(outboxCommands)
-      .set({
-        status: !isRunCommand && cmd.attempts >= 10 ? "dead" : "failed",
-        lastError: errMsg,
-        nextRetryAt: Date.now() + backoffMs,
-        updatedAt: Date.now(),
-      })
-      .where(eq(outboxCommands.id, cmd.id))
-      .run();
+  flushOutbox(
+    ...args: Parameters<OutboxDispatcher["flushOutbox"]>
+  ): ReturnType<OutboxDispatcher["flushOutbox"]> {
+    return this.services.outbox.flushOutbox(...args);
   }
 
   /** Delivers an outbox `cleanup_task` command and records the cleanup atomically. */
-  private async deliverCleanupTask(
+  async deliverCleanupTask(
     cmd: typeof outboxCommands.$inferSelect,
     executor: NodeExecutor,
   ): Promise<void> {
