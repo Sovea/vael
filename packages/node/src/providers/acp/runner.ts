@@ -270,6 +270,8 @@ interface ActiveAuthFlow {
   resolveElicitation: ((resp: RespondAuthElicitationInput) => void) | null;
   elicitationMode: "url" | "form" | null;
   loopbackTarget: AuthLoopbackTarget | null;
+  /** Set by `cancelAuth`, so a flow torn down mid-handshake reports `cancelled`, not `error`. */
+  cancelled: boolean;
 }
 
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
@@ -1101,6 +1103,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
             resolveElicitation: null,
             elicitationMode: null,
             loopbackTarget: null,
+            cancelled: false,
           };
           runtime.flow = activeFlow;
           this.activeAuthFlows.set(input.sessionId, activeFlow);
@@ -1138,7 +1141,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
       const stderr = runtime.proc.getStderr().trim();
       const msg = err instanceof Error ? err.message : String(err);
-      const wasCancelled = currentState.status === "cancelled";
+      const wasCancelled = currentState.status === "cancelled" || runtime.flow?.cancelled === true;
       emit({
         status: wasCancelled ? "cancelled" : "error",
         detectedUrl: currentState.detectedUrl,
@@ -1163,6 +1166,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   async cancelAuth(sessionId: string): Promise<void> {
     const flow = this.activeAuthFlows.get(sessionId);
     if (!flow) return;
+    flow.cancelled = true;
     if (flow.resolveElicitation) {
       flow.resolveElicitation({ action: "cancel" });
     }
@@ -1276,7 +1280,15 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       disposeGraceMs: 1_500,
     });
     try {
-      await acp.connection.agent.request<unknown>("auth/logout", {});
+      // ACP v2 names it `auth/logout`, v1 `logout`. `auth/logout` stays first (agents that
+      // negotiate v1 but only implement `auth/logout` exist and may ignore unknown methods);
+      // spec-compliant v1 agents answer -32601 and get `logout`.
+      try {
+        await acp.connection.agent.request<unknown>("auth/logout", {});
+      } catch (err) {
+        if (!isJsonRpcMethodNotFound(err)) throw err;
+        await acp.connection.agent.request<unknown>("logout", {});
+      }
     } finally {
       await acp.dispose(1_500);
     }

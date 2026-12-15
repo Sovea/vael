@@ -40,6 +40,12 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
     }> = [];
 
     let leadTurn = 0;
+    // Children may only settle once the lead has suspended via wait-runs; otherwise a loaded
+    // machine can finish them first and the lead would never observe `waiting`.
+    let releaseChildren: () => void = () => {};
+    const leadSuspended = new Promise<void>((resolve) => {
+      releaseChildren = resolve;
+    });
 
     const mockAdapter = new MockProviderAdapter();
     mockAdapter.setHandler(async (ctx) => {
@@ -109,6 +115,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
         expect(waitRes.status).toBe(200);
         const waitBody = (await waitRes.json()) as { status: string };
         expect(waitBody.status).toBe("waiting");
+        releaseChildren();
 
         await ctx.onEvent({
           kind: "usage",
@@ -126,6 +133,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
 
       // Delegated Sidekick finishes after a short staggered delay
       if (ctx.request.alias === "sidekick") {
+        await leadSuspended;
         await new Promise((r) => setTimeout(r, 80));
         await ctx.onEvent({ kind: "usage", inputTokens: 800, outputTokens: 300 });
         await ctx.onEvent({
@@ -139,6 +147,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
 
       // Delegated Read-Only Oracle finishes slightly later
       if (ctx.request.alias === "oracle") {
+        await leadSuspended;
         await new Promise((r) => setTimeout(r, 140));
         await ctx.onEvent({ kind: "usage", inputTokens: 600, outputTokens: 200 });
         await ctx.onEvent({

@@ -318,6 +318,10 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (method === "auth/login" && mode === "auth-hang") {
+    return; // Never answers: simulates an OAuth flow waiting on the user.
+  }
+
   if (method === "auth/login") {
     if (mode === "auth-fallback-v1") {
       send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
@@ -348,6 +352,15 @@ rl.on("line", async (line) => {
   }
 
   if (method === "auth/logout") {
+    if (mode === "logout-v1-only") {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "logout" && mode === "logout-v1-only") {
     send({ jsonrpc: "2.0", id, result: {} });
     return;
   }
@@ -768,5 +781,43 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
         hostEnv: { FAKE_AGENT_MODE: "v2" },
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("falls back to the ACP v1 `logout` method when `auth/logout` is not implemented", async () => {
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    await expect(
+      adapter.logout("fake-agent", {
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        hostEnv: { FAKE_AGENT_MODE: "logout-v1-only" },
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("reports `cancelled` when an auth flow is cancelled before any elicitation", async () => {
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    const pending = adapter.startAuth(
+      {
+        sessionId: "auth_cancel",
+        nodeId: "node_local",
+        agentId: "fake-agent",
+        methodId: "oauth",
+        methodName: "OAuth Sign-In",
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        hostEnv: { FAKE_AGENT_MODE: "auth-hang" },
+      },
+      () => {},
+    );
+    const flows = (adapter as unknown as { activeAuthFlows: Map<string, unknown> }).activeAuthFlows;
+    const deadline = Date.now() + 5_000;
+    while (!flows.has("auth_cancel")) {
+      if (Date.now() > deadline) throw new Error("auth flow never started");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await adapter.cancelAuth("auth_cancel");
+    const res = await pending;
+    expect(res.status).toBe("cancelled");
+    expect(res.error).toBeNull();
   });
 });
