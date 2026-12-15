@@ -417,6 +417,7 @@ const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
 const OLDER_RUN_PAGE_SIZE = 20;
 const MAX_STORED_EVENTS = 6000;
+const HELLO_RPC_ID = 1;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
@@ -1480,15 +1481,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       socket.addEventListener("open", () => {
         const wasReconnect = get().lastSeq > 0;
         set({ connection: "connected", errorBanner: null });
+        // Always handshake: the hub holds live events back until `hello` so they can never
+        // overtake the replay of missed events. First connects just join the live stream.
+        socket?.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: HELLO_RPC_ID,
+            method: "hello",
+            params: { lastSeq: get().lastSeq, replay: wasReconnect },
+          }),
+        );
         if (wasReconnect) {
-          socket?.send(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "hello",
-              params: { lastSeq: get().lastSeq },
-            }),
-          );
           void get().refreshNodes();
           void get()
             .refreshTasks()
@@ -1512,9 +1515,38 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       socket.addEventListener("message", (msgEv) => {
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
+            id?: number | string | null;
             method?: string;
             params?: unknown;
+            result?: unknown;
           };
+          if (parsed.id === HELLO_RPC_ID && !parsed.method) {
+            const hello = parsed.result as
+              | { latestSeq?: number; resyncRequired?: boolean }
+              | undefined;
+            if (typeof hello?.latestSeq === "number") {
+              const helloSeq = hello.latestSeq;
+              set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
+            }
+            if (hello?.resyncRequired) {
+              // Too far behind for an event replay: refetch state and live run streams.
+              void get().refreshNodes();
+              void get()
+                .refreshTasks()
+                .then(() => {
+                  const activeId = get().selectedTaskId;
+                  const activeTask = activeId
+                    ? get().tasks.find((t) => t.id === activeId)
+                    : undefined;
+                  for (const run of activeTask?.runs ?? []) {
+                    if (run.status === "running" || run.status === "starting") {
+                      void get().loadRunEvents(activeTask?.id ?? "", run.id, { force: true });
+                    }
+                  }
+                });
+            }
+            return;
+          }
           if (parsed.method === "vael.agentProgress" && parsed.params) {
             const prog = parsed.params as AgentSetupProgress;
             set((s) => ({

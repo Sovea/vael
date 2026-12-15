@@ -61,6 +61,7 @@ import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
+import { ClientEventSync, type HelloParams } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
@@ -73,6 +74,8 @@ export interface VaelServerOptions {
   wsPingIntervalMs?: number;
   wsPongTimeoutMs?: number;
   wsNodeHeartbeatTimeoutMs?: number;
+  /** How long a `/ws/client` connection may stay silent before live events flow without `hello`. */
+  helloGraceMs?: number;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -131,9 +134,13 @@ export class VaelServer {
   private readonly wsClients = new Set<WebSocket>();
   private readonly wsNodes = new Set<WebSocket>();
   private readonly wsTerminals = new Set<WebSocket>();
+  private readonly clientSync: ClientEventSync;
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
     this.controlPlane = controlPlane;
+    this.clientSync = new ClientEventSync(controlPlane, {
+      helloGraceMs: options.helloGraceMs,
+    });
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 7420;
     this.authToken = options.authToken;
@@ -1061,9 +1068,7 @@ export class VaelServer {
         params: event,
       });
       for (const client of this.wsClients) {
-        if (client.readyState === client.OPEN) {
-          client.send(msg);
-        }
+        this.clientSync.deliver(client, event, msg);
       }
     });
 
@@ -1437,9 +1442,11 @@ export class VaelServer {
 
   private handleClientWebSocket(ws: WebSocket): void {
     this.wsClients.add(ws);
+    this.clientSync.register(ws);
 
     ws.on("close", () => {
       this.wsClients.delete(ws);
+      this.clientSync.unregister(ws);
     });
 
     ws.on("message", async (raw) => {
@@ -1477,23 +1484,11 @@ export class VaelServer {
   private async dispatchJsonRpc(method: string, params: unknown, ws: WebSocket): Promise<unknown> {
     switch (method) {
       case "hello": {
-        const p = (params ?? {}) as { lastSeq?: number };
-        const lastSeq = typeof p.lastSeq === "number" ? p.lastSeq : 0;
-        const missed = this.controlPlane.listEvents({ sinceSeq: lastSeq, limit: 500 });
-        for (const ev of missed) {
-          ws.send(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              method: "vael.event",
-              params: ev,
-            }),
-          );
-        }
-        return {
-          protocolVersion: PROTOCOL_VERSION,
-          replayedCount: missed.length,
-          latestSeq: missed[missed.length - 1]?.seq ?? lastSeq,
-        };
+        const p = (params ?? {}) as HelloParams;
+        return this.clientSync.handleHello(ws, {
+          lastSeq: typeof p.lastSeq === "number" ? p.lastSeq : 0,
+          replay: p.replay !== false,
+        });
       }
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
