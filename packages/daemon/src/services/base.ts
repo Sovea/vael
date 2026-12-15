@@ -1,4 +1,3 @@
-import type { VaelControlPlane } from "../control-plane.js";
 import type { ControlPlaneContext } from "./context.js";
 import type { ServiceRegistry } from "./registry.js";
 
@@ -8,10 +7,5 @@ export abstract class ControlPlaneService {
 
   protected get services(): ServiceRegistry {
     return this.ctx.services;
-  }
-
-  /** Transitional access to members that still live on the facade. */
-  protected get cp(): VaelControlPlane {
-    return this.ctx.cp;
   }
 }

@@ -4,7 +4,6 @@ import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import pino, { type Logger } from "pino";
-import type { VaelControlPlane } from "../control-plane.js";
 import {
   events,
   openVaelDatabase,
@@ -47,10 +46,10 @@ export class ControlPlaneContext {
    * lock key is always `task:<taskId>`. Re-entrant so lifecycle operations can compose
    * (e.g. rewind -> cancelRun -> startRun) without deadlocking.
    */
-  readonly taskLock = new KeyedAsyncLock({ reentrant: true });
+  private readonly taskLock = new KeyedAsyncLock({ reentrant: true });
   readonly executors = new Map<string, NodeExecutor>();
-  readonly listeners = new Set<EventListener>();
-  readonly transientListeners = new Set<TransientListener>();
+  private readonly listeners = new Set<EventListener>();
+  private readonly transientListeners = new Set<TransientListener>();
 
   localNodeId = "node_local";
   enableMockAgent = false;
@@ -63,7 +62,6 @@ export class ControlPlaneContext {
   hubDraining = false;
 
   private servicesRef: ServiceRegistry | null = null;
-  private cpRef: VaelControlPlane | null = null;
 
   constructor(options: ControlPlaneContextOptions) {
     this.dataDir = options.dataDir;
@@ -99,20 +97,13 @@ export class ControlPlaneContext {
     });
   }
 
-  bind(cp: VaelControlPlane, services: ServiceRegistry): void {
-    this.cpRef = cp;
+  bind(services: ServiceRegistry): void {
     this.servicesRef = services;
   }
 
   get services(): ServiceRegistry {
     if (!this.servicesRef) throw new Error("Control-plane services are not bound yet");
     return this.servicesRef;
-  }
-
-  /** Transitional access to members that still live on the facade. */
-  get cp(): VaelControlPlane {
-    if (!this.cpRef) throw new Error("Control-plane facade is not bound yet");
-    return this.cpRef;
   }
 
   setHubDraining(draining: boolean): void {

@@ -2,28 +2,103 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
 import type {
+  AgentCatalogEntry,
+  AgentConfigInput,
+  AgentInstallResult,
+  AgentProbeResult,
+  AgentProfile,
+  ArtifactRecord,
+  AttachmentRecord,
+  AttachmentSource,
+  AuthSessionState,
+  BrowseDirectoryInput,
+  BrowseDirectoryResult,
+  CloneRepoInput,
+  CloseTaskInput,
+  CreateRepoInput,
+  CreateTaskInput,
+  CreateTerminalInput,
+  DecisionRecord,
+  DelegationPolicy,
+  GlobalSettings,
+  GlobalSkillRecord,
+  ListTaskFilesInput,
+  MarkTaskReadyInput,
+  MountGitStatus,
+  MountTaskRepoInput,
+  NodeDrainRequest,
+  NodeDrainResult,
+  NodeExecutor,
+  NodeListTaskFilesResult,
+  NodeManagedRunSummary,
+  NodeReadTaskFileResult,
+  NodeRecord,
+  NodeRetargetMountResult,
+  NodeShipMountResult,
+  NodeTerminalAttachResult,
+  NormalizedRunEvent,
+  OrchestratorPreview,
+  OrchestratorReadyAgent,
+  OutboxCommandRecord,
+  PendingPermissionRequest,
+  ProcessGroupRecord,
+  ProviderSessionRecord,
+  PublishArtifactInput,
   PushStatus,
   PushSubscribeInput,
   PushSubscriptionSummary,
   PushTestResult,
+  ReadTaskFileInput,
+  RegisterRepoInput,
+  RelayAuthCallbackInput,
+  RelayAuthCallbackResult,
+  RepoEdgeRecord,
+  RepoRefsResult,
+  RepoRelationKind,
+  RepoStackRecord,
+  RepoWithLocations,
+  RequestDecisionInput,
+  RespondAuthElicitationInput,
+  RespondDecisionInput,
+  RespondPermissionInput,
+  RetargetTaskMountInput,
+  RewindRunInput,
+  RunRecord,
+  RunRewindPreview,
+  RunStatus,
+  ShipMountInput,
+  StartAgentAuthInput,
+  StartRunInput,
+  TaskDetail,
+  TaskRepoDiff,
+  TaskRepoRecord,
+  TaskRewindRecord,
+  TaskStatus,
+  TerminalSessionRecord,
+  UndoRewindPreview,
+  UpdateRepoInput,
+  UpdateTaskInput,
+  UpsertAgentProfileInput,
+  UpsertRepoEdgeInput,
+  UpsertRepoStackInput,
+  VaelEvent,
+  WaitRunsInput,
 } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
 import type { VaelDrizzleDb } from "./db/index.js";
+import type { HistoryReadField } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
-import type { AgentCatalogService } from "./services/agent-catalog.js";
-import type { AttachmentService } from "./services/attachment-service.js";
 import { ControlPlaneContext } from "./services/context.js";
-import type { DecisionService } from "./services/decision-service.js";
-import type { NodeRegistry } from "./services/node-registry.js";
-import type { OutboxDispatcher } from "./services/outbox-dispatcher.js";
-import type { PromptComposer } from "./services/prompt-composer.js";
 import { createServices, type ServiceRegistry } from "./services/registry.js";
-import type { RepoService } from "./services/repo-service.js";
-import type { RewindService } from "./services/rewind-service.js";
-import type { RunService } from "./services/run-service.js";
-import type { ControlPlaneOptions } from "./services/support.js";
-import type { TaskService } from "./services/task-service.js";
+import type {
+  ControlPlaneOptions,
+  EventListener,
+  MountTaskRepoDetailedResult,
+  RunTokenClaims,
+  StartRunInternalOptions,
+  TransientListener,
+} from "./services/support.js";
 
 export type {
   ControlPlaneOptions,
@@ -55,7 +130,8 @@ export class VaelControlPlane {
       mcpBinPath: options.mcpBinPath ?? defaultMcpBinPath(),
       disableLocalNode: Boolean(options.disableLocalNode && !options.localNode),
     });
-    this.ctx.bind(this, createServices(this.ctx));
+    this.ctx.bind(createServices(this.ctx));
+    // Outbox command semantics live with their owning services.
     this.services.outbox.registerHandler("start_run", (cmd, ex) =>
       this.services.runs.deliverStartRun(cmd, ex),
     );
@@ -115,20 +191,17 @@ export class VaelControlPlane {
       activeRuns: activeRunsRow?.cnt ?? 0,
     };
   }
-  setHubDraining(
-    ...args: Parameters<ControlPlaneContext["setHubDraining"]>
-  ): ReturnType<ControlPlaneContext["setHubDraining"]> {
-    return this.ctx.setHubDraining(...args);
+
+  setHubDraining(draining: boolean): void {
+    this.ctx.setHubDraining(draining);
   }
-  setHubUrl(
-    ...args: Parameters<ControlPlaneContext["setHubUrl"]>
-  ): ReturnType<ControlPlaneContext["setHubUrl"]> {
-    return this.ctx.setHubUrl(...args);
+
+  setHubUrl(url: string): void {
+    this.ctx.setHubUrl(url);
   }
-  getHubUrl(
-    ...args: Parameters<ControlPlaneContext["getHubUrl"]>
-  ): ReturnType<ControlPlaneContext["getHubUrl"]> {
-    return this.ctx.getHubUrl(...args);
+
+  getHubUrl(): string | null {
+    return this.ctx.getHubUrl();
   }
 
   async start(): Promise<void> {
@@ -154,26 +227,17 @@ export class VaelControlPlane {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
-    for (const timer of this.services.nodes.reattachGraceTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.services.nodes.reattachGraceTimers.clear();
-    for (const runId of [...this.services.runs.runWaiters.keys()]) {
-      this.services.runs.resolveRunWaiters(runId);
-    }
-    this.services.runs.runTokens.clear();
-    this.services.runs.runContexts.clear();
+    this.services.nodes.dispose();
+    this.services.runs.dispose();
     this.ctx.dbHandle.close();
   }
-  subscribe(
-    ...args: Parameters<ControlPlaneContext["subscribe"]>
-  ): ReturnType<ControlPlaneContext["subscribe"]> {
-    return this.ctx.subscribe(...args);
+
+  subscribe(listener: EventListener): () => void {
+    return this.ctx.subscribe(listener);
   }
-  subscribeTransient(
-    ...args: Parameters<ControlPlaneContext["subscribeTransient"]>
-  ): ReturnType<ControlPlaneContext["subscribeTransient"]> {
-    return this.ctx.subscribeTransient(...args);
+
+  subscribeTransient(listener: TransientListener): () => void {
+    return this.ctx.subscribeTransient(listener);
   }
 
   // --- Web Push Subscriptions ---
@@ -200,530 +264,761 @@ export class VaelControlPlane {
     });
   }
 
-  getLatestEventSeq(
-    ...args: Parameters<ControlPlaneContext["getLatestEventSeq"]>
-  ): ReturnType<ControlPlaneContext["getLatestEventSeq"]> {
-    return this.ctx.getLatestEventSeq(...args);
+  getLatestEventSeq(): number {
+    return this.ctx.getLatestEventSeq();
   }
 
-  issueRunToken(
-    ...args: Parameters<RunService["issueRunToken"]>
-  ): ReturnType<RunService["issueRunToken"]> {
-    return this.services.runs.issueRunToken(...args);
+  issueRunToken(claims: RunTokenClaims, token?: string): string {
+    return this.services.runs.issueRunToken(claims, token);
   }
-  revokeTokensForRun(
-    ...args: Parameters<RunService["revokeTokensForRun"]>
-  ): ReturnType<RunService["revokeTokensForRun"]> {
-    return this.services.runs.revokeTokensForRun(...args);
+
+  revokeTokensForRun(runId: string): void {
+    this.services.runs.revokeTokensForRun(runId);
   }
-  authenticateRunToken(
-    ...args: Parameters<RunService["authenticateRunToken"]>
-  ): ReturnType<RunService["authenticateRunToken"]> {
-    return this.services.runs.authenticateRunToken(...args);
+
+  authenticateRunToken(token: string): RunTokenClaims {
+    return this.services.runs.authenticateRunToken(token);
   }
+
   registerNodeExecutor(
-    ...args: Parameters<NodeRegistry["registerNodeExecutor"]>
-  ): ReturnType<NodeRegistry["registerNodeExecutor"]> {
-    return this.services.nodes.registerNodeExecutor(...args);
-  }
-  setNodeDraining(
-    ...args: Parameters<NodeRegistry["setNodeDraining"]>
-  ): ReturnType<NodeRegistry["setNodeDraining"]> {
-    return this.services.nodes.setNodeDraining(...args);
-  }
-  drainNode(...args: Parameters<NodeRegistry["drainNode"]>): ReturnType<NodeRegistry["drainNode"]> {
-    return this.services.nodes.drainNode(...args);
-  }
-  touchNodeHeartbeat(
-    ...args: Parameters<NodeRegistry["touchNodeHeartbeat"]>
-  ): ReturnType<NodeRegistry["touchNodeHeartbeat"]> {
-    return this.services.nodes.touchNodeHeartbeat(...args);
-  }
-  isCurrentExecutor(
-    ...args: Parameters<NodeRegistry["isCurrentExecutor"]>
-  ): ReturnType<NodeRegistry["isCurrentExecutor"]> {
-    return this.services.nodes.isCurrentExecutor(...args);
-  }
-  setNodeOffline(
-    ...args: Parameters<NodeRegistry["setNodeOffline"]>
-  ): ReturnType<NodeRegistry["setNodeOffline"]> {
-    return this.services.nodes.setNodeOffline(...args);
-  }
-  getNode(...args: Parameters<NodeRegistry["getNode"]>): ReturnType<NodeRegistry["getNode"]> {
-    return this.services.nodes.getNode(...args);
-  }
-  listNodes(...args: Parameters<NodeRegistry["listNodes"]>): ReturnType<NodeRegistry["listNodes"]> {
-    return this.services.nodes.listNodes(...args);
-  }
-  getSettings(
-    ...args: Parameters<AgentCatalogService["getSettings"]>
-  ): ReturnType<AgentCatalogService["getSettings"]> {
-    return this.services.agents.getSettings(...args);
-  }
-  updateSettings(
-    ...args: Parameters<AgentCatalogService["updateSettings"]>
-  ): ReturnType<AgentCatalogService["updateSettings"]> {
-    return this.services.agents.updateSettings(...args);
+    executor: NodeExecutor,
+    options?: {
+      draining?: boolean;
+      activeRuns?: NodeManagedRunSummary[];
+    },
+  ): NodeRecord {
+    return this.services.nodes.registerNodeExecutor(executor, options);
   }
 
-  listAgents(
-    ...args: Parameters<AgentCatalogService["listAgents"]>
-  ): ReturnType<AgentCatalogService["listAgents"]> {
-    return this.services.agents.listAgents(...args);
+  setNodeDraining(nodeId: string): NodeRecord {
+    return this.services.nodes.setNodeDraining(nodeId);
   }
+
+  drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
+    return this.services.nodes.drainNode(nodeId, input);
+  }
+
+  touchNodeHeartbeat(nodeId: string): void {
+    this.services.nodes.touchNodeHeartbeat(nodeId);
+  }
+
+  isCurrentExecutor(nodeId: string, executor: NodeExecutor): boolean {
+    return this.services.nodes.isCurrentExecutor(nodeId, executor);
+  }
+
+  setNodeOffline(nodeId: string): NodeRecord {
+    return this.services.nodes.setNodeOffline(nodeId);
+  }
+
+  getNode(nodeId: string): NodeRecord {
+    return this.services.nodes.getNode(nodeId);
+  }
+
+  listNodes(): NodeRecord[] {
+    return this.services.nodes.listNodes();
+  }
+
+  getSettings(): GlobalSettings {
+    return this.services.agents.getSettings();
+  }
+
+  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
+    return this.services.agents.updateSettings(patch);
+  }
+
+  listAgents(options?: {
+    nodeId?: string;
+    refreshRegistry?: boolean;
+  }): Promise<AgentCatalogEntry[]> {
+    return this.services.agents.listAgents(options);
+  }
+
   configureAgent(
-    ...args: Parameters<AgentCatalogService["configureAgent"]>
-  ): ReturnType<AgentCatalogService["configureAgent"]> {
-    return this.services.agents.configureAgent(...args);
+    agentId: string,
+    input: AgentConfigInput,
+  ): {
+    nodeId: string;
+    agentId: string;
+  } {
+    return this.services.agents.configureAgent(agentId, input);
   }
+
   unconfigureAgent(
-    ...args: Parameters<AgentCatalogService["unconfigureAgent"]>
-  ): ReturnType<AgentCatalogService["unconfigureAgent"]> {
-    return this.services.agents.unconfigureAgent(...args);
+    agentId: string,
+    nodeId?: string,
+  ): {
+    nodeId: string;
+    agentId: string;
+  } {
+    return this.services.agents.unconfigureAgent(agentId, nodeId);
   }
-  installAgent(
-    ...args: Parameters<AgentCatalogService["installAgent"]>
-  ): ReturnType<AgentCatalogService["installAgent"]> {
-    return this.services.agents.installAgent(...args);
+
+  installAgent(agentId: string, nodeId?: string): Promise<AgentInstallResult> {
+    return this.services.agents.installAgent(agentId, nodeId);
   }
-  probeAgent(
-    ...args: Parameters<AgentCatalogService["probeAgent"]>
-  ): ReturnType<AgentCatalogService["probeAgent"]> {
-    return this.services.agents.probeAgent(...args);
+
+  probeAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
+    return this.services.agents.probeAgent(agentId, nodeId);
   }
+
   setupAgent(
-    ...args: Parameters<AgentCatalogService["setupAgent"]>
-  ): ReturnType<AgentCatalogService["setupAgent"]> {
-    return this.services.agents.setupAgent(...args);
+    agentId: string,
+    nodeId?: string,
+  ): Promise<{
+    installed: AgentInstallResult | null;
+    probe: AgentProbeResult;
+    agent: AgentCatalogEntry | null;
+  }> {
+    return this.services.agents.setupAgent(agentId, nodeId);
   }
-  startAgentAuth(
-    ...args: Parameters<AgentCatalogService["startAgentAuth"]>
-  ): ReturnType<AgentCatalogService["startAgentAuth"]> {
-    return this.services.agents.startAgentAuth(...args);
+
+  startAgentAuth(agentId: string, input: StartAgentAuthInput): Promise<AuthSessionState> {
+    return this.services.agents.startAgentAuth(agentId, input);
   }
-  getAuthSession(
-    ...args: Parameters<AgentCatalogService["getAuthSession"]>
-  ): ReturnType<AgentCatalogService["getAuthSession"]> {
-    return this.services.agents.getAuthSession(...args);
+
+  getAuthSession(sessionId: string): AuthSessionState {
+    return this.services.agents.getAuthSession(sessionId);
   }
+
   respondAgentAuth(
-    ...args: Parameters<AgentCatalogService["respondAgentAuth"]>
-  ): ReturnType<AgentCatalogService["respondAgentAuth"]> {
-    return this.services.agents.respondAgentAuth(...args);
+    sessionId: string,
+    input: RespondAuthElicitationInput,
+  ): Promise<AuthSessionState> {
+    return this.services.agents.respondAgentAuth(sessionId, input);
   }
+
   relayAgentAuthCallback(
-    ...args: Parameters<AgentCatalogService["relayAgentAuthCallback"]>
-  ): ReturnType<AgentCatalogService["relayAgentAuthCallback"]> {
-    return this.services.agents.relayAgentAuthCallback(...args);
-  }
-  cancelAgentAuth(
-    ...args: Parameters<AgentCatalogService["cancelAgentAuth"]>
-  ): ReturnType<AgentCatalogService["cancelAgentAuth"]> {
-    return this.services.agents.cancelAgentAuth(...args);
-  }
-  logoutAgent(
-    ...args: Parameters<AgentCatalogService["logoutAgent"]>
-  ): ReturnType<AgentCatalogService["logoutAgent"]> {
-    return this.services.agents.logoutAgent(...args);
-  }
-  listGlobalSkills(
-    ...args: Parameters<AgentCatalogService["listGlobalSkills"]>
-  ): ReturnType<AgentCatalogService["listGlobalSkills"]> {
-    return this.services.agents.listGlobalSkills(...args);
-  }
-  browseNodeDirectory(
-    ...args: Parameters<RepoService["browseNodeDirectory"]>
-  ): ReturnType<RepoService["browseNodeDirectory"]> {
-    return this.services.repos.browseNodeDirectory(...args);
-  }
-  cloneAndRegisterRepo(
-    ...args: Parameters<RepoService["cloneAndRegisterRepo"]>
-  ): ReturnType<RepoService["cloneAndRegisterRepo"]> {
-    return this.services.repos.cloneAndRegisterRepo(...args);
-  }
-  createAndRegisterRepo(
-    ...args: Parameters<RepoService["createAndRegisterRepo"]>
-  ): ReturnType<RepoService["createAndRegisterRepo"]> {
-    return this.services.repos.createAndRegisterRepo(...args);
-  }
-  registerLocalOrRemoteRepo(
-    ...args: Parameters<RepoService["registerLocalOrRemoteRepo"]>
-  ): ReturnType<RepoService["registerLocalOrRemoteRepo"]> {
-    return this.services.repos.registerLocalOrRemoteRepo(...args);
-  }
-  registerRepo(
-    ...args: Parameters<RepoService["registerRepo"]>
-  ): ReturnType<RepoService["registerRepo"]> {
-    return this.services.repos.registerRepo(...args);
-  }
-  updateRepo(
-    ...args: Parameters<RepoService["updateRepo"]>
-  ): ReturnType<RepoService["updateRepo"]> {
-    return this.services.repos.updateRepo(...args);
-  }
-  deleteRepo(
-    ...args: Parameters<RepoService["deleteRepo"]>
-  ): ReturnType<RepoService["deleteRepo"]> {
-    return this.services.repos.deleteRepo(...args);
-  }
-  getRepo(...args: Parameters<RepoService["getRepo"]>): ReturnType<RepoService["getRepo"]> {
-    return this.services.repos.getRepo(...args);
-  }
-  listRepos(...args: Parameters<RepoService["listRepos"]>): ReturnType<RepoService["listRepos"]> {
-    return this.services.repos.listRepos(...args);
+    sessionId: string,
+    input: RelayAuthCallbackInput,
+  ): Promise<{
+    result: RelayAuthCallbackResult;
+    session: AuthSessionState;
+  }> {
+    return this.services.agents.relayAgentAuthCallback(sessionId, input);
   }
 
-  listRepoEdges(
-    ...args: Parameters<RepoService["listRepoEdges"]>
-  ): ReturnType<RepoService["listRepoEdges"]> {
-    return this.services.repos.listRepoEdges(...args);
+  cancelAgentAuth(sessionId: string): Promise<AuthSessionState> {
+    return this.services.agents.cancelAgentAuth(sessionId);
   }
+
+  logoutAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
+    return this.services.agents.logoutAgent(agentId, nodeId);
+  }
+
+  listGlobalSkills(nodeId?: string): Promise<GlobalSkillRecord[]> {
+    return this.services.agents.listGlobalSkills(nodeId);
+  }
+
+  browseNodeDirectory(input: BrowseDirectoryInput): Promise<BrowseDirectoryResult> {
+    return this.services.repos.browseNodeDirectory(input);
+  }
+
+  cloneAndRegisterRepo(input: CloneRepoInput): Promise<RepoWithLocations> {
+    return this.services.repos.cloneAndRegisterRepo(input);
+  }
+
+  createAndRegisterRepo(input: CreateRepoInput): Promise<RepoWithLocations> {
+    return this.services.repos.createAndRegisterRepo(input);
+  }
+
+  registerLocalOrRemoteRepo(input: RegisterRepoInput): Promise<RepoWithLocations> {
+    return this.services.repos.registerLocalOrRemoteRepo(input);
+  }
+
+  registerRepo(input: RegisterRepoInput): RepoWithLocations {
+    return this.services.repos.registerRepo(input);
+  }
+
+  updateRepo(repoIdOrSlug: string, input: UpdateRepoInput): RepoWithLocations {
+    return this.services.repos.updateRepo(repoIdOrSlug, input);
+  }
+
+  deleteRepo(repoIdOrSlug: string): {
+    deleted: boolean;
+    id: string;
+  } {
+    return this.services.repos.deleteRepo(repoIdOrSlug);
+  }
+
+  getRepo(repoIdOrSlug: string): RepoWithLocations {
+    return this.services.repos.getRepo(repoIdOrSlug);
+  }
+
+  listRepos(query?: string): RepoWithLocations[] {
+    return this.services.repos.listRepos(query);
+  }
+
+  listRepoEdges(repoIdOrSlug?: string): RepoEdgeRecord[] {
+    return this.services.repos.listRepoEdges(repoIdOrSlug);
+  }
+
   upsertRepoEdge(
-    ...args: Parameters<RepoService["upsertRepoEdge"]>
-  ): ReturnType<RepoService["upsertRepoEdge"]> {
-    return this.services.repos.upsertRepoEdge(...args);
-  }
-  deleteRepoEdge(
-    ...args: Parameters<RepoService["deleteRepoEdge"]>
-  ): ReturnType<RepoService["deleteRepoEdge"]> {
-    return this.services.repos.deleteRepoEdge(...args);
+    input: UpsertRepoEdgeInput,
+    context?: {
+      taskId?: string;
+    },
+  ): RepoEdgeRecord {
+    return this.services.repos.upsertRepoEdge(input, context);
   }
 
-  listRepoStacks(
-    ...args: Parameters<RepoService["listRepoStacks"]>
-  ): ReturnType<RepoService["listRepoStacks"]> {
-    return this.services.repos.listRepoStacks(...args);
-  }
-  upsertRepoStack(
-    ...args: Parameters<RepoService["upsertRepoStack"]>
-  ): ReturnType<RepoService["upsertRepoStack"]> {
-    return this.services.repos.upsertRepoStack(...args);
-  }
-  deleteRepoStack(
-    ...args: Parameters<RepoService["deleteRepoStack"]>
-  ): ReturnType<RepoService["deleteRepoStack"]> {
-    return this.services.repos.deleteRepoStack(...args);
-  }
-  searchReposWithTopology(
-    ...args: Parameters<RepoService["searchReposWithTopology"]>
-  ): ReturnType<RepoService["searchReposWithTopology"]> {
-    return this.services.repos.searchReposWithTopology(...args);
+  deleteRepoEdge(edgeId: string): {
+    deleted: boolean;
+    id: string;
+  } {
+    return this.services.repos.deleteRepoEdge(edgeId);
   }
 
-  createTask(
-    ...args: Parameters<TaskService["createTask"]>
-  ): ReturnType<TaskService["createTask"]> {
-    return this.services.tasks.createTask(...args);
+  listRepoStacks(): RepoStackRecord[] {
+    return this.services.repos.listRepoStacks();
   }
-  updateTask(
-    ...args: Parameters<TaskService["updateTask"]>
-  ): ReturnType<TaskService["updateTask"]> {
-    return this.services.tasks.updateTask(...args);
+
+  upsertRepoStack(input: UpsertRepoStackInput, stackId?: string): RepoStackRecord {
+    return this.services.repos.upsertRepoStack(input, stackId);
   }
-  getTask(...args: Parameters<TaskService["getTask"]>): ReturnType<TaskService["getTask"]> {
-    return this.services.tasks.getTask(...args);
+
+  deleteRepoStack(stackId: string): {
+    deleted: boolean;
+    id: string;
+  } {
+    return this.services.repos.deleteRepoStack(stackId);
   }
-  listTasks(...args: Parameters<TaskService["listTasks"]>): ReturnType<TaskService["listTasks"]> {
-    return this.services.tasks.listTasks(...args);
+
+  searchReposWithTopology(query?: string): {
+    repos: Array<
+      RepoWithLocations & {
+        relatedRepos: Array<{
+          repoId: string;
+          slug: string;
+          relation: RepoRelationKind;
+          direction: "outbound" | "inbound" | "bidirectional";
+          weight: number;
+          note: string;
+        }>;
+      }
+    >;
+    stacks: RepoStackRecord[];
+  } {
+    return this.services.repos.searchReposWithTopology(query);
   }
-  getInbox(...args: Parameters<TaskService["getInbox"]>): ReturnType<TaskService["getInbox"]> {
-    return this.services.tasks.getInbox(...args);
+
+  createTask(input: CreateTaskInput): Promise<TaskDetail> {
+    return this.services.tasks.createTask(input);
   }
+
+  updateTask(taskId: string, input: UpdateTaskInput): TaskDetail {
+    return this.services.tasks.updateTask(taskId, input);
+  }
+
+  getTask(
+    taskId: string,
+    options?: {
+      runLimit?: number;
+      includeRunIndex?: boolean;
+      summary?: boolean;
+    },
+  ): TaskDetail {
+    return this.services.tasks.getTask(taskId, options);
+  }
+
+  listTasks(
+    status?: TaskStatus,
+    options?: {
+      summary?: boolean;
+    },
+  ): TaskDetail[] {
+    return this.services.tasks.listTasks(status, options);
+  }
+
+  getInbox(): {
+    needsDecision: TaskDetail[];
+    readyForReview: TaskDetail[];
+    failed: TaskDetail[];
+    active: TaskDetail[];
+    idle: TaskDetail[];
+  } {
+    return this.services.tasks.getInbox();
+  }
+
   mountTaskRepoDetailed(
-    ...args: Parameters<TaskService["mountTaskRepoDetailed"]>
-  ): ReturnType<TaskService["mountTaskRepoDetailed"]> {
-    return this.services.tasks.mountTaskRepoDetailed(...args);
+    taskId: string,
+    input: MountTaskRepoInput,
+    refs?: {
+      runId?: string | null;
+    },
+  ): Promise<MountTaskRepoDetailedResult> {
+    return this.services.tasks.mountTaskRepoDetailed(taskId, input, refs);
   }
 
-  listTaskFiles(
-    ...args: Parameters<TaskService["listTaskFiles"]>
-  ): ReturnType<TaskService["listTaskFiles"]> {
-    return this.services.tasks.listTaskFiles(...args);
+  listTaskFiles(taskId: string, input: ListTaskFilesInput): Promise<NodeListTaskFilesResult> {
+    return this.services.tasks.listTaskFiles(taskId, input);
   }
-  readTaskFile(
-    ...args: Parameters<TaskService["readTaskFile"]>
-  ): ReturnType<TaskService["readTaskFile"]> {
-    return this.services.tasks.readTaskFile(...args);
+
+  readTaskFile(taskId: string, input: ReadTaskFileInput): Promise<NodeReadTaskFileResult> {
+    return this.services.tasks.readTaskFile(taskId, input);
   }
-  openTaskTerminal(
-    ...args: Parameters<TaskService["openTaskTerminal"]>
-  ): ReturnType<TaskService["openTaskTerminal"]> {
-    return this.services.tasks.openTaskTerminal(...args);
+
+  openTaskTerminal(taskId: string, input: CreateTerminalInput): Promise<TerminalSessionRecord> {
+    return this.services.tasks.openTaskTerminal(taskId, input);
   }
-  listTaskTerminals(
-    ...args: Parameters<TaskService["listTaskTerminals"]>
-  ): ReturnType<TaskService["listTaskTerminals"]> {
-    return this.services.tasks.listTaskTerminals(...args);
+
+  listTaskTerminals(taskId: string): Promise<TerminalSessionRecord[]> {
+    return this.services.tasks.listTaskTerminals(taskId);
   }
+
   resolveTerminalExecutor(
-    ...args: Parameters<TaskService["resolveTerminalExecutor"]>
-  ): ReturnType<TaskService["resolveTerminalExecutor"]> {
-    return this.services.tasks.resolveTerminalExecutor(...args);
+    taskId: string,
+    sessionId: string,
+  ): Promise<{
+    nodeId: string;
+    executor: NodeExecutor;
+  }> {
+    return this.services.tasks.resolveTerminalExecutor(taskId, sessionId);
   }
+
   attachTaskTerminal(
-    ...args: Parameters<TaskService["attachTaskTerminal"]>
-  ): ReturnType<TaskService["attachTaskTerminal"]> {
-    return this.services.tasks.attachTaskTerminal(...args);
+    taskId: string,
+    sessionId: string,
+  ): Promise<{
+    attach: NodeTerminalAttachResult;
+    executor: NodeExecutor;
+  }> {
+    return this.services.tasks.attachTaskTerminal(taskId, sessionId);
   }
-  closeTaskTerminal(
-    ...args: Parameters<TaskService["closeTaskTerminal"]>
-  ): ReturnType<TaskService["closeTaskTerminal"]> {
-    return this.services.tasks.closeTaskTerminal(...args);
+
+  closeTaskTerminal(taskId: string, sessionId: string): Promise<void> {
+    return this.services.tasks.closeTaskTerminal(taskId, sessionId);
   }
-  mountTaskRepo(
-    ...args: Parameters<TaskService["mountTaskRepo"]>
-  ): ReturnType<TaskService["mountTaskRepo"]> {
-    return this.services.tasks.mountTaskRepo(...args);
+
+  mountTaskRepo(taskId: string, input: MountTaskRepoInput): Promise<TaskRepoRecord> {
+    return this.services.tasks.mountTaskRepo(taskId, input);
   }
+
   listRepoRefs(
-    ...args: Parameters<TaskService["listRepoRefs"]>
-  ): ReturnType<TaskService["listRepoRefs"]> {
-    return this.services.tasks.listRepoRefs(...args);
+    repoRef: string,
+    options?: {
+      nodeId?: string;
+      fetchRemote?: boolean;
+      excludeTaskId?: string;
+    },
+  ): Promise<RepoRefsResult> {
+    return this.services.tasks.listRepoRefs(repoRef, options);
   }
+
   retargetTaskMount(
-    ...args: Parameters<TaskService["retargetTaskMount"]>
-  ): ReturnType<TaskService["retargetTaskMount"]> {
-    return this.services.tasks.retargetTaskMount(...args);
+    taskId: string,
+    mountSlug: string,
+    input: RetargetTaskMountInput,
+  ): Promise<{
+    mount: TaskRepoRecord;
+    result: NodeRetargetMountResult;
+  }> {
+    return this.services.tasks.retargetTaskMount(taskId, mountSlug, input);
   }
-  getTaskDiff(
-    ...args: Parameters<TaskService["getTaskDiff"]>
-  ): ReturnType<TaskService["getTaskDiff"]> {
-    return this.services.tasks.getTaskDiff(...args);
+
+  getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
+    return this.services.tasks.getTaskDiff(taskId);
   }
-  getTaskShipStatus(
-    ...args: Parameters<TaskService["getTaskShipStatus"]>
-  ): ReturnType<TaskService["getTaskShipStatus"]> {
-    return this.services.tasks.getTaskShipStatus(...args);
+
+  getTaskShipStatus(taskId: string): Promise<MountGitStatus[]> {
+    return this.services.tasks.getTaskShipStatus(taskId);
   }
+
   shipTaskMount(
-    ...args: Parameters<TaskService["shipTaskMount"]>
-  ): ReturnType<TaskService["shipTaskMount"]> {
-    return this.services.tasks.shipTaskMount(...args);
+    taskId: string,
+    mountId: string,
+    input: ShipMountInput,
+  ): Promise<NodeShipMountResult> {
+    return this.services.tasks.shipTaskMount(taskId, mountId, input);
   }
-  listPendingPermissions(
-    ...args: Parameters<RunService["listPendingPermissions"]>
-  ): ReturnType<RunService["listPendingPermissions"]> {
-    return this.services.runs.listPendingPermissions(...args);
+
+  listPendingPermissions(taskId?: string): PendingPermissionRequest[] {
+    return this.services.runs.listPendingPermissions(taskId);
   }
+
   respondRunPermission(
-    ...args: Parameters<RunService["respondRunPermission"]>
-  ): ReturnType<RunService["respondRunPermission"]> {
-    return this.services.runs.respondRunPermission(...args);
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<{
+    ok: boolean;
+  }> {
+    return this.services.runs.respondRunPermission(runId, requestId, response);
   }
 
-  unmountTaskRepo(
-    ...args: Parameters<TaskService["unmountTaskRepo"]>
-  ): ReturnType<TaskService["unmountTaskRepo"]> {
-    return this.services.tasks.unmountTaskRepo(...args);
+  unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch?: boolean): Promise<void> {
+    return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch);
   }
 
-  listProfiles(
-    ...args: Parameters<AgentCatalogService["listProfiles"]>
-  ): ReturnType<AgentCatalogService["listProfiles"]> {
-    return this.services.agents.listProfiles(...args);
-  }
-  getProfile(
-    ...args: Parameters<AgentCatalogService["getProfile"]>
-  ): ReturnType<AgentCatalogService["getProfile"]> {
-    return this.services.agents.getProfile(...args);
-  }
-  upsertProfile(
-    ...args: Parameters<AgentCatalogService["upsertProfile"]>
-  ): ReturnType<AgentCatalogService["upsertProfile"]> {
-    return this.services.agents.upsertProfile(...args);
-  }
-  deleteProfile(
-    ...args: Parameters<AgentCatalogService["deleteProfile"]>
-  ): ReturnType<AgentCatalogService["deleteProfile"]> {
-    return this.services.agents.deleteProfile(...args);
+  listProfiles(options?: { enabledOnly?: boolean }): AgentProfile[] {
+    return this.services.agents.listProfiles(options);
   }
 
-  listOrchestrationCapabilities(
-    ...args: Parameters<AgentCatalogService["listOrchestrationCapabilities"]>
-  ): ReturnType<AgentCatalogService["listOrchestrationCapabilities"]> {
-    return this.services.agents.listOrchestrationCapabilities(...args);
+  getProfile(profileId: string): AgentProfile {
+    return this.services.agents.getProfile(profileId);
   }
 
-  getOrchestratorPreview(
-    ...args: Parameters<AgentCatalogService["getOrchestratorPreview"]>
-  ): ReturnType<AgentCatalogService["getOrchestratorPreview"]> {
-    return this.services.agents.getOrchestratorPreview(...args);
+  upsertProfile(input: UpsertAgentProfileInput): AgentProfile {
+    return this.services.agents.upsertProfile(input);
   }
 
-  createAttachment(
-    ...args: Parameters<AttachmentService["createAttachment"]>
-  ): ReturnType<AttachmentService["createAttachment"]> {
-    return this.services.attachments.createAttachment(...args);
+  deleteProfile(profileId: string): {
+    deleted: boolean;
+    id: string;
+  } {
+    return this.services.agents.deleteProfile(profileId);
   }
-  getAttachment(
-    ...args: Parameters<AttachmentService["getAttachment"]>
-  ): ReturnType<AttachmentService["getAttachment"]> {
-    return this.services.attachments.getAttachment(...args);
+
+  listOrchestrationCapabilities(): Promise<{
+    delegationPolicy: DelegationPolicy;
+    onlineNodeCount: number;
+    profiles: AgentProfile[];
+    readyAgents: OrchestratorReadyAgent[];
+  }> {
+    return this.services.agents.listOrchestrationCapabilities();
   }
+
+  getOrchestratorPreview(): Promise<OrchestratorPreview> {
+    return this.services.agents.getOrchestratorPreview();
+  }
+
+  createAttachment(input: {
+    buffer: Buffer;
+    name?: string;
+    mimeType?: string;
+    source?: AttachmentSource;
+  }): Promise<AttachmentRecord> {
+    return this.services.attachments.createAttachment(input);
+  }
+
+  getAttachment(attachmentId: string): AttachmentRecord {
+    return this.services.attachments.getAttachment(attachmentId);
+  }
+
   readAttachmentContent(
-    ...args: Parameters<AttachmentService["readAttachmentContent"]>
-  ): ReturnType<AttachmentService["readAttachmentContent"]> {
-    return this.services.attachments.readAttachmentContent(...args);
-  }
-  discardAttachment(
-    ...args: Parameters<AttachmentService["discardAttachment"]>
-  ): ReturnType<AttachmentService["discardAttachment"]> {
-    return this.services.attachments.discardAttachment(...args);
-  }
-  pruneOrphanAttachments(
-    ...args: Parameters<AttachmentService["pruneOrphanAttachments"]>
-  ): ReturnType<AttachmentService["pruneOrphanAttachments"]> {
-    return this.services.attachments.pruneOrphanAttachments(...args);
+    attachmentId: string,
+    options?: {
+      requiredTaskId?: string;
+    },
+  ): Promise<{
+    record: AttachmentRecord;
+    buffer: Buffer;
+  }> {
+    return this.services.attachments.readAttachmentContent(attachmentId, options);
   }
 
-  listTasksForMcp(
-    ...args: Parameters<PromptComposer["listTasksForMcp"]>
-  ): ReturnType<PromptComposer["listTasksForMcp"]> {
-    return this.services.prompts.listTasksForMcp(...args);
+  discardAttachment(attachmentId: string): Promise<{
+    removed: boolean;
+  }> {
+    return this.services.attachments.discardAttachment(attachmentId);
   }
+
+  pruneOrphanAttachments(maxAgeMs?: number): Promise<number> {
+    return this.services.attachments.pruneOrphanAttachments(maxAgeMs);
+  }
+
+  listTasksForMcp(options?: {
+    query?: string;
+    repoSlug?: string;
+    status?: string;
+    limit?: number;
+  }): {
+    totalMatching: number;
+    tasks: {
+      id: string;
+      title: string;
+      status: string;
+      urlPath: string;
+      link: string;
+      repos: string[];
+      turnCount: number;
+      reviewSummaryPreview: string | null;
+      createdAt: number;
+      updatedAt: number;
+    }[];
+  } {
+    return this.services.prompts.listTasksForMcp(options);
+  }
+
   readTaskHistory(
-    ...args: Parameters<PromptComposer["readTaskHistory"]>
-  ): ReturnType<PromptComposer["readTaskHistory"]> {
-    return this.services.prompts.readTaskHistory(...args);
+    taskId: string,
+    options?: {
+      runId?: string;
+      field?: HistoryReadField;
+      includeTools?: boolean;
+      textOffset?: number;
+      maxChars?: number;
+      limit?: number;
+    },
+  ):
+    | {
+        totalChars: number;
+        textOffset: number;
+        nextTextOffset: number | null;
+        text: string;
+        taskId: string;
+        taskTitle: string;
+        taskStatus: string;
+        link: string;
+        runUrlPath: string;
+        runLink: string;
+        runId: string;
+        turnNumber: number;
+        agentId: string;
+        model: string;
+        status: string;
+        field: HistoryReadField;
+        urlPath?: undefined;
+        repos?: undefined;
+        reviewSummaryMd?: undefined;
+        totalTurns?: undefined;
+        turns?: undefined;
+      }
+    | {
+        taskId: string;
+        taskTitle: string;
+        taskStatus: string;
+        urlPath: string;
+        link: string;
+        repos: string[];
+        reviewSummaryMd: string | null;
+        totalTurns: number;
+        turns: {
+          turnNumber: number;
+          runId: string;
+          urlPath: string;
+          agentId: string;
+          model: string;
+          status: string;
+          promptPreview: string;
+          promptChars: number;
+          assistantChars: number;
+          toolCount: number;
+          createdAt: number;
+          endedAt: number | null;
+        }[];
+      } {
+    return this.services.prompts.readTaskHistory(taskId, options);
   }
-  listProviderSessions(
-    ...args: Parameters<RunService["listProviderSessions"]>
-  ): ReturnType<RunService["listProviderSessions"]> {
-    return this.services.runs.listProviderSessions(...args);
+
+  listProviderSessions(taskId: string): ProviderSessionRecord[] {
+    return this.services.runs.listProviderSessions(taskId);
   }
-  startRun(...args: Parameters<RunService["startRun"]>): ReturnType<RunService["startRun"]> {
-    return this.services.runs.startRun(...args);
+
+  startRun(
+    taskId: string,
+    input: StartRunInput,
+    internalOptions?: StartRunInternalOptions,
+  ): Promise<RunRecord> {
+    return this.services.runs.startRun(taskId, input, internalOptions);
   }
 
   handleNodeRunEvent(
-    ...args: Parameters<RunService["handleNodeRunEvent"]>
-  ): ReturnType<RunService["handleNodeRunEvent"]> {
-    return this.services.runs.handleNodeRunEvent(...args);
+    nodeId: string,
+    runId: string,
+    dispatchId: string,
+    ev: NormalizedRunEvent,
+    nodeEventSeq?: number,
+  ): Promise<void> {
+    return this.services.runs.handleNodeRunEvent(nodeId, runId, dispatchId, ev, nodeEventSeq);
   }
+
   handleNodePermissionRequest(
-    ...args: Parameters<RunService["handleNodePermissionRequest"]>
-  ): ReturnType<RunService["handleNodePermissionRequest"]> {
-    return this.services.runs.handleNodePermissionRequest(...args);
+    _nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingPermissionRequest,
+  ): void {
+    this.services.runs.handleNodePermissionRequest(_nodeId, runId, dispatchId, req);
   }
+
   reattachRunsForNode(
-    ...args: Parameters<RunService["reattachRunsForNode"]>
-  ): ReturnType<RunService["reattachRunsForNode"]> {
-    return this.services.runs.reattachRunsForNode(...args);
+    nodeId: string,
+    reportedRuns: NodeManagedRunSummary[],
+    options?: {
+      draining?: boolean;
+    },
+  ): Promise<void> {
+    return this.services.runs.reattachRunsForNode(nodeId, reportedRuns, options);
   }
 
-  waitForRun(...args: Parameters<RunService["waitForRun"]>): ReturnType<RunService["waitForRun"]> {
-    return this.services.runs.waitForRun(...args);
+  waitForRun(runId: string): Promise<RunRecord> {
+    return this.services.runs.waitForRun(runId);
   }
-  getRun(...args: Parameters<RunService["getRun"]>): ReturnType<RunService["getRun"]> {
-    return this.services.runs.getRun(...args);
+
+  getRun(runId: string): RunRecord {
+    return this.services.runs.getRun(runId);
   }
-  listRuns(...args: Parameters<RunService["listRuns"]>): ReturnType<RunService["listRuns"]> {
-    return this.services.runs.listRuns(...args);
+
+  listRuns(taskId: string): RunRecord[] {
+    return this.services.runs.listRuns(taskId);
   }
+
   listRunsPage(
-    ...args: Parameters<RunService["listRunsPage"]>
-  ): ReturnType<RunService["listRunsPage"]> {
-    return this.services.runs.listRunsPage(...args);
-  }
-  cancelRun(...args: Parameters<RunService["cancelRun"]>): ReturnType<RunService["cancelRun"]> {
-    return this.services.runs.cancelRun(...args);
-  }
-  retryRun(...args: Parameters<RunService["retryRun"]>): ReturnType<RunService["retryRun"]> {
-    return this.services.runs.retryRun(...args);
+    taskId: string,
+    options: {
+      beforeRunId?: string;
+      upToRunId?: string;
+      limit?: number;
+    },
+  ): {
+    runs: RunRecord[];
+    hasMore: boolean;
+    totalRuns: number;
+  } {
+    return this.services.runs.listRunsPage(taskId, options);
   }
 
-  getRunRewindPreview(
-    ...args: Parameters<RewindService["getRunRewindPreview"]>
-  ): ReturnType<RewindService["getRunRewindPreview"]> {
-    return this.services.rewind.getRunRewindPreview(...args);
+  cancelRun(runId: string): Promise<RunRecord> {
+    return this.services.runs.cancelRun(runId);
   }
-  getUndoRewindPreview(
-    ...args: Parameters<RewindService["getUndoRewindPreview"]>
-  ): ReturnType<RewindService["getUndoRewindPreview"]> {
-    return this.services.rewind.getUndoRewindPreview(...args);
+
+  retryRun(runId: string): Promise<RunRecord> {
+    return this.services.runs.retryRun(runId);
   }
+
+  getRunRewindPreview(runId: string): Promise<RunRewindPreview> {
+    return this.services.rewind.getRunRewindPreview(runId);
+  }
+
+  getUndoRewindPreview(rewindId: string): Promise<UndoRewindPreview> {
+    return this.services.rewind.getUndoRewindPreview(rewindId);
+  }
+
   rewindFromRun(
-    ...args: Parameters<RewindService["rewindFromRun"]>
-  ): ReturnType<RewindService["rewindFromRun"]> {
-    return this.services.rewind.rewindFromRun(...args);
+    runId: string,
+    input: RewindRunInput,
+  ): Promise<{
+    rewind: TaskRewindRecord;
+    run: RunRecord;
+  }> {
+    return this.services.rewind.rewindFromRun(runId, input);
   }
-  undoRewind(
-    ...args: Parameters<RewindService["undoRewind"]>
-  ): ReturnType<RewindService["undoRewind"]> {
-    return this.services.rewind.undoRewind(...args);
+
+  undoRewind(rewindId: string): Promise<{
+    rewind: TaskRewindRecord;
+    task: TaskDetail;
+  }> {
+    return this.services.rewind.undoRewind(rewindId);
   }
+
   waitForRuns(
-    ...args: Parameters<DecisionService["waitForRuns"]>
-  ): ReturnType<DecisionService["waitForRuns"]> {
-    return this.services.decisions.waitForRuns(...args);
+    taskId: string,
+    parentRunId: string,
+    input: WaitRunsInput,
+  ): {
+    status: "waiting" | "already_settled";
+    runIds: string[];
+    runs: Array<{
+      id: string;
+      alias: string;
+      profileId: string | null;
+      status: RunStatus;
+      summary: string | null;
+      errorMessage: string | null;
+    }>;
+    instruction: string;
+  } {
+    return this.services.decisions.waitForRuns(taskId, parentRunId, input);
   }
 
   requestDecision(
-    ...args: Parameters<DecisionService["requestDecision"]>
-  ): ReturnType<DecisionService["requestDecision"]> {
-    return this.services.decisions.requestDecision(...args);
+    taskId: string,
+    runId: string,
+    input: RequestDecisionInput,
+  ): {
+    decision: DecisionRecord;
+    status: "pending";
+    instruction: string;
+  } {
+    return this.services.decisions.requestDecision(taskId, runId, input);
   }
-  getDecision(
-    ...args: Parameters<DecisionService["getDecision"]>
-  ): ReturnType<DecisionService["getDecision"]> {
-    return this.services.decisions.getDecision(...args);
+
+  getDecision(decisionId: string): DecisionRecord {
+    return this.services.decisions.getDecision(decisionId);
   }
-  listDecisions(
-    ...args: Parameters<DecisionService["listDecisions"]>
-  ): ReturnType<DecisionService["listDecisions"]> {
-    return this.services.decisions.listDecisions(...args);
+
+  listDecisions(taskId: string): DecisionRecord[] {
+    return this.services.decisions.listDecisions(taskId);
   }
+
   respondDecision(
-    ...args: Parameters<DecisionService["respondDecision"]>
-  ): ReturnType<DecisionService["respondDecision"]> {
-    return this.services.decisions.respondDecision(...args);
+    decisionId: string,
+    input: RespondDecisionInput,
+  ): Promise<{
+    decision: DecisionRecord;
+    resumedRun: RunRecord | null;
+  }> {
+    return this.services.decisions.respondDecision(decisionId, input);
   }
+
   publishArtifact(
-    ...args: Parameters<TaskService["publishArtifact"]>
-  ): ReturnType<TaskService["publishArtifact"]> {
-    return this.services.tasks.publishArtifact(...args);
+    taskId: string,
+    input: PublishArtifactInput,
+    refs?: {
+      runId?: string | null;
+      nodeId?: string | null;
+    },
+  ): ArtifactRecord {
+    return this.services.tasks.publishArtifact(taskId, input, refs);
   }
-  listArtifacts(
-    ...args: Parameters<TaskService["listArtifacts"]>
-  ): ReturnType<TaskService["listArtifacts"]> {
-    return this.services.tasks.listArtifacts(...args);
+
+  listArtifacts(taskId: string): ArtifactRecord[] {
+    return this.services.tasks.listArtifacts(taskId);
   }
+
   markTaskReady(
-    ...args: Parameters<TaskService["markTaskReady"]>
-  ): ReturnType<TaskService["markTaskReady"]> {
-    return this.services.tasks.markTaskReady(...args);
+    taskId: string,
+    input: MarkTaskReadyInput,
+    refs?: {
+      runId?: string | null;
+      nodeId?: string | null;
+    },
+  ): TaskDetail {
+    return this.services.tasks.markTaskReady(taskId, input, refs);
   }
-  closeTask(...args: Parameters<TaskService["closeTask"]>): ReturnType<TaskService["closeTask"]> {
-    return this.services.tasks.closeTask(...args);
+
+  closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
+    return this.services.tasks.closeTask(taskId, input);
   }
-  registerProcessGroup(
-    ...args: Parameters<TaskService["registerProcessGroup"]>
-  ): ReturnType<TaskService["registerProcessGroup"]> {
-    return this.services.tasks.registerProcessGroup(...args);
+
+  registerProcessGroup(input: {
+    taskId: string;
+    nodeId?: string;
+    runId?: string | null;
+    pgid: number;
+    label: string;
+  }): ProcessGroupRecord {
+    return this.services.tasks.registerProcessGroup(input);
   }
-  verifyDispatchFence(
-    ...args: Parameters<RunService["verifyDispatchFence"]>
-  ): ReturnType<RunService["verifyDispatchFence"]> {
-    return this.services.runs.verifyDispatchFence(...args);
+
+  verifyDispatchFence(runId: string, dispatchId: string): void {
+    this.services.runs.verifyDispatchFence(runId, dispatchId);
   }
-  listOutboxCommands(
-    ...args: Parameters<OutboxDispatcher["listOutboxCommands"]>
-  ): ReturnType<OutboxDispatcher["listOutboxCommands"]> {
-    return this.services.outbox.listOutboxCommands(...args);
+
+  listOutboxCommands(status?: string): OutboxCommandRecord[] {
+    return this.services.outbox.listOutboxCommands(status);
   }
-  flushOutbox(
-    ...args: Parameters<OutboxDispatcher["flushOutbox"]>
-  ): ReturnType<OutboxDispatcher["flushOutbox"]> {
-    return this.services.outbox.flushOutbox(...args);
+
+  flushOutbox(): Promise<number> {
+    return this.services.outbox.flushOutbox();
   }
-  reconcileNode(
-    ...args: Parameters<TaskService["reconcileNode"]>
-  ): ReturnType<TaskService["reconcileNode"]> {
-    return this.services.tasks.reconcileNode(...args);
+
+  reconcileNode(nodeId?: string): Promise<{
+    deadProcessGroupIds: string[];
+    killedOrphanPgids: number[];
+    prunedWorktrees: string[];
+    removedOrphanTaskDirs: string[];
+  }> {
+    return this.services.tasks.reconcileNode(nodeId);
   }
-  listEvents(
-    ...args: Parameters<ControlPlaneContext["listEvents"]>
-  ): ReturnType<ControlPlaneContext["listEvents"]> {
-    return this.ctx.listEvents(...args);
+
+  listEvents(opts?: {
+    sinceSeq?: number;
+    taskId?: string;
+    runId?: string;
+    tail?: boolean;
+    limit?: number;
+  }): VaelEvent[] {
+    return this.ctx.listEvents(opts);
   }
 }

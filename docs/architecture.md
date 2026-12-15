@@ -132,7 +132,27 @@ queued -> starting -> running -> waiting_decision   (Cleanly suspended, process 
 3. **Dual-Layer Session Delta Sync (`provider_sessions`)**: Tracks `(task_id, node_id, alias, agent_id, model) → (provider_session_id, synced_until_seq)`. Switching Claude → Codex → back to Claude reuses the original Claude ACP session and injects only delta events (`seq > synced_until_seq`), preserving prompt caches and file-read context.
 4. **Async Suspend & Resume Decisions**: `vael_request_decision` returns immediately (`status: "pending"`) so the agent ends its turn and releases its process cleanly. Hours later, answering the Decision Card automatically resumes that ACP session with the human's decision.
 
-### 3.3 Core Tables (SQLite WAL + Drizzle ORM, Control Plane Only)
+### 3.3 Control-Plane Services (`packages/daemon/src/services/`)
+
+`VaelControlPlane` (`control-plane.ts`) is a thin facade: it wires the services below, owns `start`/`stop`, and keeps the public API used by `server.ts`, MCP endpoints and tests as one-line delegates.
+
+| Service                              | Responsibility                                                                                                                                                                                               |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ControlPlaneContext` (`context.ts`) | Storage, `UnitOfWork`, event insert/publish/query, per-task lifecycle lock, detached work, the only `runs.status`/`tasks.status` writers (`transitionRunInTx`/`transitionTaskInTx`), executors, hub settings |
+| `NodeRegistry`                       | Executor registration, drain/offline/heartbeat, target-node resolution, reattach grace                                                                                                                       |
+| `AgentCatalogService`                | Global settings, per-node agent configs, install/probe/setup/auth, profiles, orchestration capabilities                                                                                                      |
+| `RepoService`                        | Repo registry, browse/clone/create, topology edges and stacks, co-change memory                                                                                                                              |
+| `TaskService`                        | Tasks, mounts, files, terminals, diff/ship, port leases, artifacts, close + burn-after-use GC, node reconciliation                                                                                           |
+| `RunService`                         | Run admission/dispatch, event ingestion, permissions, run tokens and dispatch fencing, reattach, cancel/retry/wait                                                                                           |
+| `RewindService`                      | Turn checkpoints and rewind/undo                                                                                                                                                                             |
+| `DecisionService`                    | `wait_runs` suspension, parent wakeup, decisions                                                                                                                                                             |
+| `PromptComposer`                     | Session handoffs, referenced task/skill blocks, orchestrator guidance                                                                                                                                        |
+| `AttachmentService`                  | Two-stage attachment storage                                                                                                                                                                                 |
+| `OutboxDispatcher`                   | Per-node delivery, retry/backoff, dead-lettering; command semantics are registered per type by their owning service                                                                                          |
+
+Services extend `ControlPlaneService` and reach each other through the late-bound `this.services` registry; each piece of in-memory state is owned by exactly one service.
+
+### 3.4 Core Tables (SQLite WAL + Drizzle ORM, Control Plane Only)
 
 Migrations live in `packages/daemon/src/db/migrations.ts`:
 

@@ -64,9 +64,18 @@ export class RunService extends ControlPlaneService {
   readonly runTokens = new Map<string, RunTokenClaims>();
   readonly activeRunPromises = new Map<string, Promise<void>>();
   readonly runContexts = new Map<string, RunIngestionContext>();
-  readonly runWaiters = new Map<string, Array<() => void>>();
+  private readonly runWaiters = new Map<string, Array<() => void>>();
 
   private readonly autoResumedRunIds = new Set<string>();
+
+  /** Releases waiters and drops in-memory run state (hub shutdown). */
+  dispose(): void {
+    for (const runId of [...this.runWaiters.keys()]) {
+      this.resolveRunWaiters(runId);
+    }
+    this.runTokens.clear();
+    this.runContexts.clear();
+  }
 
   /**
    * Reconciles in-flight runs left behind by a prior crash or daemon restart:
@@ -978,7 +987,7 @@ export class RunService extends ControlPlaneService {
     return JSON.stringify(ctx.transcript.toTranscript(fallbackSummary));
   }
 
-  resolveRunWaiters(runId: string): void {
+  private resolveRunWaiters(runId: string): void {
     const waiters = this.runWaiters.get(runId);
     if (!waiters) return;
     this.runWaiters.delete(runId);

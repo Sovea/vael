@@ -13,7 +13,15 @@ import { ControlPlaneService } from "./base.js";
 import { parseJsonArray } from "./support.js";
 
 export class NodeRegistry extends ControlPlaneService {
-  readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /** Cancels pending reattach grace timers (hub shutdown). */
+  dispose(): void {
+    for (const timer of this.reattachGraceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reattachGraceTimers.clear();
+  }
 
   scheduleNodeReattachGrace(nodeId: string, reason: string): void {
     if (this.reattachGraceTimers.has(nodeId)) return;
