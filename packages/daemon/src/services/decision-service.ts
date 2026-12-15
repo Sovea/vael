@@ -1,0 +1,495 @@
+import type {
+  DecisionOption,
+  DecisionRecord,
+  PermissionMode,
+  RequestDecisionInput,
+  RespondDecisionInput,
+  RunRecord,
+  RunRole,
+  RunStatus,
+  StartRunInput,
+  WaitRunsInput,
+} from "@vael/shared";
+import { createPrefixedId, VaelError } from "@vael/shared";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { decisions, runs, tasks } from "../db/index.js";
+import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-lifecycle.js";
+import { ControlPlaneService } from "./base.js";
+import { parseJsonArray, parseStringRecord } from "./support.js";
+
+export class DecisionService extends ControlPlaneService {
+  // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
+
+  waitForRuns(
+    taskId: string,
+    parentRunId: string,
+    input: WaitRunsInput,
+  ): {
+    status: "waiting" | "already_settled";
+    runIds: string[];
+    runs: Array<{
+      id: string;
+      alias: string;
+      profileId: string | null;
+      status: RunStatus;
+      summary: string | null;
+      errorMessage: string | null;
+    }>;
+    instruction: string;
+  } {
+    const uniqueRunIds = [...new Set(input.runIds)];
+    if (uniqueRunIds.includes(parentRunId)) {
+      throw new VaelError("VALIDATION_ERROR", "A run cannot wait on itself");
+    }
+
+    const parent = this.ctx.db.select().from(runs).where(eq(runs.id, parentRunId)).get();
+    if (!parent || parent.taskId !== taskId) {
+      throw new VaelError("NOT_FOUND", `Parent run '${parentRunId}' not found in task '${taskId}'`);
+    }
+
+    const targets = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.taskId, taskId), inArray(runs.id, uniqueRunIds)))
+      .all();
+
+    if (targets.length !== uniqueRunIds.length) {
+      const found = new Set(targets.map((r) => r.id));
+      const missing = uniqueRunIds.filter((id) => !found.has(id));
+      throw new VaelError(
+        "NOT_FOUND",
+        `Unknown run ID(s) in task '${taskId}': ${missing.join(", ")}`,
+      );
+    }
+
+    const terminal = new Set<string>(["completed", "failed", "cancelled"]);
+    const summaries = targets.map((r) => ({
+      id: r.id,
+      alias: r.alias,
+      profileId: r.profileId ?? null,
+      status: r.status as RunStatus,
+      summary: r.summary,
+      errorMessage: r.errorMessage,
+    }));
+
+    if (targets.every((r) => terminal.has(r.status))) {
+      return {
+        status: "already_settled",
+        runIds: uniqueRunIds,
+        runs: summaries,
+        instruction: "All requested child runs have already settled. You may continue immediately.",
+      };
+    }
+
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      // Record the wait intent without mutating status out of "running".
+      // The run transitions to "waiting_children" only once its ACP turn truly exits ("finished").
+      this.ctx.db
+        .update(runs)
+        .set({
+          waitingForRunIdsJson: JSON.stringify(uniqueRunIds),
+          resumeNote: input.note?.trim() || null,
+        })
+        .where(eq(runs.id, parentRunId))
+        .run();
+
+      this.ctx.insertEventInTx({
+        taskId,
+        runId: parentRunId,
+        nodeId: parent.nodeId,
+        type: "run.waiting_children",
+        payload: {
+          runId: parentRunId,
+          waitingForRunIds: uniqueRunIds,
+          note: input.note?.trim() || null,
+        },
+        now,
+      });
+    });
+
+    return {
+      status: "waiting",
+      runIds: uniqueRunIds,
+      runs: summaries,
+      instruction:
+        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.",
+    };
+  }
+
+  async maybeWakeWaitingParents(taskId: string): Promise<void> {
+    if (!this.ctx.sqlite.open) return;
+    await this.ctx.withTaskLock(taskId, async () => {
+      if (!this.ctx.sqlite.open) return;
+      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task || task.status === "completed" || task.status === "killed") return;
+
+      const waitingParents = this.ctx.db
+        .select()
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), eq(runs.status, "waiting_children")))
+        .all();
+
+      const terminal = new Set<string>(["completed", "failed", "cancelled"]);
+
+      for (const parent of waitingParents) {
+        // Wait until the parent's own ACP turn has completely unwound
+        if (this.cp.activeRunPromises.has(parent.id)) continue;
+
+        const waitIds = parseJsonArray(parent.waitingForRunIdsJson);
+        if (waitIds.length === 0) continue;
+
+        const children = this.ctx.db
+          .select()
+          .from(runs)
+          .where(and(eq(runs.taskId, taskId), inArray(runs.id, waitIds)))
+          .all();
+        if (children.length < waitIds.length) continue;
+        if (!children.every((c) => terminal.has(c.status))) continue;
+
+        const now = Date.now();
+        let claimed = false;
+
+        this.ctx.uow.run(() => {
+          const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, parent.id)).get();
+          if (
+            fresh?.status !== "waiting_children" ||
+            parseJsonArray(fresh.waitingForRunIdsJson).length === 0
+          ) {
+            return;
+          }
+          claimed = true;
+          this.ctx.transitionRunInTx(
+            fresh,
+            "completed",
+            terminalRunPatch("completed", fresh.endedAt ?? now),
+          );
+
+          this.ctx.insertEventInTx({
+            taskId,
+            runId: parent.id,
+            nodeId: parent.nodeId,
+            type: "run.children_settled",
+            payload: {
+              parentRunId: parent.id,
+              settledRunIds: waitIds,
+            },
+            now,
+          });
+        });
+
+        if (!claimed) continue;
+
+        const resultLines = children.map((c) => {
+          const label = c.profileId ? `${c.alias} [profile:${c.profileId}]` : c.alias;
+          const detail =
+            c.status === "failed"
+              ? `ERROR: ${c.errorMessage ?? "unknown error"}`
+              : (c.summary ?? "completed");
+          return `- **${label}** (\`${c.id}\`, ${c.agentId}/${c.model}, cwd=\`${c.cwdScope}\`) → **${c.status}**:\n  ${detail}`;
+        });
+
+        const resumePrompt = [
+          "All delegated child runs you were waiting on have settled:",
+          "",
+          ...resultLines,
+          ...(parent.resumeNote ? ["", `Your continuation note: ${parent.resumeNote}`] : []),
+          "",
+          "Please synthesize these results and continue the task.",
+        ].join("\n");
+
+        try {
+          await this.cp.startRun(taskId, {
+            parentRunId: parent.parentRunId ?? undefined,
+            profileId: parent.profileId ?? undefined,
+            nodeId: parent.nodeId,
+            alias: parent.alias,
+            role: parent.role as RunRole,
+            triggerKind: "child_wakeup",
+            agentId: parent.agentId,
+            model: parent.model,
+            cwdScope: parent.cwdScope,
+            prompt: resumePrompt,
+            permissionMode: (parent.permissionMode as PermissionMode) || "auto_edits",
+            readOnly: parent.readOnly === 1,
+            providerOptions: parseStringRecord(parent.providerOptionsJson),
+            reuseSession: true,
+          });
+        } catch (err) {
+          this.ctx.logger.warn(
+            { err, taskId, parentRunId: parent.id },
+            "Failed to automatically resume parent run after children settled",
+          );
+        }
+      }
+    });
+  }
+
+  // --- Async Suspend & Resume Decisions ---
+
+  requestDecision(
+    taskId: string,
+    runId: string,
+    input: RequestDecisionInput,
+  ): { decision: DecisionRecord; status: "pending"; instruction: string } {
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run || run.taskId !== taskId) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found in task '${taskId}'`);
+    }
+
+    const decisionId = createPrefixedId("dec");
+    const now = Date.now();
+
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .insert(decisions)
+        .values({
+          id: decisionId,
+          taskId,
+          runId,
+          title: input.title,
+          contextMd: input.contextMd,
+          optionsJson: JSON.stringify(input.options),
+          allowFreeform: input.allowFreeform ? 1 : 0,
+          status: "pending",
+          selectedOption: null,
+          answerText: null,
+          createdAt: now,
+          answeredAt: null,
+        })
+        .run();
+
+      // Leave runs.status as "running" while the turn is still executing; it will transition
+      // cleanly to "waiting_decision" when the ACP turn emits "finished".
+      this.ctx.transitionTaskInTx(taskId, "needs_decision", { updatedAt: now });
+
+      this.ctx.insertEventInTx({
+        taskId,
+        runId,
+        nodeId: run.nodeId,
+        type: "decision.requested",
+        payload: {
+          decisionId,
+          title: input.title,
+          options: input.options,
+        },
+        now,
+      });
+    });
+
+    return {
+      decision: this.getDecision(decisionId),
+      status: "pending",
+      instruction:
+        "Decision card submitted to the human Decision Inbox. End your current turn cleanly; Vael will automatically resume your session with the user's decision.",
+    };
+  }
+
+  getDecision(decisionId: string): DecisionRecord {
+    const row = this.ctx.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!row) throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    return this.mapDecisionRow(row);
+  }
+
+  listDecisions(taskId: string): DecisionRecord[] {
+    const activeRunIds = new Set(
+      this.ctx.db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .all()
+        .map((r) => r.id),
+    );
+    return this.ctx.db
+      .select()
+      .from(decisions)
+      .where(eq(decisions.taskId, taskId))
+      .orderBy(asc(decisions.createdAt))
+      .all()
+      .filter((r) => activeRunIds.has(r.runId))
+      .map((r) => this.mapDecisionRow(r));
+  }
+
+  async respondDecision(
+    decisionId: string,
+    input: RespondDecisionInput,
+  ): Promise<{ decision: DecisionRecord; resumedRun: RunRecord | null }> {
+    const initialDecision = this.ctx.db
+      .select({ taskId: decisions.taskId })
+      .from(decisions)
+      .where(eq(decisions.id, decisionId))
+      .get();
+    if (!initialDecision) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+
+    // Answer atomically under the task lock so concurrent answers cannot both resume the run.
+    const { existing, originalRun } = await this.ctx.withTaskLock(
+      initialDecision.taskId,
+      async () => {
+        const existing = this.ctx.db
+          .select()
+          .from(decisions)
+          .where(eq(decisions.id, decisionId))
+          .get();
+        if (!existing) {
+          throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+        }
+        if (existing.status !== "pending") {
+          throw new VaelError(
+            "CONFLICT",
+            `Decision '${decisionId}' is already '${existing.status}'`,
+          );
+        }
+        if (!input.selectedOption && !input.answerText) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            "Either selectedOption or answerText must be provided",
+          );
+        }
+
+        const originalRun = this.ctx.db
+          .select()
+          .from(runs)
+          .where(eq(runs.id, existing.runId))
+          .get();
+        const now = Date.now();
+
+        this.ctx.uow.run(() => {
+          this.ctx.db
+            .update(decisions)
+            .set({
+              status: "answered",
+              selectedOption: input.selectedOption ?? null,
+              answerText: input.answerText ?? null,
+              answeredAt: now,
+            })
+            .where(eq(decisions.id, decisionId))
+            .run();
+
+          const remainingPending = this.ctx.db
+            .select()
+            .from(decisions)
+            .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
+            .all();
+
+          const taskStatusRow = this.ctx.db
+            .select({ status: tasks.status })
+            .from(tasks)
+            .where(eq(tasks.id, existing.taskId))
+            .get();
+          if (
+            remainingPending.length === 0 &&
+            taskStatusRow &&
+            !isClosedTaskStatus(taskStatusRow.status)
+          ) {
+            this.ctx.transitionTaskInTx(existing.taskId, "active", { updatedAt: now });
+          }
+
+          if (originalRun && originalRun.status === "waiting_decision") {
+            this.ctx.transitionRunInTx(
+              originalRun,
+              "completed",
+              terminalRunPatch("completed", now),
+            );
+          }
+
+          this.ctx.insertEventInTx({
+            taskId: existing.taskId,
+            runId: existing.runId,
+            nodeId: originalRun?.nodeId ?? null,
+            type: "decision.answered",
+            payload: {
+              decisionId,
+              title: existing.title,
+              selectedOption: input.selectedOption ?? null,
+              answerText: input.answerText ?? null,
+            },
+            now,
+          });
+        });
+
+        return { existing, originalRun };
+      },
+    );
+
+    // If the original turn is still winding down (in-process or remote WS node), wait briefly
+    // for graceful exit and cancel it if it stayed open so the resumed run never races it.
+    if (originalRun && isLiveRunStatus(originalRun.status)) {
+      await Promise.race([
+        this.cp.waitForRun(existing.runId).catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+      ]);
+      const latestOriginal = this.ctx.db
+        .select()
+        .from(runs)
+        .where(eq(runs.id, existing.runId))
+        .get();
+      if (latestOriginal && isLiveRunStatus(latestOriginal.status)) {
+        await this.cp.cancelRun(existing.runId);
+      }
+    } else {
+      const pendingPromise = this.cp.activeRunPromises.get(existing.runId);
+      if (pendingPromise) {
+        await pendingPromise;
+      }
+    }
+
+    let resumedRun: RunRecord | null = null;
+    if (originalRun) {
+      const answerLines = [
+        `Human decision for "${existing.title}" (${decisionId}):`,
+        input.selectedOption ? `- Selected option: ${input.selectedOption}` : null,
+        input.answerText ? `- Additional guidance: ${input.answerText}` : null,
+        "",
+        "Please continue the task based on this decision.",
+      ].filter((line): line is string => line !== null);
+
+      resumedRun = await this.cp.startRun(existing.taskId, {
+        parentRunId: originalRun.parentRunId ?? undefined,
+        nodeId: originalRun.nodeId,
+        alias: originalRun.alias,
+        role: originalRun.role as StartRunInput["role"],
+        triggerKind: "decision_resume",
+        agentId: originalRun.agentId,
+        model: originalRun.model,
+        cwdScope: originalRun.cwdScope,
+        prompt: answerLines.join("\n"),
+        permissionMode: (originalRun.permissionMode as PermissionMode) || "auto_edits",
+        providerOptions: parseStringRecord(originalRun.providerOptionsJson),
+        reuseSession: true,
+      });
+    }
+
+    return {
+      decision: this.getDecision(decisionId),
+      resumedRun,
+    };
+  }
+
+  private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {
+    let options: DecisionOption[] = [];
+    try {
+      const parsed = JSON.parse(row.optionsJson) as unknown;
+      if (Array.isArray(parsed)) options = parsed as DecisionOption[];
+    } catch {
+      options = [];
+    }
+    return {
+      id: row.id,
+      taskId: row.taskId,
+      runId: row.runId,
+      title: row.title,
+      contextMd: row.contextMd,
+      options,
+      allowFreeform: row.allowFreeform === 1,
+      status: row.status as DecisionRecord["status"],
+      selectedOption: row.selectedOption,
+      answerText: row.answerText,
+      createdAt: row.createdAt,
+      answeredAt: row.answeredAt,
+    };
+  }
+}

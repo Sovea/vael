@@ -2,7 +2,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
 import {
-  type AgentProfile,
   type ArtifactRecord,
   type AttachmentRecord,
   type CloseTaskInput,
@@ -10,15 +9,11 @@ import {
   type CreateTerminalInput,
   createPrefixedId,
   createTaskId,
-  type DecisionOption,
-  type DecisionRecord,
-  type DelegationPolicy,
   type DiscoveredSkill,
   type ListTaskFilesInput,
   type MarkTaskReadyInput,
   type MountGitStatus,
   type MountTaskRepoInput,
-  type NodeCheckpointMountSpec,
   type NodeCleanupTaskRequest,
   type NodeExecutor,
   type NodeListTaskFilesResult,
@@ -30,7 +25,6 @@ import {
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
-  type OrchestratorReadyAgent,
   type PendingPermissionRequest,
   type PermissionMode,
   type PortLease,
@@ -47,18 +41,10 @@ import {
   type RepoRefEntry,
   type RepoRefsResult,
   type RepoWithLocations,
-  type RequestDecisionInput,
-  type RespondDecisionInput,
   type RespondPermissionInput,
   type RetargetTaskMountInput,
-  type RewindRepoPreview,
-  type RewindRunInput,
-  type RunCheckpointKind,
-  type RunCheckpointRecord,
-  type RunCheckpointRepoSnapshot,
   type RunIndexItem,
   type RunRecord,
-  type RunRewindPreview,
   type RunRole,
   type RunStatus,
   type RunTranscript,
@@ -71,16 +57,12 @@ import {
   type TaskRecord,
   type TaskRepoDiff,
   type TaskRepoRecord,
-  type TaskRewindRecord,
-  type TaskRewindSessionMode,
   type TaskStatus,
   type TerminalSessionRecord,
   TranscriptAccumulator,
-  type UndoRewindPreview,
   type UpdateTaskInput,
   VaelError,
   type VaelEvent,
-  type WaitRunsInput,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
@@ -101,28 +83,16 @@ import {
   processGroups,
   providerSessions,
   repos,
-  runCheckpoints,
   runs,
   taskRepos,
-  taskRewinds,
   tasks,
   type VaelDrizzleDb,
 } from "./db/index.js";
-import {
-  type BuiltProviderHandoff,
-  buildDeltaProviderHandoff,
-  buildFullProviderHandoff,
-  formatTurnHistoryForRead,
-  type HistoryReadField,
-  indexActiveTopLevelTurns,
-  type ProviderHandoffMetadata,
-  paginateHistoryText,
-} from "./handoff.js";
+import type { ProviderHandoffMetadata } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
 import type { CancelRunCommandPayload, StartRunCommandPayload } from "./run-dispatcher.js";
 import {
   canTransitionRun,
-  isClosedTaskStatus,
   isLiveRunStatus,
   isTerminalRunStatus,
   LIVE_RUN_STATUSES,
@@ -133,10 +103,13 @@ import { deriveRunToken, loadOrCreateRunTokenKey } from "./runtime-security.js";
 import type { AgentCatalogService } from "./services/agent-catalog.js";
 import type { AttachmentService } from "./services/attachment-service.js";
 import { ControlPlaneContext } from "./services/context.js";
+import type { DecisionService } from "./services/decision-service.js";
 import type { NodeRegistry } from "./services/node-registry.js";
 import type { OutboxDispatcher } from "./services/outbox-dispatcher.js";
+import type { PromptComposer } from "./services/prompt-composer.js";
 import { createServices, type ServiceRegistry } from "./services/registry.js";
 import type { RepoService } from "./services/repo-service.js";
+import type { RewindService } from "./services/rewind-service.js";
 import {
   ACTIVE_TASK_STATUSES,
   type ControlPlaneOptions,
@@ -179,7 +152,7 @@ export class VaelControlPlane {
 
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
-  private readonly activeRunPromises = new Map<string, Promise<void>>();
+  readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
   private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
@@ -349,7 +322,7 @@ export class VaelControlPlane {
       });
       tx.afterCommit(() => this.releaseRunResources(runId));
     });
-    this.ctx.runDetached(() => this.maybeWakeWaitingParents(row.taskId));
+    this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(row.taskId));
   }
 
   /**
@@ -997,8 +970,10 @@ export class VaelControlPlane {
       .orderBy(asc(runs.createdAt), asc(runs.id))
       .all();
     const totalRuns = allRunRows.length;
-    const taskDecisions = this.listDecisions(taskId);
-    const activeRewinds = options?.summary ? [] : this.listActiveTaskRewinds(taskId);
+    const taskDecisions = this.services.decisions.listDecisions(taskId);
+    const activeRewinds = options?.summary
+      ? []
+      : this.services.rewind.listActiveTaskRewinds(taskId);
 
     if (options?.summary) {
       const activeOrLatestIds = new Set<string>();
@@ -2111,121 +2086,6 @@ export class VaelControlPlane {
     return this.services.agents.listOrchestrationCapabilities(...args);
   }
 
-  buildOrchestratorGuidanceFromCaps(
-    caps: {
-      delegationPolicy: DelegationPolicy;
-      onlineNodeCount: number;
-      profiles: AgentProfile[];
-      readyAgents: OrchestratorReadyAgent[];
-    },
-    currentLead?: { agentId: string; model: string },
-  ): string {
-    if (caps.delegationPolicy === "manual") {
-      return "";
-    }
-
-    const lines: string[] = [`[Vael Orchestrator — Policy: ${caps.delegationPolicy}]`];
-    const multiNode = caps.onlineNodeCount > 1;
-
-    if (caps.delegationPolicy === "same_model") {
-      lines.push(
-        "Delegation is restricted to your current provider and model (cross-model switching is disabled).",
-      );
-      const matchingPresets = currentLead
-        ? caps.profiles.filter(
-            (p) => p.agentId === currentLead.agentId && p.model === currentLead.model,
-          )
-        : caps.profiles;
-      if (matchingPresets.length > 0) {
-        lines.push("Matching Execution Presets:");
-        for (const p of matchingPresets) {
-          const opts = Object.entries(p.providerOptions)
-            .map(([k, v]) => `${k}=${v}`)
-            .join(", ");
-          const specParts = [
-            `${p.agentId}/${p.model}`,
-            opts || null,
-            p.readOnly ? "read-only" : p.permissionMode,
-            multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
-          ].filter(Boolean);
-          const useFor = p.description.trim();
-          lines.push(
-            `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
-          );
-        }
-      }
-      lines.push(
-        "Routing rules:",
-        "- Handle simple linear edits yourself.",
-        '- Delegate via `vael_spawn_run` for context isolation, single-repo scope (`cwdScope: "repos/<slug>"`), or parallel read-only inspection; omit `profileId`/`agentId`/`model` to inherit your current model.',
-        "- Pass `readOnly: true` for exploration, search, and review subtasks (Vael enforces hard read-only permission denial).",
-        "- Call `vael_wait_runs({ runIds })` after spawning parallel children so Vael resumes your session automatically once they finish.",
-      );
-      return lines.join("\n");
-    }
-
-    // Policy: auto
-    if (caps.profiles.length > 0) {
-      lines.push(
-        "Execution Presets (routing hints for delegation — omit profileId to inherit your current model):",
-      );
-      for (const p of caps.profiles) {
-        const opts = Object.entries(p.providerOptions)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(", ");
-        const specParts = [
-          `${p.agentId}/${p.model}`,
-          opts || null,
-          p.readOnly ? "read-only" : p.permissionMode,
-          multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
-        ].filter(Boolean);
-        const useFor = p.description.trim();
-        lines.push(
-          `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
-        );
-      }
-    }
-
-    if (caps.readyAgents.length > 0) {
-      lines.push("Ready Providers & Models:");
-      for (const a of caps.readyAgents) {
-        const modelList =
-          a.models.length > 0
-            ? a.models.slice(0, 6).join(", ") + (a.models.length > 6 ? ", …" : "")
-            : (a.defaultModel ?? "default");
-        const optSummary = a.configOptions
-          .slice(0, 3)
-          .map((opt) => {
-            const vals = opt.options
-              .map((o) => o.value)
-              .slice(0, 5)
-              .join("|");
-            return vals ? `${opt.id}(${vals})` : opt.id;
-          })
-          .join(", ");
-        const details = [
-          `models: ${modelList}`,
-          optSummary ? `options: ${optSummary}` : null,
-          multiNode
-            ? `node: ${a.nodeName}${a.nodeTags.length > 0 ? ` [${a.nodeTags.join(",")}]` : ""}`
-            : null,
-        ].filter(Boolean);
-        lines.push(`- \`${a.agentId}\` (${a.name}; ${details.join("; ")})`);
-      }
-    }
-
-    lines.push(
-      "Routing rules:",
-      '- Default: handle simple linear edits yourself. When delegating purely for context isolation or single-repo parallelism (`cwdScope: "repos/<slug>"`), omit `profileId`/`agentId`/`model` to inherit your current model.',
-      "- Honor explicit user requests for a specific model, preset, or node first.",
-      "- Pass `readOnly: true` (or choose a read-only preset) for exploration, search, and review subtasks — Vael hard-blocks mutating tool permissions on read-only runs.",
-      "- Match effort/speed to task complexity (use a fast/low-effort preset or lower `providerOptions` effort for parallel read-only scans; use high effort for hard debugging or architecture).",
-      "- For independent second-opinion reviews of substantial changes, prefer a read-only preset or ready model from a different provider family (`agentId` different from yours), or match a preset's `useFor` hint / `nodeTags` when applicable.",
-      "- After spawning parallel children via `vael_spawn_run`, call `vael_wait_runs({ runIds })` and end your turn cleanly — Vael resumes your session automatically once all children finish.",
-    );
-
-    return lines.join("\n");
-  }
   getOrchestratorPreview(
     ...args: Parameters<AgentCatalogService["getOrchestratorPreview"]>
   ): ReturnType<AgentCatalogService["getOrchestratorPreview"]> {
@@ -2258,402 +2118,15 @@ export class VaelControlPlane {
     return this.services.attachments.pruneOrphanAttachments(...args);
   }
 
-  // --- Runs & Dual-Layer Provider Context Handoff ---
-
-  private enrichRunsWithAttachmentsForHandoff(taskRunRows: Array<typeof runs.$inferSelect>) {
-    const attMap = this.services.attachments.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
-    return taskRunRows.map((r) => ({
-      ...r,
-      attachments: attMap.get(r.id) ?? [],
-    }));
-  }
-
-  private buildFullHandoffForTask(
-    taskId: string,
-    taskTitle: string,
-    excludeRunId: string,
-  ): BuiltProviderHandoff | null {
-    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-    const taskDecisions = this.db
-      .select()
-      .from(decisions)
-      .where(eq(decisions.taskId, taskId))
-      .orderBy(asc(decisions.createdAt))
-      .all();
-    const taskArtifacts = this.db
-      .select()
-      .from(artifacts)
-      .where(eq(artifacts.taskId, taskId))
-      .orderBy(asc(artifacts.createdAt))
-      .all();
-
-    return buildFullProviderHandoff({
-      taskId,
-      taskTitle,
-      allRuns: enrichedRuns,
-      excludeRunId,
-      mounts: activeMounts,
-      decisions: taskDecisions,
-      artifacts: taskArtifacts,
-      maxChars: this.ctx.handoffMaxChars,
-    });
-  }
-
-  private buildDeltaHandoffForSession(
-    taskId: string,
-    taskTitle: string,
-    syncedUntilSeq: number,
-    excludeRunId: string,
-  ): BuiltProviderHandoff | null {
-    const missedEvents = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
-    if (missedEvents.length === 0) return null;
-    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
-    return buildDeltaProviderHandoff({
-      taskId,
-      taskTitle,
-      syncedUntilSeq,
-      missedEvents,
-      allRuns: enrichedRuns,
-      excludeRunId,
-      maxChars: this.ctx.handoffMaxChars,
-    });
-  }
-
   listTasksForMcp(
-    options: { query?: string; repoSlug?: string; status?: string; limit?: number } = {},
-  ) {
-    const allTasks = this.db.select().from(tasks).orderBy(desc(tasks.updatedAt)).all();
-    const allMounts = this.db
-      .select({
-        taskId: taskRepos.taskId,
-        mountSlug: taskRepos.mountSlug,
-        status: taskRepos.status,
-      })
-      .from(taskRepos)
-      .all();
-    const reposByTask = new Map<string, Set<string>>();
-    for (const m of allMounts) {
-      const set = reposByTask.get(m.taskId) ?? new Set<string>();
-      set.add(m.mountSlug);
-      reposByTask.set(m.taskId, set);
-    }
-
-    const allTopLevelRuns = this.db
-      .select({
-        taskId: runs.taskId,
-      })
-      .from(runs)
-      .where(and(isNull(runs.parentRunId), isNull(runs.supersededByRewindId)))
-      .all();
-    const turnCountByTask = new Map<string, number>();
-    for (const r of allTopLevelRuns) {
-      turnCountByTask.set(r.taskId, (turnCountByTask.get(r.taskId) ?? 0) + 1);
-    }
-
-    const q = options.query?.trim().toLowerCase() ?? "";
-    const repoFilter = options.repoSlug?.trim().toLowerCase() ?? "";
-    const statusFilter = options.status?.trim().toLowerCase() ?? "";
-
-    const filtered = allTasks.filter((t) => {
-      if (statusFilter && t.status.toLowerCase() !== statusFilter) return false;
-      const taskRepoList = [...(reposByTask.get(t.id) ?? [])];
-      if (repoFilter && !taskRepoList.some((slug) => slug.toLowerCase() === repoFilter)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        t.id.toLowerCase().includes(q) ||
-        t.title.toLowerCase().includes(q) ||
-        t.specMd.toLowerCase().includes(q) ||
-        (t.reviewSummaryMd?.toLowerCase().includes(q) ?? false) ||
-        taskRepoList.some((slug) => slug.toLowerCase().includes(q))
-      );
-    });
-
-    const limit = Math.min(50, Math.max(1, Math.floor(options.limit ?? 20)));
-    const slice = filtered.slice(0, limit);
-    return {
-      totalMatching: filtered.length,
-      tasks: slice.map((t) => {
-        const urlPath = `/?task=${encodeURIComponent(t.id)}`;
-        const safeTitle = t.title.replace(/[[\]]/g, "");
-        return {
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          urlPath,
-          link: `[${safeTitle || t.id}](${urlPath})`,
-          repos: [...(reposByTask.get(t.id) ?? [])],
-          turnCount: turnCountByTask.get(t.id) ?? 0,
-          reviewSummaryPreview: t.reviewSummaryMd
-            ? t.reviewSummaryMd.length > 320
-              ? `${t.reviewSummaryMd.slice(0, 317)}...`
-              : t.reviewSummaryMd
-            : null,
-          createdAt: t.createdAt,
-          updatedAt: t.updatedAt,
-        };
-      }),
-    };
+    ...args: Parameters<PromptComposer["listTasksForMcp"]>
+  ): ReturnType<PromptComposer["listTasksForMcp"]> {
+    return this.services.prompts.listTasksForMcp(...args);
   }
-
   readTaskHistory(
-    taskId: string,
-    options: {
-      runId?: string;
-      field?: HistoryReadField;
-      includeTools?: boolean;
-      textOffset?: number;
-      maxChars?: number;
-      limit?: number;
-    } = {},
-  ) {
-    const taskRow = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!taskRow) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    }
-
-    const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
-    const indexed = indexActiveTopLevelTurns(enrichedRuns);
-    const taskUrlPath = `/?task=${encodeURIComponent(taskId)}`;
-    const safeTitle = taskRow.title.replace(/[[\]]/g, "");
-    const taskLink = `[${safeTitle || taskId}](${taskUrlPath})`;
-
-    if (options.runId) {
-      const targetRow = this.db.select().from(runs).where(eq(runs.id, options.runId)).get();
-      if (!targetRow) {
-        throw new VaelError("NOT_FOUND", `Run '${options.runId}' not found`);
-      }
-      if (targetRow.taskId !== taskId) {
-        throw new VaelError("UNAUTHORIZED", "Cannot inspect a run belonging to another task");
-      }
-
-      const targetEnriched = this.enrichRunsWithAttachmentsForHandoff([targetRow])[0] ?? targetRow;
-      const matched =
-        indexed.find((t) => t.run.id === targetRow.id) ??
-        indexActiveTopLevelTurns([targetEnriched])[0];
-      if (!matched) {
-        throw new VaelError("NOT_FOUND", `Run '${options.runId}' has no readable history yet`);
-      }
-      const field: HistoryReadField = options.field ?? "all";
-      const fullText = formatTurnHistoryForRead(matched, {
-        field,
-        includeTools: Boolean(options.includeTools),
-      });
-      const page = paginateHistoryText(fullText, options.textOffset, options.maxChars);
-      const runUrlPath = `/?task=${encodeURIComponent(taskId)}&run=${encodeURIComponent(targetRow.id)}`;
-      return {
-        taskId,
-        taskTitle: taskRow.title,
-        taskStatus: taskRow.status,
-        link: taskLink,
-        runUrlPath,
-        runLink: `[${safeTitle || taskId} · Turn ${matched.turnNumber}](${runUrlPath})`,
-        runId: targetRow.id,
-        turnNumber: matched.turnNumber,
-        agentId: targetRow.agentId,
-        model: targetRow.model,
-        status: targetRow.status,
-        field,
-        ...page,
-      };
-    }
-
-    const taskRepoSlugs = [
-      ...new Set(
-        this.db
-          .select({ mountSlug: taskRepos.mountSlug })
-          .from(taskRepos)
-          .where(eq(taskRepos.taskId, taskId))
-          .all()
-          .map((m) => m.mountSlug),
-      ),
-    ];
-
-    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 50)));
-    const slice = indexed.slice(-limit);
-    return {
-      taskId,
-      taskTitle: taskRow.title,
-      taskStatus: taskRow.status,
-      urlPath: taskUrlPath,
-      link: taskLink,
-      repos: taskRepoSlugs,
-      reviewSummaryMd: taskRow.reviewSummaryMd ?? null,
-      totalTurns: indexed.length,
-      turns: slice.map((t) => ({
-        turnNumber: t.turnNumber,
-        runId: t.run.id,
-        urlPath: `/?task=${encodeURIComponent(taskId)}&run=${encodeURIComponent(t.run.id)}`,
-        agentId: t.run.agentId,
-        model: t.run.model,
-        status: t.run.status,
-        promptPreview:
-          t.run.prompt.length > 160 ? `${t.run.prompt.slice(0, 157)}...` : t.run.prompt,
-        promptChars: t.run.prompt.length,
-        assistantChars: t.assistantText.length,
-        toolCount: t.tools.length,
-        createdAt: t.run.createdAt,
-        endedAt: t.run.endedAt,
-      })),
-    };
-  }
-
-  /**
-   * Detects explicit cross-task references (`@tsk_...` or bare `tsk_YYYYMMDD_xxxxxxxx`)
-   * in the user's prompt so the agent immediately knows their titles/statuses and how to
-   * read them on demand via `vael_read_task_history(taskId=...)`.
-   */
-  private buildReferencedTasksBlock(currentTaskId: string, prompt: string): string | null {
-    if (!prompt.includes("tsk_")) return null;
-    const matches = prompt.match(/(?<![a-zA-Z0-9_])tsk_\d{8}_[a-z0-9]{6,16}\b/g);
-    if (!matches || matches.length === 0) return null;
-
-    const uniqueIds = [...new Set(matches)].filter((id) => id !== currentTaskId).slice(0, 8);
-    if (uniqueIds.length === 0) return null;
-
-    const rows = this.db.select().from(tasks).where(inArray(tasks.id, uniqueIds)).all();
-    if (rows.length === 0) return null;
-
-    const lines = [
-      "[Vael Referenced Tasks]",
-      "The user referenced the following other Vael tasks. Inspect them on demand via MCP tool `vael_read_task_history`:",
-    ];
-    for (const row of rows) {
-      const urlPath = `/?task=${encodeURIComponent(row.id)}`;
-      const safeTitle = row.title.replace(/[[\]]/g, "");
-      lines.push(
-        `- \`${row.id}\` ("${row.title}", status=${row.status}) — call \`vael_read_task_history(taskId="${row.id}")\`; cite in replies as \`[${safeTitle || row.id}](${urlPath})\``,
-      );
-    }
-    return lines.join("\n");
-  }
-
-  /**
-   * Resolves explicit `$skill` references in a user prompt against mounted workspace skills
-   * and the target node's global skills, returning a concise path-reference header so any
-   * ACP agent (Antigravity, Claude Code, Codex, OpenCode, etc.) can read the exact SKILL.md
-   * regardless of provider-specific `$` / `/` syntax or skill-root conventions.
-   */
-  private async buildReferencedSkillsBlock(
-    taskId: string,
-    nodeId: string,
-    cwdScope: string,
-    prompt: string,
-  ): Promise<string | null> {
-    if (!prompt.includes("$")) return null;
-
-    const tokenRegex = /(?<![a-zA-Z0-9_\\])\$([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
-    const referencedTokens: string[] = [];
-    const seenTokens = new Set<string>();
-    for (const match of prompt.matchAll(tokenRegex)) {
-      const token = match[1];
-      if (!token) continue;
-      // Trim trailing punctuation like "." that may end a sentence ("Use $frontend-design.")
-      const cleaned = token.replace(/[._-]+$/, "");
-      if (!cleaned || seenTokens.has(cleaned)) continue;
-      seenTokens.add(cleaned);
-      referencedTokens.push(cleaned);
-    }
-    if (referencedTokens.length === 0) return null;
-
-    const mountRows = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-
-    const repoSkills: Array<{ mountSlug: string; skill: DiscoveredSkill }> = [];
-    for (const m of mountRows) {
-      let parsed: DiscoveredSkill[] = [];
-      try {
-        const raw = JSON.parse(m.discoveredSkillsJson) as unknown;
-        if (Array.isArray(raw)) parsed = raw as DiscoveredSkill[];
-      } catch {
-        parsed = [];
-      }
-      for (const skill of parsed) {
-        repoSkills.push({ mountSlug: m.mountSlug, skill });
-      }
-    }
-
-    const globalSkills = await this.services.agents.listGlobalSkills(nodeId);
-    const scopedRepoSlug = cwdScope.startsWith("repos/")
-      ? cwdScope.slice("repos/".length).split("/")[0] || null
-      : null;
-
-    const formatRepoSkillPath = (mountSlug: string, skill: DiscoveredSkill): string => {
-      const expectedPrefix = `repos/${mountSlug}/`;
-      if (scopedRepoSlug === mountSlug && skill.skillFilePath.startsWith(expectedPrefix)) {
-        return skill.skillFilePath.slice(expectedPrefix.length);
-      }
-      if (cwdScope === "." || cwdScope === "") {
-        return skill.skillFilePath;
-      }
-      return path.join(skill.sourceDir, "SKILL.md");
-    };
-
-    const resolvedLines: string[] = [];
-    const seenPaths = new Set<string>();
-
-    for (const token of referencedTokens) {
-      const lower = token.toLowerCase();
-
-      // 1. Exact namespaced repo skill match (e.g. $zustron--release)
-      const byNamespaced = repoSkills.find(
-        (item) => item.skill.namespacedName.toLowerCase() === lower,
-      );
-      if (byNamespaced) {
-        const filePath = formatRepoSkillPath(byNamespaced.mountSlug, byNamespaced.skill);
-        if (!seenPaths.has(filePath)) {
-          seenPaths.add(filePath);
-          resolvedLines.push(`- \`$${byNamespaced.skill.namespacedName}\`: \`${filePath}\``);
-        }
-        continue;
-      }
-
-      // 2. Bare repo skill match (prefer current cwdScope repo, otherwise unique mounted match)
-      const bareRepoMatches = repoSkills.filter((item) => item.skill.name.toLowerCase() === lower);
-      const scopedMatch = scopedRepoSlug
-        ? bareRepoMatches.find((item) => item.mountSlug === scopedRepoSlug)
-        : undefined;
-      const chosenRepoMatch =
-        scopedMatch ?? (bareRepoMatches.length === 1 ? bareRepoMatches[0] : undefined);
-      if (chosenRepoMatch) {
-        const filePath = formatRepoSkillPath(chosenRepoMatch.mountSlug, chosenRepoMatch.skill);
-        if (!seenPaths.has(filePath)) {
-          seenPaths.add(filePath);
-          resolvedLines.push(`- \`$${token}\`: \`${filePath}\``);
-        }
-        continue;
-      }
-
-      // 3. Exact global skill match on the target execution node
-      const byGlobal = globalSkills.find((gs) => gs.name.toLowerCase() === lower);
-      if (byGlobal) {
-        const filePath = byGlobal.skillFilePath;
-        if (!seenPaths.has(filePath)) {
-          seenPaths.add(filePath);
-          resolvedLines.push(`- \`$${byGlobal.name}\`: \`${filePath}\``);
-        }
-      }
-    }
-
-    if (resolvedLines.length === 0) return null;
-
-    return [
-      "[Vael Referenced Skills]",
-      "The user explicitly referenced the following skill(s). Read each `SKILL.md` file before proceeding:",
-      ...resolvedLines,
-    ].join("\n");
+    ...args: Parameters<PromptComposer["readTaskHistory"]>
+  ): ReturnType<PromptComposer["readTaskHistory"]> {
+    return this.services.prompts.readTaskHistory(...args);
   }
 
   listProviderSessions(taskId: string): ProviderSessionRecord[] {
@@ -2811,7 +2284,7 @@ export class VaelControlPlane {
 
           if (existingSession) {
             resumeProviderSessionId = existingSession.providerSessionId;
-            const delta = this.buildDeltaHandoffForSession(
+            const delta = this.services.prompts.buildDeltaHandoffForSession(
               taskId,
               task.title,
               existingSession.syncedUntilSeq,
@@ -2823,7 +2296,11 @@ export class VaelControlPlane {
             }
           } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
             // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
-            const fullHandoff = this.buildFullHandoffForTask(taskId, task.title, runId);
+            const fullHandoff = this.services.prompts.buildFullHandoffForTask(
+              taskId,
+              task.title,
+              runId,
+            );
             if (fullHandoff) {
               deltaContextMd = fullHandoff.markdown;
               handoffMeta = fullHandoff.metadata;
@@ -3036,16 +2513,6 @@ export class VaelControlPlane {
     return Boolean(row && row.currentDispatchId === dispatchId && !isTerminalRunStatus(row.status));
   }
 
-  private hasPreRunCheckpoint(runId: string): boolean {
-    return Boolean(
-      this.db
-        .select({ id: runCheckpoints.id })
-        .from(runCheckpoints)
-        .where(and(eq(runCheckpoints.runId, runId), eq(runCheckpoints.kind, "pre_run")))
-        .get(),
-    );
-  }
-
   /**
    * Delivers an outbox `start_run` command: prepares the workspace, composes the prompt, mints a
    * fresh run token, and hands the run to its node. Everything is rebuilt from the run row and the
@@ -3132,9 +2599,9 @@ export class VaelControlPlane {
 
     // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
     // can time-travel ("Edit from here") and restore multi-repo workspace state later.
-    if (!input.parentRunId && !this.hasPreRunCheckpoint(runId)) {
+    if (!input.parentRunId && !this.services.rewind.hasPreRunCheckpoint(runId)) {
       try {
-        await this.captureTaskCheckpoint(taskId, runId, "pre_run");
+        await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run");
       } catch (err) {
         this.logger.warn(
           { err, taskId, runId },
@@ -3218,7 +2685,7 @@ export class VaelControlPlane {
       }
       if (!input.parentRunId && settings.delegationPolicy !== "manual") {
         const caps = await this.services.agents.listOrchestrationCapabilities();
-        const guidance = this.buildOrchestratorGuidanceFromCaps(caps, {
+        const guidance = this.services.prompts.buildOrchestratorGuidanceFromCaps(caps, {
           agentId: effectiveAgentId,
           model: effectiveModel,
         });
@@ -3228,7 +2695,7 @@ export class VaelControlPlane {
       }
     }
 
-    const referencedSkillsBlock = await this.buildReferencedSkillsBlock(
+    const referencedSkillsBlock = await this.services.prompts.buildReferencedSkillsBlock(
       taskId,
       nodeId,
       input.cwdScope ?? ".",
@@ -3238,7 +2705,10 @@ export class VaelControlPlane {
       prefixBlocks.push(referencedSkillsBlock);
     }
 
-    const referencedTasksBlock = this.buildReferencedTasksBlock(taskId, input.prompt);
+    const referencedTasksBlock = this.services.prompts.buildReferencedTasksBlock(
+      taskId,
+      input.prompt,
+    );
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
     }
@@ -3322,7 +2792,7 @@ export class VaelControlPlane {
       this.activeRunPromises.set(runId, execPromise);
       void execPromise.finally(() => {
         this.activeRunPromises.delete(runId);
-        this.ctx.runDetached(() => this.maybeWakeWaitingParents(taskId));
+        this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(taskId));
       });
     }
   }
@@ -3405,7 +2875,7 @@ export class VaelControlPlane {
         this.settleFailedRunInTx(current, { message: msg, transcriptJson, now });
         tx.afterCommit(() => this.releaseRunResources(runId));
       });
-      this.ctx.runDetached(() => this.maybeWakeWaitingParents(current.taskId));
+      this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(current.taskId));
     });
   }
 
@@ -3750,7 +3220,7 @@ export class VaelControlPlane {
 
     const taskToWake: string | null = wakeTaskId;
     if (taskToWake) {
-      this.ctx.runDetached(() => this.maybeWakeWaitingParents(taskToWake));
+      this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(taskToWake));
     }
   }
 
@@ -4156,7 +3626,7 @@ export class VaelControlPlane {
       // Wait (outside the task lock) for the first delivery attempt so callers such as rewind can
       // rely on the agent process being stopped when the node is reachable.
       await this.services.outbox.flushNodeOutbox(cancelled.nodeId);
-      this.ctx.runDetached(() => this.maybeWakeWaitingParents(cancelled.taskId));
+      this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(cancelled.taskId));
     }
     return this.getRun(runId);
   }
@@ -4196,1341 +3666,51 @@ export class VaelControlPlane {
     });
   }
 
-  // --- Turn Checkpoints & Time-Travel ("Edit from here" + Multi-Repo Code Rollback) ---
-
-  private mapCheckpointRow(row: typeof runCheckpoints.$inferSelect): RunCheckpointRecord {
-    let reposList: RunCheckpointRepoSnapshot[] = [];
-    try {
-      const parsed = JSON.parse(row.reposJson) as unknown;
-      if (Array.isArray(parsed)) reposList = parsed as RunCheckpointRepoSnapshot[];
-    } catch {
-      reposList = [];
-    }
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      runId: row.runId ?? null,
-      kind: (row.kind as RunCheckpointKind) || "pre_run",
-      repos: reposList,
-      createdAt: row.createdAt,
-    };
+  getRunRewindPreview(
+    ...args: Parameters<RewindService["getRunRewindPreview"]>
+  ): ReturnType<RewindService["getRunRewindPreview"]> {
+    return this.services.rewind.getRunRewindPreview(...args);
   }
-
-  private mapTaskRewindRow(row: typeof taskRewinds.$inferSelect): TaskRewindRecord {
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      targetRunId: row.targetRunId,
-      replacementRunId: row.replacementRunId ?? null,
-      restoredCheckpointId: row.restoredCheckpointId ?? null,
-      safetyCheckpointId: row.safetyCheckpointId ?? null,
-      codeRestored: row.codeRestored === 1,
-      sessionMode: (row.sessionMode as TaskRewindSessionMode) || "context_replay",
-      supersededCount: row.supersededCount ?? 0,
-      undoneAt: row.undoneAt ?? null,
-      createdAt: row.createdAt,
-    };
+  getUndoRewindPreview(
+    ...args: Parameters<RewindService["getUndoRewindPreview"]>
+  ): ReturnType<RewindService["getUndoRewindPreview"]> {
+    return this.services.rewind.getUndoRewindPreview(...args);
   }
-
-  private listActiveTaskRewinds(taskId: string): TaskRewindRecord[] {
-    return this.db
-      .select()
-      .from(taskRewinds)
-      .where(and(eq(taskRewinds.taskId, taskId), isNull(taskRewinds.undoneAt)))
-      .orderBy(asc(taskRewinds.createdAt))
-      .all()
-      .map((r) => this.mapTaskRewindRow(r));
+  rewindFromRun(
+    ...args: Parameters<RewindService["rewindFromRun"]>
+  ): ReturnType<RewindService["rewindFromRun"]> {
+    return this.services.rewind.rewindFromRun(...args);
   }
-
-  private async captureTaskCheckpoint(
-    taskId: string,
-    runId: string | null,
-    kind: RunCheckpointKind,
-  ): Promise<RunCheckpointRecord> {
-    const checkpointId = createPrefixedId("ckpt");
-    const mounted = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-
-    const byNode = new Map<string, NodeCheckpointMountSpec[]>();
-    for (const m of mounted) {
-      const list = byNode.get(m.nodeId) ?? [];
-      list.push({
-        mountId: m.id,
-        mountSlug: m.mountSlug,
-        nodeId: m.nodeId,
-        worktreePath: m.worktreePath,
-        mountKind: (m.mountKind as RepoMountKind) || "worktree",
-        branchName: m.branchName,
-      });
-      byNode.set(m.nodeId, list);
-    }
-
-    const snapshots: RunCheckpointRepoSnapshot[] = [];
-    for (const [nodeId, mounts] of byNode.entries()) {
-      const exec = this.ctx.executors.get(nodeId);
-      if (exec?.captureCheckpoint) {
-        const res = await exec.captureCheckpoint({ taskId, checkpointId, mounts });
-        snapshots.push(...res.repos);
-      } else {
-        for (const m of mounts) {
-          snapshots.push({
-            mountId: m.mountId,
-            mountSlug: m.mountSlug,
-            nodeId: m.nodeId,
-            worktreePath: m.worktreePath,
-            mountKind: m.mountKind,
-            branchName: m.branchName,
-            headSha: null,
-            treeSha: null,
-            snapshotCommitSha: null,
-            refName: null,
-            skippedReason: exec ? "unsupported_node" : "node_offline",
-          });
-        }
-      }
-    }
-
-    const now = Date.now();
-    this.db
-      .insert(runCheckpoints)
-      .values({
-        id: checkpointId,
-        taskId,
-        runId,
-        kind,
-        reposJson: JSON.stringify(snapshots),
-        createdAt: now,
-      })
-      .run();
-
-    return {
-      id: checkpointId,
-      taskId,
-      runId,
-      kind,
-      repos: snapshots,
-      createdAt: now,
-    };
+  undoRewind(
+    ...args: Parameters<RewindService["undoRewind"]>
+  ): ReturnType<RewindService["undoRewind"]> {
+    return this.services.rewind.undoRewind(...args);
   }
-
-  private async restoreCheckpointRecord(checkpoint: RunCheckpointRecord): Promise<void> {
-    const byNode = new Map<string, RunCheckpointRepoSnapshot[]>();
-    for (const snap of checkpoint.repos) {
-      const list = byNode.get(snap.nodeId) ?? [];
-      list.push(snap);
-      byNode.set(snap.nodeId, list);
-    }
-
-    for (const [nodeId, snapshots] of byNode.entries()) {
-      const exec = this.ctx.executors.get(nodeId);
-      if (!exec?.restoreCheckpoint) {
-        const hasGitSnap = snapshots.some((s) => !s.skippedReason && s.treeSha);
-        if (hasGitSnap) {
-          throw new VaelError(
-            "NODE_OFFLINE",
-            `Execution node '${nodeId}' must be online to restore workspace code snapshots`,
-          );
-        }
-        continue;
-      }
-      await exec.restoreCheckpoint({ taskId: checkpoint.taskId, snapshots });
-    }
-  }
-
-  private findPreRunCheckpointForRun(runRow: typeof runs.$inferSelect): RunCheckpointRecord | null {
-    const direct = this.db
-      .select()
-      .from(runCheckpoints)
-      .where(and(eq(runCheckpoints.runId, runRow.id), eq(runCheckpoints.kind, "pre_run")))
-      .orderBy(desc(runCheckpoints.createdAt))
-      .get();
-    if (direct) return this.mapCheckpointRow(direct);
-
-    // Walk retry chain back to root in case target was an attempt inheriting the original turn's checkpoint
-    let currId = runRow.retriedFromRunId;
-    const seen = new Set<string>([runRow.id]);
-    while (currId && !seen.has(currId)) {
-      seen.add(currId);
-      const ckpt = this.db
-        .select()
-        .from(runCheckpoints)
-        .where(and(eq(runCheckpoints.runId, currId), eq(runCheckpoints.kind, "pre_run")))
-        .orderBy(desc(runCheckpoints.createdAt))
-        .get();
-      if (ckpt) return this.mapCheckpointRow(ckpt);
-      const parent = this.db.select().from(runs).where(eq(runs.id, currId)).get();
-      currId = parent?.retriedFromRunId ?? null;
-    }
-    return null;
-  }
-
-  private buildPriorConversationContextMd(
-    taskId: string,
-    priorRuns: Array<typeof runs.$inferSelect>,
-  ): string | null {
-    const topLevelPrior = priorRuns.filter((r) => !r.parentRunId);
-    if (topLevelPrior.length === 0) return null;
-
-    const lines: string[] = [
-      "[Rewound Session Context — Prior conversation before this edited turn]",
-      "The user edited an earlier turn and rewound this task to this point. Use the prior turns below as accurate conversation history:",
-      "",
-    ];
-
-    for (let i = 0; i < topLevelPrior.length; i += 1) {
-      const r = topLevelPrior[i];
-      if (!r) continue;
-      let reply = r.summary ?? "";
-      if (r.transcriptJson) {
-        try {
-          const parsed = JSON.parse(r.transcriptJson) as Partial<RunTranscript>;
-          if (parsed.assistantText) reply = parsed.assistantText;
-        } catch {
-          // Keep summary fallback
-        }
-      }
-      const trimmedPrompt = r.prompt.trim().slice(0, 1200);
-      const trimmedReply = reply.trim().slice(0, 2000);
-      lines.push(`### Prior Turn ${i + 1} (${r.agentId}/${r.model}, ${r.status})`);
-      lines.push(`User: ${trimmedPrompt}`);
-      if (trimmedReply) {
-        lines.push(`Assistant: ${trimmedReply}`);
-      }
-      lines.push("");
-    }
-
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-    if (activeMounts.length > 0) {
-      lines.push(
-        `Currently mounted repositories: ${activeMounts
-          .map((m) =>
-            m.mountKind === "direct"
-              ? `repos/${m.mountSlug} (direct folder)`
-              : `repos/${m.mountSlug} (${m.branchName}${m.baseRef ? ` based on ${m.baseRef}` : ""})`,
-          )
-          .join(", ")}`,
-      );
-    }
-
-    return lines.join("\n").slice(0, 24_000);
-  }
-
-  private async inspectCheckpointRecordDiff(
-    taskId: string,
-    checkpoint: RunCheckpointRecord,
-  ): Promise<{ repos: RewindRepoPreview[]; warnings: string[]; hasCodeChanges: boolean }> {
-    const warnings: string[] = [];
-    const repoPreviews: RewindRepoPreview[] = [];
-
-    const mountedNow = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
-
-    const byNode = new Map<string, RunCheckpointRepoSnapshot[]>();
-    for (const snap of checkpoint.repos) {
-      const list = byNode.get(snap.nodeId) ?? [];
-      list.push(snap);
-      byNode.set(snap.nodeId, list);
-    }
-
-    for (const [nodeId, snapshots] of byNode.entries()) {
-      const exec = this.ctx.executors.get(nodeId);
-      if (exec?.inspectCheckpointDiff) {
-        const diffRes = await exec.inspectCheckpointDiff({ taskId, snapshots });
-        repoPreviews.push(...diffRes.repos);
-      } else {
-        for (const snap of snapshots) {
-          repoPreviews.push({
-            mountSlug: snap.mountSlug,
-            nodeId: snap.nodeId,
-            mountKind: snap.mountKind,
-            hasChanges: false,
-            changedFilesCount: 0,
-            headChanged: false,
-            pushedAheadOfCheckpoint: false,
-            skippedReason: exec ? "unsupported_node" : "node_offline",
-            mountedAfterCheckpoint: false,
-          });
-        }
-      }
-    }
-
-    const snapSlugs = new Set(checkpoint.repos.map((s) => s.mountSlug));
-    for (const m of mountedNow) {
-      if (!snapSlugs.has(m.mountSlug)) {
-        repoPreviews.push({
-          mountSlug: m.mountSlug,
-          nodeId: m.nodeId,
-          mountKind: (m.mountKind as RepoMountKind) || "worktree",
-          hasChanges: false,
-          changedFilesCount: 0,
-          headChanged: false,
-          pushedAheadOfCheckpoint: false,
-          skippedReason: null,
-          mountedAfterCheckpoint: true,
-        });
-        warnings.push(
-          `Repository '${m.mountSlug}' was mounted after this snapshot; it will remain mounted.`,
-        );
-      }
-    }
-
-    for (const r of repoPreviews) {
-      if (r.pushedAheadOfCheckpoint) {
-        warnings.push(
-          `Repository '${r.mountSlug}' has commits already pushed to remote after this snapshot. Rolling back will move your local branch behind remote.`,
-        );
-      }
-      if (r.skippedReason === "non_git") {
-        warnings.push(
-          `Directory '${r.mountSlug}' is not a Git repository; its files cannot be automatically rolled back.`,
-        );
-      } else if (r.skippedReason === "node_offline") {
-        warnings.push(
-          `Node '${r.nodeId}' is currently offline; repository '${r.mountSlug}' cannot be inspected or restored until it reconnects.`,
-        );
-      }
-    }
-
-    return {
-      repos: repoPreviews,
-      warnings,
-      hasCodeChanges: repoPreviews.some((r) => r.hasChanges),
-    };
-  }
-
-  private evaluateRewindUndoEligibility(row: typeof taskRewinds.$inferSelect): {
-    canUndo: boolean;
-    reason: string | null;
-  } {
-    if (row.undoneAt !== null) {
-      return { canUndo: false, reason: `Rewind '${row.id}' has already been undone.` };
-    }
-    const task = this.db.select().from(tasks).where(eq(tasks.id, row.taskId)).get();
-    if (!task || task.status === "completed" || task.status === "killed") {
-      return { canUndo: false, reason: "Cannot undo a rewind on a closed task." };
-    }
-
-    const activeRewinds = this.db
-      .select()
-      .from(taskRewinds)
-      .where(and(eq(taskRewinds.taskId, row.taskId), isNull(taskRewinds.undoneAt)))
-      .orderBy(asc(taskRewinds.createdAt), asc(taskRewinds.id))
-      .all();
-    const latestActiveRewind = activeRewinds.at(-1);
-    if (latestActiveRewind && latestActiveRewind.id !== row.id) {
-      return {
-        canUndo: false,
-        reason: "A newer rewind has already occurred on this task.",
-      };
-    }
-
-    const activeTopLevelRuns = this.db
-      .select()
-      .from(runs)
-      .where(
-        and(
-          eq(runs.taskId, row.taskId),
-          isNull(runs.supersededByRewindId),
-          isNull(runs.parentRunId),
-        ),
-      )
-      .orderBy(asc(runs.createdAt), asc(runs.id))
-      .all();
-
-    const latestTopLevel = activeTopLevelRuns.at(-1);
-    if (row.replacementRunId) {
-      if (!latestTopLevel) {
-        return {
-          canUndo: false,
-          reason: "The replacement turn for this rewind is no longer on the active timeline.",
-        };
-      }
-      const runById = new Map(activeTopLevelRuns.map((r) => [r.id, r]));
-      let cursor: typeof latestTopLevel | undefined = latestTopLevel;
-      let matchesReplacementChain = false;
-      const visited = new Set<string>();
-      while (cursor && !visited.has(cursor.id)) {
-        visited.add(cursor.id);
-        if (cursor.id === row.replacementRunId) {
-          matchesReplacementChain = true;
-          break;
-        }
-        cursor = cursor.retriedFromRunId ? runById.get(cursor.retriedFromRunId) : undefined;
-      }
-      if (!matchesReplacementChain) {
-        return {
-          canUndo: false,
-          reason: "Cannot undo because newer turns have been added after this rewind.",
-        };
-      }
-    } else if (latestTopLevel && latestTopLevel.createdAt >= row.createdAt) {
-      return {
-        canUndo: false,
-        reason: "Cannot undo because newer turns have been added after this rewind.",
-      };
-    }
-
-    return { canUndo: true, reason: null };
-  }
-
-  async getRunRewindPreview(runId: string): Promise<RunRewindPreview> {
-    const target = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!target) {
-      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
-    }
-    if (target.supersededByRewindId) {
-      throw new VaelError("CONFLICT", `Run '${runId}' has already been superseded by a rewind`);
-    }
-    if (target.parentRunId) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "Edit from here is supported on top-level turns only",
-      );
-    }
-
-    const activeRuns = this.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.taskId, target.taskId), isNull(runs.supersededByRewindId)))
-      .orderBy(asc(runs.createdAt), asc(runs.id))
-      .all();
-
-    const targetIndex = activeRuns.findIndex((r) => r.id === target.id);
-    const supersededRuns = targetIndex >= 0 ? activeRuns.slice(targetIndex) : [target];
-    const topLevelUpToTarget = activeRuns
-      .slice(0, targetIndex >= 0 ? targetIndex + 1 : 1)
-      .filter((r) => !r.parentRunId && !r.retriedFromRunId);
-    const turnNumber = Math.max(1, topLevelUpToTarget.length);
-
-    const checkpoint = this.findPreRunCheckpointForRun(target);
-    let warnings: string[] = [];
-    let repoPreviews: RewindRepoPreview[] = [];
-    let hasCodeChanges = false;
-
-    const mountedNow = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, target.taskId), eq(taskRepos.status, "mounted")))
-      .all();
-
-    if (checkpoint) {
-      const inspected = await this.inspectCheckpointRecordDiff(target.taskId, checkpoint);
-      repoPreviews = inspected.repos;
-      warnings = inspected.warnings;
-      hasCodeChanges = inspected.hasCodeChanges;
-    } else if (mountedNow.length > 0) {
-      warnings.push(
-        "No pre-turn code snapshot was recorded for this legacy turn; code files cannot be rolled back automatically.",
-      );
-    }
-
-    const existingSession = this.db
-      .select()
-      .from(providerSessions)
-      .where(
-        and(
-          eq(providerSessions.taskId, target.taskId),
-          eq(providerSessions.nodeId, target.nodeId),
-          eq(providerSessions.alias, target.alias),
-          eq(providerSessions.agentId, target.agentId),
-          eq(providerSessions.model, target.model),
-        ),
-      )
-      .get();
-
-    const sessionMode: TaskRewindSessionMode =
-      target.providerCursorBefore && existingSession ? "acp_fork" : "context_replay";
-
-    return {
-      runId: target.id,
-      taskId: target.taskId,
-      turnNumber,
-      checkpointId: checkpoint?.id ?? null,
-      hasCodeChanges,
-      supersededRunCount: supersededRuns.length,
-      sessionMode,
-      repos: repoPreviews,
-      warnings,
-    };
-  }
-
-  async getUndoRewindPreview(rewindId: string): Promise<UndoRewindPreview> {
-    const row = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Rewind '${rewindId}' not found`);
-    }
-
-    const { canUndo, reason } = this.evaluateRewindUndoEligibility(row);
-    let repos: RewindRepoPreview[] = [];
-    let warnings: string[] = [];
-    let hasCodeChanges = false;
-
-    if (canUndo && row.safetyCheckpointId) {
-      const safetyRow = this.db
-        .select()
-        .from(runCheckpoints)
-        .where(eq(runCheckpoints.id, row.safetyCheckpointId))
-        .get();
-      if (safetyRow) {
-        const inspected = await this.inspectCheckpointRecordDiff(
-          row.taskId,
-          this.mapCheckpointRow(safetyRow),
-        );
-        repos = inspected.repos;
-        warnings = inspected.warnings;
-        hasCodeChanges = inspected.hasCodeChanges;
-      }
-    }
-
-    return {
-      rewindId: row.id,
-      taskId: row.taskId,
-      canUndo,
-      reason,
-      codeRestored: row.codeRestored === 1,
-      hasCodeChanges,
-      repos,
-      warnings,
-    };
-  }
-
-  async rewindFromRun(
-    runId: string,
-    input: RewindRunInput,
-  ): Promise<{ rewind: TaskRewindRecord; run: RunRecord }> {
-    const initialTarget = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!initialTarget) {
-      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
-    }
-
-    return this.ctx.withTaskLock(initialTarget.taskId, async () => {
-      const target = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-      if (!target) {
-        throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
-      }
-      if (target.supersededByRewindId) {
-        throw new VaelError("CONFLICT", `Run '${runId}' has already been superseded by a rewind`);
-      }
-      if (target.parentRunId) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          "Edit from here is supported on top-level turns only",
-        );
-      }
-
-      const task = this.db.select().from(tasks).where(eq(tasks.id, target.taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${target.taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot rewind closed task '${task.id}'`);
-      }
-
-      // 1. Cancel any currently executing runs in this task before mutating workspace/state
-      const liveRuns = this.db
-        .select()
-        .from(runs)
-        .where(
-          and(
-            eq(runs.taskId, task.id),
-            isNull(runs.supersededByRewindId),
-            inArray(runs.status, [...LIVE_RUN_STATUSES]),
-          ),
-        )
-        .all();
-      for (const live of liveRuns) {
-        await this.cancelRun(live.id);
-      }
-
-      // 2. Snapshot current state as a safety net so this rewind is always undoable
-      const safetyCheckpoint = await this.captureTaskCheckpoint(task.id, null, "pre_rewind");
-
-      // 3. Optionally restore the target turn's pre-run multi-repo checkpoint
-      const targetCheckpoint = this.findPreRunCheckpointForRun(target);
-      let codeRestored = false;
-      if (input.restoreCode && targetCheckpoint) {
-        await this.restoreCheckpointRecord(targetCheckpoint);
-        codeRestored = true;
-      }
-
-      const activeRuns = this.db
-        .select()
-        .from(runs)
-        .where(and(eq(runs.taskId, task.id), isNull(runs.supersededByRewindId)))
-        .orderBy(asc(runs.createdAt), asc(runs.id))
-        .all();
-      const targetIndex = activeRuns.findIndex((r) => r.id === target.id);
-      const priorRuns = targetIndex > 0 ? activeRuns.slice(0, targetIndex) : [];
-      const supersededRuns = targetIndex >= 0 ? activeRuns.slice(targetIndex) : [target];
-      const supersededRunIds = supersededRuns.map((r) => r.id);
-
-      const effectiveAgentId = input.agentId?.trim() || target.agentId;
-      const effectiveModel = input.model?.trim() || target.model;
-      const effectiveProfileId = input.profileId ?? target.profileId ?? undefined;
-      const effectivePermissionMode =
-        input.permissionMode ?? ((target.permissionMode as PermissionMode) || "auto_edits");
-      const effectiveProviderOptions =
-        input.providerOptions ?? parseStringRecord(target.providerOptionsJson);
-      const effectiveCwdScope = input.cwdScope ?? target.cwdScope;
-
-      const sameBrain = effectiveAgentId === target.agentId && effectiveModel === target.model;
-      const existingSession = sameBrain
-        ? this.db
-            .select()
-            .from(providerSessions)
-            .where(
-              and(
-                eq(providerSessions.taskId, task.id),
-                eq(providerSessions.nodeId, target.nodeId),
-                eq(providerSessions.alias, target.alias),
-                eq(providerSessions.agentId, effectiveAgentId),
-                eq(providerSessions.model, effectiveModel),
-              ),
-            )
-            .get()
-        : undefined;
-
-      const canAcpFork = Boolean(sameBrain && target.providerCursorBefore && existingSession);
-      const sessionMode: TaskRewindSessionMode = canAcpFork ? "acp_fork" : "context_replay";
-      const priorContextMd = this.buildPriorConversationContextMd(task.id, priorRuns);
-
-      const prevSessions = this.db
-        .select()
-        .from(providerSessions)
-        .where(eq(providerSessions.taskId, task.id))
-        .all();
-
-      const rewindId = createPrefixedId("rw");
-      const now = Date.now();
-
-      this.ctx.uow.run(() => {
-        if (supersededRunIds.length > 0) {
-          this.db
-            .update(runs)
-            .set({
-              supersededByRewindId: rewindId,
-              waitingForRunIdsJson: "[]",
-            })
-            .where(inArray(runs.id, supersededRunIds))
-            .run();
-
-          this.db
-            .update(decisions)
-            .set({ status: "dismissed", answeredAt: now })
-            .where(
-              and(
-                eq(decisions.taskId, task.id),
-                eq(decisions.status, "pending"),
-                inArray(decisions.runId, supersededRunIds),
-              ),
-            )
-            .run();
-        }
-
-        // Clear stale post-rewind provider sessions for this alias when not forking directly
-        if (!canAcpFork) {
-          this.db
-            .delete(providerSessions)
-            .where(
-              and(eq(providerSessions.taskId, task.id), eq(providerSessions.alias, target.alias)),
-            )
-            .run();
-        }
-
-        this.db
-          .insert(taskRewinds)
-          .values({
-            id: rewindId,
-            taskId: task.id,
-            targetRunId: target.id,
-            replacementRunId: null,
-            restoredCheckpointId: codeRestored && targetCheckpoint ? targetCheckpoint.id : null,
-            safetyCheckpointId: safetyCheckpoint.id,
-            codeRestored: codeRestored ? 1 : 0,
-            sessionMode,
-            supersededCount: supersededRunIds.length,
-            prevSessionsJson: JSON.stringify(prevSessions),
-            undoneAt: null,
-            createdAt: now,
-          })
-          .run();
-
-        this.ctx.insertEventInTx({
-          taskId: task.id,
-          runId: target.id,
-          nodeId: target.nodeId,
-          type: "task.rewound",
-          payload: {
-            rewindId,
-            targetRunId: target.id,
-            supersededCount: supersededRunIds.length,
-            codeRestored,
-            sessionMode,
-          },
-          now,
-        });
-      });
-
-      const replacementRun = await this.startRun(
-        task.id,
-        {
-          profileId: effectiveProfileId,
-          nodeId: target.nodeId,
-          alias: target.alias,
-          role: target.role as RunRole,
-          triggerKind: "user",
-          agentId: effectiveAgentId,
-          model: effectiveModel,
-          cwdScope: effectiveCwdScope,
-          prompt: input.prompt,
-          attachmentIds: input.attachmentIds,
-          permissionMode: effectivePermissionMode,
-          providerOptions: effectiveProviderOptions,
-          reuseSession: false,
-        },
-        canAcpFork && existingSession && target.providerCursorBefore
-          ? {
-              forkFromSessionId: existingSession.providerSessionId,
-              forkCursorId: target.providerCursorBefore,
-              forkFallbackContextMd: priorContextMd,
-            }
-          : {
-              initialDeltaContextMd: priorContextMd,
-            },
-      );
-
-      this.db
-        .update(taskRewinds)
-        .set({ replacementRunId: replacementRun.id })
-        .where(eq(taskRewinds.id, rewindId))
-        .run();
-
-      const updatedRewind = this.db
-        .select()
-        .from(taskRewinds)
-        .where(eq(taskRewinds.id, rewindId))
-        .get();
-
-      return {
-        rewind: updatedRewind
-          ? this.mapTaskRewindRow(updatedRewind)
-          : {
-              id: rewindId,
-              taskId: task.id,
-              targetRunId: target.id,
-              replacementRunId: replacementRun.id,
-              restoredCheckpointId: codeRestored && targetCheckpoint ? targetCheckpoint.id : null,
-              safetyCheckpointId: safetyCheckpoint.id,
-              codeRestored,
-              sessionMode,
-              supersededCount: supersededRunIds.length,
-              undoneAt: null,
-              createdAt: now,
-            },
-        run: replacementRun,
-      };
-    });
-  }
-
-  async undoRewind(rewindId: string): Promise<{ rewind: TaskRewindRecord; task: TaskDetail }> {
-    const initial = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
-    if (!initial) {
-      throw new VaelError("NOT_FOUND", `Rewind '${rewindId}' not found`);
-    }
-
-    return this.ctx.withTaskLock(initial.taskId, async () => {
-      const row = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
-      if (!row) {
-        throw new VaelError("NOT_FOUND", `Rewind '${rewindId}' not found`);
-      }
-      const eligibility = this.evaluateRewindUndoEligibility(row);
-      if (!eligibility.canUndo) {
-        throw new VaelError(
-          "CONFLICT",
-          eligibility.reason ?? `Rewind '${rewindId}' cannot be undone`,
-        );
-      }
-
-      // Cancel any currently active runs on this task
-      const liveRuns = this.db
-        .select()
-        .from(runs)
-        .where(
-          and(
-            eq(runs.taskId, row.taskId),
-            isNull(runs.supersededByRewindId),
-            inArray(runs.status, [...LIVE_RUN_STATUSES]),
-          ),
-        )
-        .all();
-      for (const live of liveRuns) {
-        await this.cancelRun(live.id);
-      }
-
-      // Restore the pre-rewind safety checkpoint if code was rolled back OR the replacement run
-      // modified workspace files, ensuring code and conversation never diverge.
-      let restoredCodeOnUndo = false;
-      if (row.safetyCheckpointId) {
-        const safetyRow = this.db
-          .select()
-          .from(runCheckpoints)
-          .where(eq(runCheckpoints.id, row.safetyCheckpointId))
-          .get();
-        if (safetyRow) {
-          const safetyCheckpoint = this.mapCheckpointRow(safetyRow);
-          if (row.codeRestored === 1) {
-            await this.restoreCheckpointRecord(safetyCheckpoint);
-            restoredCodeOnUndo = true;
-          } else {
-            const diff = await this.inspectCheckpointRecordDiff(row.taskId, safetyCheckpoint);
-            if (diff.hasCodeChanges) {
-              await this.restoreCheckpointRecord(safetyCheckpoint);
-              restoredCodeOnUndo = true;
-            }
-          }
-        }
-      }
-
-      const now = Date.now();
-      const undoMarker = `undo_${rewindId}`;
-
-      let savedSessions: Array<typeof providerSessions.$inferSelect> = [];
-      try {
-        const parsed = JSON.parse(row.prevSessionsJson) as unknown;
-        if (Array.isArray(parsed)) {
-          savedSessions = parsed as Array<typeof providerSessions.$inferSelect>;
-        }
-      } catch {
-        savedSessions = [];
-      }
-
-      this.ctx.uow.run(() => {
-        // Archive runs created by or after this rewind
-        const postRewindRuns = this.db
-          .select()
-          .from(runs)
-          .where(and(eq(runs.taskId, row.taskId), isNull(runs.supersededByRewindId)))
-          .all()
-          .filter((r) => r.id === row.replacementRunId || r.createdAt >= row.createdAt);
-
-        if (postRewindRuns.length > 0) {
-          this.db
-            .update(runs)
-            .set({ supersededByRewindId: undoMarker })
-            .where(
-              inArray(
-                runs.id,
-                postRewindRuns.map((r) => r.id),
-              ),
-            )
-            .run();
-        }
-
-        // Restore all runs superseded by this rewind back to the active timeline
-        this.db
-          .update(runs)
-          .set({ supersededByRewindId: null })
-          .where(and(eq(runs.taskId, row.taskId), eq(runs.supersededByRewindId, rewindId)))
-          .run();
-
-        // Restore saved provider_sessions so continuing resumes the original session seamlessly
-        if (savedSessions.length > 0) {
-          this.db.delete(providerSessions).where(eq(providerSessions.taskId, row.taskId)).run();
-          for (const s of savedSessions) {
-            this.db
-              .insert(providerSessions)
-              .values({
-                id: s.id,
-                taskId: s.taskId,
-                nodeId: s.nodeId,
-                alias: s.alias,
-                agentId: s.agentId,
-                model: s.model,
-                providerSessionId: s.providerSessionId,
-                syncedUntilSeq: s.syncedUntilSeq,
-                lastActiveAt: s.lastActiveAt,
-              })
-              .run();
-          }
-        }
-
-        this.db
-          .update(taskRewinds)
-          .set({ undoneAt: now })
-          .where(eq(taskRewinds.id, rewindId))
-          .run();
-
-        this.ctx.insertEventInTx({
-          taskId: row.taskId,
-          runId: row.targetRunId,
-          nodeId: null,
-          type: "task.rewind_undone",
-          payload: {
-            rewindId,
-            targetRunId: row.targetRunId,
-            codeRestored: restoredCodeOnUndo,
-          },
-          now,
-        });
-      });
-
-      const updated = this.db.select().from(taskRewinds).where(eq(taskRewinds.id, rewindId)).get();
-      return {
-        rewind: updated
-          ? this.mapTaskRewindRow(updated)
-          : this.mapTaskRewindRow({ ...row, undoneAt: now }),
-        task: this.getTask(row.taskId),
-      };
-    });
-  }
-
-  // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
-
   waitForRuns(
-    taskId: string,
-    parentRunId: string,
-    input: WaitRunsInput,
-  ): {
-    status: "waiting" | "already_settled";
-    runIds: string[];
-    runs: Array<{
-      id: string;
-      alias: string;
-      profileId: string | null;
-      status: RunStatus;
-      summary: string | null;
-      errorMessage: string | null;
-    }>;
-    instruction: string;
-  } {
-    const uniqueRunIds = [...new Set(input.runIds)];
-    if (uniqueRunIds.includes(parentRunId)) {
-      throw new VaelError("VALIDATION_ERROR", "A run cannot wait on itself");
-    }
-
-    const parent = this.db.select().from(runs).where(eq(runs.id, parentRunId)).get();
-    if (!parent || parent.taskId !== taskId) {
-      throw new VaelError("NOT_FOUND", `Parent run '${parentRunId}' not found in task '${taskId}'`);
-    }
-
-    const targets = this.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.taskId, taskId), inArray(runs.id, uniqueRunIds)))
-      .all();
-
-    if (targets.length !== uniqueRunIds.length) {
-      const found = new Set(targets.map((r) => r.id));
-      const missing = uniqueRunIds.filter((id) => !found.has(id));
-      throw new VaelError(
-        "NOT_FOUND",
-        `Unknown run ID(s) in task '${taskId}': ${missing.join(", ")}`,
-      );
-    }
-
-    const terminal = new Set<string>(["completed", "failed", "cancelled"]);
-    const summaries = targets.map((r) => ({
-      id: r.id,
-      alias: r.alias,
-      profileId: r.profileId ?? null,
-      status: r.status as RunStatus,
-      summary: r.summary,
-      errorMessage: r.errorMessage,
-    }));
-
-    if (targets.every((r) => terminal.has(r.status))) {
-      return {
-        status: "already_settled",
-        runIds: uniqueRunIds,
-        runs: summaries,
-        instruction: "All requested child runs have already settled. You may continue immediately.",
-      };
-    }
-
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      // Record the wait intent without mutating status out of "running".
-      // The run transitions to "waiting_children" only once its ACP turn truly exits ("finished").
-      this.db
-        .update(runs)
-        .set({
-          waitingForRunIdsJson: JSON.stringify(uniqueRunIds),
-          resumeNote: input.note?.trim() || null,
-        })
-        .where(eq(runs.id, parentRunId))
-        .run();
-
-      this.ctx.insertEventInTx({
-        taskId,
-        runId: parentRunId,
-        nodeId: parent.nodeId,
-        type: "run.waiting_children",
-        payload: {
-          runId: parentRunId,
-          waitingForRunIds: uniqueRunIds,
-          note: input.note?.trim() || null,
-        },
-        now,
-      });
-    });
-
-    return {
-      status: "waiting",
-      runIds: uniqueRunIds,
-      runs: summaries,
-      instruction:
-        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.",
-    };
+    ...args: Parameters<DecisionService["waitForRuns"]>
+  ): ReturnType<DecisionService["waitForRuns"]> {
+    return this.services.decisions.waitForRuns(...args);
   }
-
-  private async maybeWakeWaitingParents(taskId: string): Promise<void> {
-    if (!this.sqlite.open) return;
-    await this.ctx.withTaskLock(taskId, async () => {
-      if (!this.sqlite.open) return;
-      const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task || task.status === "completed" || task.status === "killed") return;
-
-      const waitingParents = this.db
-        .select()
-        .from(runs)
-        .where(and(eq(runs.taskId, taskId), eq(runs.status, "waiting_children")))
-        .all();
-
-      const terminal = new Set<string>(["completed", "failed", "cancelled"]);
-
-      for (const parent of waitingParents) {
-        // Wait until the parent's own ACP turn has completely unwound
-        if (this.activeRunPromises.has(parent.id)) continue;
-
-        const waitIds = parseJsonArray(parent.waitingForRunIdsJson);
-        if (waitIds.length === 0) continue;
-
-        const children = this.db
-          .select()
-          .from(runs)
-          .where(and(eq(runs.taskId, taskId), inArray(runs.id, waitIds)))
-          .all();
-        if (children.length < waitIds.length) continue;
-        if (!children.every((c) => terminal.has(c.status))) continue;
-
-        const now = Date.now();
-        let claimed = false;
-
-        this.ctx.uow.run(() => {
-          const fresh = this.db.select().from(runs).where(eq(runs.id, parent.id)).get();
-          if (
-            fresh?.status !== "waiting_children" ||
-            parseJsonArray(fresh.waitingForRunIdsJson).length === 0
-          ) {
-            return;
-          }
-          claimed = true;
-          this.ctx.transitionRunInTx(
-            fresh,
-            "completed",
-            terminalRunPatch("completed", fresh.endedAt ?? now),
-          );
-
-          this.ctx.insertEventInTx({
-            taskId,
-            runId: parent.id,
-            nodeId: parent.nodeId,
-            type: "run.children_settled",
-            payload: {
-              parentRunId: parent.id,
-              settledRunIds: waitIds,
-            },
-            now,
-          });
-        });
-
-        if (!claimed) continue;
-
-        const resultLines = children.map((c) => {
-          const label = c.profileId ? `${c.alias} [profile:${c.profileId}]` : c.alias;
-          const detail =
-            c.status === "failed"
-              ? `ERROR: ${c.errorMessage ?? "unknown error"}`
-              : (c.summary ?? "completed");
-          return `- **${label}** (\`${c.id}\`, ${c.agentId}/${c.model}, cwd=\`${c.cwdScope}\`) → **${c.status}**:\n  ${detail}`;
-        });
-
-        const resumePrompt = [
-          "All delegated child runs you were waiting on have settled:",
-          "",
-          ...resultLines,
-          ...(parent.resumeNote ? ["", `Your continuation note: ${parent.resumeNote}`] : []),
-          "",
-          "Please synthesize these results and continue the task.",
-        ].join("\n");
-
-        try {
-          await this.startRun(taskId, {
-            parentRunId: parent.parentRunId ?? undefined,
-            profileId: parent.profileId ?? undefined,
-            nodeId: parent.nodeId,
-            alias: parent.alias,
-            role: parent.role as RunRole,
-            triggerKind: "child_wakeup",
-            agentId: parent.agentId,
-            model: parent.model,
-            cwdScope: parent.cwdScope,
-            prompt: resumePrompt,
-            permissionMode: (parent.permissionMode as PermissionMode) || "auto_edits",
-            readOnly: parent.readOnly === 1,
-            providerOptions: parseStringRecord(parent.providerOptionsJson),
-            reuseSession: true,
-          });
-        } catch (err) {
-          this.logger.warn(
-            { err, taskId, parentRunId: parent.id },
-            "Failed to automatically resume parent run after children settled",
-          );
-        }
-      }
-    });
-  }
-
-  // --- Async Suspend & Resume Decisions ---
 
   requestDecision(
-    taskId: string,
-    runId: string,
-    input: RequestDecisionInput,
-  ): { decision: DecisionRecord; status: "pending"; instruction: string } {
-    const task = this.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    const run = this.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!run || run.taskId !== taskId) {
-      throw new VaelError("NOT_FOUND", `Run '${runId}' not found in task '${taskId}'`);
-    }
-
-    const decisionId = createPrefixedId("dec");
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.db
-        .insert(decisions)
-        .values({
-          id: decisionId,
-          taskId,
-          runId,
-          title: input.title,
-          contextMd: input.contextMd,
-          optionsJson: JSON.stringify(input.options),
-          allowFreeform: input.allowFreeform ? 1 : 0,
-          status: "pending",
-          selectedOption: null,
-          answerText: null,
-          createdAt: now,
-          answeredAt: null,
-        })
-        .run();
-
-      // Leave runs.status as "running" while the turn is still executing; it will transition
-      // cleanly to "waiting_decision" when the ACP turn emits "finished".
-      this.ctx.transitionTaskInTx(taskId, "needs_decision", { updatedAt: now });
-
-      this.ctx.insertEventInTx({
-        taskId,
-        runId,
-        nodeId: run.nodeId,
-        type: "decision.requested",
-        payload: {
-          decisionId,
-          title: input.title,
-          options: input.options,
-        },
-        now,
-      });
-    });
-
-    return {
-      decision: this.getDecision(decisionId),
-      status: "pending",
-      instruction:
-        "Decision card submitted to the human Decision Inbox. End your current turn cleanly; Vael will automatically resume your session with the user's decision.",
-    };
+    ...args: Parameters<DecisionService["requestDecision"]>
+  ): ReturnType<DecisionService["requestDecision"]> {
+    return this.services.decisions.requestDecision(...args);
   }
-
-  getDecision(decisionId: string): DecisionRecord {
-    const row = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
-    if (!row) throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
-    return this.mapDecisionRow(row);
+  getDecision(
+    ...args: Parameters<DecisionService["getDecision"]>
+  ): ReturnType<DecisionService["getDecision"]> {
+    return this.services.decisions.getDecision(...args);
   }
-
-  listDecisions(taskId: string): DecisionRecord[] {
-    const activeRunIds = new Set(
-      this.db
-        .select({ id: runs.id })
-        .from(runs)
-        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
-        .all()
-        .map((r) => r.id),
-    );
-    return this.db
-      .select()
-      .from(decisions)
-      .where(eq(decisions.taskId, taskId))
-      .orderBy(asc(decisions.createdAt))
-      .all()
-      .filter((r) => activeRunIds.has(r.runId))
-      .map((r) => this.mapDecisionRow(r));
+  listDecisions(
+    ...args: Parameters<DecisionService["listDecisions"]>
+  ): ReturnType<DecisionService["listDecisions"]> {
+    return this.services.decisions.listDecisions(...args);
   }
-
-  async respondDecision(
-    decisionId: string,
-    input: RespondDecisionInput,
-  ): Promise<{ decision: DecisionRecord; resumedRun: RunRecord | null }> {
-    const initialDecision = this.db
-      .select({ taskId: decisions.taskId })
-      .from(decisions)
-      .where(eq(decisions.id, decisionId))
-      .get();
-    if (!initialDecision) {
-      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
-    }
-
-    // Answer atomically under the task lock so concurrent answers cannot both resume the run.
-    const { existing, originalRun } = await this.ctx.withTaskLock(
-      initialDecision.taskId,
-      async () => {
-        const existing = this.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
-        if (!existing) {
-          throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
-        }
-        if (existing.status !== "pending") {
-          throw new VaelError(
-            "CONFLICT",
-            `Decision '${decisionId}' is already '${existing.status}'`,
-          );
-        }
-        if (!input.selectedOption && !input.answerText) {
-          throw new VaelError(
-            "VALIDATION_ERROR",
-            "Either selectedOption or answerText must be provided",
-          );
-        }
-
-        const originalRun = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
-        const now = Date.now();
-
-        this.ctx.uow.run(() => {
-          this.db
-            .update(decisions)
-            .set({
-              status: "answered",
-              selectedOption: input.selectedOption ?? null,
-              answerText: input.answerText ?? null,
-              answeredAt: now,
-            })
-            .where(eq(decisions.id, decisionId))
-            .run();
-
-          const remainingPending = this.db
-            .select()
-            .from(decisions)
-            .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
-            .all();
-
-          const taskStatusRow = this.db
-            .select({ status: tasks.status })
-            .from(tasks)
-            .where(eq(tasks.id, existing.taskId))
-            .get();
-          if (
-            remainingPending.length === 0 &&
-            taskStatusRow &&
-            !isClosedTaskStatus(taskStatusRow.status)
-          ) {
-            this.ctx.transitionTaskInTx(existing.taskId, "active", { updatedAt: now });
-          }
-
-          if (originalRun && originalRun.status === "waiting_decision") {
-            this.ctx.transitionRunInTx(
-              originalRun,
-              "completed",
-              terminalRunPatch("completed", now),
-            );
-          }
-
-          this.ctx.insertEventInTx({
-            taskId: existing.taskId,
-            runId: existing.runId,
-            nodeId: originalRun?.nodeId ?? null,
-            type: "decision.answered",
-            payload: {
-              decisionId,
-              title: existing.title,
-              selectedOption: input.selectedOption ?? null,
-              answerText: input.answerText ?? null,
-            },
-            now,
-          });
-        });
-
-        return { existing, originalRun };
-      },
-    );
-
-    // If the original turn is still winding down (in-process or remote WS node), wait briefly
-    // for graceful exit and cancel it if it stayed open so the resumed run never races it.
-    if (originalRun && isLiveRunStatus(originalRun.status)) {
-      await Promise.race([
-        this.waitForRun(existing.runId).catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
-      ]);
-      const latestOriginal = this.db.select().from(runs).where(eq(runs.id, existing.runId)).get();
-      if (latestOriginal && isLiveRunStatus(latestOriginal.status)) {
-        await this.cancelRun(existing.runId);
-      }
-    } else {
-      const pendingPromise = this.activeRunPromises.get(existing.runId);
-      if (pendingPromise) {
-        await pendingPromise;
-      }
-    }
-
-    let resumedRun: RunRecord | null = null;
-    if (originalRun) {
-      const answerLines = [
-        `Human decision for "${existing.title}" (${decisionId}):`,
-        input.selectedOption ? `- Selected option: ${input.selectedOption}` : null,
-        input.answerText ? `- Additional guidance: ${input.answerText}` : null,
-        "",
-        "Please continue the task based on this decision.",
-      ].filter((line): line is string => line !== null);
-
-      resumedRun = await this.startRun(existing.taskId, {
-        parentRunId: originalRun.parentRunId ?? undefined,
-        nodeId: originalRun.nodeId,
-        alias: originalRun.alias,
-        role: originalRun.role as StartRunInput["role"],
-        triggerKind: "decision_resume",
-        agentId: originalRun.agentId,
-        model: originalRun.model,
-        cwdScope: originalRun.cwdScope,
-        prompt: answerLines.join("\n"),
-        permissionMode: (originalRun.permissionMode as PermissionMode) || "auto_edits",
-        providerOptions: parseStringRecord(originalRun.providerOptionsJson),
-        reuseSession: true,
-      });
-    }
-
-    return {
-      decision: this.getDecision(decisionId),
-      resumedRun,
-    };
+  respondDecision(
+    ...args: Parameters<DecisionService["respondDecision"]>
+  ): ReturnType<DecisionService["respondDecision"]> {
+    return this.services.decisions.respondDecision(...args);
   }
 
   // --- Evidence Artifacts & Ready-for-Review ---
@@ -6210,30 +4390,6 @@ export class VaelControlPlane {
       createdAt: row.createdAt,
       startedAt: row.startedAt,
       endedAt: row.endedAt,
-    };
-  }
-
-  private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {
-    let options: DecisionOption[] = [];
-    try {
-      const parsed = JSON.parse(row.optionsJson) as unknown;
-      if (Array.isArray(parsed)) options = parsed as DecisionOption[];
-    } catch {
-      options = [];
-    }
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      runId: row.runId,
-      title: row.title,
-      contextMd: row.contextMd,
-      options,
-      allowFreeform: row.allowFreeform === 1,
-      status: row.status as DecisionRecord["status"],
-      selectedOption: row.selectedOption,
-      answerText: row.answerText,
-      createdAt: row.createdAt,
-      answeredAt: row.answeredAt,
     };
   }
 

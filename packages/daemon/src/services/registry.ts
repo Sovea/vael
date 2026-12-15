@@ -1,9 +1,12 @@
 import { AgentCatalogService } from "./agent-catalog.js";
 import { AttachmentService } from "./attachment-service.js";
 import type { ControlPlaneContext } from "./context.js";
+import { DecisionService } from "./decision-service.js";
 import { NodeRegistry } from "./node-registry.js";
 import { OutboxDispatcher } from "./outbox-dispatcher.js";
+import { PromptComposer } from "./prompt-composer.js";
 import { RepoService } from "./repo-service.js";
+import { RewindService } from "./rewind-service.js";
 
 /** Every control-plane service, keyed by the accessor used in `this.services.<key>`. */
 export interface ServiceRegistry {
@@ -12,6 +15,9 @@ export interface ServiceRegistry {
   readonly repos: RepoService;
   readonly attachments: AttachmentService;
   readonly outbox: OutboxDispatcher;
+  readonly prompts: PromptComposer;
+  readonly rewind: RewindService;
+  readonly decisions: DecisionService;
 }
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
@@ -21,5 +27,8 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     repos: new RepoService(ctx),
     attachments: new AttachmentService(ctx),
     outbox: new OutboxDispatcher(ctx),
+    prompts: new PromptComposer(ctx),
+    rewind: new RewindService(ctx),
+    decisions: new DecisionService(ctx),
   };
 }

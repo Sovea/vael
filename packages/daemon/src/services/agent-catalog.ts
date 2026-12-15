@@ -841,7 +841,7 @@ export class AgentCatalogService extends ControlPlaneService {
 
   async getOrchestratorPreview(): Promise<OrchestratorPreview> {
     const caps = await this.listOrchestrationCapabilities();
-    const promptPreview = this.cp.buildOrchestratorGuidanceFromCaps(caps);
+    const promptPreview = this.services.prompts.buildOrchestratorGuidanceFromCaps(caps);
     return {
       delegationPolicy: caps.delegationPolicy,
       onlineNodeCount: caps.onlineNodeCount,
