@@ -80,7 +80,7 @@
 
 1. **Control Signaling (Client ↔ Hub & Node ↔ Hub)**: Bidirectional **JSON-RPC 2.0 over WebSocket** with `protocolVersion` handshake, heartbeats, single-socket multiplexing, and idempotency keys (`clientRequestId`). All contracts live in `packages/shared` as Zod schemas (exportable to JSON Schema for future Rust/Go/Swift polyglot nodes or native clients).
 2. **State Sync (Monotonic Event Log)**: Every state write commits atomically with an `events(seq)` row in SQLite; clients reconnect with `hello({ lastSeq })` to replay missed events seamlessly.
-   - **Live run text is a stream, not events.** Agent text deltas never become `events` rows. The hub folds them into the run's in-memory transcript and broadcasts coalesced ops (deltas merged per ~50 ms, tool calls immediately) as transient `vael.runStream` messages carrying a hub-wide increasing `streamSeq`. A client loads `GET /api/runs/:id/live` (`{ transcript, streamSeq }`) and applies only stream messages with a higher `streamSeq`, re-snapshotting after a reconnect. Tool calls remain durable `run.tool_use` / `run.tool_result` events; the settled transcript lives in `runs.transcript_json`.
+   - **Live run text is a stream, not events.** Agent text deltas never become `events` rows. The hub folds them into the run's in-memory transcript and broadcasts coalesced ops (deltas merged per ~50 ms, tool calls immediately) as transient `vael.runStream` messages carrying a hub-wide increasing `streamSeq`. A client loads `GET /api/runs/:id/live` (`{ transcript, streamSeq }`) and applies only stream messages with a higher `streamSeq`, re-snapshotting after a reconnect. Tool calls remain durable `run.tool_use` / `run.tool_result` events, capped at 4 KB (`truncated: true` with a preview; the full input/output stays in the transcript); the settled transcript lives in `runs.transcript_json`, and `run.delta` rows left by older hubs are pruned once it is persisted (migration 021 and every later settle).
 3. **Binary & Large Payload Bypass**: Artifacts and static web assets travel over **HTTP (Hono)**; interactive PTY terminals use a dedicated raw binary WebSocket channel (`/ws/pty/:id`, M3) so high-throughput streams never block control RPCs.
 
 ### Security Boundary (Credentials Never Enter the Sandbox)
@@ -165,6 +165,7 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 - **Migration 007**: Persisted structured `runs.transcript_json` (full assistant text, reasoning text, and tool call inputs/outputs surviving page refreshes and high event volume).
 - **Migration 019**: Hot-path SQLite indexes across `runs`, `decisions`, `task_repos`, `process_groups`, `outbox_commands`, `tasks`, `artifacts`, and leased `port_slots` to eliminate full table scans on task loading, reconciliation, and per-node outbox delivery.
 - **Migration 020**: `run_journal` — append-only crash-recovery journal of live runs (coalesced deltas and tool calls per dispatch), deleted when the run settles.
+- **Migration 021**: One-time prune of `run.delta` events of settled runs whose transcript is persisted.
 
 ---
 

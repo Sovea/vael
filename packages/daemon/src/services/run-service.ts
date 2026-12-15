@@ -60,6 +60,7 @@ import { deriveRunToken, loadOrCreateRunTokenKey } from "../runtime-security.js"
 import { ControlPlaneService } from "./base.js";
 import type { RunIngestionContext, RunTokenClaims, StartRunInternalOptions } from "./support.js";
 import {
+  capToolEventPayload,
   createRunIngestionContext,
   hashRunToken,
   parseJsonArray,
@@ -1492,7 +1493,7 @@ export class RunService extends ControlPlaneService {
             runId,
             nodeId: current.nodeId,
             type: ev.kind === "tool_use" ? "run.tool_use" : "run.tool_result",
-            payload: ev,
+            payload: capToolEventPayload(ev),
             now,
           });
         });

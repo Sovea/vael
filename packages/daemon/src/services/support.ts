@@ -179,3 +179,28 @@ export function deriveTaskTitleFromPrompt(prompt: string): string {
   if (!firstLine) return "";
   return firstLine.length > 72 ? `${firstLine.slice(0, 69).trimEnd()}...` : firstLine;
 }
+
+/** Upper bound for a persisted `run.tool_use` / `run.tool_result` event payload. */
+export const MAX_TOOL_EVENT_PAYLOAD_CHARS = 4_096;
+const TOOL_EVENT_FIELD_PREVIEW_CHARS = 1_800;
+
+function previewToolValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? String(value));
+  if (text.length <= TOOL_EVENT_FIELD_PREVIEW_CHARS) return value;
+  return `${text.slice(0, TOOL_EVENT_FIELD_PREVIEW_CHARS)}…`;
+}
+
+/**
+ * Caps a tool event payload for the `events` log. The full input/output stays in the run's
+ * transcript; an oversized payload keeps a text preview of each field and `truncated: true`.
+ */
+export function capToolEventPayload<T extends { input?: unknown; output?: unknown }>(
+  ev: T,
+): T & { truncated?: true } {
+  if (JSON.stringify(ev).length <= MAX_TOOL_EVENT_PAYLOAD_CHARS) return ev;
+  const capped: T & { truncated?: true } = { ...ev, truncated: true };
+  if ("input" in ev) capped.input = previewToolValue(ev.input);
+  if ("output" in ev) capped.output = previewToolValue(ev.output);
+  return capped;
+}

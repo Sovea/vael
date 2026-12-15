@@ -156,8 +156,15 @@ export class ControlPlaneContext {
       );
     }
     if (!isLiveRunStatus(to)) {
-      // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete.
+      // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete,
+      // and so are `run.delta` events (only runs from before the run stream still have them).
       this.db.delete(runJournal).where(eq(runJournal.runId, run.id)).run();
+      this.sqlite
+        .prepare(
+          `DELETE FROM events WHERE run_id = ? AND type = 'run.delta'
+             AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND transcript_json IS NOT NULL)`,
+        )
+        .run(run.id, run.id);
     }
   }
 

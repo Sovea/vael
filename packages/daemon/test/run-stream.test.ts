@@ -6,6 +6,7 @@ import type { NodeAckRunEventsRequest, RunStreamMessage } from "@vael/shared";
 import { TranscriptAccumulator } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
+import { openVaelDatabase } from "../src/db/index.js";
 
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
@@ -31,6 +32,22 @@ function journalOps(cp: VaelControlPlane, runId: string): Array<Record<string, u
     .prepare("SELECT op_json FROM run_journal WHERE run_id = ? ORDER BY id")
     .all(runId) as Array<{ op_json: string }>;
   return rows.map((row) => JSON.parse(row.op_json) as Record<string, unknown>);
+}
+
+function insertLegacyDelta(cp: VaelControlPlane, taskId: string, runId: string): void {
+  cp.sqlite
+    .prepare(
+      `INSERT INTO events (task_id, run_id, node_id, type, payload_json, created_at)
+       VALUES (?, ?, 'node_local', 'run.delta', '{"channel":"assistant","text":"old"}', ?)`,
+    )
+    .run(taskId, runId, Date.now());
+}
+
+function countDeltaEvents(sqlite: VaelControlPlane["sqlite"], runId: string): number {
+  const row = sqlite
+    .prepare("SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND type = 'run.delta'")
+    .get(runId) as { n: number };
+  return row.n;
 }
 
 function lastNodeEventSeq(cp: VaelControlPlane, runId: string): number {
@@ -258,5 +275,75 @@ describe("Live run stream + run journal", () => {
     expect(interrupted.transcript?.assistantText).toBe("Partial work");
     expect(journalOps(recovered, run.id)).toEqual([]);
     hold.open();
+  });
+
+  it("caps persisted tool event payloads while the transcript keeps the full output", async () => {
+    const task = await cp.createTask({ title: "Big tool output", defaultAgentId: "mock" });
+    const bigOutput = "line of tool output\n".repeat(1_000);
+    mockAdapter.setHandler(async (ctx) => {
+      await ctx.onEvent({ kind: "tool_use", toolCallId: "t1", name: "bash", input: { cmd: "ls" } });
+      await ctx.onEvent({
+        kind: "tool_result",
+        toolCallId: "t1",
+        status: "completed",
+        output: bigOutput,
+      });
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    const finished = await cp.waitForRun(run.id);
+
+    const events = cp.listEvents({ runId: run.id, limit: 100 });
+    const toolUse = events.find((e) => e.type === "run.tool_use");
+    expect(toolUse?.payload.truncated).toBeUndefined();
+    expect(toolUse?.payload.input).toEqual({ cmd: "ls" });
+    const toolResult = events.find((e) => e.type === "run.tool_result");
+    expect(toolResult?.payload.truncated).toBe(true);
+    expect(JSON.stringify(toolResult?.payload).length).toBeLessThanOrEqual(4_096);
+    expect(String(toolResult?.payload.output).startsWith("line of tool output")).toBe(true);
+    expect(finished.transcript?.tools[0]?.output).toBe(bigOutput);
+  });
+
+  it("prunes legacy delta events once a run's transcript is persisted", async () => {
+    const task = await cp.createTask({ title: "Prune", defaultAgentId: "mock" });
+    const hold = createGate();
+    const reached = createGate();
+    mockAdapter.setHandler(async (ctx) => {
+      await ctx.onEvent({ kind: "delta", channel: "assistant", text: "fresh" });
+      reached.open();
+      await hold.promise;
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await reached.promise;
+    // A run that was live across the upgrade still has delta rows from the old hub.
+    insertLegacyDelta(cp, task.id, run.id);
+    expect(countDeltaEvents(cp.sqlite, run.id)).toBe(1);
+    hold.open();
+    await cp.waitForRun(run.id);
+    expect(countDeltaEvents(cp.sqlite, run.id)).toBe(0);
+
+    // Migration 021 removes the delta rows of runs that settled before the upgrade.
+    insertLegacyDelta(cp, task.id, run.id);
+    cp.sqlite.prepare("DELETE FROM _vael_migrations WHERE version = 21").run();
+    cp.stop();
+    const reopened = openVaelDatabase(path.join(dataDir, "vael.db"));
+    try {
+      expect(countDeltaEvents(reopened.sqlite, run.id)).toBe(0);
+    } finally {
+      reopened.close();
+    }
+    cp = buildControlPlane();
+    await cp.start();
   });
 });

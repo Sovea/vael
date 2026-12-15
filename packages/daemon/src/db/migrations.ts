@@ -490,6 +490,21 @@ CREATE TABLE IF NOT EXISTS run_journal (
 CREATE INDEX IF NOT EXISTS run_journal_run_idx ON run_journal(run_id, id);
 `,
   },
+  {
+    version: 21,
+    name: "021_prune_settled_run_deltas",
+    // Live text now streams instead of being stored as `run.delta` events. Settled runs keep their
+    // full transcript in `runs.transcript_json`, which makes their old delta rows redundant.
+    sql: `
+DELETE FROM events
+ WHERE type = 'run.delta'
+   AND run_id IN (
+     SELECT id FROM runs
+      WHERE status NOT IN ('queued', 'starting', 'running')
+        AND transcript_json IS NOT NULL
+   );
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {
