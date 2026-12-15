@@ -54,6 +54,7 @@ import { isTerminalRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import type { MountTaskRepoDetailedResult } from "./support.js";
 import {
+  ACTIVE_TASK_STATUSES,
   deriveTaskTitleFromPrompt,
   normalizeRemoteUrl,
   parseJsonArray,
@@ -248,7 +249,7 @@ export class TaskService extends ControlPlaneService {
 
     if (input.autoStart) {
       const settings = this.services.agents.getSettings();
-      await this.cp.startRun(taskId, {
+      await this.services.runs.startRun(taskId, {
         profileId: initialProfile?.id,
         role: "lead",
         alias: initialProfile?.id ?? "lead",
@@ -368,7 +369,7 @@ export class TaskService extends ControlPlaneService {
         selectedSummaryRows.map((r) => r.id),
       );
       const summaryRuns = selectedSummaryRows.map((r) =>
-        this.cp.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
+        this.services.runs.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
       );
 
       return {
@@ -391,7 +392,7 @@ export class TaskService extends ControlPlaneService {
       selectedRunRows.map((r) => r.id),
     );
     const taskRuns = selectedRunRows.map((r) =>
-      this.cp.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
+      this.services.runs.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
     );
     const hasMoreRuns = totalRuns > selectedRunRows.length;
     const taskArtifacts = this.listArtifacts(taskId);
@@ -399,7 +400,7 @@ export class TaskService extends ControlPlaneService {
     const decisionRunIds = new Set(taskDecisions.map((d) => d.runId));
     const runIndex =
       options?.includeRunIndex || limit !== undefined
-        ? allRunRows.map((r) => this.cp.mapRunIndexRow(r, decisionRunIds.has(r.id)))
+        ? allRunRows.map((r) => this.services.runs.mapRunIndexRow(r, decisionRunIds.has(r.id)))
         : undefined;
 
     return {
@@ -1559,8 +1560,8 @@ export class TaskService extends ControlPlaneService {
         )
         .all();
       for (const r of liveRuns) {
-        this.cp.clearPendingPermissionsForRun(r.id);
-        this.cp.revokeTokensForRun(r.id);
+        this.services.runs.clearPendingPermissionsForRun(r.id);
+        this.services.runs.revokeTokensForRun(r.id);
         const exec = this.ctx.executors.get(r.nodeId);
         if (exec) {
           await exec.cancelRun(r.id);
@@ -1591,7 +1592,7 @@ export class TaskService extends ControlPlaneService {
       const cleanupNodeIds = this.ctx.uow.run((tx) => {
         tx.afterCommit(() => {
           for (const liveRun of liveRuns) {
-            this.cp.releaseRunResources(liveRun.id);
+            this.services.runs.releaseRunResources(liveRun.id);
           }
         });
         this.ctx.transitionTaskInTx(taskId, input.mode, { closedAt: now, updatedAt: now });
@@ -1600,9 +1601,9 @@ export class TaskService extends ControlPlaneService {
         for (const liveRun of liveRuns) {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, liveRun.id)).get();
           if (!fresh || isTerminalRunStatus(fresh.status)) continue;
-          const existingCtx = this.cp.runContexts.get(fresh.id);
+          const existingCtx = this.services.runs.runContexts.get(fresh.id);
           const transcriptJson = existingCtx
-            ? this.cp.buildTranscriptJson(existingCtx)
+            ? this.services.runs.buildTranscriptJson(existingCtx)
             : fresh.transcriptJson;
           this.ctx.transitionRunInTx(fresh, "cancelled", {
             ...terminalRunPatch("cancelled", now),
@@ -1864,5 +1865,83 @@ export class TaskService extends ControlPlaneService {
       metadata: parseJsonRecord(row.metadataJson),
       createdAt: row.createdAt,
     };
+  }
+
+  // --- Crash Recovery Reconciliation ---
+
+  async reconcileNode(nodeId = this.ctx.localNodeId) {
+    const executor = this.services.nodes.getOnlineExecutor(nodeId);
+
+    const activeTasks = this.ctx.db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(inArray(tasks.status, ACTIVE_TASK_STATUSES))
+      .all();
+    const activeTaskIds = activeTasks.map((t) => t.id);
+
+    const alivePgs = this.ctx.db
+      .select()
+      .from(processGroups)
+      .where(and(eq(processGroups.nodeId, nodeId), eq(processGroups.alive, 1)))
+      .all();
+
+    const knownNodeRepos = this.ctx.db
+      .select()
+      .from(nodeRepos)
+      .where(eq(nodeRepos.nodeId, nodeId))
+      .all()
+      .map((nr) => ({
+        repoId: nr.repoId,
+        sourceGitDir: nr.localPath ?? nr.barePath ?? "",
+      }))
+      .filter((r) => r.sourceGitDir.length > 0);
+
+    const result = await executor.reconcile({
+      activeTaskIds,
+      trackedPgids: alivePgs.map((p) => ({
+        id: p.id,
+        taskId: p.taskId,
+        pgid: p.pgid,
+      })),
+      knownRepos: knownNodeRepos,
+    });
+
+    const now = Date.now();
+
+    this.ctx.uow.run(() => {
+      if (result.deadProcessGroupIds.length > 0) {
+        this.ctx.db
+          .update(processGroups)
+          .set({ alive: 0, endedAt: now })
+          .where(inArray(processGroups.id, result.deadProcessGroupIds))
+          .run();
+      }
+
+      const allLeased = this.ctx.db
+        .select()
+        .from(portSlots)
+        .where(eq(portSlots.nodeId, nodeId))
+        .all()
+        .filter((s) => s.taskId !== null);
+      const activeSet = new Set(activeTaskIds);
+      for (const slot of allLeased) {
+        if (slot.taskId && !activeSet.has(slot.taskId)) {
+          this.ctx.db
+            .update(portSlots)
+            .set({ taskId: null, leasedAt: null })
+            .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.slotId, slot.slotId)))
+            .run();
+        }
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId,
+        type: "node.reconciled",
+        payload: result,
+        now,
+      });
+    });
+
+    return result;
   }
 }

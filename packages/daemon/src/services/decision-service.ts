@@ -134,7 +134,7 @@ export class DecisionService extends ControlPlaneService {
 
       for (const parent of waitingParents) {
         // Wait until the parent's own ACP turn has completely unwound
-        if (this.cp.activeRunPromises.has(parent.id)) continue;
+        if (this.services.runs.activeRunPromises.has(parent.id)) continue;
 
         const waitIds = parseJsonArray(parent.waitingForRunIdsJson);
         if (waitIds.length === 0) continue;
@@ -199,7 +199,7 @@ export class DecisionService extends ControlPlaneService {
         ].join("\n");
 
         try {
-          await this.cp.startRun(taskId, {
+          await this.services.runs.startRun(taskId, {
             parentRunId: parent.parentRunId ?? undefined,
             profileId: parent.profileId ?? undefined,
             nodeId: parent.nodeId,
@@ -419,7 +419,7 @@ export class DecisionService extends ControlPlaneService {
     // for graceful exit and cancel it if it stayed open so the resumed run never races it.
     if (originalRun && isLiveRunStatus(originalRun.status)) {
       await Promise.race([
-        this.cp.waitForRun(existing.runId).catch(() => undefined),
+        this.services.runs.waitForRun(existing.runId).catch(() => undefined),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
       ]);
       const latestOriginal = this.ctx.db
@@ -428,10 +428,10 @@ export class DecisionService extends ControlPlaneService {
         .where(eq(runs.id, existing.runId))
         .get();
       if (latestOriginal && isLiveRunStatus(latestOriginal.status)) {
-        await this.cp.cancelRun(existing.runId);
+        await this.services.runs.cancelRun(existing.runId);
       }
     } else {
-      const pendingPromise = this.cp.activeRunPromises.get(existing.runId);
+      const pendingPromise = this.services.runs.activeRunPromises.get(existing.runId);
       if (pendingPromise) {
         await pendingPromise;
       }
@@ -447,7 +447,7 @@ export class DecisionService extends ControlPlaneService {
         "Please continue the task based on this decision.",
       ].filter((line): line is string => line !== null);
 
-      resumedRun = await this.cp.startRun(existing.taskId, {
+      resumedRun = await this.services.runs.startRun(existing.taskId, {
         parentRunId: originalRun.parentRunId ?? undefined,
         nodeId: originalRun.nodeId,
         alias: originalRun.alias,

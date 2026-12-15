@@ -30,7 +30,7 @@ export class NodeRegistry extends ControlPlaneService {
         .all()
         .filter((r) => !undelivered.has(r.id));
       for (const r of orphaned) {
-        this.cp.markRunInterrupted(
+        this.services.runs.markRunInterrupted(
           r.id,
           reason,
           reason === "node_disconnected"

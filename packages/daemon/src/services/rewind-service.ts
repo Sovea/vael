@@ -539,7 +539,7 @@ export class RewindService extends ControlPlaneService {
         )
         .all();
       for (const live of liveRuns) {
-        await this.cp.cancelRun(live.id);
+        await this.services.runs.cancelRun(live.id);
       }
 
       // 2. Snapshot current state as a safety net so this rewind is always undoable
@@ -674,7 +674,7 @@ export class RewindService extends ControlPlaneService {
         });
       });
 
-      const replacementRun = await this.cp.startRun(
+      const replacementRun = await this.services.runs.startRun(
         task.id,
         {
           profileId: effectiveProfileId,
@@ -771,7 +771,7 @@ export class RewindService extends ControlPlaneService {
         )
         .all();
       for (const live of liveRuns) {
-        await this.cp.cancelRun(live.id);
+        await this.services.runs.cancelRun(live.id);
       }
 
       // Restore the pre-rewind safety checkpoint if code was rolled back OR the replacement run

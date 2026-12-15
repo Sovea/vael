@@ -158,7 +158,9 @@ describe("P0 lifecycle correctness (locks, outbox recovery, dispatch gaps, termi
     });
     await waitUntil(() => cp.getRun(lead.id).status === "running");
 
-    const tokensBefore = (cp as unknown as { runTokens: Map<string, unknown> }).runTokens.size;
+    const tokensBefore = (
+      cp as unknown as { services: { runs: { runTokens: Map<string, unknown> } } }
+    ).services.runs.runTokens.size;
     await expect(
       cp.startRun(task.id, {
         agentId: "mock",
@@ -169,7 +171,9 @@ describe("P0 lifecycle correctness (locks, outbox recovery, dispatch gaps, termi
         providerOptions: {},
       }),
     ).rejects.toThrow("still");
-    const tokensAfter = (cp as unknown as { runTokens: Map<string, unknown> }).runTokens.size;
+    const tokensAfter = (
+      cp as unknown as { services: { runs: { runTokens: Map<string, unknown> } } }
+    ).services.runs.runTokens.size;
     expect(tokensAfter).toBe(tokensBefore);
 
     release();

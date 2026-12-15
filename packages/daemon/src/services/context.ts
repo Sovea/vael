@@ -2,10 +2,11 @@ import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/share
 import { stripMarkdownToPlainText, VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
-import { and, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gt } from "drizzle-orm";
 import pino, { type Logger } from "pino";
 import type { VaelControlPlane } from "../control-plane.js";
 import {
+  events,
   openVaelDatabase,
   runs,
   tasks,
@@ -20,6 +21,7 @@ import type { UowEventInput } from "../uow.js";
 import { UnitOfWork } from "../uow.js";
 import type { ServiceRegistry } from "./registry.js";
 import type { ControlPlaneOptions, EventListener, TransientListener } from "./support.js";
+import { parseJsonRecord } from "./support.js";
 
 export interface ControlPlaneContextOptions extends ControlPlaneOptions {
   mcpBinPath: string;
@@ -227,7 +229,7 @@ export class ControlPlaneContext {
     const decisionRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM tasks WHERE status = 'needs_decision'")
       .get() as { cnt: number } | undefined;
-    return (decisionRow?.cnt ?? 0) + this.cp.pendingPermissions.size;
+    return (decisionRow?.cnt ?? 0) + this.services.runs.pendingPermissions.size;
   }
 
   dispatchPushAsync(payload: PushNotificationPayload): void {
@@ -297,5 +299,50 @@ export class ControlPlaneContext {
       .prepare("SELECT MAX(seq) as maxSeq FROM events WHERE task_id = ?")
       .get(taskId) as { maxSeq: number | null } | undefined;
     return row?.maxSeq ?? 0;
+  }
+
+  // --- Event Log Query ---
+
+  listEvents(
+    opts: {
+      sinceSeq?: number;
+      taskId?: string;
+      runId?: string;
+      tail?: boolean;
+      limit?: number;
+    } = {},
+  ): VaelEvent[] {
+    const sinceSeq = opts.sinceSeq ?? 0;
+    const maxLimit = opts.runId ? 2000 : 1000;
+    const limit = Math.max(1, Math.min(opts.limit ?? 200, maxLimit));
+    const conditions = [gt(events.seq, sinceSeq)];
+    if (opts.taskId) {
+      conditions.push(eq(events.taskId, opts.taskId));
+    }
+    if (opts.runId) {
+      conditions.push(eq(events.runId, opts.runId));
+    }
+
+    const rows = this.db
+      .select()
+      .from(events)
+      .where(and(...conditions))
+      .orderBy(opts.tail ? desc(events.seq) : asc(events.seq))
+      .limit(limit)
+      .all();
+
+    if (opts.tail) {
+      rows.reverse();
+    }
+
+    return rows.map((row) => ({
+      seq: row.seq,
+      taskId: row.taskId,
+      runId: row.runId,
+      nodeId: row.nodeId,
+      type: row.type,
+      payload: parseJsonRecord(row.payloadJson),
+      createdAt: row.createdAt,
+    }));
   }
 }

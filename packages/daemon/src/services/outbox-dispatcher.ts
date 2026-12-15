@@ -143,9 +143,13 @@ export class OutboxDispatcher extends ControlPlaneService {
       .run();
     if (cmd.commandType !== "start_run" || !cmd.runId || !cmd.dispatchId) return;
     if (error !== null) {
-      this.cp.recordDispatchError(cmd.runId, error);
+      this.services.runs.recordDispatchError(cmd.runId, error);
     }
-    await this.cp.failRunIfCurrent(cmd.runId, cmd.dispatchId, `Run dispatch failed: ${message}`);
+    await this.services.runs.failRunIfCurrent(
+      cmd.runId,
+      cmd.dispatchId,
+      `Run dispatch failed: ${message}`,
+    );
   }
 
   /** Run ids whose `start_run` has not been accepted by their node yet. */

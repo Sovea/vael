@@ -189,7 +189,7 @@ export class PromptComposer extends ControlPlaneService {
     syncedUntilSeq: number,
     excludeRunId: string,
   ): BuiltProviderHandoff | null {
-    const missedEvents = this.cp.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
+    const missedEvents = this.ctx.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
     if (missedEvents.length === 0) return null;
     const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
     const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);

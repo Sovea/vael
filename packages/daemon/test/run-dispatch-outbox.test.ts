@@ -221,10 +221,11 @@ describe("Run dispatch through the transactional outbox (start_run / cancel_run)
     const dispatchId = cp.authenticateRunToken(seenToken).dispatchId;
 
     const derive = (plane: VaelControlPlane, runId: string, dsp: string) =>
-      (plane as unknown as { runTokenFor: (r: string, d: string) => string }).runTokenFor(
-        runId,
-        dsp,
-      );
+      (
+        plane as unknown as {
+          services: { runs: { runTokenFor: (r: string, d: string) => string } };
+        }
+      ).services.runs.runTokenFor(runId, dsp);
     // A redelivery of the same dispatch hands out the very same token...
     expect(derive(cp, run.id, dispatchId)).toBe(seenToken);
     // ...while a different dispatch gets a different one.
