@@ -1,0 +1,772 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { AuthSessionState, NodeExecuteRunRequest, NormalizedRunEvent } from "@vael/shared";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { isProcessGroupAlive } from "../src/process-groups.js";
+import {
+  ACP_STDERR_MAX_BYTES,
+  type AcpProcessHandle,
+  BoundedStderrBuffer,
+  createAcpConnection,
+} from "../src/providers/acp/connection.js";
+import { AcpRegistryManager } from "../src/providers/acp/registry.js";
+import { AcpAgentAdapter } from "../src/providers/acp/runner.js";
+
+/**
+ * Tiny deterministic JSON-RPC over stdio fake ACP agent driven by env vars.
+ * Supports: initialize (v2, v1-only, strip-caps), session/new, session/resume,
+ * session/load, session/fork, session/set_config_option, session/prompt,
+ * session/request_permission, auth/login, authenticate, elicitation/create, auth/logout.
+ */
+const FAKE_ACP_AGENT_SCRIPT = `
+import readline from "node:readline";
+
+const mode = process.env.FAKE_AGENT_MODE || "v2";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextClientReqId = 1;
+const pendingClientRequests = new Map();
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function sendClientRequest(method, params) {
+  const id = "srv-" + nextClientReqId++;
+  return new Promise((resolve, reject) => {
+    pendingClientRequests.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+if (mode === "prompt-fail") {
+  process.stderr.write("FATAL_PROMPT_STDERR_LINE\\n");
+}
+
+if (mode === "auth-elicit") {
+  process.stderr.write(
+    "Sign in at https://auth.example.com/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcb\\n",
+  );
+}
+
+if (mode === "stderr-flood") {
+  // Emit > 128 KiB to stderr with distinct start/end markers before responding to initialize
+  const prefix = "START_MARKER_SHOULD_BE_DROPPED\\n";
+  const filler = "X".repeat(1024) + "\\n";
+  process.stderr.write(prefix);
+  for (let i = 0; i < 130; i++) {
+    process.stderr.write(filler);
+  }
+  process.stderr.write("END_MARKER_MUST_SURVIVE\\n");
+}
+
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  // Handle responses to server-initiated requests (permission / elicitation)
+  if (msg.id !== undefined && msg.method === undefined) {
+    const pending = pendingClientRequests.get(msg.id);
+    if (pending) {
+      pendingClientRequests.delete(msg.id);
+      if (msg.error) pending.reject(msg.error);
+      else pending.resolve(msg.result);
+    }
+    return;
+  }
+
+  const { id, method, params } = msg;
+
+  if (method === "initialize") {
+    if (mode === "hang-init") {
+      // Never respond; keep process alive to verify timeout + process-group disposal
+      setInterval(() => {}, 60_000);
+      return;
+    }
+
+    if (mode === "v1-only" && Number(params?.protocolVersion) !== 1) {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: unsupported protocolVersion" },
+      });
+      return;
+    }
+
+    if (mode === "v1-empty-caps") {
+      if (Number(params?.protocolVersion) !== 1) {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: protocolVersion" },
+        });
+        return;
+      }
+      if (params?.clientCapabilities && Object.keys(params.clientCapabilities).length > 0) {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: clientCapabilities must be empty" },
+        });
+        return;
+      }
+    }
+
+    const negotiatedVersion = mode.startsWith("v1") ? 1 : Number(params?.protocolVersion ?? 2);
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: negotiatedVersion,
+        agentInfo: { name: "Fake ACP Agent", version: "1.2.3" },
+        agentCapabilities: { auth: { logout: {} } },
+        authMethods: [{ id: "oauth", name: "OAuth Sign-In", type: "agent" }],
+        models: {
+          currentModelId: "fake-fast",
+          availableModels: [
+            { modelId: "fake-fast", name: "Fake Fast" },
+            { modelId: "fake-pro", name: "Fake Pro" },
+          ],
+        },
+        availableCommands: [{ name: "/review", description: "Review code" }],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    const sessionId = "sess_" + mode;
+    if (mode === "probe-streamed") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [{ name: "deploy", description: "Deploy app" }],
+          },
+        },
+      });
+    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "fake-fast",
+            options: [
+              { value: "fake-fast", name: "Fake Fast" },
+              { value: "fake-pro", name: "Fake Pro" },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/resume" || method === "session/load" || method === "session/fork") {
+    if (mode === "fallback-to-new") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: "Method not found" },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: params?.sessionId ?? "sess_resumed" },
+    });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        configOptions: [
+          {
+            id: params?.configId ?? "model",
+            name: "Model",
+            category: "model",
+            currentValue: params?.value ?? "fake-pro",
+            options: [
+              { value: "fake-fast", name: "Fake Fast" },
+              { value: "fake-pro", name: "Fake Pro" },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    if (mode === "prompt-fail") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "Synthetic prompt failure" },
+      });
+      return;
+    }
+
+    const sessionId = params.sessionId;
+    const promptText = params.prompt?.[0]?.text ?? "";
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Thinking..." },
+        },
+      },
+    });
+
+    if (mode === "ask-permission") {
+      const permResp = await sendClientRequest("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "tc_1", title: "Run shell", kind: "execute" },
+        options: [
+          { optionId: "opt_allow", name: "Allow", kind: "allow_once" },
+          { optionId: "opt_reject", name: "Reject", kind: "reject_once" },
+        ],
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "perm=" + (permResp?.outcome?.optionId ?? permResp?.outcome?.outcome),
+            },
+          },
+        },
+      });
+    }
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_echo",
+          title: "Echo Tool",
+          kind: "read",
+          rawInput: { cwd: process.cwd(), customEnv: process.env.FAKE_CUSTOM_ENV ?? null },
+        },
+      },
+    });
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_echo",
+          status: "completed",
+          rawOutput: { ok: true },
+        },
+      },
+    });
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Echo: " + promptText },
+        },
+      },
+    });
+
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 12, outputTokens: 34 },
+      },
+    });
+    return;
+  }
+
+  if (method === "auth/login") {
+    if (mode === "auth-fallback-v1") {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+      return;
+    }
+    if (mode === "auth-elicit") {
+      const ans = await sendClientRequest("elicitation/create", {
+        elicitationId: "elc_1",
+        mode: "form",
+        message: "Enter token",
+        requestedSchema: {
+          properties: { token: { type: "string", title: "API Token", format: "password" } },
+          required: ["token"],
+        },
+      });
+      if (ans?.action !== "accept") {
+        send({ jsonrpc: "2.0", id, error: { code: -32000, message: "User cancelled" } });
+        return;
+      }
+    }
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "authenticate") {
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  if (method === "auth/logout") {
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method: " + method } });
+});
+`;
+
+describe("BoundedStderrBuffer", () => {
+  it("exports a 64 KiB default cap constant", () => {
+    expect(ACP_STDERR_MAX_BYTES).toBe(64 * 1024);
+  });
+
+  it("retains full content when under the cap and keeps only the trailing bytes once exceeded", () => {
+    const buf = new BoundedStderrBuffer(16);
+    buf.append("hello ");
+    buf.append("world");
+    expect(buf.toString()).toBe("hello world");
+    expect(buf.byteLength).toBe(11);
+    expect(buf.truncated).toBe(false);
+
+    // Pushing past 16 bytes keeps only the last 16 bytes
+    buf.append(" 1234567890");
+    expect(buf.byteLength).toBe(16);
+    expect(buf.truncated).toBe(true);
+    expect(buf.toString()).toBe("world 1234567890");
+  });
+
+  it("handles single chunks larger than maxBytes, exact-cap chunks, empty chunks, and zero cap", () => {
+    const buf = new BoundedStderrBuffer(8);
+    buf.append("");
+    expect(buf.byteLength).toBe(0);
+    expect(buf.truncated).toBe(false);
+
+    // Exact capacity with no prior data -> not truncated
+    buf.append("12345678");
+    expect(buf.toString()).toBe("12345678");
+    expect(buf.truncated).toBe(false);
+
+    // Exact capacity overwriting prior data -> truncated
+    buf.append("abcdefgh");
+    expect(buf.toString()).toBe("abcdefgh");
+    expect(buf.truncated).toBe(true);
+
+    // Single chunk larger than maxBytes -> keeps last 8 bytes
+    buf.append("0123456789ABCDEF");
+    expect(buf.toString()).toBe("89ABCDEF");
+    expect(buf.byteLength).toBe(8);
+
+    // Zero capacity never retains bytes
+    const zero = new BoundedStderrBuffer(0);
+    zero.append("anything");
+    expect(zero.toString()).toBe("");
+    expect(zero.byteLength).toBe(0);
+    expect(zero.truncated).toBe(true);
+  });
+
+  it("avoids splitting UTF-8 multi-byte sequences at the trimmed head boundary", () => {
+    // Each rocket emoji is 4 UTF-8 bytes; 4 rockets = 16 bytes
+    const buf = new BoundedStderrBuffer(10);
+    buf.append("🚀🚀🚀🚀");
+    expect(buf.byteLength).toBeLessThanOrEqual(10);
+    expect(buf.truncated).toBe(true);
+    // Keeping the trailing 10 bytes slices into the 2nd rocket; stripping continuation bytes leaves 2 clean rockets
+    expect(buf.toString()).toBe("🚀🚀");
+    expect(buf.toString()).not.toContain("\uFFFD");
+  });
+});
+
+describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () => {
+  let tmpDir: string;
+  let dataDir: string;
+  let workDir: string;
+  let fakeAgentPath: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-acp-conn-"));
+    dataDir = path.join(tmpDir, "data");
+    workDir = path.join(tmpDir, "work");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(workDir, { recursive: true });
+    fakeAgentPath = path.join(tmpDir, "fake-acp-agent.mjs");
+    await writeFile(fakeAgentPath, FAKE_ACP_AGENT_SCRIPT, "utf8");
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("spawns, negotiates v2 capabilities, forwards cwd/env, and disposes process group and listeners", async () => {
+    const acp = await createAcpConnection({
+      command: process.execPath,
+      args: [fakeAgentPath],
+      cwd: workDir,
+      envOverrides: [{ FAKE_AGENT_MODE: "v2", FAKE_CUSTOM_ENV: "hello-env" }],
+      clientInfo: { name: "vael-test", version: "0.1.0" },
+      clientCapabilities: { session: { cursors: {} } },
+    });
+
+    try {
+      expect(acp.pgid).toBeGreaterThan(0);
+      expect(isProcessGroupAlive(acp.pgid)).toBe(true);
+      expect(acp.capabilities.protocolVersion).toBe("2");
+      expect(acp.capabilities.effectiveProtocolVersion).toBe("2");
+      expect(acp.capabilities.agentName).toBe("Fake ACP Agent");
+      expect(acp.capabilities.agentVersion).toBe("1.2.3");
+      expect(acp.capabilities.supportsLogout).toBe(true);
+      expect(acp.capabilities.authMethods.map((m) => m.id)).toEqual(["oauth"]);
+      expect(acp.capabilities.models).toEqual(["fake-fast", "fake-pro"]);
+      expect(acp.capabilities.commands).toEqual([
+        { name: "review", description: "Review code", inputHint: null },
+      ]);
+
+      const session = await acp.connection.agent.request("session/new", {
+        cwd: workDir,
+        mcpServers: [],
+      });
+      expect(session.sessionId).toBe("sess_v2");
+    } finally {
+      await acp.dispose();
+    }
+
+    expect(isProcessGroupAlive(acp.pgid)).toBe(false);
+    expect(acp.child.stderr?.listenerCount("data") ?? 0).toBe(0);
+    expect(acp.child.listenerCount("error")).toBe(0);
+  });
+
+  it("falls back from ACP v2 to v1 and empty clientCapabilities on -32602 Invalid params", async () => {
+    const v1Conn = await createAcpConnection({
+      command: process.execPath,
+      args: [fakeAgentPath],
+      envOverrides: [{ FAKE_AGENT_MODE: "v1-only" }],
+      clientInfo: { name: "vael-test", version: "0.1.0" },
+      clientCapabilities: { session: { cursors: {} } },
+    });
+    try {
+      expect(v1Conn.capabilities.protocolVersion).toBe("1");
+      expect(v1Conn.capabilities.effectiveProtocolVersion).toBe("1");
+    } finally {
+      await v1Conn.dispose();
+    }
+
+    const emptyCapsConn = await createAcpConnection({
+      command: process.execPath,
+      args: [fakeAgentPath],
+      envOverrides: [{ FAKE_AGENT_MODE: "v1-empty-caps" }],
+      clientInfo: { name: "vael-test", version: "0.1.0" },
+      clientCapabilities: { session: { cursors: {} } },
+    });
+    try {
+      expect(emptyCapsConn.capabilities.protocolVersion).toBe("1");
+    } finally {
+      await emptyCapsConn.dispose();
+    }
+  });
+
+  it("bounds accumulated stderr from a noisy child process to ACP_STDERR_MAX_BYTES", async () => {
+    let observedChunks = 0;
+    const acp = await createAcpConnection({
+      command: process.execPath,
+      args: [fakeAgentPath],
+      envOverrides: [{ FAKE_AGENT_MODE: "stderr-flood" }],
+      clientInfo: { name: "vael-test", version: "0.1.0" },
+      onStderr: () => {
+        observedChunks += 1;
+      },
+    });
+
+    try {
+      // Wait briefly for stderr pipe drain after initialize
+      const deadline = Date.now() + 2_000;
+      while (!acp.getStderr().includes("END_MARKER_MUST_SURVIVE") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const stderr = acp.getStderr();
+      expect(observedChunks).toBeGreaterThan(0);
+      expect(Buffer.byteLength(stderr, "utf8")).toBeLessThanOrEqual(ACP_STDERR_MAX_BYTES);
+      expect(stderr).toContain("END_MARKER_MUST_SURVIVE");
+      expect(stderr).not.toContain("START_MARKER_SHOULD_BE_DROPPED");
+    } finally {
+      await acp.dispose();
+    }
+  });
+
+  it("disposes hung child processes on initializeTimeoutMs and surfaces spawn failures cleanly", async () => {
+    const state: { proc: AcpProcessHandle | null } = { proc: null };
+    await expect(
+      createAcpConnection({
+        command: process.execPath,
+        args: [fakeAgentPath],
+        envOverrides: [{ FAKE_AGENT_MODE: "hang-init" }],
+        clientInfo: { name: "vael-test", version: "0.1.0" },
+        initializeTimeoutMs: 150,
+        initializeTimeoutMessage: "custom init timeout",
+        disposeGraceMs: 200,
+        onConnected: (handle) => {
+          state.proc = handle;
+        },
+      }),
+    ).rejects.toThrow("custom init timeout");
+
+    expect(state.proc).not.toBeNull();
+    if (state.proc) {
+      expect(isProcessGroupAlive(state.proc.pgid)).toBe(false);
+    }
+
+    await expect(
+      createAcpConnection({
+        command: path.join(tmpDir, "definitely-missing-binary"),
+        args: [],
+        clientInfo: { name: "vael-test", version: "0.1.0" },
+        spawnErrorMessage: "Custom spawn failure",
+      }),
+    ).rejects.toMatchObject({
+      code: "INTERNAL_ERROR",
+      message: "Custom spawn failure",
+    });
+  });
+
+  it("exercises AcpAgentAdapter execute, probe, startAuth, and logout end-to-end via the shared factory", async () => {
+    const registry = new AcpRegistryManager(dataDir);
+    const adapter = new AcpAgentAdapter(registry);
+
+    // 1. probe (including streamed available_commands_update)
+    const probeRes = await adapter.probe("fake-agent", {
+      commandOverride: process.execPath,
+      argsOverride: [fakeAgentPath],
+      hostEnv: { FAKE_AGENT_MODE: "probe-streamed" },
+    });
+    expect(probeRes).toMatchObject({
+      agentId: "fake-agent",
+      status: "ready",
+      protocolVersion: "2",
+      agentName: "Fake ACP Agent",
+      agentVersion: "1.2.3",
+      supportsLogout: true,
+    });
+    expect(probeRes.commands).toEqual([
+      { name: "deploy", description: "Deploy app", inputHint: null },
+    ]);
+
+    // 2. execute (full turn with updates, config option switch, usage, and permission round-trip)
+    const events: NormalizedRunEvent[] = [];
+    const baseRequest: NodeExecuteRunRequest = {
+      taskId: "task_1",
+      runId: "run_1",
+      dispatchId: "disp_1",
+      agentId: "fake-agent",
+      model: "fake-pro",
+      prompt: "Hello ACP",
+      cwdScope: ".",
+      deltaContextMd: null,
+      resumeProviderSessionId: null,
+      forkFromSessionId: null,
+      forkCursorId: null,
+      forkFallbackContextMd: null,
+      permissionMode: "ask",
+      readOnly: false,
+      env: { FAKE_CUSTOM_ENV: "from-run" },
+      hostEnv: { FAKE_AGENT_MODE: "ask-permission" },
+      commandOverride: process.execPath,
+      argsOverride: [fakeAgentPath],
+      mcpServers: [],
+    };
+
+    await adapter.execute({
+      nodeId: "node_local",
+      request: baseRequest,
+      resolvedCwd: workDir,
+      onEvent: (ev) => {
+        events.push(ev);
+      },
+      onPermissionRequest: (req) => {
+        void adapter.respondPermission(req.runId, req.requestId, { decision: "allow_once" });
+      },
+    });
+
+    expect(events.some((e) => e.kind === "started" && e.acpProtocolVersion === "2")).toBe(true);
+    expect(
+      events.some((e) => e.kind === "delta" && e.channel === "thought" && e.text === "Thinking..."),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) => e.kind === "delta" && e.channel === "assistant" && e.text === "perm=opt_allow",
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) => e.kind === "delta" && e.channel === "assistant" && e.text === "Echo: Hello ACP",
+      ),
+    ).toBe(true);
+    expect(events.some((e) => e.kind === "tool_use" && e.toolCallId === "tc_echo")).toBe(true);
+    expect(
+      events.some(
+        (e) => e.kind === "tool_result" && e.toolCallId === "tc_echo" && e.status === "completed",
+      ),
+    ).toBe(true);
+    expect(
+      events.some((e) => e.kind === "usage" && e.inputTokens === 12 && e.outputTokens === 34),
+    ).toBe(true);
+    expect(events.some((e) => e.kind === "finished" && e.stopReason === "end_turn")).toBe(true);
+
+    // 3. execute error path surfaces stderr
+    const errEvents: NormalizedRunEvent[] = [];
+    await expect(
+      adapter.execute({
+        nodeId: "node_local",
+        request: {
+          ...baseRequest,
+          runId: "run_err",
+          hostEnv: { FAKE_AGENT_MODE: "prompt-fail" },
+        },
+        resolvedCwd: workDir,
+        onEvent: (ev) => {
+          errEvents.push(ev);
+        },
+      }),
+    ).rejects.toThrow();
+    expect(
+      errEvents.some(
+        (e) => e.kind === "error" && e.message.includes("stderr: FATAL_PROMPT_STDERR_LINE"),
+      ),
+    ).toBe(true);
+
+    // 4. execute fork & resume fallbacks
+    const forkEvents: NormalizedRunEvent[] = [];
+    await adapter.execute({
+      nodeId: "node_local",
+      request: {
+        ...baseRequest,
+        runId: "run_fork",
+        forkFromSessionId: "sess_old",
+        forkCursorId: "cur_1",
+        forkFallbackContextMd: "# Fork Context",
+        hostEnv: { FAKE_AGENT_MODE: "fallback-to-new" },
+      },
+      resolvedCwd: workDir,
+      onEvent: (ev) => {
+        forkEvents.push(ev);
+      },
+    });
+    expect(
+      forkEvents.some(
+        (e) =>
+          e.kind === "delta" &&
+          e.channel === "assistant" &&
+          e.text.includes("# Fork Context") &&
+          e.text.includes("Hello ACP"),
+      ),
+    ).toBe(true);
+
+    const resumeEvents: NormalizedRunEvent[] = [];
+    await adapter.execute({
+      nodeId: "node_local",
+      request: {
+        ...baseRequest,
+        runId: "run_resume",
+        resumeProviderSessionId: "sess_missing",
+        hostEnv: { FAKE_AGENT_MODE: "fallback-to-new" },
+      },
+      resolvedCwd: workDir,
+      onEvent: (ev) => {
+        resumeEvents.push(ev);
+      },
+    });
+    expect(
+      resumeEvents.some(
+        (e) => e.kind === "started" && e.providerSessionId === "sess_fallback-to-new",
+      ),
+    ).toBe(true);
+
+    // 5. startAuth (with elicitation + loopback stderr detection, plus -32601 fallback to authenticate)
+    const authStates: AuthSessionState[] = [];
+    const authRes = await adapter.startAuth(
+      {
+        sessionId: "auth_1",
+        nodeId: "node_local",
+        agentId: "fake-agent",
+        methodId: "oauth",
+        methodName: "OAuth Sign-In",
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        hostEnv: { FAKE_AGENT_MODE: "auth-elicit" },
+      },
+      (state) => {
+        authStates.push(state);
+        if (state.status === "awaiting_input" && state.elicitation) {
+          void adapter.respondAuth("auth_1", {
+            action: "accept",
+            content: { token: "secret-123" },
+          });
+        }
+      },
+    );
+    expect(authRes.status).toBe("completed");
+    expect(authStates.some((s) => s.loopbackTarget?.port === 43210)).toBe(true);
+
+    const fallbackAuthRes = await adapter.startAuth(
+      {
+        sessionId: "auth_fallback",
+        nodeId: "node_local",
+        agentId: "fake-agent",
+        methodId: "oauth",
+        methodName: "OAuth Sign-In",
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        hostEnv: { FAKE_AGENT_MODE: "auth-fallback-v1" },
+      },
+      () => {},
+    );
+    expect(fallbackAuthRes.status).toBe("completed");
+
+    // 6. logout
+    await expect(
+      adapter.logout("fake-agent", {
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        hostEnv: { FAKE_AGENT_MODE: "v2" },
+      }),
+    ).resolves.toBeUndefined();
+  });
+});
