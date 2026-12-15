@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
@@ -196,5 +196,53 @@ describe("Run dispatch through the transactional outbox (start_run / cancel_run)
     release();
     await cp.waitForRun(run.id);
     expect(cp.getRun(run.id).status).toBe("cancelled");
+  });
+
+  it("derives a stable per-dispatch run token that survives retries and hub restarts", async () => {
+    const task = await cp.createTask({ title: "Stable token", defaultAgentId: "mock" });
+    let seenToken = "";
+    let release: () => void = () => {};
+    mockAdapter.setHandler(async (ctx) => {
+      seenToken = ctx.request.env.VAEL_RUN_TOKEN ?? "";
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn", summary: "ok" });
+    });
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "hold",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await waitUntil(() => cp.getRun(run.id).status === "running" && seenToken.length > 0);
+    const dispatchId = cp.authenticateRunToken(seenToken).dispatchId;
+
+    const derive = (plane: VaelControlPlane, runId: string, dsp: string) =>
+      (plane as unknown as { runTokenFor: (r: string, d: string) => string }).runTokenFor(
+        runId,
+        dsp,
+      );
+    // A redelivery of the same dispatch hands out the very same token...
+    expect(derive(cp, run.id, dispatchId)).toBe(seenToken);
+    // ...while a different dispatch gets a different one.
+    expect(derive(cp, run.id, "dsp_other")).not.toBe(seenToken);
+
+    const keyStat = await stat(path.join(dataDir, "run-token.key"));
+    expect(keyStat.mode & 0o777).toBe(0o600);
+
+    // A fresh control plane over the same data dir (hub restart) derives the same token and
+    // accepts it from the durable hash alone.
+    const restarted = buildControlPlane();
+    try {
+      expect(derive(restarted, run.id, dispatchId)).toBe(seenToken);
+      expect(restarted.authenticateRunToken(seenToken).runId).toBe(run.id);
+    } finally {
+      restarted.stop();
+    }
+
+    release();
+    await cp.waitForRun(run.id);
+    expect(() => cp.authenticateRunToken(seenToken)).toThrow("Invalid or expired run token");
   });
 });

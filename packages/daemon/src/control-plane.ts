@@ -198,6 +198,7 @@ import {
   taskStatusAfterRunFailure,
   terminalRunPatch,
 } from "./run-lifecycle.js";
+import { deriveRunToken, loadOrCreateRunTokenKey } from "./runtime-security.js";
 import { UnitOfWork, type UowEventInput } from "./uow.js";
 
 export type EventListener = (event: VaelEvent) => void;
@@ -364,6 +365,7 @@ export class VaelControlPlane {
   private readonly taskLock = new KeyedAsyncLock({ reentrant: true });
   /** Per-node outbox delivery mutex (key: `node:<nodeId>`). */
   private readonly outboxLock = new KeyedAsyncLock();
+  private runTokenKey: Buffer | null = null;
   private readonly runIngestLock = new KeyedAsyncLock();
   private readonly executors = new Map<string, NodeExecutor>();
   private readonly listeners = new Set<EventListener>();
@@ -873,12 +875,19 @@ export class VaelControlPlane {
 
   // --- Ephemeral Run-Scoped MCP Token Security ---
 
-  /** Mints a fresh run token value. It is only usable once registered via `issueRunToken`. */
-  private mintRunTokenValue(): string {
-    return `vrt_${crypto.randomBytes(24).toString("hex")}`;
+  /**
+   * Returns the run token for a dispatch (deterministic per `(runId, dispatchId)`). It is only
+   * usable once registered via `issueRunToken` or persisted as the run's `run_token_hash`.
+   */
+  private runTokenFor(runId: string, dispatchId: string): string {
+    this.runTokenKey ??= loadOrCreateRunTokenKey(this.dataDir);
+    return deriveRunToken(this.runTokenKey, runId, dispatchId);
   }
 
-  issueRunToken(claims: RunTokenClaims, token = this.mintRunTokenValue()): string {
+  issueRunToken(
+    claims: RunTokenClaims,
+    token = this.runTokenFor(claims.runId, claims.dispatchId),
+  ): string {
     this.runTokens.set(token, claims);
     return token;
   }
@@ -5151,10 +5160,11 @@ export class VaelControlPlane {
       }
     }
 
-    // Mint a fresh token per delivery attempt (only its hash is durable) and claim the dispatch:
+    // The token is derived from the dispatch, so every delivery attempt (including retries after
+    // a lost response or a hub restart) hands the node the same token. Claim the dispatch:
     // queued -> starting. A run that moved on meanwhile (cancelled, superseded, already running
     // after an earlier attempt whose response was lost) is left alone.
-    const runToken = this.mintRunTokenValue();
+    const runToken = this.runTokenFor(runId, dispatchId);
     const claimed = this.uow.run((tx) => {
       const fresh = this.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (
