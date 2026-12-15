@@ -664,6 +664,8 @@ export const vaelApi = {
       force,
     }),
 
+  getRun: (runId: string) =>
+    apiFetch<{ run: RunRecord }>("GET", `/api/runs/${encodeURIComponent(runId)}`),
   getRunLiveSnapshot: (runId: string) =>
     apiFetch<{ snapshot: RunLiveSnapshot }>("GET", `/api/runs/${encodeURIComponent(runId)}/live`),
 

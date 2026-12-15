@@ -511,6 +511,17 @@ export const VaelEventSchema = z.object({
   type: z.string(),
   payload: z.record(z.string(), z.unknown()),
   createdAt: z.number().int(),
+  /**
+   * Current records the event touched, attached by the hub when it broadcasts the event live
+   * (never stored, so replayed events carry none): the task in summary form and the run without
+   * its transcript. Clients apply them instead of refetching.
+   */
+  snapshot: z
+    .object({
+      task: TaskDetailSchema.optional(),
+      run: RunRecordSchema.optional(),
+    })
+    .optional(),
 });
 export type VaelEvent = z.infer<typeof VaelEventSchema>;
 

@@ -61,7 +61,7 @@ import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
-import { ClientEventSync, type HelloParams } from "./client-event-sync.js";
+import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
@@ -612,6 +612,10 @@ export class VaelServer {
       return c.json({ run }, 201);
     });
 
+    app.get("/api/runs/:runId", (c) => {
+      return c.json({ run: this.controlPlane.getRun(c.req.param("runId")) });
+    });
+
     app.get("/api/runs/:runId/live", async (c) => {
       const snapshot = await this.controlPlane.getRunLiveSnapshot(c.req.param("runId"));
       return c.json({ snapshot });
@@ -1077,13 +1081,20 @@ export class VaelServer {
     });
 
     this.unsubscribeEvents = this.controlPlane.subscribe((event) => {
+      if (this.wsClients.size === 0) return;
+      // Summary events carry the records they touched so clients can apply them without a
+      // refetch; detail events are high-volume and self-describing.
+      const snapshot = isDetailEvent(event)
+        ? undefined
+        : this.controlPlane.getClientEventSnapshot(event);
+      const live = snapshot ? { ...event, snapshot } : event;
       const msg = JSON.stringify({
         jsonrpc: "2.0",
         method: "vael.event",
-        params: event,
+        params: live,
       });
       for (const client of this.wsClients) {
-        this.clientSync.deliver(client, event, msg);
+        this.clientSync.deliver(client, live, msg);
       }
     });
 

@@ -357,7 +357,18 @@ describe("Live run stream + run journal", () => {
       const task = await cp.createTask({ title: "Scoped", defaultAgentId: "mock" });
       const other = await cp.createTask({ title: "Other", defaultAgentId: "mock" });
 
-      type Frame = { id?: number; method?: string; params?: { type?: string; taskId?: string } };
+      type Frame = {
+        id?: number;
+        method?: string;
+        params?: {
+          type?: string;
+          taskId?: string;
+          snapshot?: {
+            task?: { id: string };
+            run?: { id: string; status: string; transcript: unknown };
+          };
+        };
+      };
       async function connect(taskIds: string[] | undefined): Promise<Frame[]> {
         const ws = new WebSocket(bound.wsUrl);
         sockets.push(ws);
@@ -407,6 +418,18 @@ describe("Live run stream + run journal", () => {
       expect(summarize(watching)).toEqual({ stream: true, tool: true, completed: true });
       expect(summarize(elsewhere)).toEqual({ stream: false, tool: false, completed: true });
       expect(summarize(legacy)).toEqual({ stream: true, tool: true, completed: true });
+
+      // Live summary events carry the current records (run without transcript); detail ones don't.
+      const completed = watching.find(isCompleted)?.params?.snapshot;
+      expect(completed?.task?.id).toBe(task.id);
+      expect(completed?.run).toMatchObject({ id: run.id, status: "completed", transcript: null });
+      expect(watching.find((f) => f.params?.type === "run.tool_use")?.params?.snapshot).toBe(
+        undefined,
+      );
+      // ...and the settled run with its transcript is one request away.
+      const res = await fetch(`${bound.url}/api/runs/${run.id}`);
+      const body = (await res.json()) as { run: { transcript: { assistantText: string } } };
+      expect(body.run.transcript.assistantText).toBe("visible to subscribers");
     } finally {
       for (const ws of sockets) ws.close();
       await server.stop();

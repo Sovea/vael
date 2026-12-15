@@ -854,6 +854,27 @@ export class VaelControlPlane {
     return this.services.runs.getRunLiveSnapshot(runId);
   }
 
+  /**
+   * Current task (summary form) and run (without transcript) touched by an event, for live
+   * client broadcasts. Records that no longer exist are simply omitted.
+   */
+  getClientEventSnapshot(event: VaelEvent): VaelEvent["snapshot"] {
+    if (!this.sqlite.open) return undefined;
+    const snapshot: NonNullable<VaelEvent["snapshot"]> = {};
+    if (event.taskId) {
+      try {
+        snapshot.task = this.services.tasks.getTask(event.taskId, { summary: true });
+      } catch {
+        // Task deleted meanwhile
+      }
+    }
+    if (event.runId) {
+      const run = this.services.runs.getRunSummary(event.runId);
+      if (run) snapshot.run = run;
+    }
+    return snapshot.task || snapshot.run ? snapshot : undefined;
+  }
+
   listRuns(taskId: string): RunRecord[] {
     return this.services.runs.listRuns(taskId);
   }

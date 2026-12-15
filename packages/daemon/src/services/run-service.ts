@@ -1941,6 +1941,14 @@ export class RunService extends ControlPlaneService {
     return this.getRun(runId);
   }
 
+  /** The run record without its transcript, or null if the run does not exist. */
+  getRunSummary(runId: string): RunRecord | null {
+    const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!row) return null;
+    const attMap = this.services.attachments.getAttachmentsByRunIds([row.id]);
+    return this.mapRunRow(row, false, attMap.get(row.id) ?? []);
+  }
+
   getRun(runId: string): RunRecord {
     const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!row) {

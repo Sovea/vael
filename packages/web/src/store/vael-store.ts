@@ -32,6 +32,12 @@ import {
   syncBrowserAppBadge,
   syncThemeColorMeta,
 } from "../lib/pwa.js";
+import {
+  appendEventBounded,
+  applyEventSnapshot,
+  isDetailEventType,
+  replaceRun,
+} from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
 export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "preferences";
@@ -421,6 +427,7 @@ const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
 const OLDER_RUN_PAGE_SIZE = 20;
 const MAX_STORED_EVENTS = 6000;
+const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
 const TASK_TAIL_EVENTS_LIMIT = 500;
@@ -562,6 +569,8 @@ interface VaelStoreState {
   loadRunEvents: (taskId: string, runId: string, options?: { force?: boolean }) => Promise<void>;
   /** Loads a run's run-scoped events and, while it is live, tracks its streamed transcript. */
   loadRunDetail: (taskId: string, run: RunRecord, options?: { force?: boolean }) => void;
+  /** Refetches one run with its transcript (after it settled). */
+  loadRunRecord: (runId: string) => Promise<void>;
   loadTaskTerminals: (taskId: string) => Promise<TerminalSessionRecord[]>;
   createTaskTerminal: (
     taskId: string,
@@ -1164,6 +1173,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  async loadRunRecord(runId) {
+    try {
+      const { run } = await vaelApi.getRun(runId);
+      set((s) => ({ tasks: replaceRun(s.tasks, run) }));
+      pruneLiveTranscripts(get().tasks, get().liveTranscripts);
+    } catch {
+      // Non-fatal: the next task refresh brings the run back in sync
+    }
+  },
+
   loadRunDetail(taskId, run, options) {
     void get().loadRunEvents(taskId, run.id, options);
     if (isLiveRun(run)) {
@@ -1743,14 +1762,25 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             const prevSeq = get().lastSeq;
             if (ev.seq <= prevSeq) return;
 
+            // Live events carry the records they touched: apply them instead of refetching.
+            const applied = applyEventSnapshot(get().tasks, get().loadedTaskDetails, ev);
             set((s) => ({
               lastSeq: ev.seq,
-              events: [...s.events.slice(-(MAX_STORED_EVENTS - 1)), ev],
+              events: appendEventBounded(s.events, ev, {
+                maxEvents: MAX_STORED_EVENTS,
+                maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
+              }),
+              ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
             }));
+            if (ev.snapshot?.task) syncTrayBadge(get().tasks, get().pendingPermissions.length);
 
             maybeNotifyUser(ev);
             if (ev.runId && RUN_SETTLED_EVENT_TYPES.has(ev.type)) {
               liveRuns.settle(ev.runId);
+              // Snapshots omit transcripts: fetch the settled run's one if its task is shown.
+              if (ev.taskId && get().loadedTaskDetails[ev.taskId]) {
+                void get().loadRunRecord(ev.runId);
+              }
             }
 
             if (ev.type.startsWith("repo.")) {
@@ -1766,7 +1796,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {
               void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
-            } else if (ev.type !== "run.delta") {
+            } else if (!isDetailEventType(ev.type) && !applied.complete) {
+              // Fallback for events whose effects the snapshots do not cover.
               scheduleRefresh();
             }
           }
