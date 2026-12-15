@@ -4,6 +4,8 @@ import type {
   AgentInstallResult,
   AgentProbeResult,
   AgentProfile,
+  AttachmentRecord,
+  AttachmentSource,
   AuthSessionState,
   BrowseDirectoryResult,
   GlobalSettings,
@@ -93,6 +95,135 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
     throw new Error(payload.error?.message ?? `HTTP ${res.status}`);
   }
   return payload;
+}
+
+const attachmentBlobUrlCache = new Map<string, string>();
+const attachmentBlobInflight = new Map<string, Promise<string>>();
+
+function storeAttachmentBlobUrl(attachmentId: string, url: string): string {
+  const existing = attachmentBlobUrlCache.get(attachmentId);
+  if (existing && existing !== url) {
+    URL.revokeObjectURL(existing);
+  }
+  if (attachmentBlobUrlCache.size >= 120 && !attachmentBlobUrlCache.has(attachmentId)) {
+    const oldestKey = attachmentBlobUrlCache.keys().next().value;
+    if (oldestKey) {
+      const oldestUrl = attachmentBlobUrlCache.get(oldestKey);
+      attachmentBlobUrlCache.delete(oldestKey);
+      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+    }
+  }
+  attachmentBlobUrlCache.set(attachmentId, url);
+  return url;
+}
+
+/**
+ * Seed the local blob URL cache right after uploading a file so the sent message
+ * renders in 0ms without re-downloading multi-megabyte images from the daemon.
+ */
+export function seedAttachmentBlobUrl(attachmentId: string, blob: Blob): string {
+  const existing = attachmentBlobUrlCache.get(attachmentId);
+  if (existing) return existing;
+  return storeAttachmentBlobUrl(attachmentId, URL.createObjectURL(blob));
+}
+
+/**
+ * Return a synchronously usable image URL when available:
+ * - Local cached blob URL (seeded on upload or fetched earlier), OR
+ * - Direct `/api/attachments/:id` URL when no Bearer auth token is configured
+ *   (enables native progressive decoding & browser HTTP cache).
+ */
+export function getCachedOrDirectAttachmentUrl(attachmentId: string): string | null {
+  const cached = attachmentBlobUrlCache.get(attachmentId);
+  if (cached) return cached;
+  if (!getSavedAuthToken()) {
+    return `/api/attachments/${encodeURIComponent(attachmentId)}`;
+  }
+  return null;
+}
+
+export async function fetchAuthenticatedAttachmentUrl(attachmentId: string): Promise<string> {
+  const cached = attachmentBlobUrlCache.get(attachmentId);
+  if (cached) return cached;
+  if (!getSavedAuthToken()) {
+    return `/api/attachments/${encodeURIComponent(attachmentId)}`;
+  }
+  const inflight = attachmentBlobInflight.get(attachmentId);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const token = getSavedAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch(`/api/attachments/${encodeURIComponent(attachmentId)}`, {
+      method: "GET",
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to load attachment (${res.status})`);
+    }
+    const blob = await res.blob();
+    return storeAttachmentBlobUrl(attachmentId, URL.createObjectURL(blob));
+  })();
+
+  attachmentBlobInflight.set(attachmentId, task);
+  try {
+    return await task;
+  } finally {
+    attachmentBlobInflight.delete(attachmentId);
+  }
+}
+
+export async function fetchAttachmentTextPreview(
+  attachmentId: string,
+  maxBytes = 512_000,
+): Promise<{ text: string; truncated: boolean }> {
+  const token = getSavedAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(`/api/attachments/${encodeURIComponent(attachmentId)}`, {
+    method: "GET",
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to load attachment (${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  const truncated = buf.byteLength > maxBytes;
+  const slice = truncated ? buf.slice(0, maxBytes) : buf;
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+  return { text, truncated };
+}
+
+export async function downloadAuthenticatedAttachment(
+  attachmentId: string,
+  filename: string,
+): Promise<void> {
+  const token = getSavedAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(`/api/attachments/${encodeURIComponent(attachmentId)}?download=1`, {
+    method: "GET",
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error(`Download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const vaelApi = {
@@ -392,6 +523,7 @@ export const vaelApi = {
     permissionMode?: "ask" | "auto_edits" | "full_auto";
     providerOptions?: Record<string, string>;
     initialRepos?: InitialRepoMountSpec[];
+    attachmentIds?: string[];
     autoStart?: boolean;
     cwdScope?: string;
   }) => apiFetch<{ task: TaskDetail }>("POST", "/api/tasks", input),
@@ -427,6 +559,7 @@ export const vaelApi = {
     taskId: string,
     input: {
       prompt: string;
+      attachmentIds?: string[];
       profileId?: string;
       agentId?: string;
       model?: string;
@@ -440,6 +573,44 @@ export const vaelApi = {
       reuseSession?: boolean;
     },
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
+  uploadAttachment: async (
+    file: File | Blob,
+    options?: { name?: string; source?: AttachmentSource },
+  ): Promise<{ attachment: AttachmentRecord }> => {
+    const token = getSavedAuthToken();
+    const form = new FormData();
+    const filename =
+      options?.name || (file instanceof File && file.name ? file.name : "attachment");
+    form.append("file", file, filename);
+    form.append("name", filename);
+    if (options?.source) {
+      form.append("source", options.source);
+    }
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch("/api/attachments", {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    const payload = (await res.json()) as {
+      attachment: AttachmentRecord;
+      error?: { code?: string; message?: string };
+    };
+    if (!res.ok) {
+      throw new Error(payload.error?.message ?? `Upload failed (HTTP ${res.status})`);
+    }
+    return payload;
+  },
+  discardAttachment: (attachmentId: string) =>
+    apiFetch<{ removed: boolean }>(
+      "DELETE",
+      `/api/attachments/${encodeURIComponent(attachmentId)}`,
+    ),
   cancelRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),
   retryRun: (runId: string) =>

@@ -180,6 +180,29 @@ export const PortLeaseSchema = z.object({
 });
 export type PortLease = z.infer<typeof PortLeaseSchema>;
 
+export const AttachmentKindSchema = z.enum(["image", "file"]);
+export type AttachmentKind = z.infer<typeof AttachmentKindSchema>;
+
+export const AttachmentSourceSchema = z.enum(["upload", "paste", "pasted_text"]);
+export type AttachmentSource = z.infer<typeof AttachmentSourceSchema>;
+
+export const AttachmentRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string().nullable(),
+  runId: z.string().nullable(),
+  kind: AttachmentKindSchema,
+  source: AttachmentSourceSchema.default("upload"),
+  name: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  sha256: z.string(),
+  workspaceRelPath: z.string().nullable().default(null),
+  lineCount: z.number().int().nonnegative().nullable().optional(),
+  previewText: z.string().nullable().optional(),
+  createdAt: z.number().int(),
+});
+export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
+
 export const RunToolCallRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -227,6 +250,7 @@ export const RunRecordSchema = z.object({
   model: z.string(),
   cwdScope: z.string(),
   prompt: z.string(),
+  attachments: z.array(AttachmentRecordSchema).default([]),
   permissionMode: PermissionModeSchema.default("auto_edits"),
   readOnly: z.boolean().default(false),
   providerOptions: z.record(z.string(), z.string()).default({}),

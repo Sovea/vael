@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
@@ -14,6 +15,9 @@ import {
   type AgentSetupProgress,
   type AgentSlashCommand,
   type ArtifactRecord,
+  type AttachmentKind,
+  type AttachmentRecord,
+  type AttachmentSource,
   type AuthSessionState,
   type BrowseDirectoryInput,
   type BrowseDirectoryResult,
@@ -50,6 +54,7 @@ import {
   type NodeRecord,
   type NodeRepoRecord,
   type NodeRetargetMountResult,
+  type NodeRunAttachment,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
@@ -126,8 +131,19 @@ import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import pino, { type Logger } from "pino";
 import {
+  buildWorkspaceAttachmentRelPath,
+  classifyAttachmentKind,
+  extractTextAttachmentStats,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_RUN,
+  normalizeAttachmentMimeType,
+  ORPHAN_ATTACHMENT_TTL_MS,
+  sanitizeAttachmentFilename,
+} from "./attachments.js";
+import {
   agentProfiles,
   artifacts,
+  attachments,
   decisions,
   events,
   idempotencyKeys,
@@ -2410,14 +2426,34 @@ export class VaelControlPlane {
     }
 
     const rawPrompt = input.prompt?.trim() ?? "";
+    const pendingAttachmentNames =
+      (input.attachmentIds?.length ?? 0) > 0
+        ? this.db
+            .select({ id: attachments.id, name: attachments.name })
+            .from(attachments)
+            .where(inArray(attachments.id, input.attachmentIds ?? []))
+            .all()
+            .map((r) => r.name)
+        : [];
+    const attachmentTitleFallback =
+      pendingAttachmentNames.length === 1
+        ? `Attached: ${pendingAttachmentNames[0]}`
+        : pendingAttachmentNames.length > 1
+          ? `Attached ${pendingAttachmentNames.length} files`
+          : "";
     const resolvedTitle =
-      input.title?.trim() || deriveTaskTitleFromPrompt(rawPrompt) || "Untitled Task";
+      input.title?.trim() ||
+      deriveTaskTitleFromPrompt(rawPrompt) ||
+      attachmentTitleFallback ||
+      "Untitled Task";
     const resolvedSpecMd = input.specMd?.trim() ? input.specMd : rawPrompt;
     const launchPrompt =
       rawPrompt ||
-      (resolvedSpecMd.trim().length > 0 && resolvedSpecMd.trim() !== resolvedTitle
-        ? `${resolvedTitle}\n\n${resolvedSpecMd}`
-        : resolvedTitle);
+      (pendingAttachmentNames.length > 0
+        ? ""
+        : resolvedSpecMd.trim().length > 0 && resolvedSpecMd.trim() !== resolvedTitle
+          ? `${resolvedTitle}\n\n${resolvedSpecMd}`
+          : resolvedTitle);
 
     const initialProfile = input.profileId ? this.getProfile(input.profileId) : null;
     const nodeId = input.preferredNodeId
@@ -2521,6 +2557,7 @@ export class VaelControlPlane {
         model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
         cwdScope: input.cwdScope ?? ".",
         prompt: launchPrompt,
+        attachmentIds: input.attachmentIds,
         permissionMode: input.permissionMode,
         providerOptions: input.providerOptions ?? {},
         reuseSession: true,
@@ -2628,9 +2665,11 @@ export class VaelControlPlane {
       }
       const lastRow = allRunRows[allRunRows.length - 1];
       if (lastRow) activeOrLatestIds.add(lastRow.id);
-      const summaryRuns = allRunRows
-        .filter((r) => activeOrLatestIds.has(r.id))
-        .map((r) => this.mapRunRow(r, false));
+      const selectedSummaryRows = allRunRows.filter((r) => activeOrLatestIds.has(r.id));
+      const summaryAttMap = this.getAttachmentsByRunIds(selectedSummaryRows.map((r) => r.id));
+      const summaryRuns = selectedSummaryRows.map((r) =>
+        this.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
+      );
 
       return {
         ...this.mapTaskRow(row),
@@ -2648,7 +2687,10 @@ export class VaelControlPlane {
     const limit =
       options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
     const selectedRunRows = limit && totalRuns > limit ? allRunRows.slice(-limit) : allRunRows;
-    const taskRuns = selectedRunRows.map((r) => this.mapRunRow(r, true));
+    const selectedAttMap = this.getAttachmentsByRunIds(selectedRunRows.map((r) => r.id));
+    const taskRuns = selectedRunRows.map((r) =>
+      this.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
+    );
     const hasMoreRuns = totalRuns > selectedRunRows.length;
     const taskArtifacts = this.listArtifacts(taskId);
 
@@ -4027,7 +4069,192 @@ export class VaelControlPlane {
     };
   }
 
+  // --- Attachments (Two-Stage Binary Upload + Workspace Materialization) ---
+
+  private getAttachmentsStorageDir(): string {
+    return path.resolve(this.dataDir, "attachments");
+  }
+
+  private resolveAttachmentStoragePath(storageRelPath: string): string {
+    const baseDir = this.getAttachmentsStorageDir();
+    const resolved = path.resolve(baseDir, storageRelPath);
+    if (resolved !== baseDir && !resolved.startsWith(`${baseDir}${path.sep}`)) {
+      throw new VaelError("VALIDATION_ERROR", "Invalid attachment storage path");
+    }
+    return resolved;
+  }
+
+  private mapAttachmentRow(row: typeof attachments.$inferSelect): AttachmentRecord {
+    return {
+      id: row.id,
+      taskId: row.taskId ?? null,
+      runId: row.runId ?? null,
+      kind: (row.kind as AttachmentKind) || "file",
+      source: (row.source as AttachmentSource) || "upload",
+      name: row.name,
+      mimeType: row.mimeType,
+      sizeBytes: row.sizeBytes,
+      sha256: row.sha256,
+      workspaceRelPath: row.workspaceRelPath ?? null,
+      lineCount: row.lineCount ?? null,
+      previewText: row.previewText ?? null,
+      createdAt: row.createdAt,
+    };
+  }
+
+  private getAttachmentsByRunIds(runIds: readonly string[]): Map<string, AttachmentRecord[]> {
+    const map = new Map<string, AttachmentRecord[]>();
+    if (runIds.length === 0) return map;
+    const rows = this.db
+      .select()
+      .from(attachments)
+      .where(inArray(attachments.runId, [...runIds]))
+      .orderBy(asc(attachments.createdAt), asc(attachments.id))
+      .all();
+    for (const row of rows) {
+      if (!row.runId) continue;
+      const list = map.get(row.runId) ?? [];
+      list.push(this.mapAttachmentRow(row));
+      map.set(row.runId, list);
+    }
+    return map;
+  }
+
+  async createAttachment(input: {
+    buffer: Buffer;
+    name?: string;
+    mimeType?: string;
+    source?: AttachmentSource;
+  }): Promise<AttachmentRecord> {
+    if (input.buffer.byteLength === 0) {
+      throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
+    }
+    if (input.buffer.byteLength > MAX_ATTACHMENT_BYTES) {
+      const limitMb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Attachment exceeds maximum size of ${limitMb} MB (${(input.buffer.byteLength / (1024 * 1024)).toFixed(1)} MB provided)`,
+      );
+    }
+
+    const source: AttachmentSource = input.source ?? "upload";
+    const mimeType = normalizeAttachmentMimeType(input.mimeType, input.name ?? "");
+    const safeName = sanitizeAttachmentFilename(input.name, mimeType, source);
+    const kind = classifyAttachmentKind(mimeType);
+    const id = createPrefixedId("att");
+    const sha256 = crypto.createHash("sha256").update(input.buffer).digest("hex");
+    const { lineCount, previewText } = extractTextAttachmentStats(input.buffer, mimeType, source);
+    const storageRelPath = id;
+    const storageDir = this.getAttachmentsStorageDir();
+    await mkdir(storageDir, { recursive: true });
+    const fullPath = this.resolveAttachmentStoragePath(storageRelPath);
+    await writeFile(fullPath, input.buffer);
+
+    const now = Date.now();
+    this.db
+      .insert(attachments)
+      .values({
+        id,
+        taskId: null,
+        runId: null,
+        kind,
+        source,
+        name: safeName,
+        mimeType,
+        sizeBytes: input.buffer.byteLength,
+        sha256,
+        storageRelPath,
+        workspaceRelPath: null,
+        lineCount,
+        previewText,
+        createdAt: now,
+      })
+      .run();
+
+    // Opportunistically clean up expired abandoned uploads in the background
+    void this.pruneOrphanAttachments().catch(() => {});
+
+    return this.getAttachment(id);
+  }
+
+  getAttachment(attachmentId: string): AttachmentRecord {
+    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Attachment '${attachmentId}' not found`);
+    }
+    return this.mapAttachmentRow(row);
+  }
+
+  async readAttachmentContent(
+    attachmentId: string,
+    options?: { requiredTaskId?: string },
+  ): Promise<{ record: AttachmentRecord; buffer: Buffer }> {
+    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Attachment '${attachmentId}' not found`);
+    }
+    if (options?.requiredTaskId && row.taskId !== options.requiredTaskId) {
+      throw new VaelError("UNAUTHORIZED", "Cannot access an attachment belonging to another task");
+    }
+    const fullPath = this.resolveAttachmentStoragePath(row.storageRelPath);
+    try {
+      const buffer = await readFile(fullPath);
+      return { record: this.mapAttachmentRow(row), buffer };
+    } catch {
+      throw new VaelError("NOT_FOUND", `Attachment file for '${attachmentId}' is missing on disk`);
+    }
+  }
+
+  async discardAttachment(attachmentId: string): Promise<{ removed: boolean }> {
+    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
+    if (!row) {
+      return { removed: false };
+    }
+    if (row.taskId !== null || row.runId !== null) {
+      throw new VaelError(
+        "CONFLICT",
+        `Attachment '${attachmentId}' is already bound to a run and cannot be discarded`,
+      );
+    }
+    this.db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
+    const fullPath = this.resolveAttachmentStoragePath(row.storageRelPath);
+    await unlink(fullPath).catch(() => {});
+    return { removed: true };
+  }
+
+  async pruneOrphanAttachments(maxAgeMs = ORPHAN_ATTACHMENT_TTL_MS): Promise<number> {
+    const cutoff = Date.now() - maxAgeMs;
+    const orphans = this.db
+      .select()
+      .from(attachments)
+      .where(
+        and(
+          isNull(attachments.taskId),
+          isNull(attachments.runId),
+          lte(attachments.createdAt, cutoff),
+        ),
+      )
+      .all();
+    if (orphans.length === 0) return 0;
+
+    const ids = orphans.map((o) => o.id);
+    this.db.delete(attachments).where(inArray(attachments.id, ids)).run();
+    for (const orphan of orphans) {
+      const fullPath = this.resolveAttachmentStoragePath(orphan.storageRelPath);
+      await unlink(fullPath).catch(() => {});
+    }
+    return orphans.length;
+  }
+
   // --- Runs & Dual-Layer Provider Context Handoff ---
+
+  private enrichRunsWithAttachmentsForHandoff(taskRunRows: Array<typeof runs.$inferSelect>) {
+    const attMap = this.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
+    return taskRunRows.map((r) => ({
+      ...r,
+      attachments: attMap.get(r.id) ?? [],
+    }));
+  }
 
   private buildFullHandoffForTask(
     taskId: string,
@@ -4035,6 +4262,7 @@ export class VaelControlPlane {
     excludeRunId: string,
   ): BuiltProviderHandoff | null {
     const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
     const activeMounts = this.db
       .select()
       .from(taskRepos)
@@ -4056,7 +4284,7 @@ export class VaelControlPlane {
     return buildFullProviderHandoff({
       taskId,
       taskTitle,
-      allRuns: taskRunRows,
+      allRuns: enrichedRuns,
       excludeRunId,
       mounts: activeMounts,
       decisions: taskDecisions,
@@ -4074,12 +4302,13 @@ export class VaelControlPlane {
     const missedEvents = this.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
     if (missedEvents.length === 0) return null;
     const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
     return buildDeltaProviderHandoff({
       taskId,
       taskTitle,
       syncedUntilSeq,
       missedEvents,
-      allRuns: taskRunRows,
+      allRuns: enrichedRuns,
       excludeRunId,
       maxChars: this.handoffMaxChars,
     });
@@ -4097,7 +4326,8 @@ export class VaelControlPlane {
     } = {},
   ) {
     const taskRunRows = this.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
-    const indexed = indexActiveTopLevelTurns(taskRunRows);
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
+    const indexed = indexActiveTopLevelTurns(enrichedRuns);
 
     if (options.runId) {
       const targetRow = this.db.select().from(runs).where(eq(runs.id, options.runId)).get();
@@ -4108,8 +4338,10 @@ export class VaelControlPlane {
         throw new VaelError("UNAUTHORIZED", "Cannot inspect a run belonging to another task");
       }
 
+      const targetEnriched = this.enrichRunsWithAttachmentsForHandoff([targetRow])[0] ?? targetRow;
       const matched =
-        indexed.find((t) => t.run.id === targetRow.id) ?? indexActiveTopLevelTurns([targetRow])[0];
+        indexed.find((t) => t.run.id === targetRow.id) ??
+        indexActiveTopLevelTurns([targetEnriched])[0];
       if (!matched) {
         throw new VaelError("NOT_FOUND", `Run '${options.runId}' has no readable history yet`);
       }
@@ -4377,6 +4609,14 @@ export class VaelControlPlane {
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
     let handoffMeta: ProviderHandoffMetadata | null = null;
+    const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
+    const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
+    if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
+      );
+    }
     const emitted: VaelEvent[] = [];
     const runToken = this.issueRunToken({ taskId, runId, dispatchId, nodeId });
     const runTokenHash = hashRunToken(runToken);
@@ -4487,6 +4727,76 @@ export class VaelControlPlane {
         })
         .run();
 
+      // Bind attachments atomically inside the same transaction as the run creation
+      for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
+        const existingAtt = this.db
+          .select()
+          .from(attachments)
+          .where(eq(attachments.id, attId))
+          .get();
+        if (!existingAtt) {
+          throw new VaelError("NOT_FOUND", `Attachment '${attId}' not found`);
+        }
+        if (existingAtt.taskId !== null && existingAtt.taskId !== taskId) {
+          throw new VaelError(
+            "CONFLICT",
+            `Attachment '${attId}' belongs to a different task and cannot be attached here`,
+          );
+        }
+
+        if (existingAtt.runId === null) {
+          const workspaceRelPath =
+            existingAtt.workspaceRelPath ??
+            buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+          this.db
+            .update(attachments)
+            .set({
+              taskId,
+              runId,
+              workspaceRelPath,
+            })
+            .where(eq(attachments.id, existingAtt.id))
+            .run();
+          boundAttachments.push({
+            record: this.mapAttachmentRow({
+              ...existingAtt,
+              taskId,
+              runId,
+              workspaceRelPath,
+            }),
+            storageRelPath: existingAtt.storageRelPath,
+          });
+        } else {
+          // Reuse within the same task (e.g. retry or rewind): create a lightweight metadata reference
+          // pointing at the same stored file and workspace path without duplicating bytes on disk.
+          const clonedId = createPrefixedId("att");
+          const workspaceRelPath =
+            existingAtt.workspaceRelPath ??
+            buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+          const clonedRow = {
+            id: clonedId,
+            taskId,
+            runId,
+            kind: existingAtt.kind,
+            source: existingAtt.source,
+            name: existingAtt.name,
+            mimeType: existingAtt.mimeType,
+            sizeBytes: existingAtt.sizeBytes,
+            sha256: existingAtt.sha256,
+            storageRelPath: existingAtt.storageRelPath,
+            workspaceRelPath,
+            lineCount: existingAtt.lineCount,
+            previewText: existingAtt.previewText,
+            createdAt: now + attIdx,
+          };
+          this.db.insert(attachments).values(clonedRow).run();
+          boundAttachments.push({
+            record: this.mapAttachmentRow(clonedRow),
+            storageRelPath: existingAtt.storageRelPath,
+          });
+        }
+      }
+
       this.db
         .update(tasks)
         .set({
@@ -4518,6 +4828,9 @@ export class VaelControlPlane {
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
             hasDeltaContext: deltaContextMd !== null,
+            ...(boundAttachments.length > 0
+              ? { attachments: boundAttachments.map((a) => a.record) }
+              : {}),
             ...(handoffMeta ? { handoff: handoffMeta } : {}),
           },
           now,
@@ -4616,10 +4929,31 @@ export class VaelControlPlane {
       prefixBlocks.push(referencedSkillsBlock);
     }
 
+    const trimmedUserPrompt = input.prompt.trim();
     const effectivePrompt =
       prefixBlocks.length > 0
-        ? `${prefixBlocks.join("\n\n")}\n\n---\n\n${input.prompt}`
+        ? trimmedUserPrompt.length > 0
+          ? `${prefixBlocks.join("\n\n")}\n\n---\n\n${input.prompt}`
+          : prefixBlocks.join("\n\n")
         : input.prompt;
+
+    const isInProcessNode = executor.descriptor.transport === "in_process";
+    const nodeAttachments: NodeRunAttachment[] = boundAttachments.map(
+      ({ record, storageRelPath }) => ({
+        id: record.id,
+        kind: record.kind,
+        source: record.source,
+        name: record.name,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+        workspaceRelPath:
+          record.workspaceRelPath ?? buildWorkspaceAttachmentRelPath(record.id, record.name),
+        lineCount: record.lineCount ?? null,
+        ...(isInProcessNode
+          ? { hubLocalPath: this.resolveAttachmentStoragePath(storageRelPath) }
+          : {}),
+      }),
+    );
 
     const runRequest = {
       taskId,
@@ -4630,6 +4964,7 @@ export class VaelControlPlane {
       model: effectiveModel,
       cwdScope: input.cwdScope,
       prompt: effectivePrompt,
+      ...(nodeAttachments.length > 0 ? { attachments: nodeAttachments } : {}),
       permissionMode: effectivePermissionMode,
       readOnly: effectiveReadOnly,
       providerOptions: effectiveProviderOptions,
@@ -5442,7 +5777,8 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
     if (!["queued", "starting", "running"].includes(current.status)) {
-      return this.mapRunRow(current);
+      const attMap = this.getAttachmentsByRunIds([current.id]);
+      return this.mapRunRow(current, true, attMap.get(current.id) ?? []);
     }
     await new Promise<void>((resolve) => {
       const list = this.runWaiters.get(runId) ?? [];
@@ -5457,17 +5793,19 @@ export class VaelControlPlane {
     if (!row) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
-    return this.mapRunRow(row);
+    const attMap = this.getAttachmentsByRunIds([row.id]);
+    return this.mapRunRow(row, true, attMap.get(row.id) ?? []);
   }
 
   listRuns(taskId: string): RunRecord[] {
-    return this.db
+    const rows = this.db
       .select()
       .from(runs)
       .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
       .orderBy(asc(runs.createdAt), asc(runs.id))
-      .all()
-      .map((r) => this.mapRunRow(r));
+      .all();
+    const attMap = this.getAttachmentsByRunIds(rows.map((r) => r.id));
+    return rows.map((r) => this.mapRunRow(r, true, attMap.get(r.id) ?? []));
   }
 
   listRunsPage(
@@ -5505,7 +5843,9 @@ export class VaelControlPlane {
       }
     }
 
-    const slice = allRows.slice(startIdx, endIdx).map((r) => this.mapRunRow(r, true));
+    const sliceRows = allRows.slice(startIdx, endIdx);
+    const sliceAttMap = this.getAttachmentsByRunIds(sliceRows.map((r) => r.id));
+    const slice = sliceRows.map((r) => this.mapRunRow(r, true, sliceAttMap.get(r.id) ?? []));
     return {
       runs: slice,
       hasMore: startIdx > 0,
@@ -5575,6 +5915,7 @@ export class VaelControlPlane {
     ) {
       throw new VaelError("CONFLICT", `Run '${runId}' is already '${original.status}'`);
     }
+    const originalAttachments = this.getAttachmentsByRunIds([original.id]).get(original.id) ?? [];
     return this.startRun(original.taskId, {
       parentRunId: original.parentRunId ?? undefined,
       retriedFromRunId: original.id,
@@ -5586,6 +5927,9 @@ export class VaelControlPlane {
       model: original.model,
       cwdScope: original.cwdScope,
       prompt: original.prompt,
+      ...(originalAttachments.length > 0
+        ? { attachmentIds: originalAttachments.map((a) => a.id) }
+        : {}),
       permissionMode: (original.permissionMode as PermissionMode) || "auto_edits",
       readOnly: original.readOnly === 1,
       providerOptions: parseStringRecord(original.providerOptionsJson),
@@ -6295,6 +6639,7 @@ export class VaelControlPlane {
           model: effectiveModel,
           cwdScope: effectiveCwdScope,
           prompt: input.prompt,
+          attachmentIds: input.attachmentIds,
           permissionMode: effectivePermissionMode,
           providerOptions: effectiveProviderOptions,
           reuseSession: false,
@@ -7756,7 +8101,11 @@ export class VaelControlPlane {
     };
   }
 
-  private mapRunRow(row: typeof runs.$inferSelect, includeTranscript = true): RunRecord {
+  private mapRunRow(
+    row: typeof runs.$inferSelect,
+    includeTranscript = true,
+    runAttachments: AttachmentRecord[] = [],
+  ): RunRecord {
     let transcript: RunTranscript | null = null;
     if (includeTranscript && row.transcriptJson) {
       try {
@@ -7779,6 +8128,7 @@ export class VaelControlPlane {
       model: row.model,
       cwdScope: row.cwdScope,
       prompt: row.prompt,
+      attachments: runAttachments,
       permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
       readOnly: row.readOnly === 1,
       providerOptions: parseStringRecord(row.providerOptionsJson),

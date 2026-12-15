@@ -21,6 +21,7 @@ import {
   type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
+import { formatAttachedFilesPromptBlock } from "../../attachments.js";
 import { terminateProcessGroup } from "../../process-groups.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import type { AcpRegistryManager } from "./registry.js";
@@ -1029,7 +1030,17 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
             .join("\n\n") || null
         : ctx.request.deltaContextMd;
 
-      const effectivePrompt = composeEffectivePrompt(ctx.request.prompt, effectiveDeltaContext);
+      const attachmentsBlock = formatAttachedFilesPromptBlock(ctx.materializedAttachments ?? []);
+      const userPromptWithAttachments = attachmentsBlock
+        ? ctx.request.prompt.trim().length > 0
+          ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+          : `${attachmentsBlock}\n\nInspect the attached files above.`
+        : ctx.request.prompt;
+
+      const effectivePrompt = composeEffectivePrompt(
+        userPromptWithAttachments,
+        effectiveDeltaContext,
+      );
 
       const promptRes = (await conn.agent.request("session/prompt", {
         sessionId,

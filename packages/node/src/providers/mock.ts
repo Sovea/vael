@@ -1,5 +1,10 @@
 import { createPrefixedId } from "@vael/shared";
-import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "./types.js";
+import { formatAttachedFilesPromptBlock } from "../attachments.js";
+import type {
+  AgentRunExecutionContext,
+  AgentRuntimeAdapter,
+  MaterializedRunAttachment,
+} from "./types.js";
 
 export type MockRunHandler = (ctx: AgentRunExecutionContext) => Promise<void>;
 
@@ -10,6 +15,8 @@ export interface MockSessionTrace {
   alias: string;
   cwd: string;
   prompt: string;
+  effectivePrompt: string;
+  attachments: MaterializedRunAttachment[];
   providerOptions: Record<string, string>;
   deltaContextMd: string | null;
   resumed: boolean;
@@ -37,6 +44,14 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
     const providerSessionId = ctx.request.resumeProviderSessionId ?? createPrefixedId("ps");
     const resumed = ctx.request.resumeProviderSessionId !== null;
 
+    const materialized = ctx.materializedAttachments ?? [];
+    const attachmentsBlock = formatAttachedFilesPromptBlock(materialized);
+    const effectivePrompt = attachmentsBlock
+      ? ctx.request.prompt.trim().length > 0
+        ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+        : `${attachmentsBlock}\n\nInspect the attached files above.`
+      : ctx.request.prompt;
+
     this.traces.push({
       providerSessionId,
       agentId: ctx.request.agentId,
@@ -44,6 +59,8 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
       alias: ctx.request.alias,
       cwd: ctx.resolvedCwd,
       prompt: ctx.request.prompt,
+      effectivePrompt,
+      attachments: materialized,
       providerOptions: ctx.request.providerOptions ?? {},
       deltaContextMd: ctx.request.deltaContextMd,
       resumed,

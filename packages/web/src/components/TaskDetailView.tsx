@@ -2,6 +2,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
   type AgentCatalogEntry,
+  type AttachmentRecord,
   buildTranscriptFromEvents,
   type DecisionRecord,
   getTranscriptBlocks,
@@ -71,6 +72,7 @@ import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
   BranchFetchSwitch,
   BranchPickerPanel,
@@ -597,7 +599,16 @@ function formatScrubberHeadlineFromPrompt(prompt: string, triggerKind: RunTrigge
 }
 
 function formatScrubberHeadline(run: RunRecord): string {
-  return formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind);
+  const fromPrompt = formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind);
+  if (fromPrompt !== "Untitled turn") return fromPrompt;
+  const atts = run.attachments ?? [];
+  if (atts.length === 1 && atts[0]) {
+    return `Attached: ${atts[0].name}`;
+  }
+  if (atts.length > 1) {
+    return `Attached ${atts.length} files`;
+  }
+  return fromPrompt;
 }
 
 function extractRunPreviewText(run: RunRecord, runEvents: VaelEvent[]): string {
@@ -1493,13 +1504,22 @@ const RunTurn = memo(function RunTurn({
 
           <div className={styles.delegationBody}>
             <div className={styles.delegationBrief}>
-              <PromptRichText
-                text={run.prompt}
-                catalog={promptCatalog}
-                onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                onOpenTopology={() => onOpenInspectorTool("topology")}
-              />
+              {run.prompt.trim().length > 0 && (
+                <PromptRichText
+                  text={run.prompt}
+                  catalog={promptCatalog}
+                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                  onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                  onOpenTopology={() => onOpenInspectorTool("topology")}
+                />
+              )}
+              {(run.attachments?.length ?? 0) > 0 && (
+                <RunAttachmentGallery
+                  attachments={run.attachments ?? []}
+                  hasPromptText={run.prompt.trim().length > 0}
+                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                />
+              )}
             </div>
 
             <RunTranscriptTimeline
@@ -1640,15 +1660,24 @@ const RunTurn = memo(function RunTurn({
       {!hideSyntheticUserTurn && (
         <div className={styles.userTurnBlock}>
           <div className={styles.userTurn}>
-            <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
-              <PromptRichText
-                text={run.prompt}
-                catalog={promptCatalog}
+            {run.prompt.trim().length > 0 && (
+              <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+                <PromptRichText
+                  text={run.prompt}
+                  catalog={promptCatalog}
+                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                  onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                  onOpenTopology={() => onOpenInspectorTool("topology")}
+                />
+              </div>
+            )}
+            {(run.attachments?.length ?? 0) > 0 && (
+              <RunAttachmentGallery
+                attachments={run.attachments ?? []}
+                hasPromptText={run.prompt.trim().length > 0}
                 onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                onOpenTopology={() => onOpenInspectorTool("topology")}
               />
-            </div>
+            )}
           </div>
 
           <div className={styles.userTurnFooter}>
@@ -1917,6 +1946,7 @@ export function TaskDetailView({
     loadingPreview: boolean;
   } | null>(null);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
+  const [prefillAttachments, setPrefillAttachments] = useState<AttachmentRecord[] | null>(null);
   const [pendingRewindConfirm, setPendingRewindConfirm] = useState<{
     targetRun: RunRecord;
     preview: RunRewindPreview;
@@ -2359,6 +2389,7 @@ export function TaskDetailView({
     setPendingRewindConfirm(null);
     setEditingTurn({ run, preview: null, loadingPreview: true });
     setPrefillPrompt(run.prompt);
+    setPrefillAttachments(run.attachments ?? []);
     void vaelApi
       .getRunRewindPreview(run.id)
       .then(({ preview }) => {
@@ -2384,6 +2415,7 @@ export function TaskDetailView({
         setHasUnreadBelow(false);
         await vaelApi.rewindFromRun(targetRun.id, {
           prompt: payload.prompt,
+          attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
           restoreCode,
           profileId: payload.profileId,
           agentId: payload.agentId,
@@ -2486,6 +2518,7 @@ export function TaskDetailView({
     setHasUnreadBelow(false);
     await vaelApi.startRun(task.id, {
       prompt: payload.prompt,
+      attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
       profileId: payload.profileId,
       agentId: payload.agentId,
       model: payload.model,
@@ -4071,7 +4104,9 @@ export function TaskDetailView({
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}
+                prefillAttachments={prefillAttachments}
                 onPrefillConsumed={() => setPrefillPrompt(null)}
+                onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
                 onRequestMountRepo={handleQuickMountRepo}
                 onOpenMountPicker={() => setQuickMountOpen(true)}
                 onToggleInspector={onToggleInspector}

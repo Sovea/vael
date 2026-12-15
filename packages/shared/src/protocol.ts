@@ -7,6 +7,8 @@ import {
   type AgentSetupProgress,
   ArtifactKindSchema,
   ArtifactStatusSchema,
+  AttachmentKindSchema,
+  AttachmentSourceSchema,
   type AuthSessionState,
   CrossRepoContractHintSchema,
   DecisionOptionSchema,
@@ -168,13 +170,14 @@ export const CreateTaskInputSchema = z
     permissionMode: PermissionModeSchema.optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
+    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
     autoStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
     clientRequestId: z.string().min(1).optional(),
   })
   .refine(
-    (v) => Boolean(v.title?.trim() || v.prompt?.trim()),
-    "Either title or prompt must be provided",
+    (v) => Boolean(v.title?.trim() || v.prompt?.trim() || (v.attachmentIds?.length ?? 0) > 0),
+    "Either title, prompt, or at least one attachment must be provided",
   );
 export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
 
@@ -226,23 +229,29 @@ export const CloseTaskInputSchema = z.object({
 });
 export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
 
-export const StartRunInputSchema = z.object({
-  parentRunId: z.string().optional(),
-  retriedFromRunId: z.string().optional(),
-  profileId: z.string().min(1).optional(),
-  nodeId: z.string().optional(),
-  alias: z.string().min(1).optional(),
-  role: RunRoleSchema.optional(),
-  triggerKind: RunTriggerKindSchema.optional(),
-  agentId: z.string().min(1).optional(),
-  model: z.string().min(1).optional(),
-  cwdScope: z.string().min(1).default("."),
-  prompt: z.string().min(1),
-  permissionMode: PermissionModeSchema.optional(),
-  readOnly: z.boolean().optional(),
-  providerOptions: z.record(z.string(), z.string()).default({}),
-  reuseSession: z.boolean().default(true),
-});
+export const StartRunInputSchema = z
+  .object({
+    parentRunId: z.string().optional(),
+    retriedFromRunId: z.string().optional(),
+    profileId: z.string().min(1).optional(),
+    nodeId: z.string().optional(),
+    alias: z.string().min(1).optional(),
+    role: RunRoleSchema.optional(),
+    triggerKind: RunTriggerKindSchema.optional(),
+    agentId: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    cwdScope: z.string().min(1).default("."),
+    prompt: z.string().default(""),
+    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    readOnly: z.boolean().optional(),
+    providerOptions: z.record(z.string(), z.string()).default({}),
+    reuseSession: z.boolean().default(true),
+  })
+  .refine(
+    (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
+    "Prompt or at least one attachment is required",
+  );
 export type StartRunInput = z.infer<typeof StartRunInputSchema>;
 
 export const WaitRunsInputSchema = z.object({
@@ -515,6 +524,19 @@ export const NodeMcpServerSpecSchema = z.object({
 });
 export type NodeMcpServerSpec = z.infer<typeof NodeMcpServerSpecSchema>;
 
+export const NodeRunAttachmentSchema = z.object({
+  id: z.string(),
+  kind: AttachmentKindSchema,
+  source: AttachmentSourceSchema.default("upload"),
+  name: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  workspaceRelPath: z.string(),
+  lineCount: z.number().int().nonnegative().nullable().optional(),
+  hubLocalPath: z.string().nullable().optional(),
+});
+export type NodeRunAttachment = z.infer<typeof NodeRunAttachmentSchema>;
+
 export const NodeExecuteRunRequestSchema = z.object({
   taskId: z.string(),
   runId: z.string(),
@@ -524,6 +546,7 @@ export const NodeExecuteRunRequestSchema = z.object({
   model: z.string(),
   cwdScope: z.string().default("."),
   prompt: z.string(),
+  attachments: z.array(NodeRunAttachmentSchema).optional(),
   permissionMode: PermissionModeSchema.default("auto_edits"),
   readOnly: z.boolean().default(false),
   providerOptions: z.record(z.string(), z.string()).default({}),
@@ -820,16 +843,22 @@ export const NodeTerminalExitEventSchema = z.object({
 });
 export type NodeTerminalExitEvent = z.infer<typeof NodeTerminalExitEventSchema>;
 
-export const RewindRunInputSchema = z.object({
-  prompt: z.string().min(1),
-  restoreCode: z.boolean().default(true),
-  profileId: z.string().min(1).max(64).optional(),
-  agentId: z.string().min(1).optional(),
-  model: z.string().min(1).optional(),
-  cwdScope: z.string().min(1).optional(),
-  permissionMode: PermissionModeSchema.optional(),
-  providerOptions: z.record(z.string(), z.string()).optional(),
-});
+export const RewindRunInputSchema = z
+  .object({
+    prompt: z.string().default(""),
+    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    restoreCode: z.boolean().default(true),
+    profileId: z.string().min(1).max(64).optional(),
+    agentId: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    cwdScope: z.string().min(1).optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    providerOptions: z.record(z.string(), z.string()).optional(),
+  })
+  .refine(
+    (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
+    "Prompt or at least one attachment is required",
+  );
 export type RewindRunInput = z.infer<typeof RewindRunInputSchema>;
 
 export const NodeCheckpointMountSpecSchema = z.object({

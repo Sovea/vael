@@ -8,6 +8,7 @@ import { serve } from "@hono/node-server";
 import {
   AgentConfigInputSchema,
   type AgentSetupProgress,
+  AttachmentSourceSchema,
   type AuthSessionState,
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
@@ -59,6 +60,7 @@ import {
 import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
+import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 
@@ -90,6 +92,22 @@ const MIME_TYPES: Record<string, string> = {
 function defaultWebDistDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, "../../web/dist");
+}
+
+function buildSafeContentDisposition(
+  disposition: "inline" | "attachment",
+  filename: string,
+): string {
+  const asciiFallback =
+    filename
+      .replace(/[^\x20-\x7e]/g, "_")
+      .replace(/["\\]/g, "_")
+      .trim() || "attachment";
+  const encoded = encodeURIComponent(filename).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
 export class VaelServer {
@@ -770,6 +788,99 @@ export class VaelServer {
         nodeId: claims.nodeId,
       });
       return c.json({ task });
+    });
+
+    app.get("/api/mcp/attachments/:id", async (c) => {
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"), {
+        requiredTaskId: claims.taskId,
+      });
+      return c.body(new Uint8Array(buffer), 200, {
+        "Content-Type": record.mimeType || "application/octet-stream",
+        "Content-Length": String(buffer.byteLength),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+      });
+    });
+
+    // --- Attachments (Two-Stage Binary Upload & Authenticated Serving) ---
+    app.post("/api/attachments", async (c) => {
+      const contentLengthHeader = c.req.header("content-length");
+      if (contentLengthHeader) {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            "Attachment payload exceeds maximum allowed size",
+          );
+        }
+      }
+
+      const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+      let buffer: Buffer;
+      let rawName: string | undefined;
+      let rawMime: string | undefined;
+      let rawSource: string | undefined;
+
+      if (contentType.includes("multipart/form-data")) {
+        const form = await c.req.formData();
+        const fileEntry = form.get("file");
+        if (!fileEntry || typeof fileEntry === "string") {
+          throw new VaelError("VALIDATION_ERROR", "Multipart upload must include a 'file' field");
+        }
+        const arrayBuf = await fileEntry.arrayBuffer();
+        buffer = Buffer.from(arrayBuf);
+        const nameField = form.get("name");
+        rawName = typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
+        rawMime = fileEntry.type || undefined;
+        const sourceField = form.get("source");
+        rawSource = typeof sourceField === "string" ? sourceField : undefined;
+      } else {
+        const arrayBuf = await c.req.arrayBuffer();
+        buffer = Buffer.from(arrayBuf);
+        const encodedHeaderName = c.req.header("x-vael-filename");
+        if (encodedHeaderName) {
+          try {
+            rawName = decodeURIComponent(encodedHeaderName);
+          } catch {
+            rawName = encodedHeaderName;
+          }
+        } else {
+          rawName = c.req.query("name") || undefined;
+        }
+        rawMime = contentType || c.req.query("mimeType") || undefined;
+        rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
+      }
+
+      const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
+      const attachment = await this.controlPlane.createAttachment({
+        buffer,
+        name: rawName,
+        mimeType: rawMime,
+        source: parsedSource,
+      });
+      return c.json({ attachment }, 201);
+    });
+
+    app.get("/api/attachments/:id", async (c) => {
+      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"));
+      const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
+      const inline = !forceDownload && isInlineSafeMimeType(record.mimeType);
+      return c.body(new Uint8Array(buffer), 200, {
+        "Content-Type": record.mimeType || "application/octet-stream",
+        "Content-Length": String(buffer.byteLength),
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": buildSafeContentDisposition(
+          inline ? "inline" : "attachment",
+          record.name,
+        ),
+        "Cache-Control": "private, max-age=3600",
+      });
+    });
+
+    app.delete("/api/attachments/:id", async (c) => {
+      const result = await this.controlPlane.discardAttachment(c.req.param("id"));
+      return c.json(result);
     });
 
     // --- Events / Outbox / Reconcile ---

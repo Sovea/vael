@@ -23,6 +23,7 @@ import {
   type LexicalEditor,
   type LexicalNode,
   type NodeKey,
+  PASTE_COMMAND,
   SELECTION_CHANGE_COMMAND,
   type SerializedLexicalNode,
   type Spread,
@@ -56,10 +57,14 @@ export interface ComposerReferencePayload {
   tooltip?: string;
 }
 
+export const LONG_PASTE_CHAR_THRESHOLD = 8_000;
+export const LONG_PASTE_LINE_THRESHOLD = 150;
+
 export interface ComposerEditorHandle {
   focus: () => void;
   clear: () => void;
   setText: (text: string) => void;
+  insertText: (text: string) => void;
   removeTrigger: (match: ComposerTriggerMatch) => void;
   insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
 }
@@ -251,6 +256,8 @@ interface BridgePluginProps {
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
   onSubmit: () => void;
   onBlur: () => void;
+  onPasteFiles?: (files: File[]) => void;
+  onPasteLongText?: (text: string, lineCount: number) => void;
 }
 
 function ComposerBridgePlugin({
@@ -261,8 +268,12 @@ function ComposerBridgePlugin({
   onTriggerNav,
   onSubmit,
   onBlur,
+  onPasteFiles,
+  onPasteLongText,
 }: BridgePluginProps) {
   const [editor] = useLexicalComposerContext();
+  const pasteHandlersRef = useRef({ onPasteFiles, onPasteLongText });
+  pasteHandlersRef.current = { onPasteFiles, onPasteLongText };
 
   // Keep imperative handle bound to this LexicalEditor instance
   useEffect(() => {
@@ -283,6 +294,14 @@ function ComposerBridgePlugin({
         editor.update(() => {
           hydrateRootFromPrompt(text, catalogRef.current);
         });
+      },
+      insertText: (text: string) => {
+        editor.update(() => {
+          const current = serializeRootToPrompt();
+          const joined = current.length > 0 ? `${current}\n${text}` : text;
+          hydrateRootFromPrompt(joined, catalogRef.current);
+        });
+        editor.focus();
       },
       removeTrigger: (match: ComposerTriggerMatch) => {
         editor.update(() => {
@@ -519,6 +538,51 @@ function ComposerBridgePlugin({
       COMMAND_PRIORITY_HIGH,
     );
 
+    const unregisterPaste = editor.registerCommand(
+      PASTE_COMMAND,
+      (event: ClipboardEvent | InputEvent | KeyboardEvent) => {
+        if (!("clipboardData" in event) || !event.clipboardData) {
+          return false;
+        }
+        const dt = event.clipboardData;
+        const pastedFiles: File[] = [];
+        if (dt.files && dt.files.length > 0) {
+          for (const f of Array.from(dt.files)) {
+            pastedFiles.push(f);
+          }
+        } else if (dt.items && dt.items.length > 0) {
+          for (const item of Array.from(dt.items)) {
+            if (item.kind === "file") {
+              const f = item.getAsFile();
+              if (f) pastedFiles.push(f);
+            }
+          }
+        }
+
+        if (pastedFiles.length > 0 && pasteHandlersRef.current.onPasteFiles) {
+          event.preventDefault();
+          pasteHandlersRef.current.onPasteFiles(pastedFiles);
+          return true;
+        }
+
+        const plainText = dt.getData("text/plain");
+        if (plainText && pasteHandlersRef.current.onPasteLongText) {
+          const lineCount = plainText.split(/\r?\n/).length;
+          if (
+            plainText.length >= LONG_PASTE_CHAR_THRESHOLD ||
+            lineCount >= LONG_PASTE_LINE_THRESHOLD
+          ) {
+            event.preventDefault();
+            pasteHandlersRef.current.onPasteLongText(plainText, lineCount);
+            return true;
+          }
+        }
+
+        return false;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+
     const rootEl = editor.getRootElement();
     const handleBlur = () => onBlur();
     rootEl?.addEventListener("blur", handleBlur);
@@ -530,6 +594,7 @@ function ComposerBridgePlugin({
       unregisterTab();
       unregisterEscape();
       unregisterEnter();
+      unregisterPaste();
       rootEl?.removeEventListener("blur", handleBlur);
     };
   }, [editor, triggerOpenRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
@@ -547,6 +612,8 @@ export interface ComposerEditorProps {
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
   onSubmit: () => void;
   onBlur: () => void;
+  onPasteFiles?: (files: File[]) => void;
+  onPasteLongText?: (text: string, lineCount: number) => void;
 }
 
 export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorProps>(
@@ -561,6 +628,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       onTriggerNav,
       onSubmit,
       onBlur,
+      onPasteFiles,
+      onPasteLongText,
     },
     ref,
   ) {
@@ -576,6 +645,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         focus: () => editorHandleRef.current?.focus(),
         clear: () => editorHandleRef.current?.clear(),
         setText: (text: string) => editorHandleRef.current?.setText(text),
+        insertText: (text: string) => editorHandleRef.current?.insertText(text),
         removeTrigger: (match: ComposerTriggerMatch) =>
           editorHandleRef.current?.removeTrigger(match),
         insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) =>
@@ -633,6 +703,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             onTriggerNav={onTriggerNav}
             onSubmit={onSubmit}
             onBlur={onBlur}
+            onPasteFiles={onPasteFiles}
+            onPasteLongText={onPasteLongText}
           />
         </div>
       </LexicalComposer>

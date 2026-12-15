@@ -429,6 +429,32 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 );
 `,
   },
+  {
+    version: 18,
+    name: "018_attachments",
+    sql: `
+CREATE TABLE IF NOT EXISTS attachments (
+  id                 TEXT PRIMARY KEY,
+  task_id            TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+  run_id             TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  kind               TEXT NOT NULL,
+  source             TEXT NOT NULL DEFAULT 'upload',
+  name               TEXT NOT NULL,
+  mime_type          TEXT NOT NULL,
+  size_bytes         INTEGER NOT NULL,
+  sha256             TEXT NOT NULL,
+  storage_rel_path   TEXT NOT NULL,
+  workspace_rel_path TEXT,
+  line_count         INTEGER,
+  preview_text       TEXT,
+  created_at         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS attachments_task_idx ON attachments(task_id, created_at);
+CREATE INDEX IF NOT EXISTS attachments_run_idx ON attachments(run_id, created_at);
+CREATE INDEX IF NOT EXISTS attachments_orphan_idx ON attachments(created_at) WHERE task_id IS NULL AND run_id IS NULL;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

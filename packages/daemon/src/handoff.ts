@@ -6,6 +6,13 @@ const PER_TURN_ASSISTANT_MAX_CHARS = 6_000;
 const MAX_TOOLS_PER_TURN_SUMMARY = 8;
 const MAX_OMITTED_IDS_LISTED = 12;
 
+export interface HandoffAttachmentInput {
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  workspaceRelPath: string | null;
+}
+
 export interface HandoffRunInput {
   id: string;
   parentRunId: string | null;
@@ -16,6 +23,7 @@ export interface HandoffRunInput {
   model: string;
   status: string;
   prompt: string;
+  attachments?: readonly HandoffAttachmentInput[];
   summary: string | null;
   errorMessage: string | null;
   transcriptJson: string | null;
@@ -179,8 +187,19 @@ function formatTurnBlock(
   const promptSlice = truncateField(run.prompt, promptMax, run.id, "prompt");
   const lines: string[] = [
     `### Turn ${turnNumber} (runId=${run.id}; alias=${run.alias}; brain=${run.agentId}/${run.model}; status=${run.status})`,
-    `User: ${promptSlice.text}`,
+    `User: ${promptSlice.text || "(attached files only)"}`,
   ];
+
+  const turnAttachments = run.attachments ?? [];
+  if (turnAttachments.length > 0) {
+    const items = turnAttachments.map((a) => {
+      const kb = a.sizeBytes < 1024 ? `${a.sizeBytes}B` : `${(a.sizeBytes / 1024).toFixed(1)}KB`;
+      return a.workspaceRelPath
+        ? `${a.name} (${a.mimeType}, ${kb}, path=${a.workspaceRelPath})`
+        : `${a.name} (${a.mimeType}, ${kb})`;
+    });
+    lines.push(`Attachments (${turnAttachments.length}): ${items.join(", ")}`);
+  }
 
   let truncated = promptSlice.truncated;
 
@@ -579,8 +598,18 @@ export function formatTurnHistoryForRead(
     `Turn ${turnNumber} (runId=${run.id}, brain=${run.agentId}/${run.model}, status=${run.status})`,
     "",
     "### User Prompt",
-    run.prompt,
+    run.prompt || "(attached files only)",
   ];
+
+  const turnAttachments = run.attachments ?? [];
+  if (turnAttachments.length > 0) {
+    lines.push("", `### Attachments (${turnAttachments.length})`);
+    for (const att of turnAttachments) {
+      lines.push(
+        `- ${att.name} (${att.mimeType}, ${att.sizeBytes} bytes${att.workspaceRelPath ? `, path=${att.workspaceRelPath}` : ""})`,
+      );
+    }
+  }
 
   if (tools.length > 0) {
     lines.push("", `### Tool Calls (${tools.length})`);

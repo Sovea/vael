@@ -7,10 +7,24 @@ import {
   VaelError,
 } from "@vael/shared";
 
+export interface MaterializedRunAttachment {
+  id: string;
+  kind: "image" | "file";
+  source: "upload" | "paste" | "pasted_text";
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  lineCount: number | null;
+  workspaceRelPath: string;
+  cwdRelativePath: string;
+  absolutePath: string;
+}
+
 export interface AgentRunExecutionContext {
   nodeId: string;
   request: NodeExecuteRunRequest;
   resolvedCwd: string;
+  materializedAttachments?: MaterializedRunAttachment[];
   onEvent: (event: NormalizedRunEvent) => void | Promise<void>;
   onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>;
 }

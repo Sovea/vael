@@ -2,6 +2,8 @@ import { Popover } from "@base-ui/react/popover";
 import type {
   AgentCatalogEntry,
   AgentProfile,
+  AttachmentRecord,
+  AttachmentSource,
   InitialRepoMountSpec,
   PermissionMode,
   RunRole,
@@ -17,6 +19,7 @@ import {
   GitBranch,
   Layers,
   Lock,
+  Paperclip,
   Plus,
   Search,
   Server,
@@ -28,15 +31,18 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
+import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
+import { type ComposerAttachmentItem, ComposerAttachmentStrip } from "./AttachmentGallery.js";
 import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
 import {
   ComposerEditor,
@@ -95,6 +101,7 @@ interface ModelListItem {
 
 export interface ChatComposerSubmitPayload {
   prompt: string;
+  attachmentIds: string[];
   profileId?: string;
   agentId: string;
   model: string;
@@ -130,8 +137,10 @@ export function ChatComposer({
   activeRunId = null,
   busy = false,
   prefillPrompt,
+  prefillAttachments,
   prefillRepos,
   onPrefillConsumed,
+  onPrefillAttachmentsConsumed,
   onPrefillReposConsumed,
   onRequestMountRepo,
   onOpenMountPicker,
@@ -148,8 +157,10 @@ export function ChatComposer({
   activeRunId?: string | null;
   busy?: boolean;
   prefillPrompt?: string | null;
+  prefillAttachments?: AttachmentRecord[] | null;
   prefillRepos?: string[];
   onPrefillConsumed?: () => void;
+  onPrefillAttachmentsConsumed?: () => void;
   onPrefillReposConsumed?: () => void;
   onRequestMountRepo?: (repoSlug: string) => Promise<void>;
   onOpenMountPicker?: () => void;
@@ -208,9 +219,239 @@ export function ChatComposer({
   const [triggerIdx, setTriggerIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const editorRef = useRef<ComposerEditorHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
+  attachmentsRef.current = attachments;
+  const attachmentFileMapRef = useRef<Map<string, { file: File; source: AttachmentSource }>>(
+    new Map(),
+  );
+
+  // Revoke any local object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const item of attachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      attachmentFileMapRef.current.clear();
+    };
+  }, []);
+
+  // Preload existing attachments when editing an earlier turn ("Edit from here")
+  useEffect(() => {
+    if (!prefillAttachments) return;
+    setAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      return prefillAttachments.map((rec) => ({
+        localId: `prefill:${rec.id}`,
+        name: rec.name,
+        mimeType: rec.mimeType,
+        sizeBytes: rec.sizeBytes,
+        kind: rec.kind,
+        source: rec.source,
+        previewUrl: null,
+        rawPastedText: null,
+        lineCount: rec.lineCount ?? null,
+        previewText: rec.previewText ?? null,
+        status: "ready" as const,
+        record: rec,
+        error: null,
+      }));
+    });
+    onPrefillAttachmentsConsumed?.();
+  }, [prefillAttachments, onPrefillAttachmentsConsumed]);
+
+  const uploadItem = useCallback(async (localId: string, file: File, source: AttachmentSource) => {
+    try {
+      const { attachment } = await vaelApi.uploadAttachment(file, {
+        name: file.name || undefined,
+        source,
+      });
+      if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
+        seedAttachmentBlobUrl(attachment.id, file);
+      }
+      setAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId
+            ? {
+                ...item,
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                sizeBytes: attachment.sizeBytes,
+                kind: attachment.kind,
+                lineCount: attachment.lineCount ?? item.lineCount,
+                previewText: attachment.previewText ?? item.previewText,
+                status: "ready",
+                record: attachment,
+                error: null,
+              }
+            : item,
+        ),
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Upload failed";
+      setAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId ? { ...item, status: "error", error: message } : item,
+        ),
+      );
+    }
+  }, []);
+
+  const enqueueFiles = useCallback(
+    (incoming: File[], source: AttachmentSource) => {
+      if (incoming.length === 0) return;
+      setError(null);
+      const remainingSlots = Math.max(0, 20 - attachmentsRef.current.length);
+      if (remainingSlots === 0) {
+        setError("You can attach up to 20 files per turn.");
+        return;
+      }
+      const accepted = incoming.slice(0, remainingSlots);
+      if (incoming.length > remainingSlots) {
+        setError("Attached the first 20 files (maximum per turn).");
+      }
+
+      const newItems: ComposerAttachmentItem[] = [];
+      const toUpload: Array<{ localId: string; file: File; source: AttachmentSource }> = [];
+
+      for (const file of accepted) {
+        const localId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const isImage = file.type.startsWith("image/");
+        const fallbackName = isImage
+          ? `pasted-image.${file.type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png"}`
+          : "attachment";
+        const displayName = file.name && file.name.trim().length > 0 ? file.name : fallbackName;
+        const normalizedFile =
+          file.name && file.name.trim().length > 0
+            ? file
+            : new File([file], displayName, { type: file.type || "application/octet-stream" });
+        const previewUrl =
+          isImage && file.type !== "image/svg+xml" ? URL.createObjectURL(normalizedFile) : null;
+
+        attachmentFileMapRef.current.set(localId, { file: normalizedFile, source });
+        newItems.push({
+          localId,
+          name: displayName,
+          mimeType: normalizedFile.type || "application/octet-stream",
+          sizeBytes: normalizedFile.size,
+          kind: isImage ? "image" : "file",
+          source,
+          previewUrl,
+          rawPastedText: null,
+          lineCount: null,
+          previewText: null,
+          status: "uploading",
+          record: null,
+          error: null,
+        });
+        toUpload.push({ localId, file: normalizedFile, source });
+      }
+
+      setAttachments((prev) => [...prev, ...newItems]);
+      for (const job of toUpload) {
+        void uploadItem(job.localId, job.file, job.source);
+      }
+    },
+    [uploadItem],
+  );
+
+  const handlePasteFiles = useCallback(
+    (files: File[]) => {
+      enqueueFiles(files, "paste");
+    },
+    [enqueueFiles],
+  );
+
+  const handlePasteLongText = useCallback(
+    (text: string, lineCount: number) => {
+      setError(null);
+      if (attachmentsRef.current.length >= 20) {
+        setError("You can attach up to 20 files per turn.");
+        return;
+      }
+      const existingPastedCount = attachmentsRef.current.filter(
+        (a) => a.source === "pasted_text",
+      ).length;
+      const filename =
+        existingPastedCount === 0
+          ? "pasted-text.txt"
+          : `pasted-text-${existingPastedCount + 1}.txt`;
+      const file = new File([text], filename, { type: "text/plain;charset=utf-8" });
+      const localId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const previewText = text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .slice(0, 2)
+        .join("\n")
+        .slice(0, 180);
+
+      attachmentFileMapRef.current.set(localId, { file, source: "pasted_text" });
+      setAttachments((prev) => [
+        ...prev,
+        {
+          localId,
+          name: filename,
+          mimeType: "text/plain",
+          sizeBytes: file.size,
+          kind: "file",
+          source: "pasted_text",
+          previewUrl: null,
+          rawPastedText: text,
+          lineCount,
+          previewText: previewText || filename,
+          status: "uploading",
+          record: null,
+          error: null,
+        },
+      ]);
+      void uploadItem(localId, file, "pasted_text");
+    },
+    [uploadItem],
+  );
+
+  const handleRemoveAttachment = useCallback((localId: string) => {
+    const target = attachmentsRef.current.find((a) => a.localId === localId);
+    if (!target) return;
+    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    attachmentFileMapRef.current.delete(localId);
+    setAttachments((prev) => prev.filter((a) => a.localId !== localId));
+    if (target.record && target.record.taskId === null && target.record.runId === null) {
+      void vaelApi.discardAttachment(target.record.id).catch(() => {});
+    }
+  }, []);
+
+  const handleExpandPastedText = useCallback(
+    (localId: string) => {
+      const target = attachmentsRef.current.find((a) => a.localId === localId);
+      if (!target || target.rawPastedText === null) return;
+      editorRef.current?.insertText(target.rawPastedText);
+      handleRemoveAttachment(localId);
+    },
+    [handleRemoveAttachment],
+  );
+
+  const handleRetryAttachment = useCallback(
+    (localId: string) => {
+      const saved = attachmentFileMapRef.current.get(localId);
+      if (!saved) return;
+      setAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+        ),
+      );
+      void uploadItem(localId, saved.file, saved.source);
+    },
+    [uploadItem],
+  );
 
   useEffect(() => {
     if (preferredCwdScope) {
@@ -945,13 +1186,31 @@ export function ChatComposer({
 
   async function submitMessage() {
     const trimmed = prompt.trim();
-    if (!trimmed || !activeProvider || submitting || busy) return;
+    const hasUploading = attachments.some((a) => a.status === "uploading");
+    const hasFailed = attachments.some((a) => a.status === "error");
+    const readyAttachmentIds = attachments
+      .filter((a): a is ComposerAttachmentItem & { record: AttachmentRecord } =>
+        Boolean(a.status === "ready" && a.record),
+      )
+      .map((a) => a.record.id);
+
+    if (
+      (!trimmed && readyAttachmentIds.length === 0) ||
+      hasUploading ||
+      hasFailed ||
+      !activeProvider ||
+      submitting ||
+      busy
+    ) {
+      return;
+    }
     setSubmitting(true);
     setError(null);
     setTriggerState(null);
     try {
       await onSubmit({
         prompt: trimmed,
+        attachmentIds: readyAttachmentIds,
         profileId: activeProfile?.id,
         agentId: activeProvider.id,
         model: selectedModel || "default",
@@ -975,6 +1234,11 @@ export function ChatComposer({
       });
       editorRef.current?.clear();
       setPrompt("");
+      for (const item of attachments) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      attachmentFileMapRef.current.clear();
+      setAttachments([]);
       if (mode === "draft") {
         setSelectedRepos([]);
         setSelectedRepoBases({});
@@ -1067,7 +1331,17 @@ export function ChatComposer({
         ? `${selectedAgentId} (disabled)`
         : "Select model";
 
-  const canSend = Boolean(prompt.trim() && activeProvider && !submitting && !busy);
+  const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
+  const hasErroredAttachments = attachments.some((a) => a.status === "error");
+  const hasReadyAttachments = attachments.some((a) => a.status === "ready" && a.record !== null);
+  const canSend = Boolean(
+    (prompt.trim().length > 0 || hasReadyAttachments) &&
+      !hasUploadingAttachments &&
+      !hasErroredAttachments &&
+      activeProvider &&
+      !submitting &&
+      !busy,
+  );
 
   return (
     <div className={ws.composerAnchor}>
@@ -1166,7 +1440,48 @@ export function ChatComposer({
         </div>
       )}
 
-      <div className={styles.composerSurface}>
+      <section
+        className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
+        aria-label="Message composer"
+        data-dragging={isDraggingFiles ? "true" : "false"}
+        onDragEnter={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setIsDraggingFiles(true);
+        }}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+        }}
+        onDragLeave={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setIsDraggingFiles(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.types.includes("Files")) return;
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDraggingFiles(false);
+          const droppedFiles = Array.from(e.dataTransfer.files ?? []);
+          if (droppedFiles.length > 0) {
+            enqueueFiles(droppedFiles, "upload");
+          }
+        }}
+      >
+        {isDraggingFiles && (
+          <div className={attStyles.dropScrim} aria-hidden="true">
+            <div className={attStyles.dropScrimInner}>
+              <Paperclip size={14} color="var(--brand-gold)" />
+              <span>Drop files to attach</span>
+            </div>
+          </div>
+        )}
         {bootstrapped && enabledProviders.length === 0 && (
           <div className={styles.composerBanner}>
             <span className={ui.row} style={{ gap: 6 }}>
@@ -1193,6 +1508,13 @@ export function ChatComposer({
           </div>
         )}
 
+        <ComposerAttachmentStrip
+          items={attachments}
+          onRemove={handleRemoveAttachment}
+          onExpandPastedText={handleExpandPastedText}
+          onRetry={handleRetryAttachment}
+        />
+
         <ComposerEditor
           ref={editorRef}
           minRows={mode === "draft" ? 3 : 2}
@@ -1203,10 +1525,12 @@ export function ChatComposer({
           onTriggerNav={handleTriggerNav}
           onSubmit={handleEditorSubmit}
           onBlur={handleEditorBlur}
+          onPasteFiles={handlePasteFiles}
+          onPasteLongText={handlePasteLongText}
           placeholder={
             mode === "draft"
-              ? "Describe what to ship — @ repos & stacks, / commands, $ skills"
-              : "Follow up or steer — @ repos, / commands, $ skills"
+              ? "Describe what to ship — paste images/files, @ repos, / commands, $ skills"
+              : "Follow up or paste images/files — @ repos, / commands, $ skills"
           }
         />
 
@@ -1347,6 +1671,30 @@ export function ChatComposer({
 
         <div className={styles.composerFooter}>
           <div className={styles.composerControls}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                if (picked.length > 0) {
+                  enqueueFiles(picked, "upload");
+                }
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              className={attStyles.attachTriggerBtn}
+              aria-label="Attach images or files"
+              title="Attach images or files (or paste / drop)"
+              disabled={submitting || busy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip size={14} />
+            </button>
+
             {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
             <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
               <Popover.Trigger
@@ -2115,7 +2463,7 @@ export function ChatComposer({
             )}
           </div>
         </div>
-      </div>
+      </section>
 
       {mode === "draft" && (
         <AddRepoDialog

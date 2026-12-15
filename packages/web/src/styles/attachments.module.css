@@ -1,0 +1,698 @@
+/*
+ * Vael Attachment Contact Sheet & Specimen Gallery
+ * Grounded in Forged Obsidian / Archival Paper tokens with Forged Brass reserved
+ * strictly for active drag-drop perimeters and live upload progress hairlines.
+ */
+
+/* --- Composer Contact-Sheet Strip (uniform 56px specimen baseline) --- */
+
+.composerStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 14px 9px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface-hover) 52%, transparent);
+}
+
+.specimen {
+  position: relative;
+  height: 56px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  transition:
+    border-color 140ms var(--ease-out),
+    background 140ms var(--ease-out);
+}
+
+.specimen:hover {
+  border-color: var(--border-strong);
+}
+
+.specimen[data-state="error"] {
+  border-color: var(--status-failed);
+  background: var(--status-failed-bg);
+}
+
+/* Image specimen: crisp 56x56 square frame */
+.imageSpecimen {
+  width: 56px;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.imageSpecimenBtn {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--bg-surface-hover);
+  cursor: pointer;
+  display: block;
+  overflow: hidden;
+}
+
+.imageSpecimenBtn:focus-visible {
+  outline: 2px solid var(--brand-gold);
+  outline-offset: -2px;
+}
+
+.imageSpecimenImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.imageSpecimenPlaceholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+/* Archival pasted-text clipping specimen */
+.clippingSpecimen {
+  width: 224px;
+  max-width: 100%;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 6px 24px 6px 9px;
+  gap: 3px;
+}
+
+.clippingExcerpt {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.32;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.clippingFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clippingMeta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clippingExpandBtn {
+  border: 0;
+  background: transparent;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 560;
+  color: var(--text-primary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms var(--ease-out);
+}
+
+.clippingExpandBtn:hover {
+  background: var(--bg-surface-raised);
+}
+
+.clippingExpandBtn:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+/* Generic file specimen card */
+.fileSpecimen {
+  min-width: 156px;
+  max-width: 228px;
+  align-items: center;
+  gap: 9px;
+  padding: 0 26px 0 9px;
+}
+
+.fileTypeBadge {
+  width: 34px;
+  height: 36px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.fileSpecimenBody {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fileSpecimenName {
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.fileSpecimenSize {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fileSpecimenError {
+  font-size: 10.5px;
+  color: var(--status-failed);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Corner remove control (quiet until hover/focus; always visible on touch) */
+.specimenRemoveBtn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  opacity: 0;
+  transition:
+    opacity 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    background 120ms var(--ease-out);
+}
+
+.specimenRemoveBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-raised);
+}
+
+.specimenRemoveBtn:focus-visible {
+  opacity: 1;
+  outline: 1.5px solid var(--brand-gold);
+}
+
+.specimen:hover .specimenRemoveBtn,
+.specimen:focus-within .specimenRemoveBtn,
+.specimen[data-state="error"] .specimenRemoveBtn {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .specimenRemoveBtn {
+    opacity: 1;
+    width: 22px;
+    height: 22px;
+  }
+}
+
+/* Active upload progress hairline in Forged Brass */
+.uploadHairline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--border-hairline);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.uploadHairlineBar {
+  width: 44%;
+  height: 100%;
+  background: var(--brand-gold);
+  animation: vaelUploadSweep 1.1s var(--ease-out) infinite;
+}
+
+@keyframes vaelUploadSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uploadHairlineBar {
+    width: 100%;
+    animation: none;
+    opacity: 0.72;
+  }
+}
+
+/* Composer Attach Icon Trigger */
+.attachTriggerBtn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition:
+    background 130ms var(--ease-out),
+    color 130ms var(--ease-out),
+    border-color 130ms var(--ease-out);
+}
+
+.attachTriggerBtn:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+.attachTriggerBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.attachTriggerBtn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
+}
+
+/* Drag-over state on composer surface (single deliberate Forged Brass edge) */
+.composerDropHost {
+  position: relative;
+}
+
+.composerDropHost[data-dragging="true"] {
+  box-shadow:
+    var(--shadow-composer),
+    0 0 0 1.5px var(--brand-gold);
+}
+
+.dropScrim {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.dropScrimInner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px dashed var(--brand-gold);
+  background: var(--ref-file-bg);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 540;
+}
+
+/* --- Sent User Turn Attachment Shelf (unified 52px archival specimens) --- */
+
+.turnShelf {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.turnShelf[data-has-prompt="true"] {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.turnSpecimenCard {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 52px;
+  min-width: 196px;
+  max-width: 280px;
+  padding: 5px 11px 5px 5px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 140ms var(--ease-out),
+    background 140ms var(--ease-out);
+}
+
+.turnSpecimenCard[data-kind="file"] {
+  padding-left: 7px;
+  min-width: 176px;
+}
+
+.turnSpecimenCard[data-error="true"] {
+  border-color: var(--status-failed);
+  background: var(--status-failed-bg);
+}
+
+.turnSpecimenCard:focus-visible {
+  outline: 1.5px solid var(--brand-gold);
+  outline-offset: 1px;
+}
+
+.turnSpecimenCard:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.turnThumbFrame {
+  position: relative;
+  width: 64px;
+  height: 40px;
+  border-radius: 5px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--bg-surface-hover);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.turnThumbImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  filter: brightness(0.94);
+  transition: filter 140ms var(--ease-out);
+}
+
+:global([data-theme="light"]) .turnThumbImg {
+  filter: none;
+}
+
+.turnSpecimenCard:hover .turnThumbImg {
+  filter: brightness(1);
+}
+
+.turnThumbPlaceholder {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.turnFileBadge {
+  width: 34px;
+  height: 36px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.turnFileText {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.turnFileName {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.28;
+}
+
+.turnFileMeta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
+
+.turnCardCue {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.55;
+  transition:
+    opacity 130ms var(--ease-out),
+    color 130ms var(--ease-out);
+}
+
+.turnSpecimenCard:hover .turnCardCue {
+  opacity: 1;
+  color: var(--text-primary);
+}
+
+@media (max-width: 640px) {
+  .turnShelf {
+    gap: 6px;
+  }
+
+  .turnSpecimenCard {
+    min-width: 0;
+    max-width: none;
+    flex: 1 1 100%;
+  }
+
+  .turnSpecimenCard[data-single="false"] {
+    flex: 1 1 calc(50% - 3px);
+  }
+
+  .turnThumbFrame {
+    width: 56px;
+    height: 38px;
+  }
+}
+
+/* --- Image Lightbox Modal --- */
+
+.lightboxBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(10, 10, 9, 0.84);
+  backdrop-filter: blur(6px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  gap: 14px;
+}
+
+.lightboxStage {
+  max-width: min(92vw, 1180px);
+  max-height: calc(100vh - 112px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid rgba(242, 239, 233, 0.14);
+  background: #141412;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.lightboxImg {
+  display: block;
+  max-width: min(92vw, 1180px);
+  max-height: calc(100vh - 112px);
+  object-fit: contain;
+}
+
+.lightboxBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  width: min(92vw, 720px);
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(242, 239, 233, 0.12);
+  background: rgba(24, 24, 22, 0.92);
+  color: #f2efe9;
+}
+
+.lightboxInfo {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lightboxTitle {
+  font-size: 13px;
+  font-weight: 540;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lightboxSize {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #a8a49c;
+  flex-shrink: 0;
+}
+
+.lightboxActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lightboxActionBtn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(242, 239, 233, 0.14);
+  background: rgba(242, 239, 233, 0.06);
+  color: #f2efe9;
+  font-size: 12px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.lightboxActionBtn:hover {
+  background: rgba(242, 239, 233, 0.13);
+}
+
+/* --- Text & Pasted-Clipping Preview Modal --- */
+
+.textModalCard {
+  width: min(92vw, 820px);
+  max-height: calc(100vh - 72px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid rgba(242, 239, 233, 0.14);
+  background: #161614;
+  color: #f2efe9;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.textModalHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(242, 239, 233, 0.1);
+  background: #1b1b19;
+}
+
+.textModalBody {
+  flex: 1;
+  min-height: 180px;
+  overflow: auto;
+  padding: 0;
+}
+
+.textModalNotice {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #e5a93c;
+  background: rgba(229, 169, 60, 0.08);
+  border-bottom: 1px solid rgba(242, 239, 233, 0.08);
+}
+
+.textModalStatus {
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: #a8a49c;
+}
+
+.textModalStatus[data-error="true"] {
+  color: #e06c5b;
+}
+
+.textModalPre {
+  margin: 0;
+  padding: 14px 16px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #f2efe9;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

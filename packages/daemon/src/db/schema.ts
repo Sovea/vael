@@ -233,6 +233,23 @@ export const artifacts = sqliteTable("artifacts", {
   createdAt: integer("created_at").notNull(),
 });
 
+export const attachments = sqliteTable("attachments", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id").references(() => tasks.id, { onDelete: "cascade" }),
+  runId: text("run_id").references(() => runs.id, { onDelete: "set null" }),
+  kind: text("kind").notNull(),
+  source: text("source").notNull().default("upload"),
+  name: text("name").notNull(),
+  mimeType: text("mime_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  sha256: text("sha256").notNull(),
+  storageRelPath: text("storage_rel_path").notNull(),
+  workspaceRelPath: text("workspace_rel_path"),
+  lineCount: integer("line_count"),
+  previewText: text("preview_text"),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const portSlots = sqliteTable(
   "port_slots",
   {

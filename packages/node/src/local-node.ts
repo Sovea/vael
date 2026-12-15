@@ -53,6 +53,7 @@ import {
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import { materializeRunAttachments } from "./attachments.js";
 import {
   captureWorkspaceCheckpoint,
   inspectCheckpointDiff,
@@ -326,10 +327,16 @@ export class LocalInProcessNode implements NodeExecutor {
     }
     const workspaceDir = this.worktreeManager.getWorkspaceDir(input.taskId);
     const resolvedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
+    const materializedAttachments = await materializeRunAttachments(
+      workspaceDir,
+      resolvedCwd,
+      input,
+    );
     await adapter.execute({
       nodeId: this.descriptor.id,
       request: input,
       resolvedCwd,
+      materializedAttachments,
       onEvent,
       onPermissionRequest,
     });
