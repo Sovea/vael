@@ -1,0 +1,301 @@
+import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/shared";
+import { stripMarkdownToPlainText, VaelError } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
+import type Database from "better-sqlite3";
+import { and, eq } from "drizzle-orm";
+import pino, { type Logger } from "pino";
+import type { VaelControlPlane } from "../control-plane.js";
+import {
+  openVaelDatabase,
+  runs,
+  tasks,
+  type VaelDatabaseHandle,
+  type VaelDrizzleDb,
+} from "../db/index.js";
+import { DEFAULT_HANDOFF_MAX_CHARS } from "../handoff.js";
+import type { PushNotificationPayload } from "../push.js";
+import { VaelPushService } from "../push.js";
+import { assertRunTransition, assertTaskTransition } from "../run-lifecycle.js";
+import type { UowEventInput } from "../uow.js";
+import { UnitOfWork } from "../uow.js";
+import type { ServiceRegistry } from "./registry.js";
+import type { ControlPlaneOptions, EventListener, TransientListener } from "./support.js";
+
+export interface ControlPlaneContextOptions extends ControlPlaneOptions {
+  mcpBinPath: string;
+  disableLocalNode: boolean;
+}
+
+/**
+ * Shared infrastructure for every control-plane service: storage, the UnitOfWork, event
+ * publication, the per-task lifecycle lock, node executors, and hub-wide settings. Services reach
+ * each other through `services` (late-bound, so construction order never matters).
+ */
+export class ControlPlaneContext {
+  readonly dataDir: string;
+  readonly dbHandle: VaelDatabaseHandle;
+  readonly sqlite: Database.Database;
+  readonly db: VaelDrizzleDb;
+  readonly logger: Logger;
+  readonly uow: UnitOfWork;
+  readonly pushService: VaelPushService;
+
+  /**
+   * Per-task lifecycle mutex. Every task-scoped state mutation goes through `withTaskLock` so the
+   * lock key is always `task:<taskId>`. Re-entrant so lifecycle operations can compose
+   * (e.g. rewind -> cancelRun -> startRun) without deadlocking.
+   */
+  readonly taskLock = new KeyedAsyncLock({ reentrant: true });
+  readonly executors = new Map<string, NodeExecutor>();
+  readonly listeners = new Set<EventListener>();
+  readonly transientListeners = new Set<TransientListener>();
+
+  localNodeId = "node_local";
+  enableMockAgent = false;
+  readonly disableLocalNode: boolean;
+  readonly reattachGraceMs: number;
+  readonly outboxPollIntervalMs: number;
+  readonly mcpBinPath: string;
+  readonly handoffMaxChars: number;
+  hubUrl: string | null;
+  hubDraining = false;
+
+  private servicesRef: ServiceRegistry | null = null;
+  private cpRef: VaelControlPlane | null = null;
+
+  constructor(options: ControlPlaneContextOptions) {
+    this.dataDir = options.dataDir;
+    this.dbHandle = openVaelDatabase(options.dbPath ?? `${options.dataDir}/vael.db`);
+    this.sqlite = this.dbHandle.sqlite;
+    this.db = this.dbHandle.db;
+    this.outboxPollIntervalMs = options.outboxPollIntervalMs ?? 2_000;
+    this.reattachGraceMs = options.reattachGraceMs ?? 25_000;
+    this.disableLocalNode = options.disableLocalNode;
+    this.hubUrl = options.hubUrl ?? null;
+    this.mcpBinPath = options.mcpBinPath;
+    this.handoffMaxChars = options.handoffMaxChars ?? DEFAULT_HANDOFF_MAX_CHARS;
+    this.logger =
+      options.logger ??
+      pino({
+        name: "vaeld",
+        level: process.env.VAEL_LOG_LEVEL ?? "silent",
+      });
+    this.uow = new UnitOfWork(this.sqlite, {
+      logger: this.logger,
+      publish: (committed) => this.emitEvents(committed),
+      kickOutbox: (nodeIds) => {
+        for (const nodeId of nodeIds) {
+          this.runDetached(() => this.cp.flushNodeOutbox(nodeId));
+        }
+      },
+    });
+    this.pushService = new VaelPushService({
+      db: this.db,
+      sqlite: this.sqlite,
+      logger: this.logger,
+      sender: options.pushSender,
+    });
+  }
+
+  bind(cp: VaelControlPlane, services: ServiceRegistry): void {
+    this.cpRef = cp;
+    this.servicesRef = services;
+  }
+
+  get services(): ServiceRegistry {
+    if (!this.servicesRef) throw new Error("Control-plane services are not bound yet");
+    return this.servicesRef;
+  }
+
+  /** Transitional access to members that still live on the facade. */
+  get cp(): VaelControlPlane {
+    if (!this.cpRef) throw new Error("Control-plane facade is not bound yet");
+    return this.cpRef;
+  }
+
+  setHubDraining(draining: boolean): void {
+    this.hubDraining = draining;
+  }
+
+  setHubUrl(url: string): void {
+    this.hubUrl = url;
+  }
+
+  getHubUrl(): string | null {
+    return this.hubUrl;
+  }
+
+  withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    return this.taskLock.withLock(`task:${taskId}`, fn);
+  }
+
+  /**
+   * Fire-and-forget background work that must not inherit the caller's lock ownership
+   * (it may need the same task lock and has to queue behind the current critical section).
+   */
+  runDetached(fn: () => Promise<unknown>): void {
+    void KeyedAsyncLock.detached(fn).catch((err: unknown) => {
+      this.logger.warn({ err }, "Detached control-plane background work failed");
+    });
+  }
+
+  /**
+   * The only way to change `runs.status`: enforces the run state machine and compare-and-sets on
+   * the status the caller observed, so a concurrent transition can never be silently overwritten.
+   */
+  transitionRunInTx(
+    run: { id: string; status: string },
+    to: RunStatus,
+    patch: Partial<typeof runs.$inferInsert> = {},
+  ): void {
+    assertRunTransition(run.id, run.status, to);
+    const res = this.db
+      .update(runs)
+      .set({ ...patch, status: to })
+      .where(and(eq(runs.id, run.id), eq(runs.status, run.status)))
+      .run();
+    if (res.changes !== 1) {
+      throw new VaelError(
+        "CONFLICT",
+        `Run '${run.id}' is no longer '${run.status}'; refusing transition to '${to}'`,
+        { runId: run.id, expected: run.status, to },
+      );
+    }
+  }
+
+  /** The only way to change `tasks.status`: enforces the task state machine. */
+  transitionTaskInTx(
+    taskId: string,
+    to: TaskStatus,
+    patch: Partial<typeof tasks.$inferInsert> = {},
+  ): void {
+    const current = this.db
+      .select({ status: tasks.status })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .get();
+    if (!current) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+    assertTaskTransition(taskId, current.status, to);
+    this.db
+      .update(tasks)
+      .set({ updatedAt: Date.now(), ...patch, status: to })
+      .where(eq(tasks.id, taskId))
+      .run();
+  }
+
+  subscribe(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  subscribeTransient(listener: TransientListener): () => void {
+    this.transientListeners.add(listener);
+    return () => {
+      this.transientListeners.delete(listener);
+    };
+  }
+
+  emitTransient(method: string, params: unknown): void {
+    for (const listener of this.transientListeners) {
+      try {
+        listener({ method, params });
+      } catch (err) {
+        this.logger.error({ err, method }, "Transient listener failed");
+      }
+    }
+  }
+
+  private emitEvents(emitted: VaelEvent[]): void {
+    for (const ev of emitted) {
+      for (const listener of this.listeners) {
+        try {
+          listener(ev);
+        } catch (err) {
+          this.logger.error({ err, seq: ev.seq, type: ev.type }, "Event listener failed");
+        }
+      }
+      this.maybeDispatchWebPushForEvent(ev);
+    }
+  }
+
+  computeAttentionBadgeCount(): number {
+    if (!this.sqlite.open) return 0;
+    const decisionRow = this.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM tasks WHERE status = 'needs_decision'")
+      .get() as { cnt: number } | undefined;
+    return (decisionRow?.cnt ?? 0) + this.cp.pendingPermissions.size;
+  }
+
+  dispatchPushAsync(payload: PushNotificationPayload): void {
+    void this.pushService
+      .sendNotification({
+        ...payload,
+        badgeCount: payload.badgeCount ?? this.computeAttentionBadgeCount(),
+      })
+      .catch((err) => {
+        this.logger.warn({ err, title: payload.title }, "Web Push dispatch failed");
+      });
+  }
+
+  private maybeDispatchWebPushForEvent(ev: VaelEvent): void {
+    let title: string | null = null;
+    let body = "";
+    let tag: string | undefined;
+
+    if (ev.type === "decision.requested") {
+      title = "Vael — Decision needed";
+      body = String(ev.payload.title ?? "An agent is waiting for your decision.");
+      tag = `vael-decision-${ev.taskId ?? ev.seq}`;
+    } else if (ev.type === "task.ready_for_review") {
+      title = "Vael — Ready for review";
+      const taskTitle = String(ev.payload.title ?? "Task ready for review");
+      const rawSummary =
+        typeof ev.payload.reviewSummaryMd === "string"
+          ? stripMarkdownToPlainText(ev.payload.reviewSummaryMd, 120)
+          : "";
+      body = rawSummary ? `${taskTitle} — ${rawSummary}` : taskTitle;
+      tag = `vael-review-${ev.taskId ?? ev.seq}`;
+    } else if (ev.type === "run.failed") {
+      title = "Vael — Run failed";
+      body = String(ev.payload.error ?? "An agent run encountered an error.");
+      tag = `vael-failed-${ev.taskId ?? ev.seq}`;
+    }
+
+    if (!title) return;
+    this.dispatchPushAsync({
+      title,
+      body,
+      taskId: ev.taskId ?? null,
+      tag,
+    });
+  }
+
+  /**
+   * Appends an event to the log as part of the current unit of work (or a single-statement one).
+   * The event is broadcast automatically once that unit of work commits.
+   */
+  insertEventInTx(input: UowEventInput): VaelEvent {
+    return this.uow.inTransaction
+      ? this.uow.requireTx().event(input)
+      : this.uow.run((tx) => tx.event(input));
+  }
+
+  /** Highest committed event seq across the whole log (0 when empty). */
+  getLatestEventSeq(): number {
+    const row = this.sqlite.prepare("SELECT MAX(seq) as maxSeq FROM events").get() as
+      | { maxSeq: number | null }
+      | undefined;
+    return row?.maxSeq ?? 0;
+  }
+
+  getLatestTaskEventSeq(taskId: string): number {
+    const row = this.sqlite
+      .prepare("SELECT MAX(seq) as maxSeq FROM events WHERE task_id = ?")
+      .get(taskId) as { maxSeq: number | null } | undefined;
+    return row?.maxSeq ?? 0;
+  }
+}
