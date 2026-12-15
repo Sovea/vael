@@ -33,6 +33,34 @@ import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
 const MAX_BUFFERED_EVENTS_PER_RUN = 6000;
 const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
 
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+export const DEFAULT_RECONNECT_DELAY_MS = 1_500;
+export const DEFAULT_MAX_RECONNECT_DELAY_MS = 30_000;
+export const DEFAULT_HUB_REQUEST_TIMEOUT_MS = 30_000;
+
+export interface ReconnectDelayOptions {
+  /** Zero-based consecutive failure counter (0 for the first failure). */
+  attempt: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  /** Injectable random source returning a number in `[0, 1)`. Default: `Math.random`. */
+  random?: () => number;
+}
+
+/**
+ * Computes exponential backoff with full jitter:
+ * `floor(random() * min(maxDelayMs, baseDelayMs * 2^attempt))`.
+ */
+export function computeReconnectDelayMs(options: ReconnectDelayOptions): number {
+  const attempt = Math.max(0, Math.floor(options.attempt));
+  const baseDelayMs = Math.max(0, options.baseDelayMs);
+  const maxDelayMs = Math.max(0, options.maxDelayMs);
+  const expCeiling = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(attempt, 30));
+  const rand = options.random ?? Math.random;
+  const clampedRand = Math.min(1, Math.max(0, rand()));
+  return Math.floor(clampedRand * expCeiling);
+}
+
 interface ManagedRunEntry {
   runId: string;
   taskId: string;
@@ -50,7 +78,10 @@ export interface VaelNodeWsClientOptions extends LocalNodeOptions {
   hubWsUrl: string;
   authToken?: string;
   heartbeatIntervalMs?: number;
+  hubLivenessTimeoutMs?: number;
   reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  hubRequestTimeoutMs?: number;
   autoReconnect?: boolean;
   keepProcessAlive?: boolean;
   onDrainComplete?: () => void;
@@ -62,7 +93,10 @@ export class VaelNodeWsClient {
   private readonly hubWsUrl: string;
   private readonly authToken?: string;
   private readonly heartbeatIntervalMs: number;
+  private readonly hubLivenessTimeoutMs: number;
   private readonly reconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
+  private readonly hubRequestTimeoutMs: number;
   private readonly autoReconnect: boolean;
   private readonly keepProcessAlive: boolean;
   private readonly onDrainComplete?: () => void;
@@ -70,6 +104,7 @@ export class VaelNodeWsClient {
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private stopped = false;
   private draining = false;
   private exitWhenIdle = false;
@@ -79,7 +114,11 @@ export class VaelNodeWsClient {
   private readonly unsubscribeTerminalEvents: () => void;
   private readonly pendingClientRpcs = new Map<
     number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+    {
+      resolve: (val: unknown) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
 
   constructor(options: VaelNodeWsClientOptions) {
@@ -90,8 +129,11 @@ export class VaelNodeWsClient {
     };
     this.hubWsUrl = options.hubWsUrl;
     this.authToken = options.authToken;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
-    this.reconnectDelayMs = options.reconnectDelayMs ?? 1_500;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.hubLivenessTimeoutMs = options.hubLivenessTimeoutMs ?? this.heartbeatIntervalMs * 3;
+    this.reconnectDelayMs = options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS;
+    this.hubRequestTimeoutMs = options.hubRequestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
     this.autoReconnect = options.autoReconnect ?? true;
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.onDrainComplete = options.onDrainComplete;
@@ -155,12 +197,14 @@ export class VaelNodeWsClient {
 
   async connect(): Promise<void> {
     this.stopped = false;
+    this.reconnectAttempts = 0;
     await this.openConnection();
   }
 
   async disconnect(): Promise<void> {
     this.stopped = true;
     this.clearTimers();
+    this.rejectPendingClientRpcs(new Error("WebSocket client disconnected"));
     this.unsubscribeTerminalEvents();
     this.localNode.terminalManager.closeAll();
     if (this.ws) {
@@ -172,19 +216,69 @@ export class VaelNodeWsClient {
           return;
         }
         sock.once("close", () => resolve());
-        sock.close();
+        if (sock.readyState === WebSocket.CONNECTING) {
+          sock.terminate();
+        } else {
+          sock.close();
+        }
       });
     }
   }
 
-  private clearTimers(): void {
+  private clearHeartbeatTimer(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+  }
+
+  private clearReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearReconnectTimer();
+  }
+
+  private rejectPendingClientRpcs(error: Error): void {
+    for (const [id, pending] of this.pendingClientRpcs.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingClientRpcs.delete(id);
+      pending.reject(error);
+    }
+  }
+
+  private scheduleReconnect(closeCode?: number): void {
+    if (this.stopped || !this.autoReconnect) return;
+    if (this.reconnectTimer !== null) return;
+
+    let delay: number;
+    if (closeCode === 1012) {
+      // Close code 1012 (Service Restart) -> fast reconnect
+      delay = Math.min(300, this.reconnectDelayMs);
+    } else {
+      const attempt = this.reconnectAttempts;
+      this.reconnectAttempts += 1;
+      delay = computeReconnectDelayMs({
+        attempt,
+        baseDelayMs: this.reconnectDelayMs,
+        maxDelayMs: this.maxReconnectDelayMs,
+      });
+    }
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped) return;
+      void this.openConnection().catch(() => {
+        // Retry already scheduled by openConnection's error/close handler
+      });
+    }, delay);
+    if (!this.keepProcessAlive) {
+      this.reconnectTimer.unref();
     }
   }
 
@@ -231,17 +325,53 @@ export class VaelNodeWsClient {
   }
 
   private openConnection(): Promise<void> {
+    this.clearReconnectTimer();
+
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      let closed = false;
+      let lastHubActivityAt = Date.now();
+
       const headers: Record<string, string> = {};
       if (this.authToken) {
         headers.Authorization = `Bearer ${this.authToken}`;
       }
 
-      const ws = new WebSocket(this.hubWsUrl, { headers });
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.hubWsUrl, { headers });
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.scheduleReconnect();
+        reject(error);
+        return;
+      }
+
       this.ws = ws;
 
+      const handleDisconnect = (closeCode?: number) => {
+        if (closed) return;
+        closed = true;
+
+        const isActiveSocket = this.ws === ws;
+        if (isActiveSocket) {
+          this.ws = null;
+          this.clearHeartbeatTimer();
+          this.rejectPendingClientRpcs(new Error("WebSocket connection closed"));
+        }
+        if (!settled) {
+          settled = true;
+          reject(
+            new Error(`WebSocket closed before registration (code ${closeCode ?? "unknown"})`),
+          );
+        }
+        if (isActiveSocket) {
+          this.scheduleReconnect(closeCode);
+        }
+      };
+
       ws.once("open", async () => {
+        lastHubActivityAt = Date.now();
         try {
           await this.sendHubRequest("node.register", {
             protocolVersion: PROTOCOL_VERSION,
@@ -249,13 +379,20 @@ export class VaelNodeWsClient {
             draining: this.draining,
             activeRuns: this.getManagedRunSummaries(),
           });
-          this.startHeartbeat();
+          if (closed || this.ws !== ws) {
+            return;
+          }
+          this.reconnectAttempts = 0;
+          lastHubActivityAt = Date.now();
+          this.startHeartbeat(ws, () => lastHubActivityAt);
           if (!settled) {
             settled = true;
             resolve();
           }
         } catch (err) {
-          ws.close();
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          }
           if (!settled) {
             settled = true;
             reject(err instanceof Error ? err : new Error(String(err)));
@@ -264,74 +401,97 @@ export class VaelNodeWsClient {
       });
 
       ws.on("message", (raw) => {
+        lastHubActivityAt = Date.now();
         void this.handleIncoming(raw.toString("utf8"));
       });
 
-      ws.once("error", (err) => {
+      ws.on("pong", () => {
+        lastHubActivityAt = Date.now();
+      });
+
+      ws.on("ping", () => {
+        lastHubActivityAt = Date.now();
+      });
+
+      ws.on("error", (err) => {
         if (!settled) {
           settled = true;
           reject(err);
         }
+        if (ws.readyState !== WebSocket.OPEN) {
+          handleDisconnect();
+        }
       });
 
       ws.once("close", (code) => {
-        if (this.ws === ws) {
-          this.ws = null;
-        }
-        this.clearTimers();
-        for (const pending of this.pendingClientRpcs.values()) {
-          pending.reject(new Error("WebSocket connection closed"));
-        }
-        this.pendingClientRpcs.clear();
-
-        if (!this.stopped && this.autoReconnect) {
-          // Close code 1012 (Service Restart) -> fast reconnect
-          const delay =
-            code === 1012 ? Math.min(300, this.reconnectDelayMs) : this.reconnectDelayMs;
-          this.reconnectTimer = setTimeout(() => {
-            void this.openConnection().catch(() => {
-              // Retry handled on next close
-            });
-          }, delay);
-          if (!this.keepProcessAlive) {
-            this.reconnectTimer.unref();
-          }
-        }
+        handleDisconnect(code);
       });
     });
   }
 
-  private startHeartbeat(): void {
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+  private startHeartbeat(ws: WebSocket, getLastHubActivityAt: () => number): void {
+    this.clearHeartbeatTimer();
     this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (Date.now() - getLastHubActivityAt() >= this.hubLivenessTimeoutMs) {
+        ws.terminate();
+        return;
+      }
       this.sendNotification("node.heartbeat", {
         nodeId: this.descriptor.id,
         ts: Date.now(),
         draining: this.draining,
         activeRuns: this.getActiveRunCount(),
       });
+      try {
+        ws.ping(() => {});
+      } catch {
+        // Socket transitioned out of OPEN; close handler drives reconnect
+      }
     }, this.heartbeatIntervalMs);
     if (!this.keepProcessAlive) {
       this.heartbeatTimer.unref();
     }
   }
 
-  private sendHubRequest(method: string, params: unknown): Promise<unknown> {
+  private sendHubRequest(
+    method: string,
+    params: unknown,
+    timeoutMs = this.hubRequestTimeoutMs,
+  ): Promise<unknown> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("Not connected to vaeld hub"));
     }
     const id = this.rpcSeq++;
     return new Promise((resolve, reject) => {
-      this.pendingClientRpcs.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      const timer = setTimeout(() => {
+        if (!this.pendingClientRpcs.delete(id)) return;
+        reject(new Error(`Hub RPC '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingClientRpcs.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingClientRpcs.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   private sendNotification(method: string, params: unknown): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+    try {
+      ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+    } catch {
+      // Ignore transient send errors; close handler drives reconnect
+    }
   }
 
   private pushBufferedRunEvent(entry: ManagedRunEntry, event: NormalizedRunEvent): void {
@@ -473,6 +633,7 @@ export class VaelNodeWsClient {
     if (!("method" in parsed) && typeof parsed.id === "number") {
       const pending = this.pendingClientRpcs.get(parsed.id);
       if (!pending) return;
+      clearTimeout(pending.timer);
       this.pendingClientRpcs.delete(parsed.id);
       if ("error" in parsed && parsed.error && typeof parsed.error === "object") {
         const errObj = parsed.error as { message?: string };

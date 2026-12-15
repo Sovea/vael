@@ -63,12 +63,16 @@ import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
+import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
 
 export interface VaelServerOptions {
   host?: string;
   port?: number;
   authToken?: string;
   webDistDir?: string | null;
+  wsPingIntervalMs?: number;
+  wsPongTimeoutMs?: number;
+  wsNodeHeartbeatTimeoutMs?: number;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -117,6 +121,9 @@ export class VaelServer {
   private readonly port: number;
   private readonly authToken?: string;
   private readonly webDistDir: string | null;
+  private readonly wsPingIntervalMs?: number;
+  private readonly wsPongTimeoutMs?: number;
+  private readonly wsNodeHeartbeatTimeoutMs?: number;
   private httpServer: Server | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
@@ -131,6 +138,9 @@ export class VaelServer {
     this.port = options.port ?? 7420;
     this.authToken = options.authToken;
     this.webDistDir = options.webDistDir === undefined ? defaultWebDistDir() : options.webDistDir;
+    this.wsPingIntervalMs = options.wsPingIntervalMs;
+    this.wsPongTimeoutMs = options.wsPongTimeoutMs;
+    this.wsNodeHeartbeatTimeoutMs = options.wsNodeHeartbeatTimeoutMs;
     this.app = this.buildHttpApp();
   }
 
@@ -1026,6 +1036,14 @@ export class VaelServer {
       }
 
       this.wss?.handleUpgrade(req, socket, head, (ws) => {
+        attachWsLiveness(ws, {
+          pingIntervalMs: this.wsPingIntervalMs,
+          timeoutMs: this.wsPongTimeoutMs,
+          messageTimeoutMs:
+            reqUrl.pathname === "/ws/node"
+              ? (this.wsNodeHeartbeatTimeoutMs ?? DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS)
+              : undefined,
+        });
         if (reqUrl.pathname === "/ws/node") {
           this.handleNodeWebSocket(ws);
         } else if (reqUrl.pathname === "/ws/terminal") {
