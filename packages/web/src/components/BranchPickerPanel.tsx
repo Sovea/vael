@@ -80,6 +80,34 @@ export interface BranchPickerPanelProps {
   onClose?: () => void;
 }
 
+export function BranchFetchSwitch({
+  checked,
+  onChange,
+  label,
+  standalone = false,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  standalone?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={`${styles.switchRow} ${standalone ? styles.switchRowStandalone : ""}`}
+      data-checked={checked ? "true" : "false"}
+      onClick={() => onChange(!checked)}
+    >
+      <span>{label}</span>
+      <span className={styles.switchTrack} aria-hidden="true">
+        <span className={styles.switchThumb} />
+      </span>
+    </button>
+  );
+}
+
 export function BranchPickerPanel({
   repoRef,
   repoLabel,
@@ -88,7 +116,7 @@ export function BranchPickerPanel({
   nodeId,
   fetchRemote,
   onFetchRemoteChange,
-  fetchToggleLabel = "Fetch remote before mounting",
+  fetchToggleLabel = "Fetch latest on mount",
   embedded = false,
   busy = false,
   externalError = null,
@@ -242,9 +270,11 @@ export function BranchPickerPanel({
 
   let runningIndex = 0;
 
+  const showHeader = Boolean(onBack || repoLabel || (onResetToDefault && selectedRef));
+
   return (
     <div className={`${styles.panel} ${embedded ? styles.panelEmbedded : ""}`}>
-      {(onBack || repoLabel) && (
+      {showHeader && (
         <div className={styles.headerBar}>
           {onBack ? (
             <button type="button" className={styles.headerBackBtn} onClick={onBack}>
@@ -252,18 +282,25 @@ export function BranchPickerPanel({
               <span>{backLabel ?? "Back"}</span>
             </button>
           ) : (
-            <span className={`${styles.headerTitle} mono`}>{repoLabel}</span>
+            <span className={`${styles.headerTitle} mono`}>{repoLabel ?? "Base branch"}</span>
           )}
-          {onBack && repoLabel && (
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {repoLabel}
-            </span>
-          )}
+          <span className={styles.headerMeta}>
+            {onBack && repoLabel && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {repoLabel}
+              </span>
+            )}
+            {onResetToDefault && selectedRef && (
+              <button type="button" className={styles.resetLink} onClick={onResetToDefault}>
+                Use default
+              </button>
+            )}
+          </span>
         </div>
       )}
 
       <div className={styles.searchBar}>
-        <Search size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+        <Search size={12} className={styles.searchIcon} />
         <input
           ref={inputRef}
           type="text"
@@ -300,12 +337,37 @@ export function BranchPickerPanel({
       </div>
 
       {externalError && <div className={styles.errorBanner}>{externalError}</div>}
-      {loadError && !externalError && <div className={styles.errorBanner}>{loadError}</div>}
+      {loadError && !externalError && flatRefs.length > 0 && (
+        <div className={styles.errorBanner}>
+          <span>{loadError}</span>
+          <button
+            type="button"
+            className={styles.retryBtn}
+            disabled={loading || fetching}
+            onClick={() => void loadRefs(false)}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {data?.fetchWarning && <div className={styles.warningBanner}>{data.fetchWarning}</div>}
 
       <div className={styles.scrollArea} role="listbox" aria-label="Git branches">
         {loading ? (
           <div className={styles.emptyState}>Loading branches…</div>
+        ) : loadError && flatRefs.length === 0 ? (
+          <div className={styles.errorState}>
+            <div className={styles.errorStateMsg}>{loadError}</div>
+            <button
+              type="button"
+              className={styles.retryBtn}
+              disabled={fetching}
+              onClick={() => void loadRefs(false)}
+            >
+              <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : data?.vcsKind === "none" ? (
           <div className={styles.emptyState}>
             Direct folder without Git — no branches available.
@@ -428,26 +490,13 @@ export function BranchPickerPanel({
         )}
       </div>
 
-      {(onFetchRemoteChange || (onResetToDefault && selectedRef)) && (
+      {onFetchRemoteChange && (
         <div className={styles.footerBar}>
-          {onFetchRemoteChange ? (
-            <label className={styles.checkboxLabel}>
-              <input
-                type="checkbox"
-                className={styles.checkboxInput}
-                checked={fetchRemote}
-                onChange={(e) => onFetchRemoteChange(e.target.checked)}
-              />
-              <span>{fetchToggleLabel}</span>
-            </label>
-          ) : (
-            <span />
-          )}
-          {onResetToDefault && selectedRef && (
-            <button type="button" className={styles.resetLink} onClick={onResetToDefault}>
-              Use default
-            </button>
-          )}
+          <BranchFetchSwitch
+            checked={fetchRemote}
+            onChange={onFetchRemoteChange}
+            label={fetchToggleLabel}
+          />
         </div>
       )}
     </div>

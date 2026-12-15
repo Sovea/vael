@@ -71,7 +71,12 @@ import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
+import {
+  BranchFetchSwitch,
+  BranchPickerPanel,
+  formatShortBaseRef,
+  isNonDefaultBaseRef,
+} from "./BranchPickerPanel.js";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
@@ -4316,10 +4321,8 @@ export function TaskDetailView({
                         selectedRef={mountBaseRef.trim() || undefined}
                         excludeTaskId={task.id}
                         fetchRemote={mountFetchRemote}
-                        onFetchRemoteChange={setMountFetchRemote}
-                        onSelect={(ref, opts) => {
+                        onSelect={(ref) => {
                           setMountBaseRef(ref);
-                          setMountFetchRemote(opts.fetchRemote);
                           setMountDialogPickerOpen(false);
                         }}
                       />
@@ -4328,24 +4331,12 @@ export function TaskDetailView({
                 );
               })()}
 
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12.5,
-                  color: "var(--text-secondary)",
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={mountFetchRemote}
-                  onChange={(e) => setMountFetchRemote(e.target.checked)}
-                  style={{ accentColor: "var(--brand-gold)", width: 14, height: 14, margin: 0 }}
-                />
-                <span>Fetch latest remote refs before creating worktree</span>
-              </label>
+              <BranchFetchSwitch
+                standalone
+                checked={mountFetchRemote}
+                onChange={setMountFetchRemote}
+                label="Fetch latest remote refs before creating worktree"
+              />
 
               {mountDialogError && (
                 <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
@@ -4482,7 +4473,7 @@ function MountedRepoChip({
                 excludeTaskId={taskId}
                 fetchRemote={fetchOnSwitch}
                 onFetchRemoteChange={setFetchOnSwitch}
-                fetchToggleLabel="Fetch remote before switching"
+                fetchToggleLabel="Fetch latest on switch"
                 busy={busy}
                 externalError={statusError}
                 backLabel="Back"
