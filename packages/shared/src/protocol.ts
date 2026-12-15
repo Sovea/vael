@@ -32,6 +32,11 @@ import {
 } from "./domain.js";
 
 export const PROTOCOL_VERSION = 1 as const;
+/**
+ * Version of the `/ws/client` protocol (independent of the node protocol above).
+ * 2: live run text arrives as `vael.runStream`; detail events are scoped by `subscribe`.
+ */
+export const CLIENT_PROTOCOL_VERSION = 2 as const;
 
 // --- JSON-RPC 2.0 Wire Envelopes ---
 

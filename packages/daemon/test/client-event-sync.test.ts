@@ -105,4 +105,50 @@ describe("ClientEventSync (gap-free hello replay)", () => {
     expect(ws.seqs()).toEqual([1, 2]);
     sync.unregister(ws as unknown as WebSocket);
   });
+
+  it("scopes detail events to subscribed tasks while summary events reach every client", () => {
+    const detail = (seq: number, taskId: string): VaelEvent => ({
+      ...makeEvent(seq),
+      taskId,
+      runId: `run_${taskId}`,
+      type: "run.tool_result",
+    });
+    const summary = (seq: number, taskId: string): VaelEvent => ({
+      ...makeEvent(seq),
+      taskId,
+      type: "run.completed",
+    });
+    const log = [detail(1, "a"), detail(2, "b"), summary(3, "b")];
+    const sync = new ClientEventSync(makeSource(log), { helloGraceMs: 60_000 });
+    const scoped = new FakeSocket();
+    const legacy = new FakeSocket();
+    sync.register(scoped as unknown as WebSocket);
+    sync.register(legacy as unknown as WebSocket);
+
+    // Buffered before hello: filtered at flush time by the scope hello installs.
+    const live = detail(4, "b");
+    log.push(live);
+    sync.deliver(scoped as unknown as WebSocket, live);
+
+    const res = sync.handleHello(scoped as unknown as WebSocket, { lastSeq: 0, taskIds: ["a"] });
+    expect(res.protocolVersion).toBe(2);
+    expect(res.latestSeq).toBe(4);
+    expect(scoped.seqs()).toEqual([1, 3]);
+    sync.handleHello(legacy as unknown as WebSocket, { lastSeq: 0 });
+    expect(legacy.seqs()).toEqual([1, 2, 3, 4]);
+
+    sync.deliver(scoped as unknown as WebSocket, detail(5, "b"));
+    sync.deliver(scoped as unknown as WebSocket, summary(6, "b"));
+    sync.subscribe(scoped as unknown as WebSocket, ["b"]);
+    sync.deliver(scoped as unknown as WebSocket, detail(7, "b"));
+    sync.deliver(scoped as unknown as WebSocket, detail(8, "a"));
+    expect(scoped.seqs()).toEqual([1, 3, 6, 7]);
+    expect(sync.wantsTaskDetail(scoped as unknown as WebSocket, "b")).toBe(true);
+    expect(sync.wantsTaskDetail(scoped as unknown as WebSocket, "a")).toBe(false);
+    expect(sync.wantsTaskDetail(legacy as unknown as WebSocket, "a")).toBe(true);
+
+    sync.subscribe(scoped as unknown as WebSocket, null);
+    sync.deliver(scoped as unknown as WebSocket, detail(9, "a"));
+    expect(scoped.seqs().at(-1)).toBe(9);
+  });
 });

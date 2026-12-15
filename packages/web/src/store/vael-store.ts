@@ -422,6 +422,7 @@ const INITIAL_RUN_PAGE_SIZE = 20;
 const OLDER_RUN_PAGE_SIZE = 20;
 const MAX_STORED_EVENTS = 6000;
 const HELLO_RPC_ID = 1;
+const SUBSCRIBE_RPC_ID = 2;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
@@ -1514,6 +1515,53 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
+    // Detail traffic (tool events, run streams) is scoped to the selected task.
+    const desiredScope = (): string[] => {
+      const id = get().selectedTaskId;
+      return id ? [id] : [];
+    };
+    let scope = desiredScope();
+    let tasksAwaitingResync = new Set<string>();
+
+    /** Re-snapshots live runs of tasks whose stream was not subscribed until now. */
+    const resyncTasks = (taskIds: Iterable<string>) => {
+      for (const taskId of taskIds) {
+        const task = get().tasks.find((t) => t.id === taskId);
+        for (const run of task?.runs ?? []) {
+          if (!run.transcript && isLiveRun(run)) {
+            get().loadRunDetail(taskId, run, { force: true });
+          }
+        }
+      }
+    };
+
+    const updateSubscription = () => {
+      const next = desiredScope();
+      if (next.length === scope.length && next.every((id) => scope.includes(id))) return;
+      for (const id of scope) {
+        if (!next.includes(id)) liveRuns.untrackTask(id);
+      }
+      for (const id of next) {
+        if (!scope.includes(id)) tasksAwaitingResync.add(id);
+      }
+      scope = next;
+      if (socket?.readyState === WebSocket.OPEN) {
+        // Snapshots are taken once the hub confirms the subscription (see the response handler),
+        // so no stream message can fall between the snapshot and the first delivered one.
+        socket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: SUBSCRIBE_RPC_ID,
+            method: "subscribe",
+            params: { taskIds: scope },
+          }),
+        );
+      }
+    };
+    const unsubscribeSelection = useVaelStore.subscribe((state, prev) => {
+      if (state.selectedTaskId !== prev.selectedTaskId) updateSubscription();
+    });
+
     const scheduleRefresh = () => {
       if (refreshTimer) return;
       refreshTimer = setTimeout(() => {
@@ -1554,7 +1602,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             jsonrpc: "2.0",
             id: HELLO_RPC_ID,
             method: "hello",
-            params: { lastSeq: get().lastSeq, replay: wasReconnect },
+            params: { lastSeq: get().lastSeq, replay: wasReconnect, taskIds: scope },
           }),
         );
         if (wasReconnect) {
@@ -1571,8 +1619,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 }
               }
             });
-          // Stream messages sent while disconnected are gone: re-snapshot tracked runs.
-          liveRuns.resyncAll();
           void vaelApi
             .listPendingPermissions()
             .then((res) => set({ pendingPermissions: res.permissions }))
@@ -1588,7 +1634,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params?: unknown;
             result?: unknown;
           };
+          if (parsed.id === SUBSCRIBE_RPC_ID && !parsed.method) {
+            const pending = tasksAwaitingResync;
+            tasksAwaitingResync = new Set();
+            resyncTasks(pending);
+            return;
+          }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
+            // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
+            // the hub applies this connection's scope.
+            liveRuns.resyncAll();
+            tasksAwaitingResync = new Set();
             const hello = parsed.result as
               | { latestSeq?: number; resyncRequired?: boolean }
               | undefined;
@@ -1733,6 +1789,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
     return () => {
       closedByCleanup = true;
+      unsubscribeSelection();
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
       socket?.close();

@@ -1093,10 +1093,17 @@ export class VaelServer {
         method: payload.method,
         params: payload.params,
       });
+      // Run streams are detail traffic: only clients subscribed to the task receive them.
+      const streamTaskId =
+        payload.method === "vael.runStream"
+          ? ((payload.params as { taskId?: string } | null)?.taskId ?? null)
+          : undefined;
       for (const client of this.wsClients) {
-        if (client.readyState === client.OPEN) {
-          client.send(msg);
+        if (client.readyState !== client.OPEN) continue;
+        if (streamTaskId !== undefined && !this.clientSync.wantsTaskDetail(client, streamTaskId)) {
+          continue;
         }
+        client.send(msg);
       }
     });
 
@@ -1503,7 +1510,14 @@ export class VaelServer {
         return this.clientSync.handleHello(ws, {
           lastSeq: typeof p.lastSeq === "number" ? p.lastSeq : 0,
           replay: p.replay !== false,
+          ...(p.taskIds === undefined ? {} : { taskIds: parseTaskIdScope(p.taskIds) }),
         });
+      }
+      case "subscribe": {
+        const p = (params ?? {}) as { taskIds?: unknown };
+        const taskIds = parseTaskIdScope(p.taskIds);
+        this.clientSync.subscribe(ws, taskIds);
+        return { ok: true, taskIds };
       }
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
@@ -1632,4 +1646,13 @@ export class VaelServer {
 
     this.controlPlane.stop();
   }
+}
+
+/** Parses a client's detail-event scope: a list of task ids, or null for every task. */
+function parseTaskIdScope(raw: unknown): string[] | null {
+  if (raw === null) return null;
+  if (!Array.isArray(raw) || raw.some((id) => typeof id !== "string")) {
+    throw new VaelError("VALIDATION_ERROR", "taskIds must be an array of task ids or null");
+  }
+  return raw as string[];
 }

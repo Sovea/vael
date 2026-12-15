@@ -105,6 +105,13 @@ export class LiveRunTracker {
     }
   }
 
+  /** Stops tracking every run of a task (its stream is no longer subscribed). */
+  untrackTask(taskId: string): void {
+    for (const [runId, entry] of this.entries) {
+      if (entry.taskId === taskId) this.entries.delete(runId);
+    }
+  }
+
   /** Stops tracking a settled run. Its live transcript stays until `forget` (no flicker). */
   settle(runId: string): void {
     this.entries.delete(runId);

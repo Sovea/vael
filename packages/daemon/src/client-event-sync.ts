@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type VaelEvent } from "@vael/shared";
+import { CLIENT_PROTOCOL_VERSION, type VaelEvent } from "@vael/shared";
 import type { WebSocket } from "ws";
 
 /** Above this many missed events a reconnecting client must fully resync instead of replaying. */
@@ -14,10 +14,12 @@ export interface HelloParams {
   lastSeq?: number;
   /** Set to false to skip replay and just join the live stream (e.g. on first connect). */
   replay?: boolean;
+  /** Detail-event scope, applied before the replay (see {@link ClientEventSync.subscribe}). */
+  taskIds?: string[] | null;
 }
 
 export interface HelloResult {
-  protocolVersion: typeof PROTOCOL_VERSION;
+  protocolVersion: typeof CLIENT_PROTOCOL_VERSION;
   replayedCount: number;
   /** Seq the client is now caught up to. Every later event arrives live, in order. */
   latestSeq: number;
@@ -25,7 +27,19 @@ export interface HelloResult {
   resyncRequired: boolean;
 }
 
+/**
+ * High-volume, per-run detail events. A client that subscribed to a task scope only receives
+ * these for its subscribed tasks; every other (summary) event goes to all clients.
+ */
+const DETAIL_EVENT_TYPES = new Set(["run.tool_use", "run.tool_result", "run.delta"]);
+
+export function isDetailEvent(event: Pick<VaelEvent, "type">): boolean {
+  return DETAIL_EVENT_TYPES.has(event.type);
+}
+
 interface ClientSyncState {
+  /** Tasks whose detail events the client wants; null (never subscribed) means all of them. */
+  taskScope: Set<string> | null;
   synced: boolean;
   buffer: VaelEvent[];
   overflowed: boolean;
@@ -62,6 +76,7 @@ export class ClientEventSync {
 
   register(ws: WebSocket): void {
     const state: ClientSyncState = {
+      taskScope: null,
       synced: false,
       buffer: [],
       overflowed: false,
@@ -81,8 +96,25 @@ export class ClientEventSync {
     this.states.delete(ws);
   }
 
+  /** Scopes the client's detail events (and run streams) to `taskIds`; null restores all. */
+  subscribe(ws: WebSocket, taskIds: readonly string[] | null): void {
+    const state = this.states.get(ws);
+    if (state) state.taskScope = taskIds ? new Set(taskIds) : null;
+  }
+
+  /** Whether the client wants detail traffic (detail events, run streams) of a task. */
+  wantsTaskDetail(ws: WebSocket, taskId: string | null | undefined): boolean {
+    const scope = this.states.get(ws)?.taskScope;
+    return !scope || (typeof taskId === "string" && scope.has(taskId));
+  }
+
+  private wantsEvent(ws: WebSocket, event: VaelEvent): boolean {
+    return !isDetailEvent(event) || this.wantsTaskDetail(ws, event.taskId);
+  }
+
   /** Delivers a committed event to one client, buffering it while the client is still syncing. */
   deliver(ws: WebSocket, event: VaelEvent, frame?: string): void {
+    if (!this.wantsEvent(ws, event)) return;
     const state = this.states.get(ws);
     if (state && !state.synced) {
       if (state.overflowed) return;
@@ -104,6 +136,10 @@ export class ClientEventSync {
         ? Math.max(0, Math.floor(params.lastSeq))
         : 0;
 
+    if (params.taskIds !== undefined) {
+      this.subscribe(ws, Array.isArray(params.taskIds) ? params.taskIds : null);
+    }
+
     let cursor = lastSeq;
     let replayedCount = 0;
     let resyncRequired = false;
@@ -118,8 +154,9 @@ export class ClientEventSync {
         const page = this.source.listEvents({ sinceSeq: cursor, limit: REPLAY_PAGE_SIZE });
         if (page.length === 0) break;
         for (const ev of page) {
-          send(ws, eventFrame(ev));
           cursor = ev.seq;
+          if (!this.wantsEvent(ws, ev)) continue;
+          send(ws, eventFrame(ev));
           replayedCount += 1;
         }
       }
@@ -129,7 +166,12 @@ export class ClientEventSync {
       cursor = this.flushBuffered(ws, state, cursor);
     }
 
-    return { protocolVersion: PROTOCOL_VERSION, replayedCount, latestSeq: cursor, resyncRequired };
+    return {
+      protocolVersion: CLIENT_PROTOCOL_VERSION,
+      replayedCount,
+      latestSeq: cursor,
+      resyncRequired,
+    };
   }
 
   /** Sends buffered live events newer than `cursor` in seq order and marks the client synced. */
@@ -145,8 +187,10 @@ export class ClientEventSync {
     state.synced = true;
     for (const ev of buffered) {
       if (ev.seq <= next) continue;
-      send(ws, eventFrame(ev));
       next = ev.seq;
+      // The scope may have narrowed (hello) since the event was buffered.
+      if (!this.wantsEvent(ws, ev)) continue;
+      send(ws, eventFrame(ev));
     }
     return next;
   }

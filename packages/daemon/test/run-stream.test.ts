@@ -5,8 +5,10 @@ import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import type { NodeAckRunEventsRequest, RunStreamMessage } from "@vael/shared";
 import { TranscriptAccumulator } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { openVaelDatabase } from "../src/db/index.js";
+import { VaelServer } from "../src/server.js";
 
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
@@ -345,5 +347,69 @@ describe("Live run stream + run journal", () => {
     }
     cp = buildControlPlane();
     await cp.start();
+  });
+
+  it("sends tool events and run streams only to clients subscribed to the task", async () => {
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const bound = await server.start();
+    const sockets: WebSocket[] = [];
+    try {
+      const task = await cp.createTask({ title: "Scoped", defaultAgentId: "mock" });
+      const other = await cp.createTask({ title: "Other", defaultAgentId: "mock" });
+
+      type Frame = { id?: number; method?: string; params?: { type?: string; taskId?: string } };
+      async function connect(taskIds: string[] | undefined): Promise<Frame[]> {
+        const ws = new WebSocket(bound.wsUrl);
+        sockets.push(ws);
+        const frames: Frame[] = [];
+        ws.on("message", (raw) => frames.push(JSON.parse(raw.toString("utf8")) as Frame));
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", () => resolve());
+          ws.once("error", reject);
+        });
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "hello",
+            params: { lastSeq: 0, replay: false, ...(taskIds ? { taskIds } : {}) },
+          }),
+        );
+        await waitUntil(() => frames.some((f) => f.id === 1));
+        return frames;
+      }
+      const watching = await connect([task.id]);
+      const elsewhere = await connect([other.id]);
+      const legacy = await connect(undefined);
+
+      mockAdapter.setHandler(async (ctx) => {
+        await ctx.onEvent({ kind: "delta", channel: "assistant", text: "visible to subscribers" });
+        await ctx.onEvent({ kind: "tool_use", toolCallId: "t1", name: "read", input: {} });
+        await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+      });
+      const run = await cp.startRun(task.id, {
+        agentId: "mock",
+        prompt: "go",
+        cwdScope: ".",
+        providerOptions: {},
+      });
+      await cp.waitForRun(run.id);
+      const isCompleted = (f: Frame) => f.params?.type === "run.completed";
+      await waitUntil(() =>
+        [watching, elsewhere, legacy].every((frames) => frames.some(isCompleted)),
+      );
+
+      const summarize = (frames: Frame[]) => ({
+        stream: frames.some((f) => f.method === "vael.runStream"),
+        tool: frames.some((f) => f.params?.type === "run.tool_use"),
+        completed: frames.some(isCompleted),
+      });
+      expect(summarize(watching)).toEqual({ stream: true, tool: true, completed: true });
+      expect(summarize(elsewhere)).toEqual({ stream: false, tool: false, completed: true });
+      expect(summarize(legacy)).toEqual({ stream: true, tool: true, completed: true });
+    } finally {
+      for (const ws of sockets) ws.close();
+      await server.stop();
+    }
   });
 });
