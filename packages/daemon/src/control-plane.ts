@@ -1,60 +1,35 @@
-import crypto from "node:crypto";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
 import {
-  type AgentCatalogEntry,
-  type AgentConfigInput,
-  type AgentInstallResult,
-  type AgentProbeResult,
-  type AgentProbeStatus,
   type AgentProfile,
-  type AgentSetupProgress,
   type ArtifactRecord,
-  type AttachmentKind,
   type AttachmentRecord,
-  type AttachmentSource,
-  type AuthSessionState,
-  type BrowseDirectoryInput,
-  type BrowseDirectoryResult,
-  type CloneRepoInput,
   type CloseTaskInput,
-  type CreateRepoInput,
   type CreateTaskInput,
   type CreateTerminalInput,
-  type CrossRepoContractHint,
   createPrefixedId,
   createTaskId,
-  DEFAULT_MAX_PORT_SLOTS,
   type DecisionOption,
   type DecisionRecord,
   type DelegationPolicy,
   type DiscoveredSkill,
-  type GlobalSettings,
-  GlobalSettingsSchema,
-  type GlobalSkillRecord,
   type ListTaskFilesInput,
   type MarkTaskReadyInput,
   type MountGitStatus,
   type MountTaskRepoInput,
   type NodeCheckpointMountSpec,
   type NodeCleanupTaskRequest,
-  type NodeDrainRequest,
-  type NodeDrainResult,
   type NodeExecutor,
   type NodeListTaskFilesResult,
   type NodeManagedRunSummary,
   type NodeMcpServerSpec,
   type NodeReadTaskFileResult,
-  type NodeRecord,
-  type NodeRepoRecord,
   type NodeRetargetMountResult,
   type NodeRunAttachment,
   type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NormalizedRunEvent,
-  type OrchestratorPreview,
   type OrchestratorReadyAgent,
   type OutboxCommandRecord,
   type PendingPermissionRequest,
@@ -69,21 +44,11 @@ import {
   type PushTestResult,
   portRangeForSlot,
   type ReadTaskFileInput,
-  type RegisterRepoInput,
-  type RelayAuthCallbackInput,
-  type RelayAuthCallbackResult,
-  type RepoEdgeOrigin,
-  type RepoEdgeRecord,
   type RepoMountKind,
-  type RepoRecord,
   type RepoRefEntry,
   type RepoRefsResult,
-  type RepoRelationKind,
-  type RepoStackRecord,
-  type RepoVcsKind,
   type RepoWithLocations,
   type RequestDecisionInput,
-  type RespondAuthElicitationInput,
   type RespondDecisionInput,
   type RespondPermissionInput,
   type RetargetTaskMountInput,
@@ -100,7 +65,6 @@ import {
   type RunTranscript,
   type RunTriggerKind,
   type ShipMountInput,
-  type StartAgentAuthInput,
   type StartRunInput,
   slugify,
   stripMarkdownToPlainText,
@@ -114,11 +78,7 @@ import {
   type TerminalSessionRecord,
   TranscriptAccumulator,
   type UndoRewindPreview,
-  type UpdateRepoInput,
   type UpdateTaskInput,
-  type UpsertAgentProfileInput,
-  type UpsertRepoEdgeInput,
-  type UpsertRepoStackInput,
   VaelError,
   type VaelEvent,
   type WaitRunsInput,
@@ -127,18 +87,8 @@ import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray, isNull, lte } from "drizzle-orm";
 import type { Logger } from "pino";
+import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "./attachments.js";
 import {
-  buildWorkspaceAttachmentRelPath,
-  classifyAttachmentKind,
-  extractTextAttachmentStats,
-  MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENTS_PER_RUN,
-  normalizeAttachmentMimeType,
-  ORPHAN_ATTACHMENT_TTL_MS,
-  sanitizeAttachmentFilename,
-} from "./attachments.js";
-import {
-  agentProfiles,
   artifacts,
   attachments,
   decisions,
@@ -151,8 +101,6 @@ import {
   portSlots,
   processGroups,
   providerSessions,
-  repoEdges,
-  repoStacks,
   repos,
   runCheckpoints,
   runs,
@@ -160,7 +108,6 @@ import {
   taskRewinds,
   tasks,
   type VaelDrizzleDb,
-  vaelSettings,
 } from "./db/index.js";
 import {
   type BuiltProviderHandoff,
@@ -191,8 +138,12 @@ import {
   terminalRunPatch,
 } from "./run-lifecycle.js";
 import { deriveRunToken, loadOrCreateRunTokenKey } from "./runtime-security.js";
+import type { AgentCatalogService } from "./services/agent-catalog.js";
+import type { AttachmentService } from "./services/attachment-service.js";
 import { ControlPlaneContext } from "./services/context.js";
+import type { NodeRegistry } from "./services/node-registry.js";
 import { createServices, type ServiceRegistry } from "./services/registry.js";
+import type { RepoService } from "./services/repo-service.js";
 import {
   ACTIVE_TASK_STATUSES,
   type ControlPlaneOptions,
@@ -200,11 +151,8 @@ import {
   hashRunToken,
   type MountTaskRepoDetailedResult,
   normalizeRemoteUrl,
-  parseAuthMethods,
-  parseConfigOptions,
   parseJsonArray,
   parseJsonRecord,
-  parseSlashCommands,
   parseStringRecord,
   type RunIngestionContext,
   type RunTokenClaims,
@@ -238,14 +186,14 @@ export class VaelControlPlane {
   private readonly outboxLock = new KeyedAsyncLock();
   private runTokenKey: Buffer | null = null;
   private readonly runIngestLock = new KeyedAsyncLock();
-  private readonly authSessions = new Map<string, AuthSessionState>();
+
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   private readonly runTokens = new Map<string, RunTokenClaims>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
   private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
-  private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   private readonly autoResumedRunIds = new Set<string>();
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -278,7 +226,7 @@ export class VaelControlPlane {
         (localExecutor.descriptor.agents.includes("mock") ||
           process.env.VAEL_ENABLE_MOCK_AGENT === "1");
       this.ctx.localNodeId = localExecutor.descriptor.id;
-      this.registerNodeExecutor(localExecutor);
+      this.services.nodes.registerNodeExecutor(localExecutor);
     }
   }
 
@@ -293,7 +241,7 @@ export class VaelControlPlane {
     onlineNodes: number;
     activeRuns: number;
   } {
-    const allNodes = this.listNodes();
+    const allNodes = this.services.nodes.listNodes();
     const onlineNodes = allNodes.filter((n) => n.status === "online").length;
     const activeRunsRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
@@ -383,47 +331,11 @@ export class VaelControlPlane {
     }
 
     for (const nodeId of externalNodeIds) {
-      this.scheduleNodeReattachGrace(nodeId, "daemon_restart");
+      this.services.nodes.scheduleNodeReattachGrace(nodeId, "daemon_restart");
     }
   }
 
-  private scheduleNodeReattachGrace(nodeId: string, reason: string): void {
-    if (this.reattachGraceTimers.has(nodeId)) return;
-    const timer = setTimeout(() => {
-      this.reattachGraceTimers.delete(nodeId);
-      // If node reconnected before grace expired, reattach already handled it
-      if (this.ctx.executors.has(nodeId)) return;
-
-      const undelivered = this.runIdsWithUndeliveredStart();
-      const orphaned = this.db
-        .select()
-        .from(runs)
-        .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
-        .all()
-        .filter((r) => !undelivered.has(r.id));
-      for (const r of orphaned) {
-        this.markRunInterrupted(
-          r.id,
-          reason,
-          reason === "node_disconnected"
-            ? "Execution node disconnected before completing — click Resume to continue."
-            : "Execution node did not reconnect after restart — click Resume to continue.",
-        );
-      }
-    }, this.ctx.reattachGraceMs);
-    timer.unref();
-    this.reattachGraceTimers.set(nodeId, timer);
-  }
-
-  private clearNodeReattachGrace(nodeId: string): void {
-    const existing = this.reattachGraceTimers.get(nodeId);
-    if (existing) {
-      clearTimeout(existing);
-      this.reattachGraceTimers.delete(nodeId);
-    }
-  }
-
-  private markRunInterrupted(runId: string, reason: string, message: string): void {
+  markRunInterrupted(runId: string, reason: string, message: string): void {
     if (!this.sqlite.open) return;
     const row = this.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!row || !isLiveRunStatus(row.status)) return;
@@ -510,10 +422,10 @@ export class VaelControlPlane {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
-    for (const timer of this.reattachGraceTimers.values()) {
+    for (const timer of this.services.nodes.reattachGraceTimers.values()) {
       clearTimeout(timer);
     }
-    this.reattachGraceTimers.clear();
+    this.services.nodes.reattachGraceTimers.clear();
     for (const runId of [...this.runWaiters.keys()]) {
       this.resolveRunWaiters(runId);
     }
@@ -615,1505 +527,193 @@ export class VaelControlPlane {
     this.verifyDispatchFence(claims.runId, claims.dispatchId);
     return claims;
   }
-
-  // --- Node & Agent Catalog Management ---
-
   registerNodeExecutor(
-    executor: NodeExecutor,
-    options?: { draining?: boolean; activeRuns?: NodeManagedRunSummary[] },
-  ): NodeRecord {
-    const desc = executor.descriptor;
-    const now = Date.now();
-    const nextStatus = options?.draining ? "draining" : "online";
-    this.ctx.executors.set(desc.id, executor);
-    this.clearNodeReattachGrace(desc.id);
-
-    this.ctx.uow.run(() => {
-      const existing = this.db.select().from(nodes).where(eq(nodes.id, desc.id)).get();
-      if (existing) {
-        this.db
-          .update(nodes)
-          .set({
-            name: desc.name,
-            transport: desc.transport,
-            os: desc.os,
-            arch: desc.arch,
-            sshHost: desc.sshHost,
-            tagsJson: JSON.stringify(desc.tags),
-            agentsJson: JSON.stringify(desc.agents),
-            maxConcurrency: desc.maxConcurrency,
-            status: nextStatus,
-            lastHeartbeatAt: now,
-            updatedAt: now,
-          })
-          .where(eq(nodes.id, desc.id))
-          .run();
-      } else {
-        this.db
-          .insert(nodes)
-          .values({
-            id: desc.id,
-            name: desc.name,
-            transport: desc.transport,
-            os: desc.os,
-            arch: desc.arch,
-            sshHost: desc.sshHost,
-            tagsJson: JSON.stringify(desc.tags),
-            agentsJson: JSON.stringify(desc.agents),
-            maxConcurrency: desc.maxConcurrency,
-            status: nextStatus,
-            lastHeartbeatAt: now,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      const insertSlot = this.sqlite.prepare(
-        `INSERT OR IGNORE INTO port_slots (node_id, slot_id, task_id, leased_at) VALUES (?, ?, NULL, NULL)`,
-      );
-      for (let slot = 1; slot <= DEFAULT_MAX_PORT_SLOTS; slot += 1) {
-        insertSlot.run(desc.id, slot);
-      }
-
-      this.ctx.insertEventInTx({
-        nodeId: desc.id,
-        type: nextStatus === "draining" ? "node.draining" : "node.online",
-        payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
-        now,
-      });
-    });
-
-    return this.getNode(desc.id);
+    ...args: Parameters<NodeRegistry["registerNodeExecutor"]>
+  ): ReturnType<NodeRegistry["registerNodeExecutor"]> {
+    return this.services.nodes.registerNodeExecutor(...args);
+  }
+  setNodeDraining(
+    ...args: Parameters<NodeRegistry["setNodeDraining"]>
+  ): ReturnType<NodeRegistry["setNodeDraining"]> {
+    return this.services.nodes.setNodeDraining(...args);
+  }
+  drainNode(...args: Parameters<NodeRegistry["drainNode"]>): ReturnType<NodeRegistry["drainNode"]> {
+    return this.services.nodes.drainNode(...args);
+  }
+  touchNodeHeartbeat(
+    ...args: Parameters<NodeRegistry["touchNodeHeartbeat"]>
+  ): ReturnType<NodeRegistry["touchNodeHeartbeat"]> {
+    return this.services.nodes.touchNodeHeartbeat(...args);
+  }
+  isCurrentExecutor(
+    ...args: Parameters<NodeRegistry["isCurrentExecutor"]>
+  ): ReturnType<NodeRegistry["isCurrentExecutor"]> {
+    return this.services.nodes.isCurrentExecutor(...args);
+  }
+  setNodeOffline(
+    ...args: Parameters<NodeRegistry["setNodeOffline"]>
+  ): ReturnType<NodeRegistry["setNodeOffline"]> {
+    return this.services.nodes.setNodeOffline(...args);
+  }
+  getNode(...args: Parameters<NodeRegistry["getNode"]>): ReturnType<NodeRegistry["getNode"]> {
+    return this.services.nodes.getNode(...args);
+  }
+  listNodes(...args: Parameters<NodeRegistry["listNodes"]>): ReturnType<NodeRegistry["listNodes"]> {
+    return this.services.nodes.listNodes(...args);
+  }
+  getSettings(
+    ...args: Parameters<AgentCatalogService["getSettings"]>
+  ): ReturnType<AgentCatalogService["getSettings"]> {
+    return this.services.agents.getSettings(...args);
+  }
+  updateSettings(
+    ...args: Parameters<AgentCatalogService["updateSettings"]>
+  ): ReturnType<AgentCatalogService["updateSettings"]> {
+    return this.services.agents.updateSettings(...args);
   }
 
-  setNodeDraining(nodeId: string): NodeRecord {
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
-      if (!existing) {
-        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
-      }
-      this.db
-        .update(nodes)
-        .set({ status: "draining", updatedAt: now })
-        .where(eq(nodes.id, nodeId))
-        .run();
-      this.ctx.insertEventInTx({
-        nodeId,
-        type: "node.draining",
-        payload: { nodeId },
-        now,
-      });
-    });
-    return this.getNode(nodeId);
+  listAgents(
+    ...args: Parameters<AgentCatalogService["listAgents"]>
+  ): ReturnType<AgentCatalogService["listAgents"]> {
+    return this.services.agents.listAgents(...args);
+  }
+  configureAgent(
+    ...args: Parameters<AgentCatalogService["configureAgent"]>
+  ): ReturnType<AgentCatalogService["configureAgent"]> {
+    return this.services.agents.configureAgent(...args);
+  }
+  unconfigureAgent(
+    ...args: Parameters<AgentCatalogService["unconfigureAgent"]>
+  ): ReturnType<AgentCatalogService["unconfigureAgent"]> {
+    return this.services.agents.unconfigureAgent(...args);
+  }
+  installAgent(
+    ...args: Parameters<AgentCatalogService["installAgent"]>
+  ): ReturnType<AgentCatalogService["installAgent"]> {
+    return this.services.agents.installAgent(...args);
+  }
+  probeAgent(
+    ...args: Parameters<AgentCatalogService["probeAgent"]>
+  ): ReturnType<AgentCatalogService["probeAgent"]> {
+    return this.services.agents.probeAgent(...args);
+  }
+  setupAgent(
+    ...args: Parameters<AgentCatalogService["setupAgent"]>
+  ): ReturnType<AgentCatalogService["setupAgent"]> {
+    return this.services.agents.setupAgent(...args);
+  }
+  startAgentAuth(
+    ...args: Parameters<AgentCatalogService["startAgentAuth"]>
+  ): ReturnType<AgentCatalogService["startAgentAuth"]> {
+    return this.services.agents.startAgentAuth(...args);
+  }
+  getAuthSession(
+    ...args: Parameters<AgentCatalogService["getAuthSession"]>
+  ): ReturnType<AgentCatalogService["getAuthSession"]> {
+    return this.services.agents.getAuthSession(...args);
+  }
+  respondAgentAuth(
+    ...args: Parameters<AgentCatalogService["respondAgentAuth"]>
+  ): ReturnType<AgentCatalogService["respondAgentAuth"]> {
+    return this.services.agents.respondAgentAuth(...args);
+  }
+  relayAgentAuthCallback(
+    ...args: Parameters<AgentCatalogService["relayAgentAuthCallback"]>
+  ): ReturnType<AgentCatalogService["relayAgentAuthCallback"]> {
+    return this.services.agents.relayAgentAuthCallback(...args);
+  }
+  cancelAgentAuth(
+    ...args: Parameters<AgentCatalogService["cancelAgentAuth"]>
+  ): ReturnType<AgentCatalogService["cancelAgentAuth"]> {
+    return this.services.agents.cancelAgentAuth(...args);
+  }
+  logoutAgent(
+    ...args: Parameters<AgentCatalogService["logoutAgent"]>
+  ): ReturnType<AgentCatalogService["logoutAgent"]> {
+    return this.services.agents.logoutAgent(...args);
+  }
+  listGlobalSkills(
+    ...args: Parameters<AgentCatalogService["listGlobalSkills"]>
+  ): ReturnType<AgentCatalogService["listGlobalSkills"]> {
+    return this.services.agents.listGlobalSkills(...args);
+  }
+  browseNodeDirectory(
+    ...args: Parameters<RepoService["browseNodeDirectory"]>
+  ): ReturnType<RepoService["browseNodeDirectory"]> {
+    return this.services.repos.browseNodeDirectory(...args);
+  }
+  cloneAndRegisterRepo(
+    ...args: Parameters<RepoService["cloneAndRegisterRepo"]>
+  ): ReturnType<RepoService["cloneAndRegisterRepo"]> {
+    return this.services.repos.cloneAndRegisterRepo(...args);
+  }
+  createAndRegisterRepo(
+    ...args: Parameters<RepoService["createAndRegisterRepo"]>
+  ): ReturnType<RepoService["createAndRegisterRepo"]> {
+    return this.services.repos.createAndRegisterRepo(...args);
+  }
+  registerLocalOrRemoteRepo(
+    ...args: Parameters<RepoService["registerLocalOrRemoteRepo"]>
+  ): ReturnType<RepoService["registerLocalOrRemoteRepo"]> {
+    return this.services.repos.registerLocalOrRemoteRepo(...args);
+  }
+  registerRepo(
+    ...args: Parameters<RepoService["registerRepo"]>
+  ): ReturnType<RepoService["registerRepo"]> {
+    return this.services.repos.registerRepo(...args);
+  }
+  updateRepo(
+    ...args: Parameters<RepoService["updateRepo"]>
+  ): ReturnType<RepoService["updateRepo"]> {
+    return this.services.repos.updateRepo(...args);
+  }
+  deleteRepo(
+    ...args: Parameters<RepoService["deleteRepo"]>
+  ): ReturnType<RepoService["deleteRepo"]> {
+    return this.services.repos.deleteRepo(...args);
+  }
+  getRepo(...args: Parameters<RepoService["getRepo"]>): ReturnType<RepoService["getRepo"]> {
+    return this.services.repos.getRepo(...args);
+  }
+  listRepos(...args: Parameters<RepoService["listRepos"]>): ReturnType<RepoService["listRepos"]> {
+    return this.services.repos.listRepos(...args);
   }
 
-  async drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
-    const executor = this.ctx.executors.get(nodeId);
-    if (!executor) {
-      throw new VaelError("NODE_OFFLINE", `Node '${nodeId}' is offline`, { nodeId });
-    }
-    this.setNodeDraining(nodeId);
-    if (executor.drain) {
-      return await executor.drain(input);
-    }
-    const activeRunsRow = this.sqlite
-      .prepare(
-        "SELECT COUNT(*) as cnt FROM runs WHERE node_id = ? AND status IN ('queued', 'starting', 'running')",
-      )
-      .get(nodeId) as { cnt: number } | undefined;
-    return {
-      draining: true,
-      activeRuns: activeRunsRow?.cnt ?? 0,
-      exiting: false,
-    };
+  listRepoEdges(
+    ...args: Parameters<RepoService["listRepoEdges"]>
+  ): ReturnType<RepoService["listRepoEdges"]> {
+    return this.services.repos.listRepoEdges(...args);
+  }
+  upsertRepoEdge(
+    ...args: Parameters<RepoService["upsertRepoEdge"]>
+  ): ReturnType<RepoService["upsertRepoEdge"]> {
+    return this.services.repos.upsertRepoEdge(...args);
+  }
+  deleteRepoEdge(
+    ...args: Parameters<RepoService["deleteRepoEdge"]>
+  ): ReturnType<RepoService["deleteRepoEdge"]> {
+    return this.services.repos.deleteRepoEdge(...args);
   }
 
-  touchNodeHeartbeat(nodeId: string): void {
-    const now = Date.now();
-    this.db
-      .update(nodes)
-      .set({ lastHeartbeatAt: now, updatedAt: now })
-      .where(eq(nodes.id, nodeId))
-      .run();
+  listRepoStacks(
+    ...args: Parameters<RepoService["listRepoStacks"]>
+  ): ReturnType<RepoService["listRepoStacks"]> {
+    return this.services.repos.listRepoStacks(...args);
   }
-
-  isCurrentExecutor(nodeId: string, executor: NodeExecutor): boolean {
-    return this.ctx.executors.get(nodeId) === executor;
+  upsertRepoStack(
+    ...args: Parameters<RepoService["upsertRepoStack"]>
+  ): ReturnType<RepoService["upsertRepoStack"]> {
+    return this.services.repos.upsertRepoStack(...args);
   }
-
-  setNodeOffline(nodeId: string): NodeRecord {
-    const now = Date.now();
-    this.ctx.uow.run((tx) => {
-      const existing = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
-      if (!existing) {
-        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
-      }
-      this.db
-        .update(nodes)
-        .set({ status: "offline", updatedAt: now })
-        .where(eq(nodes.id, nodeId))
-        .run();
-      this.ctx.insertEventInTx({
-        nodeId,
-        type: "node.offline",
-        payload: { nodeId },
-        now,
-      });
-      tx.afterCommit(() => this.ctx.executors.delete(nodeId));
-    });
-
-    // Give disconnected WS nodes a grace window to reconnect and reattach active runs
-    const activeOnNode = this.db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
-      .all();
-    if (activeOnNode.length > 0) {
-      this.scheduleNodeReattachGrace(nodeId, "node_disconnected");
-    }
-
-    return this.getNode(nodeId);
+  deleteRepoStack(
+    ...args: Parameters<RepoService["deleteRepoStack"]>
+  ): ReturnType<RepoService["deleteRepoStack"]> {
+    return this.services.repos.deleteRepoStack(...args);
   }
-
-  getNode(nodeId: string): NodeRecord {
-    const row = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
-    }
-    return this.mapNodeRow(row);
-  }
-
-  listNodes(): NodeRecord[] {
-    return this.db
-      .select()
-      .from(nodes)
-      .orderBy(asc(nodes.createdAt))
-      .all()
-      .map((r) => this.mapNodeRow(r));
-  }
-
-  // --- Global & Per-Node Agent Settings ---
-
-  getSettings(): GlobalSettings {
-    const row = this.db.select().from(vaelSettings).where(eq(vaelSettings.key, "global")).get();
-    if (!row) {
-      return GlobalSettingsSchema.parse({});
-    }
-    try {
-      return GlobalSettingsSchema.parse(JSON.parse(row.valueJson));
-    } catch {
-      return GlobalSettingsSchema.parse({});
-    }
-  }
-
-  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
-    const merged = GlobalSettingsSchema.parse({
-      ...this.getSettings(),
-      ...patch,
-    });
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      const existing = this.db
-        .select()
-        .from(vaelSettings)
-        .where(eq(vaelSettings.key, "global"))
-        .get();
-      if (existing) {
-        this.db
-          .update(vaelSettings)
-          .set({ valueJson: JSON.stringify(merged), updatedAt: now })
-          .where(eq(vaelSettings.key, "global"))
-          .run();
-      } else {
-        this.db
-          .insert(vaelSettings)
-          .values({ key: "global", valueJson: JSON.stringify(merged), updatedAt: now })
-          .run();
-      }
-      this.ctx.insertEventInTx({
-        type: "settings.updated",
-        payload: merged,
-        now,
-      });
-    });
-    return merged;
-  }
-
-  private getAgentConfigRow(nodeId: string, agentId: string) {
-    return this.db
-      .select()
-      .from(nodeAgentConfigs)
-      .where(and(eq(nodeAgentConfigs.nodeId, nodeId), eq(nodeAgentConfigs.agentId, agentId)))
-      .get();
-  }
-
-  async listAgents(options?: {
-    nodeId?: string;
-    refreshRegistry?: boolean;
-  }): Promise<AgentCatalogEntry[]> {
-    const nodeId = this.resolveTargetNodeId(options?.nodeId);
-    const executor = this.getOnlineExecutor(nodeId);
-    const baseCatalog = await executor.listAgents({ refreshRegistry: options?.refreshRegistry });
-    const configs = this.db
-      .select()
-      .from(nodeAgentConfigs)
-      .where(eq(nodeAgentConfigs.nodeId, nodeId))
-      .all();
-    const configMap = new Map(configs.map((c) => [c.agentId, c]));
-
-    return baseCatalog.map((entry) => {
-      const cfg = configMap.get(entry.id);
-      if (!cfg) {
-        return {
-          ...entry,
-          configured: false,
-          enabled: false,
-        };
-      }
-      const envObj = parseJsonRecord(cfg.envJson);
-      const argsOverride = cfg.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
-      const customModels = parseJsonArray(cfg.customModelsJson);
-      const discoveredModels = parseJsonArray(cfg.discoveredModelsJson);
-      const defaultOptions = parseStringRecord(cfg.defaultOptionsJson);
-      const configOptions = parseConfigOptions(cfg.discoveredOptionsJson);
-      const commands = parseSlashCommands(cfg.commandsJson);
-      const mergedModels: string[] = [];
-      for (const m of [...discoveredModels, ...customModels, ...entry.models]) {
-        if (m && !mergedModels.includes(m)) mergedModels.push(m);
-      }
-      if (cfg.defaultModel && !mergedModels.includes(cfg.defaultModel)) {
-        mergedModels.unshift(cfg.defaultModel);
-      }
-      return {
-        ...entry,
-        configured: true,
-        enabled: cfg.enabled === 1,
-        permissionMode: (cfg.permissionMode as PermissionMode) || "auto_edits",
-        defaultModel: cfg.defaultModel ?? entry.defaultModel,
-        models: mergedModels,
-        customModels,
-        configOptions,
-        commands,
-        defaultOptions,
-        authMethods: parseAuthMethods(cfg.authMethodsJson),
-        supportsLogout: cfg.supportsLogout === 1,
-        lastProbeStatus: (cfg.lastProbeStatus as AgentProbeStatus | null) ?? null,
-        lastProbeError: cfg.lastProbeError ?? null,
-        lastProbedAt: cfg.lastProbedAt ?? null,
-        commandOverride: cfg.commandOverride,
-        argsOverride,
-        envKeys: Object.keys(envObj),
-        installed: entry.installed || Boolean(cfg.commandOverride),
-      };
-    });
-  }
-
-  configureAgent(agentId: string, input: AgentConfigInput): { nodeId: string; agentId: string } {
-    const nodeId = this.resolveTargetNodeId(input.nodeId);
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      const existing = this.getAgentConfigRow(nodeId, agentId);
-      const existingEnv = existing ? parseJsonRecord(existing.envJson) : {};
-      const nextEnv: Record<string, string> = {};
-      for (const [k, v] of Object.entries(existingEnv)) {
-        if (typeof v === "string") nextEnv[k] = v;
-      }
-      if (input.envVars) {
-        for (const [k, v] of Object.entries(input.envVars)) {
-          if (v === "") {
-            delete nextEnv[k];
-          } else {
-            nextEnv[k] = v;
-          }
-        }
-      }
-
-      const enabled =
-        input.enabled !== undefined ? (input.enabled ? 1 : 0) : (existing?.enabled ?? 1);
-      const permissionMode =
-        input.permissionMode !== undefined
-          ? input.permissionMode
-          : (existing?.permissionMode ?? "auto_edits");
-      const defaultModel =
-        input.defaultModel !== undefined ? input.defaultModel : (existing?.defaultModel ?? null);
-      const customModelsJson =
-        input.customModels !== undefined
-          ? JSON.stringify(
-              Array.from(new Set(input.customModels.map((m) => m.trim()).filter(Boolean))),
-            )
-          : (existing?.customModelsJson ?? "[]");
-      const defaultOptionsJson =
-        input.defaultOptions !== undefined
-          ? JSON.stringify(input.defaultOptions)
-          : (existing?.defaultOptionsJson ?? "{}");
-      const commandOverride =
-        input.commandOverride !== undefined
-          ? input.commandOverride
-          : (existing?.commandOverride ?? null);
-      const argsOverrideJson =
-        input.argsOverride !== undefined
-          ? input.argsOverride
-            ? JSON.stringify(input.argsOverride)
-            : null
-          : (existing?.argsOverrideJson ?? null);
-
-      if (existing) {
-        this.db
-          .update(nodeAgentConfigs)
-          .set({
-            enabled,
-            permissionMode,
-            defaultModel,
-            customModelsJson,
-            defaultOptionsJson,
-            commandOverride,
-            argsOverrideJson,
-            envJson: JSON.stringify(nextEnv),
-            updatedAt: now,
-          })
-          .where(and(eq(nodeAgentConfigs.nodeId, nodeId), eq(nodeAgentConfigs.agentId, agentId)))
-          .run();
-      } else {
-        this.db
-          .insert(nodeAgentConfigs)
-          .values({
-            nodeId,
-            agentId,
-            enabled,
-            permissionMode,
-            defaultModel,
-            customModelsJson,
-            defaultOptionsJson,
-            discoveredModelsJson: "[]",
-            discoveredOptionsJson: "[]",
-            commandsJson: "[]",
-            authMethodsJson: "[]",
-            supportsLogout: 0,
-            lastProbeStatus: null,
-            lastProbeError: null,
-            lastProbedAt: null,
-            commandOverride,
-            argsOverrideJson,
-            envJson: JSON.stringify(nextEnv),
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        nodeId,
-        type: "agent.configured",
-        payload: {
-          nodeId,
-          agentId,
-          enabled: enabled === 1,
-          defaultModel,
-          envKeys: Object.keys(nextEnv),
-        },
-        now,
-      });
-    });
-
-    return { nodeId, agentId };
-  }
-
-  unconfigureAgent(agentId: string, nodeId?: string): { nodeId: string; agentId: string } {
-    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.db
-        .delete(nodeAgentConfigs)
-        .where(
-          and(eq(nodeAgentConfigs.nodeId, resolvedNodeId), eq(nodeAgentConfigs.agentId, agentId)),
-        )
-        .run();
-
-      this.ctx.insertEventInTx({
-        nodeId: resolvedNodeId,
-        type: "agent.unconfigured",
-        payload: { nodeId: resolvedNodeId, agentId },
-        now,
-      });
-    });
-
-    return { nodeId: resolvedNodeId, agentId };
-  }
-
-  async installAgent(agentId: string, nodeId?: string): Promise<AgentInstallResult> {
-    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
-    const executor = this.getOnlineExecutor(resolvedNodeId);
-    const emitProgress = (progress: AgentSetupProgress) => {
-      this.ctx.emitTransient("vael.agentProgress", { ...progress, nodeId: resolvedNodeId });
-    };
-    let result: AgentInstallResult;
-    try {
-      result = await executor.installAgent(agentId, emitProgress);
-    } catch (err) {
-      emitProgress({
-        agentId,
-        stage: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.ctx.insertEventInTx({
-        nodeId: resolvedNodeId,
-        type: "agent.installed",
-        payload: {
-          nodeId: resolvedNodeId,
-          agentId,
-          version: result.version,
-          binaryPath: result.binaryPath,
-          sha256Verified: result.sha256Verified,
-        },
-        now,
-      });
-    });
-    return result;
-  }
-
-  async probeAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
-    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
-    const executor = this.getOnlineExecutor(resolvedNodeId);
-    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
-    const hostEnv: Record<string, string> = {};
-    if (cfg) {
-      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
-        if (typeof v === "string") hostEnv[k] = v;
-      }
-    }
-    this.ctx.emitTransient("vael.agentProgress", {
-      agentId,
-      nodeId: resolvedNodeId,
-      stage: "probing",
-      message: `Connecting to ${agentId} via ACP and discovering capabilities...`,
-    });
-    const result = await executor.probeAgent(agentId, {
-      commandOverride: cfg?.commandOverride ?? null,
-      argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
-      hostEnv,
-    });
-
-    if (cfg) {
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.db
-          .update(nodeAgentConfigs)
-          .set({
-            discoveredModelsJson:
-              result.models.length > 0 ? JSON.stringify(result.models) : cfg.discoveredModelsJson,
-            discoveredOptionsJson:
-              result.configOptions && result.configOptions.length > 0
-                ? JSON.stringify(result.configOptions)
-                : cfg.discoveredOptionsJson,
-            commandsJson:
-              result.commands && result.commands.length > 0
-                ? JSON.stringify(result.commands)
-                : cfg.commandsJson,
-            authMethodsJson: JSON.stringify(result.authMethods ?? []),
-            supportsLogout: result.supportsLogout ? 1 : 0,
-            lastProbeStatus: result.status,
-            lastProbeError: result.error,
-            lastProbedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(eq(nodeAgentConfigs.nodeId, resolvedNodeId), eq(nodeAgentConfigs.agentId, agentId)),
-          )
-          .run();
-
-        this.ctx.insertEventInTx({
-          nodeId: resolvedNodeId,
-          type: "agent.probed",
-          payload: {
-            nodeId: resolvedNodeId,
-            agentId,
-            status: result.status,
-            modelsCount: result.models.length,
-          },
-          now,
-        });
-      });
-    }
-
-    this.ctx.emitTransient("vael.agentProgress", {
-      agentId,
-      nodeId: resolvedNodeId,
-      stage: result.status === "error" ? "error" : "completed",
-      message:
-        result.status === "ready"
-          ? `Connected (${result.models.length} models discovered)`
-          : result.status === "auth_required"
-            ? "Authentication required"
-            : (result.error ?? result.status),
-      percent: 100,
-    });
-
-    return result;
-  }
-
-  /**
-   * One-step guided provider onboarding:
-   * 1) Auto-install binary archive if the agent ships one and isn't installed yet
-   * 2) Mark configured & enabled in node_agent_configs
-   * 3) Live ACP probe to discover real models, configOptions & authMethods
-   */
-  async setupAgent(
-    agentId: string,
-    nodeId?: string,
-  ): Promise<{
-    installed: AgentInstallResult | null;
-    probe: AgentProbeResult;
-    agent: AgentCatalogEntry | null;
-  }> {
-    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
-    const catalog = await this.listAgents({ nodeId: resolvedNodeId });
-    const entry = catalog.find((a) => a.id === agentId);
-
-    let installedResult: AgentInstallResult | null = null;
-    if (entry?.distributionKinds.includes("binary") && !entry.installed) {
-      installedResult = await this.installAgent(agentId, resolvedNodeId);
-    }
-
-    this.configureAgent(agentId, {
-      nodeId: resolvedNodeId,
-      enabled: true,
-    });
-
-    const probe = await this.probeAgent(agentId, resolvedNodeId);
-
-    // Auto-select first discovered model as defaultModel if none configured yet
-    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
-    if (cfg && !cfg.defaultModel && probe.models.length > 0) {
-      const modelOpt = probe.configOptions.find((o) => o.category === "model" || o.id === "model");
-      const picked = modelOpt?.currentValue || probe.models[0] || null;
-      if (picked) {
-        this.configureAgent(agentId, { nodeId: resolvedNodeId, defaultModel: picked });
-      }
-    }
-
-    const refreshed = await this.listAgents({ nodeId: resolvedNodeId });
-    return {
-      installed: installedResult,
-      probe,
-      agent: refreshed.find((a) => a.id === agentId) ?? null,
-    };
-  }
-
-  async startAgentAuth(agentId: string, input: StartAgentAuthInput): Promise<AuthSessionState> {
-    const resolvedNodeId = this.resolveTargetNodeId(input.nodeId);
-    const executor = this.getOnlineExecutor(resolvedNodeId);
-
-    // If caller supplied envVars (e.g. for an env_var auth method), store host-only & re-probe immediately
-    if (input.envVars && Object.keys(input.envVars).length > 0) {
-      this.configureAgent(agentId, {
-        nodeId: resolvedNodeId,
-        enabled: true,
-        envVars: input.envVars,
-      });
-      const probe = await this.probeAgent(agentId, resolvedNodeId);
-      const sessionId = createPrefixedId("auth");
-      const doneState: AuthSessionState = {
-        sessionId,
-        agentId,
-        nodeId: resolvedNodeId,
-        methodId: input.methodId,
-        methodName: input.methodName ?? input.methodId,
-        status: probe.status === "ready" ? "completed" : "error",
-        message:
-          probe.status === "ready"
-            ? "Credentials saved and verified."
-            : (probe.error ?? "Credentials saved, but probe still requires authentication."),
-        elicitation: null,
-        detectedUrl: null,
-        error: probe.status === "ready" ? null : probe.error,
-      };
-      this.authSessions.set(sessionId, doneState);
-      this.ctx.emitTransient("vael.agentAuth", doneState);
-      return doneState;
-    }
-
-    if (!executor.startAgentAuth) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${resolvedNodeId}' does not support interactive ACP authentication yet`,
-      );
-    }
-
-    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
-    const hostEnv: Record<string, string> = {};
-    if (cfg) {
-      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
-        if (typeof v === "string") hostEnv[k] = v;
-      }
-    }
-
-    const sessionId = createPrefixedId("auth");
-    const methodName = input.methodName ?? input.methodId;
-    const initialState: AuthSessionState = {
-      sessionId,
-      agentId,
-      nodeId: resolvedNodeId,
-      methodId: input.methodId,
-      methodName,
-      status: "starting",
-      message: `Launching ${methodName}...`,
-      elicitation: null,
-      detectedUrl: null,
-      error: null,
-    };
-    this.authSessions.set(sessionId, initialState);
-    this.ctx.emitTransient("vael.agentAuth", initialState);
-
-    void executor
-      .startAgentAuth(
-        {
-          sessionId,
-          agentId,
-          methodId: input.methodId,
-          methodName,
-          commandOverride: cfg?.commandOverride ?? null,
-          argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
-          hostEnv,
-        },
-        (nextState) => {
-          this.authSessions.set(sessionId, nextState);
-          this.ctx.emitTransient("vael.agentAuth", nextState);
-        },
-      )
-      .then(async (finalState) => {
-        if (finalState.status === "completed") {
-          const probe = await this.probeAgent(agentId, resolvedNodeId);
-          if (probe.status !== "ready") {
-            const followUp: AuthSessionState = {
-              ...finalState,
-              status: probe.status === "auth_required" ? "awaiting_input" : "error",
-              message:
-                probe.error ??
-                "Authentication step finished, but the agent still requires credentials.",
-              error: probe.status === "auth_required" ? null : probe.error,
-            };
-            this.authSessions.set(sessionId, followUp);
-            this.ctx.emitTransient("vael.agentAuth", followUp);
-            return;
-          }
-        }
-        this.authSessions.set(sessionId, finalState);
-        this.ctx.emitTransient("vael.agentAuth", finalState);
-      })
-      .catch((err) => {
-        const errState: AuthSessionState = {
-          ...(this.authSessions.get(sessionId) ?? initialState),
-          status: "error",
-          elicitation: null,
-          error: err instanceof Error ? err.message : String(err),
-        };
-        this.authSessions.set(sessionId, errState);
-        this.ctx.emitTransient("vael.agentAuth", errState);
-      });
-
-    return initialState;
-  }
-
-  getAuthSession(sessionId: string): AuthSessionState {
-    const state = this.authSessions.get(sessionId);
-    if (!state) {
-      throw new VaelError("NOT_FOUND", `Auth session '${sessionId}' not found`);
-    }
-    return state;
-  }
-
-  async respondAgentAuth(
-    sessionId: string,
-    input: RespondAuthElicitationInput,
-  ): Promise<AuthSessionState> {
-    const state = this.getAuthSession(sessionId);
-    const executor = this.getOnlineExecutor(state.nodeId);
-    if (!executor.respondAgentAuth) {
-      throw new VaelError("VALIDATION_ERROR", `Node '${state.nodeId}' cannot respond to auth`);
-    }
-    await executor.respondAgentAuth(sessionId, input);
-    return this.authSessions.get(sessionId) ?? state;
-  }
-
-  async relayAgentAuthCallback(
-    sessionId: string,
-    input: RelayAuthCallbackInput,
-  ): Promise<{ result: RelayAuthCallbackResult; session: AuthSessionState }> {
-    const state = this.getAuthSession(sessionId);
-    const executor = this.getOnlineExecutor(state.nodeId);
-    if (!executor.relayAgentAuthCallback) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${state.nodeId}' does not support OAuth loopback callback relay`,
-      );
-    }
-    const result = await executor.relayAgentAuthCallback(sessionId, input.callbackUrl);
-    return {
-      result,
-      session: this.authSessions.get(sessionId) ?? state,
-    };
-  }
-
-  async cancelAgentAuth(sessionId: string): Promise<AuthSessionState> {
-    const state = this.getAuthSession(sessionId);
-    const executor = this.getOnlineExecutor(state.nodeId);
-    if (executor.cancelAgentAuth) {
-      await executor.cancelAgentAuth(sessionId);
-    }
-    const cancelled: AuthSessionState = {
-      ...state,
-      status: "cancelled",
-      elicitation: null,
-    };
-    this.authSessions.set(sessionId, cancelled);
-    this.ctx.emitTransient("vael.agentAuth", cancelled);
-    return cancelled;
-  }
-
-  async logoutAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
-    const resolvedNodeId = this.resolveTargetNodeId(nodeId);
-    const executor = this.getOnlineExecutor(resolvedNodeId);
-    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
-    const hostEnv: Record<string, string> = {};
-    if (cfg) {
-      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
-        if (typeof v === "string") hostEnv[k] = v;
-      }
-    }
-    if (executor.logoutAgent) {
-      await executor.logoutAgent(agentId, {
-        commandOverride: cfg?.commandOverride ?? null,
-        argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
-        hostEnv,
-      });
-    }
-    return this.probeAgent(agentId, resolvedNodeId);
-  }
-
-  private getOnlineExecutor(nodeId: string): NodeExecutor {
-    const executor = this.ctx.executors.get(nodeId);
-    const node = this.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
-    if (!executor || !node || node.status !== "online") {
-      throw new VaelError("NODE_OFFLINE", `Node '${nodeId}' is offline or unavailable`, {
-        nodeId,
-      });
-    }
-    return executor;
-  }
-
-  private resolveTargetNodeId(preferredNodeId?: string | null): string {
-    if (preferredNodeId) {
-      this.getOnlineExecutor(preferredNodeId);
-      return preferredNodeId;
-    }
-    if (this.ctx.executors.has(this.ctx.localNodeId)) {
-      const local = this.db.select().from(nodes).where(eq(nodes.id, this.ctx.localNodeId)).get();
-      if (local && local.status === "online") return this.ctx.localNodeId;
-    }
-    const online = this.db.select().from(nodes).where(eq(nodes.status, "online")).get();
-    if (!online || !this.ctx.executors.has(online.id)) {
-      throw new VaelError("NODE_OFFLINE", "No online execution node available");
-    }
-    return online.id;
-  }
-
-  async listGlobalSkills(nodeId?: string): Promise<GlobalSkillRecord[]> {
-    try {
-      const targetNodeId = this.resolveTargetNodeId(nodeId);
-      const executor = this.getOnlineExecutor(targetNodeId);
-      if (!executor.listSkills) return [];
-      return await executor.listSkills();
-    } catch {
-      return [];
-    }
-  }
-
-  // --- Repo Registry & Filesystem Browser ---
-
-  async browseNodeDirectory(input: BrowseDirectoryInput): Promise<BrowseDirectoryResult> {
-    const nodeId = this.resolveTargetNodeId(input.nodeId);
-    const executor = this.getOnlineExecutor(nodeId);
-    return executor.browseDirectory({
-      path: input.path,
-      showHidden: input.showHidden,
-    });
-  }
-
-  async cloneAndRegisterRepo(input: CloneRepoInput): Promise<RepoWithLocations> {
-    const nodeId = this.resolveTargetNodeId(input.nodeId);
-    const executor = this.getOnlineExecutor(nodeId);
-    const inspected = await executor.cloneRepo({
-      remoteUrl: input.remoteUrl,
-      parentDir: input.parentDir,
-      folderName: input.folderName,
-    });
-    return this.registerRepo({
-      nodeId,
-      localPath: inspected.localPath,
-      name: inspected.name,
-      slug: input.slug ?? inspected.slug,
-      vcsKind: inspected.vcsKind,
-      remoteUrl: inspected.remoteUrl ?? input.remoteUrl,
-      defaultBranch: inspected.defaultBranch,
-      summary: inspected.summary,
-    });
-  }
-
-  async createAndRegisterRepo(input: CreateRepoInput): Promise<RepoWithLocations> {
-    const nodeId = this.resolveTargetNodeId(input.nodeId);
-    const executor = this.getOnlineExecutor(nodeId);
-    const inspected = await executor.createLocalRepo({
-      parentDir: input.parentDir,
-      name: input.name,
-      initGit: input.initGit,
-    });
-    return this.registerRepo({
-      nodeId,
-      localPath: inspected.localPath,
-      name: inspected.name,
-      slug: input.slug ?? inspected.slug,
-      vcsKind: inspected.vcsKind,
-      remoteUrl: inspected.remoteUrl ?? undefined,
-      defaultBranch: inspected.defaultBranch,
-      summary: inspected.summary,
-    });
-  }
-
-  async registerLocalOrRemoteRepo(input: RegisterRepoInput): Promise<RepoWithLocations> {
-    if (input.localPath) {
-      const nodeId = this.resolveTargetNodeId(input.nodeId);
-      const executor = this.getOnlineExecutor(nodeId);
-      const inspected = await executor.inspectLocalRepo(input.localPath);
-      return this.registerRepo({
-        ...input,
-        nodeId,
-        localPath: inspected.localPath,
-        name: input.name ?? inspected.name,
-        slug: input.slug ?? inspected.slug,
-        vcsKind: input.vcsKind ?? inspected.vcsKind,
-        remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
-        defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
-        summary: input.summary ?? inspected.summary,
-      });
-    }
-    return this.registerRepo(input);
-  }
-
-  registerRepo(input: RegisterRepoInput): RepoWithLocations {
-    if (!input.localPath && !input.remoteUrl) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "Either localPath or remoteUrl must be provided to register a repo",
-      );
-    }
-
-    const nodeId = this.resolveTargetNodeId(input.nodeId);
-    const vcsKind: RepoVcsKind = input.vcsKind ?? "git";
-    const normRemote = normalizeRemoteUrl(input.remoteUrl);
-    const deriveBasename = (raw: string): string | undefined => {
-      const normalized = raw.replace(/[\\/]+$/, "");
-      const colonIdx = normalized.indexOf(":");
-      const tail =
-        colonIdx !== -1 && !normalized.includes("://") && !/^[A-Za-z]:/.test(normalized)
-          ? normalized.slice(colonIdx + 1)
-          : normalized;
-      const segment = tail.split(/[\\/]/).filter(Boolean).pop();
-      return segment ? segment.replace(/\.git$/i, "") : undefined;
-    };
-    const derivedName =
-      input.name ??
-      (input.localPath
-        ? deriveBasename(input.localPath)
-        : normRemote
-          ? deriveBasename(normRemote)
-          : undefined) ??
-      "repo";
-    const slug = slugify(input.slug ?? derivedName);
-    const resolvedDefaultBranch =
-      input.defaultBranch !== undefined ? input.defaultBranch : vcsKind === "git" ? "main" : "";
-    const now = Date.now();
-
-    let repoId!: string;
-
-    this.ctx.uow.run(() => {
-      const existing =
-        (normRemote
-          ? this.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
-          : undefined) ?? this.db.select().from(repos).where(eq(repos.slug, slug)).get();
-
-      if (existing) {
-        repoId = existing.id;
-        this.db
-          .update(repos)
-          .set({
-            name: input.name ?? existing.name,
-            vcsKind: input.vcsKind ?? existing.vcsKind,
-            remoteUrl: normRemote ?? existing.remoteUrl,
-            defaultBranch:
-              input.defaultBranch !== undefined ? input.defaultBranch : existing.defaultBranch,
-            summary: input.summary ?? existing.summary,
-            envCopyPatterns: input.envCopyPatterns
-              ? JSON.stringify(input.envCopyPatterns)
-              : existing.envCopyPatterns,
-            updatedAt: now,
-          })
-          .where(eq(repos.id, repoId))
-          .run();
-      } else {
-        repoId = createPrefixedId("repo");
-        this.db
-          .insert(repos)
-          .values({
-            id: repoId,
-            slug,
-            name: derivedName,
-            vcsKind,
-            remoteUrl: normRemote,
-            defaultBranch: resolvedDefaultBranch,
-            stackJson: "[]",
-            summary: input.summary ?? "",
-            envCopyPatterns: JSON.stringify(input.envCopyPatterns ?? []),
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      const sourceMode = input.localPath ? "local" : "bare_pool";
-      const existingLoc = this.db
-        .select()
-        .from(nodeRepos)
-        .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoId)))
-        .get();
-
-      if (existingLoc) {
-        this.db
-          .update(nodeRepos)
-          .set({
-            sourceMode,
-            localPath: input.localPath ?? existingLoc.localPath,
-            lastIndexedAt: now,
-          })
-          .where(eq(nodeRepos.id, existingLoc.id))
-          .run();
-      } else {
-        this.db
-          .insert(nodeRepos)
-          .values({
-            id: createPrefixedId("nrepo"),
-            nodeId,
-            repoId,
-            sourceMode,
-            localPath: input.localPath ?? null,
-            barePath: null,
-            lastIndexedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        nodeId,
-        type: "repo.registered",
-        payload: { repoId, slug, sourceMode },
-        now,
-      });
-    });
-
-    return this.getRepo(repoId);
-  }
-
-  updateRepo(repoIdOrSlug: string, input: UpdateRepoInput): RepoWithLocations {
-    const existing = this.getRepo(repoIdOrSlug);
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.db
-        .update(repos)
-        .set({
-          name: input.name?.trim() ?? existing.name,
-          defaultBranch: input.defaultBranch?.trim() ?? existing.defaultBranch,
-          summary: input.summary !== undefined ? input.summary.trim() : existing.summary,
-          stackJson:
-            input.stack !== undefined
-              ? JSON.stringify(input.stack)
-              : JSON.stringify(existing.stack),
-          envCopyPatterns:
-            input.envCopyPatterns !== undefined
-              ? JSON.stringify(input.envCopyPatterns.map((p) => p.trim()).filter(Boolean))
-              : JSON.stringify(existing.envCopyPatterns),
-          updatedAt: now,
-        })
-        .where(eq(repos.id, existing.id))
-        .run();
-
-      this.ctx.insertEventInTx({
-        type: "repo.updated",
-        payload: { repoId: existing.id, slug: existing.slug },
-        now,
-      });
-    });
-
-    return this.getRepo(existing.id);
-  }
-
-  deleteRepo(repoIdOrSlug: string): { deleted: boolean; id: string } {
-    const existing = this.getRepo(repoIdOrSlug);
-    const activeMounts = this.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.repoId, existing.id), eq(taskRepos.status, "mounted")))
-      .all();
-    if (activeMounts.length > 0) {
-      throw new VaelError(
-        "CONFLICT",
-        `Cannot remove repository '${existing.slug}' while it is mounted on ${activeMounts.length} active task(s). Unmount or close those tasks first.`,
-      );
-    }
-
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      // Remove historical unmounted/cleaned mount records so FK constraints do not block repo removal
-      this.db.delete(taskRepos).where(eq(taskRepos.repoId, existing.id)).run();
-      this.db.delete(repos).where(eq(repos.id, existing.id)).run();
-      this.ctx.insertEventInTx({
-        type: "repo.deleted",
-        payload: { repoId: existing.id, slug: existing.slug },
-        now,
-      });
-    });
-
-    return { deleted: true, id: existing.id };
-  }
-
-  getRepo(repoIdOrSlug: string): RepoWithLocations {
-    const row =
-      this.db.select().from(repos).where(eq(repos.id, repoIdOrSlug)).get() ??
-      this.db.select().from(repos).where(eq(repos.slug, repoIdOrSlug)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Repo '${repoIdOrSlug}' not found`);
-    }
-    const locs = this.db.select().from(nodeRepos).where(eq(nodeRepos.repoId, row.id)).all();
-    return {
-      ...this.mapRepoRow(row),
-      locations: locs.map((l) => this.mapNodeRepoRow(l)),
-    };
-  }
-
-  listRepos(query?: string): RepoWithLocations[] {
-    const allRepos = this.db.select().from(repos).orderBy(asc(repos.slug)).all();
-    const allLocs = this.db.select().from(nodeRepos).all();
-    const locsByRepo = new Map<string, NodeRepoRecord[]>();
-    for (const loc of allLocs) {
-      const mapped = this.mapNodeRepoRow(loc);
-      const list = locsByRepo.get(loc.repoId) ?? [];
-      list.push(mapped);
-      locsByRepo.set(loc.repoId, list);
-    }
-
-    const q = query?.trim().toLowerCase();
-    return allRepos
-      .map((r) => ({
-        ...this.mapRepoRow(r),
-        locations: locsByRepo.get(r.id) ?? [],
-      }))
-      .filter((r) => {
-        if (!q) return true;
-        return (
-          r.slug.toLowerCase().includes(q) ||
-          r.name.toLowerCase().includes(q) ||
-          r.summary.toLowerCase().includes(q) ||
-          r.stack.some((s) => s.toLowerCase().includes(q))
-        );
-      });
-  }
-
-  // --- M8: Repo Topology Edges & Reusable Repo Stacks ---
-
-  private resolveRepoByRef(repoRef: string): typeof repos.$inferSelect {
-    const trimmed = repoRef.trim();
-    const row =
-      this.db.select().from(repos).where(eq(repos.id, trimmed)).get() ??
-      this.db.select().from(repos).where(eq(repos.slug, trimmed)).get() ??
-      this.db.select().from(repos).where(eq(repos.name, trimmed)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Repository '${repoRef}' not found`);
-    }
-    return row;
-  }
-
-  listRepoEdges(repoIdOrSlug?: string): RepoEdgeRecord[] {
-    const allRepos = this.db.select().from(repos).all();
-    const slugById = new Map(allRepos.map((r) => [r.id, r.slug]));
-    const filterRepoId = repoIdOrSlug ? this.resolveRepoByRef(repoIdOrSlug).id : null;
-
-    const rows = this.db
-      .select()
-      .from(repoEdges)
-      .orderBy(desc(repoEdges.weight), desc(repoEdges.updatedAt))
-      .all();
-
-    return rows
-      .filter((row) =>
-        filterRepoId
-          ? row.sourceRepoId === filterRepoId || row.targetRepoId === filterRepoId
-          : true,
-      )
-      .map((row) => ({
-        id: row.id,
-        sourceRepoId: row.sourceRepoId,
-        targetRepoId: row.targetRepoId,
-        sourceSlug: slugById.get(row.sourceRepoId) ?? row.sourceRepoId,
-        targetSlug: slugById.get(row.targetRepoId) ?? row.targetRepoId,
-        relation: row.relation as RepoRelationKind,
-        origin: row.origin as RepoEdgeOrigin,
-        weight: row.weight,
-        note: row.note,
-        lastSeenTaskId: row.lastSeenTaskId ?? null,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      }));
-  }
-
-  upsertRepoEdge(input: UpsertRepoEdgeInput, context?: { taskId?: string }): RepoEdgeRecord {
-    const source = this.resolveRepoByRef(input.sourceRepoRef);
-    const target = this.resolveRepoByRef(input.targetRepoRef);
-    if (source.id === target.id) {
-      throw new VaelError("VALIDATION_ERROR", "Source and target repositories must be different");
-    }
-
-    // Canonicalize symmetric co_changes_with ordering so (A, B) never duplicates (B, A)
-    let src = source;
-    let tgt = target;
-    if (input.relation === "co_changes_with" && src.slug.localeCompare(tgt.slug) > 0) {
-      [src, tgt] = [tgt, src];
-    }
-
-    const now = Date.now();
-    const origin: RepoEdgeOrigin = input.origin ?? "manual";
-    const note = input.note.trim();
-    let edgeId = "";
-
-    this.ctx.uow.run(() => {
-      const existing = this.db
-        .select()
-        .from(repoEdges)
-        .where(
-          and(
-            eq(repoEdges.sourceRepoId, src.id),
-            eq(repoEdges.targetRepoId, tgt.id),
-            eq(repoEdges.relation, input.relation),
-          ),
-        )
-        .get();
-
-      if (existing) {
-        edgeId = existing.id;
-        this.db
-          .update(repoEdges)
-          .set({
-            origin: origin === "manual" ? "manual" : existing.origin,
-            weight: existing.weight + (origin === "co_change" ? 1 : 0),
-            note: note || existing.note,
-            lastSeenTaskId: context?.taskId ?? existing.lastSeenTaskId,
-            updatedAt: now,
-          })
-          .where(eq(repoEdges.id, existing.id))
-          .run();
-      } else {
-        edgeId = createPrefixedId("redge");
-        this.db
-          .insert(repoEdges)
-          .values({
-            id: edgeId,
-            sourceRepoId: src.id,
-            targetRepoId: tgt.id,
-            relation: input.relation,
-            origin,
-            weight: 1,
-            note,
-            lastSeenTaskId: context?.taskId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId: context?.taskId,
-        type: "repo.edge.upserted",
-        payload: {
-          edgeId,
-          sourceSlug: src.slug,
-          targetSlug: tgt.slug,
-          relation: input.relation,
-          origin,
-          note,
-        },
-        now,
-      });
-    });
-
-    const saved = this.listRepoEdges().find((e) => e.id === edgeId);
-    if (!saved) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load repo edge '${edgeId}'`);
-    }
-    return saved;
-  }
-
-  deleteRepoEdge(edgeId: string): { deleted: boolean; id: string } {
-    const existing = this.db.select().from(repoEdges).where(eq(repoEdges.id, edgeId)).get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Repo relation '${edgeId}' not found`);
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.db.delete(repoEdges).where(eq(repoEdges.id, edgeId)).run();
-      this.ctx.insertEventInTx({
-        type: "repo.edge.deleted",
-        payload: { edgeId },
-        now,
-      });
-    });
-    return { deleted: true, id: edgeId };
-  }
-
-  private recordCoChangeEdgesInTx(taskId: string, repoIds: string[], now: number): void {
-    const uniqueIds = Array.from(new Set(repoIds));
-    if (uniqueIds.length < 2) return;
-
-    const repoRows = this.db
-      .select()
-      .from(repos)
-      .where(inArray(repos.id, uniqueIds))
-      .all()
-      .sort((a, b) => a.slug.localeCompare(b.slug));
-
-    for (let i = 0; i < repoRows.length; i++) {
-      const left = repoRows[i];
-      if (!left) continue;
-      for (let j = i + 1; j < repoRows.length; j++) {
-        const right = repoRows[j];
-        if (!right) continue;
-        const existing = this.db
-          .select()
-          .from(repoEdges)
-          .where(
-            and(
-              eq(repoEdges.sourceRepoId, left.id),
-              eq(repoEdges.targetRepoId, right.id),
-              eq(repoEdges.relation, "co_changes_with"),
-            ),
-          )
-          .get();
-
-        if (existing) {
-          this.db
-            .update(repoEdges)
-            .set({
-              weight: existing.weight + 1,
-              lastSeenTaskId: taskId,
-              updatedAt: now,
-            })
-            .where(eq(repoEdges.id, existing.id))
-            .run();
-        } else {
-          this.db
-            .insert(repoEdges)
-            .values({
-              id: createPrefixedId("redge"),
-              sourceRepoId: left.id,
-              targetRepoId: right.id,
-              relation: "co_changes_with",
-              origin: "co_change",
-              weight: 1,
-              note: "",
-              lastSeenTaskId: taskId,
-              createdAt: now,
-              updatedAt: now,
-            })
-            .run();
-        }
-      }
-    }
-  }
-
-  private collectCrossRepoContractsForRepos(repoIds: string[]): CrossRepoContractHint[] {
-    const idSet = new Set(repoIds);
-    if (idSet.size < 2) return [];
-    const allEdges = this.listRepoEdges();
-    return allEdges
-      .filter((edge) => idSet.has(edge.sourceRepoId) && idSet.has(edge.targetRepoId))
-      .map((edge) => ({
-        sourceSlug: edge.sourceSlug,
-        targetSlug: edge.targetSlug,
-        relation: edge.relation,
-        weight: edge.weight,
-        note: edge.note,
-      }));
-  }
-
-  listRepoStacks(): RepoStackRecord[] {
-    const allRepos = this.db.select().from(repos).all();
-    const slugById = new Map(allRepos.map((r) => [r.id, r.slug]));
-    const rows = this.db.select().from(repoStacks).orderBy(asc(repoStacks.name)).all();
-
-    return rows.map((row) => {
-      const repoIds = parseJsonArray(row.repoIdsJson).filter((id) => slugById.has(id));
-      const repoSlugs = repoIds
-        .map((id) => slugById.get(id))
-        .filter((s): s is string => Boolean(s));
-      return {
-        id: row.id,
-        slug: row.slug,
-        name: row.name,
-        description: row.description,
-        repoIds,
-        repoSlugs,
-        sourceTaskId: row.sourceTaskId ?? null,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
-    });
-  }
-
-  upsertRepoStack(input: UpsertRepoStackInput, stackId?: string): RepoStackRecord {
-    const resolvedRepos = input.repoRefs.map((ref) => this.resolveRepoByRef(ref));
-    const uniqueRepoIds = Array.from(new Set(resolvedRepos.map((r) => r.id)));
-    if (uniqueRepoIds.length === 0) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "A repo stack requires at least one valid repository",
-      );
-    }
-
-    const now = Date.now();
-    const baseSlug = slugify(input.slug ?? input.name);
-    let targetId = stackId ?? "";
-
-    this.ctx.uow.run(() => {
-      if (stackId) {
-        const existing = this.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
-        if (!existing) {
-          throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
-        }
-        this.db
-          .update(repoStacks)
-          .set({
-            slug: baseSlug,
-            name: input.name.trim(),
-            description: input.description.trim(),
-            repoIdsJson: JSON.stringify(uniqueRepoIds),
-            updatedAt: now,
-          })
-          .where(eq(repoStacks.id, stackId))
-          .run();
-      } else {
-        let candidateSlug = baseSlug;
-        let suffix = 2;
-        while (this.db.select().from(repoStacks).where(eq(repoStacks.slug, candidateSlug)).get()) {
-          candidateSlug = `${baseSlug}-${suffix}`;
-          suffix += 1;
-        }
-        targetId = createPrefixedId("stk");
-        this.db
-          .insert(repoStacks)
-          .values({
-            id: targetId,
-            slug: candidateSlug,
-            name: input.name.trim(),
-            description: input.description.trim(),
-            repoIdsJson: JSON.stringify(uniqueRepoIds),
-            sourceTaskId: input.sourceTaskId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId: input.sourceTaskId,
-        type: "repo.stack.upserted",
-        payload: { stackId: targetId, name: input.name.trim(), repoCount: uniqueRepoIds.length },
-        now,
-      });
-    });
-
-    const saved = this.listRepoStacks().find((s) => s.id === targetId);
-    if (!saved) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load repo stack '${targetId}'`);
-    }
-    return saved;
-  }
-
-  deleteRepoStack(stackId: string): { deleted: boolean; id: string } {
-    const existing = this.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.db.delete(repoStacks).where(eq(repoStacks.id, stackId)).run();
-      this.ctx.insertEventInTx({
-        type: "repo.stack.deleted",
-        payload: { stackId, slug: existing.slug },
-        now,
-      });
-    });
-    return { deleted: true, id: stackId };
-  }
-
-  searchReposWithTopology(query?: string): {
-    repos: Array<
-      RepoWithLocations & {
-        relatedRepos: Array<{
-          repoId: string;
-          slug: string;
-          relation: RepoRelationKind;
-          direction: "outbound" | "inbound" | "bidirectional";
-          weight: number;
-          note: string;
-        }>;
-      }
-    >;
-    stacks: RepoStackRecord[];
-  } {
-    const repoList = this.listRepos(query);
-    const allEdges = this.listRepoEdges();
-    const stacks = this.listRepoStacks();
-
-    const enriched = repoList.map((repo) => {
-      const relatedRepos = allEdges
-        .filter((e) => e.sourceRepoId === repo.id || e.targetRepoId === repo.id)
-        .map((e) => {
-          const isSource = e.sourceRepoId === repo.id;
-          return {
-            repoId: isSource ? e.targetRepoId : e.sourceRepoId,
-            slug: isSource ? e.targetSlug : e.sourceSlug,
-            relation: e.relation,
-            direction:
-              e.relation === "co_changes_with"
-                ? ("bidirectional" as const)
-                : isSource
-                  ? ("outbound" as const)
-                  : ("inbound" as const),
-            weight: e.weight,
-            note: e.note,
-          };
-        });
-      return {
-        ...repo,
-        relatedRepos,
-      };
-    });
-
-    return { repos: enriched, stacks };
+  searchReposWithTopology(
+    ...args: Parameters<RepoService["searchReposWithTopology"]>
+  ): ReturnType<RepoService["searchReposWithTopology"]> {
+    return this.services.repos.searchReposWithTopology(...args);
   }
 
   // --- Port Lease Helper ---
@@ -2211,13 +811,15 @@ export class VaelControlPlane {
           ? `${resolvedTitle}\n\n${resolvedSpecMd}`
           : resolvedTitle);
 
-    const initialProfile = input.profileId ? this.getProfile(input.profileId) : null;
+    const initialProfile = input.profileId
+      ? this.services.agents.getProfile(input.profileId)
+      : null;
     const nodeId = input.preferredNodeId
-      ? this.resolveTargetNodeId(input.preferredNodeId)
+      ? this.services.nodes.resolveTargetNodeId(input.preferredNodeId)
       : initialProfile && initialProfile.nodeTags.length > 0
-        ? this.resolveNodeForProfile(undefined, initialProfile.nodeTags)
-        : this.resolveTargetNodeId(undefined);
-    const executor = this.getOnlineExecutor(nodeId);
+        ? this.services.agents.resolveNodeForProfile(undefined, initialProfile.nodeTags)
+        : this.services.nodes.resolveTargetNodeId(undefined);
+    const executor = this.services.nodes.getOnlineExecutor(nodeId);
     const taskId = createTaskId();
     const now = Date.now();
 
@@ -2298,7 +900,7 @@ export class VaelControlPlane {
     }
 
     if (input.autoStart) {
-      const settings = this.getSettings();
+      const settings = this.services.agents.getSettings();
       await this.startRun(taskId, {
         profileId: initialProfile?.id,
         role: "lead",
@@ -2413,7 +1015,9 @@ export class VaelControlPlane {
       const lastRow = allRunRows[allRunRows.length - 1];
       if (lastRow) activeOrLatestIds.add(lastRow.id);
       const selectedSummaryRows = allRunRows.filter((r) => activeOrLatestIds.has(r.id));
-      const summaryAttMap = this.getAttachmentsByRunIds(selectedSummaryRows.map((r) => r.id));
+      const summaryAttMap = this.services.attachments.getAttachmentsByRunIds(
+        selectedSummaryRows.map((r) => r.id),
+      );
       const summaryRuns = selectedSummaryRows.map((r) =>
         this.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
       );
@@ -2434,7 +1038,9 @@ export class VaelControlPlane {
     const limit =
       options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
     const selectedRunRows = limit && totalRuns > limit ? allRunRows.slice(-limit) : allRunRows;
-    const selectedAttMap = this.getAttachmentsByRunIds(selectedRunRows.map((r) => r.id));
+    const selectedAttMap = this.services.attachments.getAttachmentsByRunIds(
+      selectedRunRows.map((r) => r.id),
+    );
     const taskRuns = selectedRunRows.map((r) =>
       this.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
     );
@@ -2522,14 +1128,14 @@ export class VaelControlPlane {
         /^[A-Za-z]:[\\/]/.test(input.repoRef);
 
       if (byIdOrSlug) {
-        repo = this.getRepo(byIdOrSlug.id);
+        repo = this.services.repos.getRepo(byIdOrSlug.id);
       } else if (isRemoteUrlRef) {
-        repo = this.registerRepo({
+        repo = this.services.repos.registerRepo({
           remoteUrl: input.repoRef,
           nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
         });
       } else if (isLocalPathRef) {
-        repo = await this.registerLocalOrRemoteRepo({
+        repo = await this.services.repos.registerLocalOrRemoteRepo({
           localPath: input.repoRef,
           nodeId: input.nodeId ?? task.preferredNodeId ?? undefined,
         });
@@ -2540,10 +1146,10 @@ export class VaelControlPlane {
       const localLoc = repo.locations.find(
         (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
       );
-      const targetNodeId = this.resolveTargetNodeId(
+      const targetNodeId = this.services.nodes.resolveTargetNodeId(
         input.nodeId ?? localLoc?.nodeId ?? task.preferredNodeId,
       );
-      const executor = this.getOnlineExecutor(targetNodeId);
+      const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
 
       const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
       const sourceMode =
@@ -2561,12 +1167,12 @@ export class VaelControlPlane {
         .from(taskRepos)
         .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
         .all();
-      const crossRepoContracts = this.collectCrossRepoContractsForRepos([
+      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos([
         ...existingTaskMounts.map((m) => m.repoId),
         repo.id,
       ]);
 
-      const settings = this.getSettings();
+      const settings = this.services.agents.getSettings();
       const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
 
       const mountResult = await executor.mountRepo({
@@ -2747,7 +1353,7 @@ export class VaelControlPlane {
     for (const m of activeMounts) {
       pushUnique(m.nodeId);
     }
-    pushUnique(this.resolveTargetNodeId(undefined));
+    pushUnique(this.services.nodes.resolveTargetNodeId(undefined));
     return ordered;
   }
 
@@ -2765,7 +1371,7 @@ export class VaelControlPlane {
         `No online execution node available for task '${taskId}'`,
       );
     }
-    const executor = this.getOnlineExecutor(targetNodeId);
+    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
     if (!executor.listTaskFiles) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -2825,7 +1431,7 @@ export class VaelControlPlane {
         `No online execution node available for task '${taskId}'`,
       );
     }
-    const executor = this.getOnlineExecutor(targetNodeId);
+    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
     if (!executor.openTerminal) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -2958,12 +1564,14 @@ export class VaelControlPlane {
     if (!repoRow) {
       throw new VaelError("NOT_FOUND", `Repo '${repoRef}' not found in registry`);
     }
-    const repo = this.getRepo(repoRow.id);
+    const repo = this.services.repos.getRepo(repoRow.id);
     const localLoc = repo.locations.find(
       (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
     );
-    const targetNodeId = this.resolveTargetNodeId(options.nodeId ?? localLoc?.nodeId);
-    const executor = this.getOnlineExecutor(targetNodeId);
+    const targetNodeId = this.services.nodes.resolveTargetNodeId(
+      options.nodeId ?? localLoc?.nodeId,
+    );
+    const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
     if (!executor.listRepoRefs) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -3102,7 +1710,7 @@ export class VaelControlPlane {
         );
       }
 
-      const executor = this.getOnlineExecutor(mount.nodeId);
+      const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
       if (!executor.retargetMount) {
         throw new VaelError(
           "VALIDATION_ERROR",
@@ -3110,8 +1718,8 @@ export class VaelControlPlane {
         );
       }
 
-      const sourceGitDir = this.resolveSourceGitDir(mount.nodeId, mount.repoId);
-      const settings = this.getSettings();
+      const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
+      const settings = this.services.agents.getSettings();
       const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
 
       const now = Date.now();
@@ -3125,7 +1733,7 @@ export class VaelControlPlane {
         .from(taskRepos)
         .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
         .all();
-      const crossRepoContracts = this.collectCrossRepoContractsForRepos(
+      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos(
         activeMounts.map((m) => m.repoId),
       );
 
@@ -3318,7 +1926,7 @@ export class VaelControlPlane {
     if (mount?.status !== "mounted") {
       throw new VaelError("NOT_FOUND", `Mounted repository '${mountId}' not found on task`);
     }
-    const executor = this.getOnlineExecutor(mount.nodeId);
+    const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
     if (!executor.shipMount) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -3401,7 +2009,7 @@ export class VaelControlPlane {
         `No pending permission request '${requestId}' for run '${runId}'`,
       );
     }
-    const executor = this.getOnlineExecutor(pending.nodeId);
+    const executor = this.services.nodes.getOnlineExecutor(pending.nodeId);
     if (!executor.respondRunPermission) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -3450,8 +2058,8 @@ export class VaelControlPlane {
         );
       }
 
-      const sourceGitDir = this.resolveSourceGitDir(mount.nodeId, mount.repoId);
-      const executor = this.getOnlineExecutor(mount.nodeId);
+      const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
+      const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
       await executor.unmountRepo({
         taskId,
         repoId: mount.repoId,
@@ -3481,192 +2089,34 @@ export class VaelControlPlane {
     });
   }
 
-  // --- Agent Profiles & Universal Models Orchestrator ---
-
-  private mapProfileRow(row: typeof agentProfiles.$inferSelect): AgentProfile {
-    return {
-      id: row.id,
-      name: row.name,
-      description: row.description,
-      role: (row.role as RunRole) || "worker",
-      agentId: row.agentId,
-      model: row.model,
-      providerOptions: parseStringRecord(row.providerOptionsJson),
-      permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
-      readOnly: row.readOnly === 1,
-      nodeTags: parseJsonArray(row.nodeTagsJson),
-      instructions: row.instructions,
-      enabled: row.enabled === 1,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
+  listProfiles(
+    ...args: Parameters<AgentCatalogService["listProfiles"]>
+  ): ReturnType<AgentCatalogService["listProfiles"]> {
+    return this.services.agents.listProfiles(...args);
+  }
+  getProfile(
+    ...args: Parameters<AgentCatalogService["getProfile"]>
+  ): ReturnType<AgentCatalogService["getProfile"]> {
+    return this.services.agents.getProfile(...args);
+  }
+  upsertProfile(
+    ...args: Parameters<AgentCatalogService["upsertProfile"]>
+  ): ReturnType<AgentCatalogService["upsertProfile"]> {
+    return this.services.agents.upsertProfile(...args);
+  }
+  deleteProfile(
+    ...args: Parameters<AgentCatalogService["deleteProfile"]>
+  ): ReturnType<AgentCatalogService["deleteProfile"]> {
+    return this.services.agents.deleteProfile(...args);
   }
 
-  listProfiles(options?: { enabledOnly?: boolean }): AgentProfile[] {
-    const rows = this.db
-      .select()
-      .from(agentProfiles)
-      .orderBy(asc(agentProfiles.name))
-      .all()
-      .map((r) => this.mapProfileRow(r));
-    return options?.enabledOnly ? rows.filter((p) => p.enabled) : rows;
+  listOrchestrationCapabilities(
+    ...args: Parameters<AgentCatalogService["listOrchestrationCapabilities"]>
+  ): ReturnType<AgentCatalogService["listOrchestrationCapabilities"]> {
+    return this.services.agents.listOrchestrationCapabilities(...args);
   }
 
-  getProfile(profileId: string): AgentProfile {
-    const row = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, profileId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Agent profile '${profileId}' not found`);
-    }
-    return this.mapProfileRow(row);
-  }
-
-  upsertProfile(input: UpsertAgentProfileInput): AgentProfile {
-    const id = slugify(input.id?.trim() || input.name);
-    const now = Date.now();
-    const existing = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, id)).get();
-
-    this.ctx.uow.run(() => {
-      if (existing) {
-        this.db
-          .update(agentProfiles)
-          .set({
-            name: input.name.trim(),
-            description: input.description.trim(),
-            role: input.role,
-            agentId: input.agentId,
-            model: input.model,
-            providerOptionsJson: JSON.stringify(input.providerOptions ?? {}),
-            permissionMode: input.permissionMode,
-            readOnly: input.readOnly ? 1 : 0,
-            nodeTagsJson: JSON.stringify(
-              (input.nodeTags ?? []).map((t) => t.trim()).filter(Boolean),
-            ),
-            instructions: input.instructions.trim(),
-            enabled: input.enabled ? 1 : 0,
-            updatedAt: now,
-          })
-          .where(eq(agentProfiles.id, id))
-          .run();
-      } else {
-        this.db
-          .insert(agentProfiles)
-          .values({
-            id,
-            name: input.name.trim(),
-            description: input.description.trim(),
-            role: input.role,
-            agentId: input.agentId,
-            model: input.model,
-            providerOptionsJson: JSON.stringify(input.providerOptions ?? {}),
-            permissionMode: input.permissionMode,
-            readOnly: input.readOnly ? 1 : 0,
-            nodeTagsJson: JSON.stringify(
-              (input.nodeTags ?? []).map((t) => t.trim()).filter(Boolean),
-            ),
-            instructions: input.instructions.trim(),
-            enabled: input.enabled ? 1 : 0,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        type: "profile.upserted",
-        payload: { id, name: input.name.trim(), role: input.role, agentId: input.agentId },
-        now,
-      });
-    });
-
-    return this.getProfile(id);
-  }
-
-  deleteProfile(profileId: string): { deleted: boolean; id: string } {
-    const existing = this.db
-      .select()
-      .from(agentProfiles)
-      .where(eq(agentProfiles.id, profileId))
-      .get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Agent profile '${profileId}' not found`);
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.db.delete(agentProfiles).where(eq(agentProfiles.id, profileId)).run();
-      this.ctx.insertEventInTx({
-        type: "profile.deleted",
-        payload: { id: profileId },
-        now,
-      });
-    });
-    return { deleted: true, id: profileId };
-  }
-
-  private resolveNodeForProfile(preferredNodeId: string | undefined, nodeTags: string[]): string {
-    if (preferredNodeId) {
-      return this.resolveTargetNodeId(preferredNodeId);
-    }
-    if (nodeTags.length > 0) {
-      const required = nodeTags.map((t) => t.toLowerCase());
-      for (const [id, executor] of this.ctx.executors.entries()) {
-        const have = new Set(executor.descriptor.tags.map((t) => t.toLowerCase()));
-        if (required.every((tag) => have.has(tag))) {
-          return id;
-        }
-      }
-      throw new VaelError(
-        "NODE_OFFLINE",
-        `No online execution node matches required profile tags: ${nodeTags.join(", ")}`,
-      );
-    }
-    return this.resolveTargetNodeId(undefined);
-  }
-
-  async listOrchestrationCapabilities(): Promise<{
-    delegationPolicy: DelegationPolicy;
-    onlineNodeCount: number;
-    profiles: AgentProfile[];
-    readyAgents: OrchestratorReadyAgent[];
-  }> {
-    const settings = this.getSettings();
-    const profiles = this.listProfiles({ enabledOnly: true });
-    const readyAgents: OrchestratorReadyAgent[] = [];
-
-    for (const [nodeId, executor] of this.ctx.executors.entries()) {
-      try {
-        const catalog = await this.listAgents({ nodeId });
-        for (const a of catalog) {
-          if (!a.configured || !a.enabled) continue;
-          const nonModelOptions = a.configOptions.filter(
-            (opt) => opt.category !== "model" && opt.id.toLowerCase() !== "model",
-          );
-          readyAgents.push({
-            nodeId,
-            nodeName: executor.descriptor.name,
-            nodeTags: executor.descriptor.tags,
-            agentId: a.id,
-            name: a.name,
-            defaultModel: a.defaultModel ?? null,
-            models: [...new Set([...a.models, ...a.customModels])],
-            permissionMode: a.permissionMode,
-            status: a.lastProbeStatus ?? null,
-            configOptions: nonModelOptions,
-          });
-        }
-      } catch {
-        // Skip unreachable node during capability aggregation
-      }
-    }
-
-    return {
-      delegationPolicy: settings.delegationPolicy,
-      onlineNodeCount: this.ctx.executors.size,
-      profiles,
-      readyAgents,
-    };
-  }
-
-  private buildOrchestratorGuidanceFromCaps(
+  buildOrchestratorGuidanceFromCaps(
     caps: {
       delegationPolicy: DelegationPolicy;
       onlineNodeCount: number;
@@ -3781,200 +2231,42 @@ export class VaelControlPlane {
 
     return lines.join("\n");
   }
-
-  async getOrchestratorPreview(): Promise<OrchestratorPreview> {
-    const caps = await this.listOrchestrationCapabilities();
-    const promptPreview = this.buildOrchestratorGuidanceFromCaps(caps);
-    return {
-      delegationPolicy: caps.delegationPolicy,
-      onlineNodeCount: caps.onlineNodeCount,
-      readyAgents: caps.readyAgents,
-      presets: caps.profiles,
-      promptPreview,
-    };
+  getOrchestratorPreview(
+    ...args: Parameters<AgentCatalogService["getOrchestratorPreview"]>
+  ): ReturnType<AgentCatalogService["getOrchestratorPreview"]> {
+    return this.services.agents.getOrchestratorPreview(...args);
   }
 
-  // --- Attachments (Two-Stage Binary Upload + Workspace Materialization) ---
-
-  private getAttachmentsStorageDir(): string {
-    return path.resolve(this.dataDir, "attachments");
+  createAttachment(
+    ...args: Parameters<AttachmentService["createAttachment"]>
+  ): ReturnType<AttachmentService["createAttachment"]> {
+    return this.services.attachments.createAttachment(...args);
   }
-
-  private resolveAttachmentStoragePath(storageRelPath: string): string {
-    const baseDir = this.getAttachmentsStorageDir();
-    const resolved = path.resolve(baseDir, storageRelPath);
-    if (resolved !== baseDir && !resolved.startsWith(`${baseDir}${path.sep}`)) {
-      throw new VaelError("VALIDATION_ERROR", "Invalid attachment storage path");
-    }
-    return resolved;
+  getAttachment(
+    ...args: Parameters<AttachmentService["getAttachment"]>
+  ): ReturnType<AttachmentService["getAttachment"]> {
+    return this.services.attachments.getAttachment(...args);
   }
-
-  private mapAttachmentRow(row: typeof attachments.$inferSelect): AttachmentRecord {
-    return {
-      id: row.id,
-      taskId: row.taskId ?? null,
-      runId: row.runId ?? null,
-      kind: (row.kind as AttachmentKind) || "file",
-      source: (row.source as AttachmentSource) || "upload",
-      name: row.name,
-      mimeType: row.mimeType,
-      sizeBytes: row.sizeBytes,
-      sha256: row.sha256,
-      workspaceRelPath: row.workspaceRelPath ?? null,
-      lineCount: row.lineCount ?? null,
-      previewText: row.previewText ?? null,
-      createdAt: row.createdAt,
-    };
+  readAttachmentContent(
+    ...args: Parameters<AttachmentService["readAttachmentContent"]>
+  ): ReturnType<AttachmentService["readAttachmentContent"]> {
+    return this.services.attachments.readAttachmentContent(...args);
   }
-
-  private getAttachmentsByRunIds(runIds: readonly string[]): Map<string, AttachmentRecord[]> {
-    const map = new Map<string, AttachmentRecord[]>();
-    if (runIds.length === 0) return map;
-    const rows = this.db
-      .select()
-      .from(attachments)
-      .where(inArray(attachments.runId, [...runIds]))
-      .orderBy(asc(attachments.createdAt), asc(attachments.id))
-      .all();
-    for (const row of rows) {
-      if (!row.runId) continue;
-      const list = map.get(row.runId) ?? [];
-      list.push(this.mapAttachmentRow(row));
-      map.set(row.runId, list);
-    }
-    return map;
+  discardAttachment(
+    ...args: Parameters<AttachmentService["discardAttachment"]>
+  ): ReturnType<AttachmentService["discardAttachment"]> {
+    return this.services.attachments.discardAttachment(...args);
   }
-
-  async createAttachment(input: {
-    buffer: Buffer;
-    name?: string;
-    mimeType?: string;
-    source?: AttachmentSource;
-  }): Promise<AttachmentRecord> {
-    if (input.buffer.byteLength === 0) {
-      throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
-    }
-    if (input.buffer.byteLength > MAX_ATTACHMENT_BYTES) {
-      const limitMb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Attachment exceeds maximum size of ${limitMb} MB (${(input.buffer.byteLength / (1024 * 1024)).toFixed(1)} MB provided)`,
-      );
-    }
-
-    const source: AttachmentSource = input.source ?? "upload";
-    const mimeType = normalizeAttachmentMimeType(input.mimeType, input.name ?? "");
-    const safeName = sanitizeAttachmentFilename(input.name, mimeType, source);
-    const kind = classifyAttachmentKind(mimeType);
-    const id = createPrefixedId("att");
-    const sha256 = crypto.createHash("sha256").update(input.buffer).digest("hex");
-    const { lineCount, previewText } = extractTextAttachmentStats(input.buffer, mimeType, source);
-    const storageRelPath = id;
-    const storageDir = this.getAttachmentsStorageDir();
-    await mkdir(storageDir, { recursive: true });
-    const fullPath = this.resolveAttachmentStoragePath(storageRelPath);
-    await writeFile(fullPath, input.buffer);
-
-    const now = Date.now();
-    this.db
-      .insert(attachments)
-      .values({
-        id,
-        taskId: null,
-        runId: null,
-        kind,
-        source,
-        name: safeName,
-        mimeType,
-        sizeBytes: input.buffer.byteLength,
-        sha256,
-        storageRelPath,
-        workspaceRelPath: null,
-        lineCount,
-        previewText,
-        createdAt: now,
-      })
-      .run();
-
-    // Opportunistically clean up expired abandoned uploads in the background
-    void this.pruneOrphanAttachments().catch(() => {});
-
-    return this.getAttachment(id);
-  }
-
-  getAttachment(attachmentId: string): AttachmentRecord {
-    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Attachment '${attachmentId}' not found`);
-    }
-    return this.mapAttachmentRow(row);
-  }
-
-  async readAttachmentContent(
-    attachmentId: string,
-    options?: { requiredTaskId?: string },
-  ): Promise<{ record: AttachmentRecord; buffer: Buffer }> {
-    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
-    if (!row) {
-      throw new VaelError("NOT_FOUND", `Attachment '${attachmentId}' not found`);
-    }
-    if (options?.requiredTaskId && row.taskId !== options.requiredTaskId) {
-      throw new VaelError("UNAUTHORIZED", "Cannot access an attachment belonging to another task");
-    }
-    const fullPath = this.resolveAttachmentStoragePath(row.storageRelPath);
-    try {
-      const buffer = await readFile(fullPath);
-      return { record: this.mapAttachmentRow(row), buffer };
-    } catch {
-      throw new VaelError("NOT_FOUND", `Attachment file for '${attachmentId}' is missing on disk`);
-    }
-  }
-
-  async discardAttachment(attachmentId: string): Promise<{ removed: boolean }> {
-    const row = this.db.select().from(attachments).where(eq(attachments.id, attachmentId)).get();
-    if (!row) {
-      return { removed: false };
-    }
-    if (row.taskId !== null || row.runId !== null) {
-      throw new VaelError(
-        "CONFLICT",
-        `Attachment '${attachmentId}' is already bound to a run and cannot be discarded`,
-      );
-    }
-    this.db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
-    const fullPath = this.resolveAttachmentStoragePath(row.storageRelPath);
-    await unlink(fullPath).catch(() => {});
-    return { removed: true };
-  }
-
-  async pruneOrphanAttachments(maxAgeMs = ORPHAN_ATTACHMENT_TTL_MS): Promise<number> {
-    const cutoff = Date.now() - maxAgeMs;
-    const orphans = this.db
-      .select()
-      .from(attachments)
-      .where(
-        and(
-          isNull(attachments.taskId),
-          isNull(attachments.runId),
-          lte(attachments.createdAt, cutoff),
-        ),
-      )
-      .all();
-    if (orphans.length === 0) return 0;
-
-    const ids = orphans.map((o) => o.id);
-    this.db.delete(attachments).where(inArray(attachments.id, ids)).run();
-    for (const orphan of orphans) {
-      const fullPath = this.resolveAttachmentStoragePath(orphan.storageRelPath);
-      await unlink(fullPath).catch(() => {});
-    }
-    return orphans.length;
+  pruneOrphanAttachments(
+    ...args: Parameters<AttachmentService["pruneOrphanAttachments"]>
+  ): ReturnType<AttachmentService["pruneOrphanAttachments"]> {
+    return this.services.attachments.pruneOrphanAttachments(...args);
   }
 
   // --- Runs & Dual-Layer Provider Context Handoff ---
 
   private enrichRunsWithAttachmentsForHandoff(taskRunRows: Array<typeof runs.$inferSelect>) {
-    const attMap = this.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
+    const attMap = this.services.attachments.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
     return taskRunRows.map((r) => ({
       ...r,
       attachments: attMap.get(r.id) ?? [],
@@ -4298,7 +2590,7 @@ export class VaelControlPlane {
       }
     }
 
-    const globalSkills = await this.listGlobalSkills(nodeId);
+    const globalSkills = await this.services.agents.listGlobalSkills(nodeId);
     const scopedRepoSlug = cwdScope.startsWith("repos/")
       ? cwdScope.slice("repos/".length).split("/")[0] || null
       : null;
@@ -4408,12 +2700,12 @@ export class VaelControlPlane {
       const parentRun = input.parentRunId
         ? this.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
         : null;
-      const profile = input.profileId ? this.getProfile(input.profileId) : null;
+      const profile = input.profileId ? this.services.agents.getProfile(input.profileId) : null;
       const effectiveRole: RunRole =
         input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
       const effectiveTriggerKind: RunTriggerKind =
         input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
-      const settings = this.getSettings();
+      const settings = this.services.agents.getSettings();
       const resolvedAgentId =
         input.agentId?.trim() ||
         profile?.agentId?.trim() ||
@@ -4445,18 +2737,18 @@ export class VaelControlPlane {
       }
 
       const nodeId = input.nodeId
-        ? this.resolveTargetNodeId(input.nodeId)
+        ? this.services.nodes.resolveTargetNodeId(input.nodeId)
         : profile && profile.nodeTags.length > 0
-          ? this.resolveNodeForProfile(undefined, profile.nodeTags)
-          : this.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
+          ? this.services.agents.resolveNodeForProfile(undefined, profile.nodeTags)
+          : this.services.nodes.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
       // Fail fast when the target node is offline at admission time.
-      this.getOnlineExecutor(nodeId);
+      this.services.nodes.getOnlineExecutor(nodeId);
       const runId = createPrefixedId("run");
       const dispatchId = createPrefixedId("dsp");
       const alias = input.alias ?? profile?.id ?? effectiveRole;
       const now = Date.now();
 
-      const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
+      const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
       const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
       const effectivePermissionMode: PermissionMode =
         input.permissionMode ??
@@ -4617,7 +2909,7 @@ export class VaelControlPlane {
               .where(eq(attachments.id, existingAtt.id))
               .run();
             boundAttachments.push({
-              record: this.mapAttachmentRow({
+              record: this.services.attachments.mapAttachmentRow({
                 ...existingAtt,
                 taskId,
                 runId,
@@ -4650,7 +2942,7 @@ export class VaelControlPlane {
             };
             this.db.insert(attachments).values(clonedRow).run();
             boundAttachments.push({
-              record: this.mapAttachmentRow(clonedRow),
+              record: this.services.attachments.mapAttachmentRow(clonedRow),
               storageRelPath: existingAtt.storageRelPath,
             });
           }
@@ -4802,11 +3094,11 @@ export class VaelControlPlane {
       );
     }
     const lease = portRangeForSlot(leaseRow.slotId);
-    const settings = this.getSettings();
+    const settings = this.services.agents.getSettings();
     const effectiveAgentId = run.agentId;
     const effectiveModel = run.model;
     const alias = run.alias;
-    const agentCfg = this.getAgentConfigRow(nodeId, effectiveAgentId);
+    const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
     const effectiveReadOnly = run.readOnly === 1;
     const effectivePermissionMode = run.permissionMode as PermissionMode;
     const effectiveProviderOptions = parseStringRecord(run.providerOptionsJson);
@@ -4828,7 +3120,10 @@ export class VaelControlPlane {
       .where(eq(attachments.runId, runId))
       .orderBy(asc(attachments.createdAt))
       .all()
-      .map((row) => ({ record: this.mapAttachmentRow(row), storageRelPath: row.storageRelPath }));
+      .map((row) => ({
+        record: this.services.attachments.mapAttachmentRow(row),
+        storageRelPath: row.storageRelPath,
+      }));
 
     await executor.ensureTaskWorkspace({
       taskId,
@@ -4927,7 +3222,7 @@ export class VaelControlPlane {
         );
       }
       if (!input.parentRunId && settings.delegationPolicy !== "manual") {
-        const caps = await this.listOrchestrationCapabilities();
+        const caps = await this.services.agents.listOrchestrationCapabilities();
         const guidance = this.buildOrchestratorGuidanceFromCaps(caps, {
           agentId: effectiveAgentId,
           model: effectiveModel,
@@ -4974,7 +3269,7 @@ export class VaelControlPlane {
           record.workspaceRelPath ?? buildWorkspaceAttachmentRelPath(record.id, record.name),
         lineCount: record.lineCount ?? null,
         ...(isInProcessNode
-          ? { hubLocalPath: this.resolveAttachmentStoragePath(storageRelPath) }
+          ? { hubLocalPath: this.services.attachments.resolveAttachmentStoragePath(storageRelPath) }
           : {}),
       }),
     );
@@ -5204,7 +3499,7 @@ export class VaelControlPlane {
 
           // Cache live ACP configOptions/models on configured providers
           if (ev.configOptions && ev.configOptions.length > 0) {
-            const cfgRow = this.getAgentConfigRow(current.nodeId, current.agentId);
+            const cfgRow = this.services.agents.getAgentConfigRow(current.nodeId, current.agentId);
             if (cfgRow) {
               const discoveredModels: string[] = [];
               for (const opt of ev.configOptions) {
@@ -5605,7 +3900,7 @@ export class VaelControlPlane {
     if (
       !options?.draining &&
       interruptedRunIds.length > 0 &&
-      this.getSettings().autoResumeInterruptedRuns
+      this.services.agents.getSettings().autoResumeInterruptedRuns
     ) {
       for (const runId of interruptedRunIds) {
         this.ctx.runDetached(() => this.maybeAutoResumeInterruptedRun(runId));
@@ -5735,7 +4030,7 @@ export class VaelControlPlane {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
     if (!isLiveRunStatus(current.status)) {
-      const attMap = this.getAttachmentsByRunIds([current.id]);
+      const attMap = this.services.attachments.getAttachmentsByRunIds([current.id]);
       return this.mapRunRow(current, true, attMap.get(current.id) ?? []);
     }
     await new Promise<void>((resolve) => {
@@ -5751,7 +4046,7 @@ export class VaelControlPlane {
     if (!row) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
-    const attMap = this.getAttachmentsByRunIds([row.id]);
+    const attMap = this.services.attachments.getAttachmentsByRunIds([row.id]);
     return this.mapRunRow(row, true, attMap.get(row.id) ?? []);
   }
 
@@ -5762,7 +4057,7 @@ export class VaelControlPlane {
       .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
       .orderBy(asc(runs.createdAt), asc(runs.id))
       .all();
-    const attMap = this.getAttachmentsByRunIds(rows.map((r) => r.id));
+    const attMap = this.services.attachments.getAttachmentsByRunIds(rows.map((r) => r.id));
     return rows.map((r) => this.mapRunRow(r, true, attMap.get(r.id) ?? []));
   }
 
@@ -5802,7 +4097,9 @@ export class VaelControlPlane {
     }
 
     const sliceRows = allRows.slice(startIdx, endIdx);
-    const sliceAttMap = this.getAttachmentsByRunIds(sliceRows.map((r) => r.id));
+    const sliceAttMap = this.services.attachments.getAttachmentsByRunIds(
+      sliceRows.map((r) => r.id),
+    );
     const slice = sliceRows.map((r) => this.mapRunRow(r, true, sliceAttMap.get(r.id) ?? []));
     return {
       runs: slice,
@@ -5881,7 +4178,8 @@ export class VaelControlPlane {
     ) {
       throw new VaelError("CONFLICT", `Run '${runId}' is already '${original.status}'`);
     }
-    const originalAttachments = this.getAttachmentsByRunIds([original.id]).get(original.id) ?? [];
+    const originalAttachments =
+      this.services.attachments.getAttachmentsByRunIds([original.id]).get(original.id) ?? [];
     return this.startRun(original.taskId, {
       parentRunId: original.parentRunId ?? undefined,
       retriedFromRunId: original.id,
@@ -7462,7 +5760,7 @@ export class VaelControlPlane {
 
         // Compounding memory: record co-change weights across repositories worked on together
         if (input.mode === "completed" && mounts.length >= 2) {
-          this.recordCoChangeEdgesInTx(
+          this.services.repos.recordCoChangeEdgesInTx(
             taskId,
             mounts.map((m) => m.repoId),
             now,
@@ -7486,7 +5784,7 @@ export class VaelControlPlane {
             .map((m) => ({
               repoId: m.repoId,
               mountKind: (m.mountKind as RepoMountKind) || "worktree",
-              sourceGitDir: this.resolveSourceGitDir(nodeId, m.repoId),
+              sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
               worktreePath: m.worktreePath,
               branchName: m.branchName,
             }));
@@ -7713,7 +6011,7 @@ export class VaelControlPlane {
   }
 
   /** Run ids whose `start_run` has not been accepted by their node yet. */
-  private runIdsWithUndeliveredStart(): Set<string> {
+  runIdsWithUndeliveredStart(): Set<string> {
     return new Set(
       this.db
         .select({ runId: outboxCommands.runId })
@@ -7909,7 +6207,7 @@ export class VaelControlPlane {
   // --- Crash Recovery Reconciliation ---
 
   async reconcileNode(nodeId = this.ctx.localNodeId) {
-    const executor = this.getOnlineExecutor(nodeId);
+    const executor = this.services.nodes.getOnlineExecutor(nodeId);
 
     const activeTasks = this.db
       .select({ id: tasks.id })
@@ -8027,63 +6325,6 @@ export class VaelControlPlane {
       payload: parseJsonRecord(row.payloadJson),
       createdAt: row.createdAt,
     }));
-  }
-
-  // --- Internal Mappers ---
-
-  private resolveSourceGitDir(nodeId: string, repoId: string): string {
-    const loc = this.db
-      .select()
-      .from(nodeRepos)
-      .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, repoId)))
-      .get();
-    return loc?.localPath ?? loc?.barePath ?? "";
-  }
-
-  private mapNodeRow(row: typeof nodes.$inferSelect): NodeRecord {
-    return {
-      id: row.id,
-      name: row.name,
-      transport: row.transport as NodeRecord["transport"],
-      os: row.os,
-      arch: row.arch,
-      sshHost: row.sshHost,
-      tags: parseJsonArray(row.tagsJson),
-      agents: parseJsonArray(row.agentsJson),
-      maxConcurrency: row.maxConcurrency,
-      status: row.status as NodeRecord["status"],
-      lastHeartbeatAt: row.lastHeartbeatAt,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-  private mapRepoRow(row: typeof repos.$inferSelect): RepoRecord {
-    return {
-      id: row.id,
-      slug: row.slug,
-      name: row.name,
-      vcsKind: (row.vcsKind as RepoVcsKind) || "git",
-      remoteUrl: row.remoteUrl,
-      defaultBranch: row.defaultBranch,
-      stack: parseJsonArray(row.stackJson),
-      summary: row.summary,
-      envCopyPatterns: parseJsonArray(row.envCopyPatterns),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-  private mapNodeRepoRow(row: typeof nodeRepos.$inferSelect): NodeRepoRecord {
-    return {
-      id: row.id,
-      nodeId: row.nodeId,
-      repoId: row.repoId,
-      sourceMode: row.sourceMode as NodeRepoRecord["sourceMode"],
-      localPath: row.localPath,
-      barePath: row.barePath,
-      lastIndexedAt: row.lastIndexedAt,
-    };
   }
 
   private mapTaskRow(row: typeof tasks.$inferSelect): TaskRecord {
