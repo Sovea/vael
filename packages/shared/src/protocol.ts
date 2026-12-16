@@ -296,6 +296,21 @@ export type MarkTaskReadyInput = z.infer<typeof MarkTaskReadyInputSchema>;
 
 // --- Normalized Agent Run Events (Isolates ACP v1/v2 & Mock Wire Formats) ---
 
+/**
+ * How a run's provider session was obtained: a fresh `session/new`, an ACP `session/resume`,
+ * `session/load` or `session/fork`, or a fresh session after the requested resume/fork was
+ * rejected by the agent (`fresh_after_resume` / `fresh_after_fork`), seeded with a handoff.
+ */
+export const ProviderSessionContinuitySchema = z.enum([
+  "new",
+  "resumed",
+  "loaded",
+  "forked",
+  "fresh_after_resume",
+  "fresh_after_fork",
+]);
+export type ProviderSessionContinuity = z.infer<typeof ProviderSessionContinuitySchema>;
+
 export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("started"),
@@ -303,6 +318,10 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
     acpProtocolVersion: z.string().optional(),
     pgid: z.number().int().optional(),
     configOptions: z.array(AgentConfigOptionSchema).optional(),
+    /** How the provider session was obtained (omitted by older nodes). */
+    sessionContinuity: ProviderSessionContinuitySchema.optional(),
+    /** Why a requested resume/fork fell back to a fresh session. */
+    sessionFallbackReason: z.string().optional(),
   }),
   z.object({
     kind: z.literal("delta"),
@@ -558,6 +577,10 @@ export const NodeExecuteRunRequestSchema = z.object({
   resumeProviderSessionId: z.string().nullable().default(null),
   forkFromSessionId: z.string().nullable().optional(),
   forkCursorId: z.string().nullable().optional(),
+  /**
+   * Context injected when the requested fork or resume falls back to a fresh session (the hub
+   * sends a full task handoff for resumes), replacing the delta context for resume fallbacks.
+   */
   forkFallbackContextMd: z.string().nullable().optional(),
   deltaContextMd: z.string().nullable().default(null),
   env: z.record(z.string(), z.string()).default({}),

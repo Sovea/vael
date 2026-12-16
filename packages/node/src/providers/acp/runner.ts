@@ -8,7 +8,9 @@ import {
   type AuthLoopbackTarget,
   type AuthSessionState,
   createPrefixedId,
+  type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type ProviderSessionContinuity,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
@@ -25,6 +27,54 @@ import {
   isJsonRpcMethodNotFound,
 } from "./connection.js";
 import type { AcpRegistryManager } from "./registry.js";
+import { extractUsageFromPayload, SessionUpdateNormalizer } from "./session-updates.js";
+
+interface OpenedSession {
+  sessionId: string;
+  sessionRes: unknown;
+  continuity: ProviderSessionContinuity;
+  fallbackReason?: string;
+}
+
+/** Per-run `session/update` routing state. */
+interface SessionUpdateState {
+  normalizer: SessionUpdateNormalizer;
+  /** True while `session/load` replays the session history, which must not reach the run. */
+  replayingHistory: boolean;
+  /** Serializes run event emission (session updates and lifecycle events) in stream order. */
+  chain: Promise<void>;
+}
+
+/** Queues run events behind everything emitted before; resolves once they are delivered. */
+function emitInOrder(
+  state: SessionUpdateState,
+  ctx: AgentRunExecutionContext,
+  events: NormalizedRunEvent[],
+): Promise<void> {
+  const next = state.chain.then(async () => {
+    for (const event of events) await ctx.onEvent(event);
+  });
+  // Observed so a failure surfaces at the next awaited emit instead of as an unhandled rejection.
+  next.catch(() => {});
+  state.chain = next;
+  return next;
+}
+
+/**
+ * Whether a failed session request was rejected by the agent itself (a JSON-RPC error
+ * response, e.g. unsupported method or unknown session). Only such rejections may fall back to
+ * another session strategy; transport failures (closed stream, exited process, timeouts) would
+ * hit the fallback too and must fail the run instead.
+ */
+function isAgentRejection(err: unknown): boolean {
+  return getJsonRpcErrorCode(err) !== null;
+}
+
+function describeRejection(method: string, err: unknown): string {
+  const code = getJsonRpcErrorCode(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  return `${method} rejected${code !== null ? ` (${code})` : ""}: ${msg}`.slice(0, 300);
+}
 
 export { buildAcpChildEnv, extractSessionCapabilities } from "./connection.js";
 
@@ -187,45 +237,6 @@ function stripHtmlSnippet(raw: string): string | null {
   return cleaned ? cleaned.slice(0, 200) : null;
 }
 
-function extractUsageFromPayload(raw: unknown): {
-  inputTokens?: number;
-  outputTokens?: number;
-  cachedInputTokens?: number;
-} | null {
-  if (!isRecord(raw)) return null;
-  const usageObj = isRecord(raw.usage) ? raw.usage : raw;
-
-  const num = (...keys: string[]): number | undefined => {
-    for (const k of keys) {
-      const v = usageObj[k];
-      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
-        return Math.round(v);
-      }
-    }
-    return undefined;
-  };
-
-  const inputTokens = num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens", "used");
-  const outputTokens = num(
-    "outputTokens",
-    "output_tokens",
-    "completionTokens",
-    "completion_tokens",
-  );
-  const cachedInputTokens = num(
-    "cachedInputTokens",
-    "cached_input_tokens",
-    "cachedReadTokens",
-    "cacheReadInputTokens",
-    "cache_read_input_tokens",
-  );
-
-  if (inputTokens === undefined && outputTokens === undefined && cachedInputTokens === undefined) {
-    return null;
-  }
-  return { inputTokens, outputTokens, cachedInputTokens };
-}
-
 function composeEffectivePrompt(prompt: string, deltaContextMd: string | null): string {
   const trimmedContext = deltaContextMd?.trim() ?? "";
   if (trimmedContext.length === 0) {
@@ -300,6 +311,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
     };
     const runtime: { proc: AcpProcessHandle | null } = { proc: null };
+    const updates: SessionUpdateState = {
+      normalizer: new SessionUpdateNormalizer(),
+      replayingHistory: false,
+      chain: Promise.resolve(),
+    };
+    const emit = (...events: NormalizedRunEvent[]) => emitInOrder(updates, ctx, events);
 
     try {
       const acp = await createAcpConnection({
@@ -318,11 +335,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         },
         spawnErrorMessage: `Failed to spawn ACP agent '${ctx.request.agentId}'`,
         disposeGraceMs: 2_000,
+        // Forward session/update notifications as normalized run events. Called in stream order,
+        // so a `session/load` history replay arrives while `replayingHistory` is still set.
+        onSessionUpdate: ({ update }) => {
+          if (updates.replayingHistory) return;
+          const events = updates.normalizer.normalize(update);
+          if (events.length > 0) void emit(...events);
+        },
         configureClient: (clientApp) => {
-          // Forward streaming session/update notifications into Vael's normalized RunEvent schema
-          clientApp.onNotification("session/update", async (notifCtx) => {
-            await this.handleSessionUpdate(ctx, notifCtx.params.update);
-          });
           // Enforce hard read-only guardrails first, then permissionMode ("full_auto" | "auto_edits" | "ask")
           clientApp.onRequest("session/request_permission", async (reqCtx) =>
             this.handlePermissionRequest(ctx, permissionState, reqCtx.params),
@@ -338,11 +358,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         },
       });
 
-      const { sessionId, sessionRes, usedForkFallback } = await this.openOrResumeSession(
-        acp.connection,
-        ctx,
-        mcpServers,
-      );
+      const opened = await this.openOrResumeSession(acp.connection, ctx, mcpServers, updates);
+      const { sessionId, sessionRes } = opened;
 
       const initialCaps = extractSessionCapabilities(sessionRes);
       const configOptions = await this.applySessionConfigOptions(
@@ -352,21 +369,25 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         initialCaps.configOptions,
       );
 
-      await ctx.onEvent({
+      await emit({
         kind: "started",
         providerSessionId: sessionId,
         acpProtocolVersion: acp.capabilities.effectiveProtocolVersion,
         pgid: acp.pgid,
         configOptions: configOptions.length > 0 ? configOptions : undefined,
+        sessionContinuity: opened.continuity,
+        ...(opened.fallbackReason ? { sessionFallbackReason: opened.fallbackReason } : {}),
       });
 
-      await this.submitPrompt(acp.connection, sessionId, ctx, usedForkFallback);
+      await this.submitPrompt(acp.connection, sessionId, ctx, opened.continuity, emit);
     } catch (err) {
       if (!runtime.proc) {
         throw err;
       }
       const stderr = runtime.proc.getStderr().trim();
       const msg = err instanceof Error ? err.message : String(err);
+      // Deliver the updates received before the failure first (even if one of them failed).
+      await updates.chain.catch(() => {});
       await ctx.onEvent({
         kind: "error",
         message: stderr ? `${msg} | stderr: ${stderr.slice(0, 500)}` : msg,
@@ -374,74 +395,6 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       throw err;
     } finally {
       await this.cleanupActiveRun(ctx.request.runId, permissionState, runtime.proc);
-    }
-  }
-
-  private async handleSessionUpdate(
-    ctx: AgentRunExecutionContext,
-    update: acpV1.SessionUpdate,
-  ): Promise<void> {
-    if (
-      update.sessionUpdate === "agent_message_chunk" ||
-      update.sessionUpdate === "agent_thought_chunk"
-    ) {
-      if (update.content.type === "text" && typeof update.content.text === "string") {
-        await ctx.onEvent({
-          kind: "delta",
-          channel: update.sessionUpdate === "agent_thought_chunk" ? "thought" : "assistant",
-          text: update.content.text,
-        });
-      }
-      return;
-    }
-
-    if (update.sessionUpdate === "tool_call") {
-      await ctx.onEvent({
-        kind: "tool_use",
-        toolCallId: String(update.toolCallId ?? ""),
-        name: String(update.title ?? update.kind ?? "tool"),
-        input: update.rawInput,
-      });
-      return;
-    }
-
-    if (update.sessionUpdate === "tool_call_update") {
-      const status = update.status === "failed" ? "failed" : "completed";
-      if (update.status === "completed" || update.status === "failed") {
-        await ctx.onEvent({
-          kind: "tool_result",
-          toolCallId: String(update.toolCallId ?? ""),
-          status,
-          output: update.rawOutput,
-        });
-      }
-      return;
-    }
-
-    if (update.sessionUpdate === "usage_update") {
-      const usage = extractUsageFromPayload(update);
-      if (usage) {
-        await ctx.onEvent({ kind: "usage", ...usage });
-      }
-      return;
-    }
-
-    // Handle extension/v2 update variants not enumerated in ACP v1 SessionUpdate
-    const rawUpdate: unknown = update;
-    if (!isRecord(rawUpdate)) return;
-    const kind = typeof rawUpdate.sessionUpdate === "string" ? rawUpdate.sessionUpdate : "";
-    if (kind === "usage") {
-      const usage = extractUsageFromPayload(rawUpdate);
-      if (usage) {
-        await ctx.onEvent({ kind: "usage", ...usage });
-      }
-    } else if (kind === "cursor_update") {
-      const cursorId = typeof rawUpdate.cursorId === "string" ? rawUpdate.cursorId : "";
-      const caps = isRecord(rawUpdate.capabilities) ? rawUpdate.capabilities : null;
-      const canFork = Boolean(caps && caps.fork !== undefined && caps.fork !== null);
-      if (cursorId) {
-        await ctx.onEvent({ kind: "cursor", cursorId, canFork });
-      }
     }
   }
 
@@ -574,84 +527,96 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     return { outcome: { outcome: "cancelled" } };
   }
 
+  /**
+   * Opens the run's provider session: forks or resumes when requested, otherwise creates one.
+   * A requested fork/resume that the agent rejects falls back to a fresh session (the prompt then
+   * carries the hub's fallback handoff); transport failures propagate and fail the run.
+   */
   private async openOrResumeSession(
     conn: acpV1.ClientConnection,
     ctx: AgentRunExecutionContext,
     mcpServers: acpV1.McpServer[],
-  ): Promise<{ sessionId: string; sessionRes: unknown; usedForkFallback: boolean }> {
-    if (ctx.request.forkFromSessionId && ctx.request.forkCursorId) {
+    updates: SessionUpdateState,
+  ): Promise<OpenedSession> {
+    const newSession = async (
+      continuity: ProviderSessionContinuity,
+      fallbackReason?: string,
+    ): Promise<OpenedSession> => {
+      const created = await conn.agent.request("session/new", {
+        cwd: ctx.resolvedCwd,
+        mcpServers,
+      });
+      return {
+        sessionId: String(created.sessionId),
+        sessionRes: created,
+        continuity,
+        ...(fallbackReason ? { fallbackReason } : {}),
+      };
+    };
+    const sessionIdOf = (res: unknown, fallback: string): string =>
+      isRecord(res) && typeof res.sessionId === "string" && res.sessionId
+        ? res.sessionId
+        : fallback;
+
+    const forkFrom = ctx.request.forkFromSessionId;
+    const forkCursor = ctx.request.forkCursorId;
+    if (forkFrom && forkCursor) {
       try {
         const forked = await conn.agent.request<unknown>("session/fork", {
-          sessionId: ctx.request.forkFromSessionId,
-          cursor: ctx.request.forkCursorId,
+          sessionId: forkFrom,
+          cursor: forkCursor,
           cwd: ctx.resolvedCwd,
           mcpServers,
         });
-        if (isRecord(forked) && typeof forked.sessionId === "string" && forked.sessionId) {
-          return { sessionId: forked.sessionId, sessionRes: forked, usedForkFallback: false };
+        if (!isRecord(forked) || typeof forked.sessionId !== "string" || !forked.sessionId) {
+          return newSession("fresh_after_fork", "session/fork response omitted sessionId");
         }
-        throw new Error("ACP session/fork response omitted sessionId");
-      } catch {
-        const created = await conn.agent.request("session/new", {
-          cwd: ctx.resolvedCwd,
-          mcpServers,
-        });
-        return {
-          sessionId: String(created.sessionId),
-          sessionRes: created,
-          usedForkFallback: true,
-        };
+        return { sessionId: forked.sessionId, sessionRes: forked, continuity: "forked" };
+      } catch (err) {
+        if (!isAgentRejection(err)) throw err;
+        return newSession("fresh_after_fork", describeRejection("session/fork", err));
       }
     }
 
-    if (ctx.request.resumeProviderSessionId) {
-      try {
-        const resumed: unknown = await conn.agent.request("session/resume", {
-          sessionId: ctx.request.resumeProviderSessionId,
-          cwd: ctx.resolvedCwd,
-          mcpServers,
-        });
-        const sessionId =
-          isRecord(resumed) && typeof resumed.sessionId === "string"
-            ? resumed.sessionId
-            : ctx.request.resumeProviderSessionId;
-        return { sessionId, sessionRes: resumed ?? {}, usedForkFallback: false };
-      } catch {
-        // Graceful fallback to ACP v1 session/load before creating a brand-new session
-        try {
-          const loaded: unknown = await conn.agent.request("session/load", {
-            sessionId: ctx.request.resumeProviderSessionId,
-            cwd: ctx.resolvedCwd,
-            mcpServers,
-          });
-          const sessionId =
-            isRecord(loaded) && typeof loaded.sessionId === "string"
-              ? loaded.sessionId
-              : ctx.request.resumeProviderSessionId;
-          return { sessionId, sessionRes: loaded ?? {}, usedForkFallback: false };
-        } catch {
-          const created = await conn.agent.request("session/new", {
-            cwd: ctx.resolvedCwd,
-            mcpServers,
-          });
-          return {
-            sessionId: String(created.sessionId),
-            sessionRes: created,
-            usedForkFallback: false,
-          };
-        }
-      }
+    const resumeId = ctx.request.resumeProviderSessionId;
+    if (!resumeId) {
+      return newSession("new");
     }
 
-    const created = await conn.agent.request("session/new", {
-      cwd: ctx.resolvedCwd,
-      mcpServers,
-    });
-    return {
-      sessionId: String(created.sessionId),
-      sessionRes: created,
-      usedForkFallback: false,
-    };
+    const params = { sessionId: resumeId, cwd: ctx.resolvedCwd, mcpServers };
+    let rejection: string;
+    try {
+      const resumed: unknown = await conn.agent.request("session/resume", params);
+      return {
+        sessionId: sessionIdOf(resumed, resumeId),
+        sessionRes: resumed ?? {},
+        continuity: "resumed",
+      };
+    } catch (err) {
+      if (!isAgentRejection(err)) throw err;
+      rejection = describeRejection("session/resume", err);
+    }
+
+    // ACP v1 `session/load` (tried even when `loadSession` is not advertised: an agent without it
+    // just rejects the request). It replays the whole history as session/update notifications
+    // first; keep them out of this run, the hub already holds that history.
+    updates.replayingHistory = true;
+    try {
+      const loaded: unknown = await conn.agent.request("session/load", params);
+      return {
+        sessionId: sessionIdOf(loaded, resumeId),
+        sessionRes: loaded ?? {},
+        continuity: "loaded",
+      };
+    } catch (err) {
+      if (!isAgentRejection(err)) throw err;
+      rejection = `${rejection}; ${describeRejection("session/load", err)}`;
+    } finally {
+      // Replay notifications precede the response in the stream: all of them were skipped.
+      updates.replayingHistory = false;
+    }
+
+    return newSession("fresh_after_resume", rejection);
   }
 
   private async applySessionConfigOptions(
@@ -713,13 +678,22 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     conn: acpV1.ClientConnection,
     sessionId: string,
     ctx: AgentRunExecutionContext,
-    usedForkFallback: boolean,
+    continuity: ProviderSessionContinuity,
+    emit: (...events: NormalizedRunEvent[]) => Promise<void>,
   ): Promise<void> {
-    const effectiveDeltaContext = usedForkFallback
-      ? [ctx.request.forkFallbackContextMd, ctx.request.deltaContextMd]
-          .filter((part): part is string => Boolean(part && part.trim().length > 0))
-          .join("\n\n") || null
-      : ctx.request.deltaContextMd;
+    const fallbackContext = ctx.request.forkFallbackContextMd?.trim()
+      ? ctx.request.forkFallbackContextMd
+      : null;
+    // A fresh session after a rejected fork gets the prior context plus this turn's delta; after
+    // a rejected resume the full handoff already covers the delta.
+    const effectiveDeltaContext =
+      continuity === "fresh_after_fork"
+        ? [fallbackContext, ctx.request.deltaContextMd]
+            .filter((part): part is string => Boolean(part && part.trim().length > 0))
+            .join("\n\n") || null
+        : continuity === "fresh_after_resume"
+          ? (fallbackContext ?? ctx.request.deltaContextMd)
+          : ctx.request.deltaContextMd;
 
     const attachmentsBlock = formatAttachedFilesPromptBlock(ctx.materializedAttachments ?? []);
     const userPromptWithAttachments = attachmentsBlock
@@ -740,10 +714,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const promptUsage = extractUsageFromPayload(promptRes);
     if (promptUsage) {
-      await ctx.onEvent({ kind: "usage", ...promptUsage });
+      await emit({ kind: "usage", ...promptUsage });
     }
 
-    await ctx.onEvent({
+    // Queued behind every session update of the turn, so `finished` is always the last event.
+    await emit({
       kind: "finished",
       stopReason: promptRes?.stopReason ?? "end_turn",
       providerSessionId: sessionId,
@@ -816,29 +791,26 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         initializeTimeoutMessage: "ACP initialize probe timed out after 30s",
         spawnErrorMessage: `Failed to spawn '${launch.command}'`,
         disposeGraceMs: 1_500,
-        configureClient: (clientApp) => {
-          // Capture asynchronous config_option_update & available_commands_update emitted right after session/new
-          clientApp.onNotification("session/update", async (notifCtx) => {
-            const update = notifCtx.params.update;
-            let changed = false;
-            const caps = extractSessionCapabilities(update);
-            if (caps.configOptions.length > 0) {
-              streamedOptions = caps.configOptions;
-              changed = true;
-            }
-            if (caps.models.length > 0) {
-              streamedModels = caps.models;
-              changed = true;
-            }
-            const cmds = extractAvailableCommands(update);
-            if (cmds.length > 0) {
-              streamedCommands = cmds;
-              changed = true;
-            }
-            if (changed) {
-              notifyUpdateArrived?.();
-            }
-          });
+        // Capture asynchronous config_option_update & available_commands_update emitted right after session/new
+        onSessionUpdate: ({ update }) => {
+          let changed = false;
+          const caps = extractSessionCapabilities(update);
+          if (caps.configOptions.length > 0) {
+            streamedOptions = caps.configOptions;
+            changed = true;
+          }
+          if (caps.models.length > 0) {
+            streamedModels = caps.models;
+            changed = true;
+          }
+          const cmds = extractAvailableCommands(update);
+          if (cmds.length > 0) {
+            streamedCommands = cmds;
+            changed = true;
+          }
+          if (changed) {
+            notifyUpdateArrived?.();
+          }
         },
         onConnected: (handle) => {
           runtime.proc = handle;

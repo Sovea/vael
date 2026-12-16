@@ -634,6 +634,8 @@ export class RunService extends ControlPlaneService {
       let resumeProviderSessionId: string | null = null;
       let deltaContextMd: string | null = null;
       let handoffMeta: ProviderHandoffMetadata | null = null;
+      // Sent along with a resume so the node can seed a fresh session if the agent rejects it.
+      let resumeFallbackContextMd: string | null = null;
       const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
       const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
       if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
@@ -696,6 +698,9 @@ export class RunService extends ControlPlaneService {
               deltaContextMd = delta.markdown;
               handoffMeta = delta.metadata;
             }
+            resumeFallbackContextMd =
+              this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
+              null;
           } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
             // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
             const fullHandoff = this.services.prompts.buildFullHandoffForTask(
@@ -861,7 +866,8 @@ export class RunService extends ControlPlaneService {
           deltaContextMd,
           forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
           forkCursorId: internalOptions?.forkCursorId ?? null,
-          forkFallbackContextMd: internalOptions?.forkFallbackContextMd ?? null,
+          forkFallbackContextMd:
+            internalOptions?.forkFallbackContextMd ?? resumeFallbackContextMd ?? null,
         };
         tx.enqueue({
           nodeId,
@@ -1423,6 +1429,29 @@ export class RunService extends ControlPlaneService {
                 endedAt: null,
               })
               .run();
+          }
+
+          if (
+            ev.sessionContinuity === "fresh_after_resume" ||
+            ev.sessionContinuity === "fresh_after_fork"
+          ) {
+            // The agent could not continue the requested session: the run started a fresh one,
+            // seeded with a handoff. Surface it on the run's timeline.
+            this.ctx.insertEventInTx({
+              taskId: current.taskId,
+              runId,
+              nodeId: current.nodeId,
+              type: "run.session_fallback",
+              payload: {
+                runId,
+                alias: current.alias,
+                requested: ev.sessionContinuity === "fresh_after_fork" ? "fork" : "resume",
+                previousSessionId: current.providerSessionId,
+                providerSessionId: ev.providerSessionId,
+                reason: ev.sessionFallbackReason ?? null,
+              },
+              now,
+            });
           }
 
           this.upsertProviderSessionInTx({

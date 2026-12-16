@@ -12,6 +12,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { terminateProcessGroup } from "../../process-groups.js";
+import { readSessionUpdateParams, type SessionUpdateParams } from "./session-updates.js";
 
 /** Maximum number of trailing stderr bytes retained per ACP child process (64 KiB). */
 export const ACP_STDERR_MAX_BYTES = 64 * 1024;
@@ -175,6 +176,19 @@ export class BoundedStderrBuffer {
     }
     return Buffer.concat(this.chunks, this.totalBytes).toString("utf8");
   }
+}
+
+type AcpWireMessage =
+  ReturnType<typeof acpV1.ndJsonStream>["readable"] extends ReadableStream<infer M> ? M : never;
+
+function isSessionUpdateNotification(
+  message: unknown,
+): message is { method: string; params?: unknown } {
+  return (
+    isRecord(message) &&
+    message.method === "session/update" &&
+    !("id" in message && message.id !== undefined)
+  );
 }
 
 export function getJsonRpcErrorCode(err: unknown): number | null {
@@ -446,6 +460,13 @@ export interface CreateAcpConnectionOptions {
   clientCapabilities?: Record<string, unknown>;
   /** Register ClientApp request/notification handlers before connecting the stream. */
   configureClient?: (clientApp: acpV1.ClientApp) => void;
+  /**
+   * Receives every `session/update` notification synchronously and in stream order (so before
+   * the response that follows it is processed). These notifications bypass the SDK, whose
+   * `ClientApp` validates them against ACP v1's closed schema and drops whole notifications it
+   * does not recognize.
+   */
+  onSessionUpdate?: (params: SessionUpdateParams) => void;
   /** Invoked whenever stderr produces a new chunk, receiving both the chunk and bounded tail. */
   onStderr?: (chunk: string, tail: string) => void;
   /**
@@ -575,7 +596,31 @@ export async function createAcpConnection(
 
   const writable = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
   const readable = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
-  const stream = acpV1.ndJsonStream(writable, readable);
+  const ndJson = acpV1.ndJsonStream(writable, readable);
+  const onSessionUpdate = options.onSessionUpdate;
+  const stream: typeof ndJson = onSessionUpdate
+    ? {
+        writable: ndJson.writable,
+        readable: ndJson.readable.pipeThrough(
+          new TransformStream<AcpWireMessage, AcpWireMessage>({
+            transform(message, controller) {
+              const params = isSessionUpdateNotification(message)
+                ? readSessionUpdateParams(message.params)
+                : null;
+              if (!params) {
+                controller.enqueue(message);
+                return;
+              }
+              try {
+                onSessionUpdate(params);
+              } catch {
+                // A faulty handler must not tear down the connection
+              }
+            },
+          }),
+        ),
+      }
+    : ndJson;
   const connection = clientApp.connect(stream);
 
   const defaultGraceMs = options.disposeGraceMs ?? 1_500;

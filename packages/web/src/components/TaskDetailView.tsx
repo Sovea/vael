@@ -1398,6 +1398,14 @@ const RunTurn = memo(function RunTurn({
   const profileDisplayName = run.profileId
     ? (profileNameById.get(run.profileId) ?? run.profileId)
     : null;
+  const sessionFallback = useMemo(() => {
+    const ev = runEvents.find((e) => e.type === "run.session_fallback");
+    if (!ev) return null;
+    return {
+      requested: ev.payload.requested === "fork" ? "fork" : "resume",
+      reason: typeof ev.payload.reason === "string" ? ev.payload.reason : null,
+    };
+  }, [runEvents]);
   const { blocks, hasDeltaContext, handoffMeta } = useMemo(() => {
     const startedEvent = runEvents.find((ev) => ev.type === "run.started");
     const deltaSynced = startedEvent?.payload.hasDeltaContext === true;
@@ -1651,6 +1659,17 @@ const RunTurn = memo(function RunTurn({
                 : (modelDisplayName ?? agentDisplayName)}
             </span>
           )}
+        </div>
+      )}
+
+      {sessionFallback && (
+        <div className={styles.handoffDivider}>
+          <span className={styles.handoffBadge} title={sessionFallback.reason ?? undefined}>
+            <RefreshCw size={11} color="var(--brand-gold)" />
+            {sessionFallback.requested === "fork"
+              ? "Could not fork the agent session · started fresh with a context handoff"
+              : "Could not resume the agent session · started fresh with a context handoff"}
+          </span>
         </div>
       )}
 

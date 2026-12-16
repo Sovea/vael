@@ -125,7 +125,10 @@ rl.on("line", async (line) => {
       result: {
         protocolVersion: negotiatedVersion,
         agentInfo: { name: "Fake ACP Agent", version: "1.2.3" },
-        agentCapabilities: { auth: { logout: {} } },
+        agentCapabilities: {
+          auth: { logout: {} },
+          ...(mode === "load-replay" ? { loadSession: true } : {}),
+        },
         authMethods: [{ id: "oauth", name: "OAuth Sign-In", type: "agent" }],
         models: {
           currentModelId: "fake-fast",
@@ -177,6 +180,32 @@ rl.on("line", async (line) => {
     return;
   }
 
+  if (method === "session/resume" && mode === "resume-crash") {
+    process.exit(3);
+  }
+  if (
+    (method === "session/resume" && (mode === "load-replay" || mode === "resume-reject")) ||
+    (method === "session/load" && mode === "resume-reject")
+  ) {
+    send({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32002, message: "Resource not found: " + params?.sessionId },
+    });
+    return;
+  }
+  if (method === "session/load" && mode === "load-replay") {
+    // ACP v1: replay the whole history before answering
+    for (const update of [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "OLD PROMPT" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD HISTORY" } },
+      { sessionUpdate: "tool_call", toolCallId: "tc_old", title: "Old tool", kind: "read" },
+    ]) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
+    }
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
   if (method === "session/resume" || method === "session/load" || method === "session/fork") {
     if (mode === "fallback-to-new") {
       send({
@@ -228,6 +257,28 @@ rl.on("line", async (line) => {
 
     const sessionId = params.sessionId;
     const promptText = params.prompt?.[0]?.text ?? "";
+
+    if (mode === "v2-shapes") {
+      // Updates the ACP v1 schema rejects or only partially describes
+      for (const update of [
+        { sessionUpdate: "cursor_update", cursorId: "cur_9", capabilities: { fork: {} } },
+        { sessionUpdate: "agent_message", messageId: "m1", content: [{ type: "text", text: "Hello" }] },
+        { sessionUpdate: "agent_message", messageId: "m1", content: [{ type: "text", text: "Hello world" }] },
+        { sessionUpdate: "agent_message", messageId: "m1" },
+        { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "!" } },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_v2", title: "Grep", kind: "search", status: "in_progress", rawInput: { q: "x" } },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_v2", status: "completed", rawOutput: "found" },
+        { sessionUpdate: "tool_call", toolCallId: "tc_untitled", kind: "execute" },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_untitled", status: "failed" },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc_untitled", status: "failed" },
+        { sessionUpdate: "usage", inputTokens: 5, outputTokens: 6 },
+        { sessionUpdate: "some_future_update", payload: 1 },
+      ]) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+      }
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
 
     send({
       jsonrpc: "2.0",
@@ -781,6 +832,111 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
         hostEnv: { FAKE_AGENT_MODE: "v2" },
       }),
     ).resolves.toBeUndefined();
+  });
+
+  describe("session updates and session continuity", () => {
+    function runRequest(overrides: Partial<NodeExecuteRunRequest>): NodeExecuteRunRequest {
+      return {
+        taskId: "task_1",
+        runId: "run_x",
+        dispatchId: "disp_1",
+        agentId: "fake-agent",
+        model: "default",
+        prompt: "Hello ACP",
+        cwdScope: ".",
+        deltaContextMd: null,
+        resumeProviderSessionId: null,
+        forkFromSessionId: null,
+        forkCursorId: null,
+        forkFallbackContextMd: null,
+        permissionMode: "full_auto",
+        readOnly: false,
+        env: {},
+        hostEnv: {},
+        commandOverride: process.execPath,
+        argsOverride: [fakeAgentPath],
+        mcpServers: [],
+        ...overrides,
+      };
+    }
+
+    async function execute(
+      overrides: Partial<NodeExecuteRunRequest>,
+    ): Promise<NormalizedRunEvent[]> {
+      const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+      const events: NormalizedRunEvent[] = [];
+      await adapter.execute({
+        nodeId: "node_local",
+        request: runRequest(overrides),
+        resolvedCwd: workDir,
+        onEvent: (ev) => {
+          events.push(ev);
+        },
+      });
+      return events;
+    }
+
+    it("normalizes v2 and extension session updates the v1 schema would drop", async () => {
+      const events = await execute({ hostEnv: { FAKE_AGENT_MODE: "v2-shapes" } });
+      const body = events.filter((e) => e.kind !== "started" && e.kind !== "finished");
+      expect(body).toEqual([
+        { kind: "cursor", cursorId: "cur_9", canFork: true },
+        { kind: "delta", channel: "assistant", text: "Hello" },
+        { kind: "delta", channel: "assistant", text: " world" },
+        { kind: "delta", channel: "assistant", text: "!" },
+        { kind: "tool_use", toolCallId: "tc_v2", name: "Grep", input: { q: "x" } },
+        { kind: "tool_result", toolCallId: "tc_v2", status: "completed", output: "found" },
+        { kind: "tool_use", toolCallId: "tc_untitled", name: "execute", input: undefined },
+        { kind: "tool_result", toolCallId: "tc_untitled", status: "failed", output: undefined },
+        { kind: "usage", inputTokens: 5, outputTokens: 6, cachedInputTokens: undefined },
+      ]);
+      expect(events[0]).toMatchObject({ kind: "started", sessionContinuity: "new" });
+    });
+
+    it("keeps session/load history replay out of the run", async () => {
+      const events = await execute({
+        resumeProviderSessionId: "sess_prev",
+        hostEnv: { FAKE_AGENT_MODE: "load-replay" },
+      });
+      const started = events.find((e) => e.kind === "started");
+      expect(started).toMatchObject({
+        providerSessionId: "sess_prev",
+        sessionContinuity: "loaded",
+      });
+      const texts = events.flatMap((e) => (e.kind === "delta" ? [e.text] : []));
+      expect(texts.join("|")).not.toContain("OLD");
+      expect(events.some((e) => e.kind === "tool_use" && e.toolCallId === "tc_old")).toBe(false);
+      expect(texts).toContain("Echo: Hello ACP");
+    });
+
+    it("seeds a fresh session with the full handoff when the agent rejects the resume", async () => {
+      const events = await execute({
+        resumeProviderSessionId: "sess_gone",
+        deltaContextMd: "DELTA_ONLY",
+        forkFallbackContextMd: "FULL_HANDOFF",
+        hostEnv: { FAKE_AGENT_MODE: "resume-reject" },
+      });
+      const started = events.find((e) => e.kind === "started");
+      expect(started).toMatchObject({
+        providerSessionId: "sess_resume-reject",
+        sessionContinuity: "fresh_after_resume",
+      });
+      const reason = started?.kind === "started" ? started.sessionFallbackReason : "";
+      expect(reason).toContain("session/resume rejected (-32002)");
+      expect(reason).toContain("session/load rejected (-32002)");
+      const echo = events.find((e) => e.kind === "delta" && e.text.startsWith("Echo:"));
+      expect(echo?.kind === "delta" && echo.text).toContain("FULL_HANDOFF");
+      expect(echo?.kind === "delta" && echo.text).not.toContain("DELTA_ONLY");
+    });
+
+    it("fails the run instead of silently starting fresh when the agent dies on resume", async () => {
+      await expect(
+        execute({
+          resumeProviderSessionId: "sess_prev",
+          hostEnv: { FAKE_AGENT_MODE: "resume-crash" },
+        }),
+      ).rejects.toThrow(/ACP connection closed/);
+    });
   });
 
   it("falls back to the ACP v1 `logout` method when `auth/logout` is not implemented", async () => {
