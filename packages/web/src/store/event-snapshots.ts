@@ -7,7 +7,6 @@ import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 const SNAPSHOT_COVERED_EVENT_TYPES = new Set([
   "task.created",
   "task.updated",
-  "task.ready_for_review",
   "run.started",
   "run.completed",
   "run.failed",

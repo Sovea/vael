@@ -109,15 +109,28 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
     expect(delivered[0]?.endpoint).toBe(activeEndpoint);
     expect(delivered[0]?.payload.title).toContain("Push notifications active");
 
-    // Task entering ready_for_review dispatches a deep-linked push notification
+    // A decision request dispatches a deep-linked push notification
+    await cp.start();
+    const task = await cp.createTask({ title: "Mobile PWA", defaultAgentId: "mock" });
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "work",
+      cwdScope: ".",
+      providerOptions: {},
+    });
+    await cp.waitForRun(run.id);
     delivered = [];
-    const task = await cp.createTask({ title: "Ship mobile PWA" });
-    cp.markTaskReady(task.id, { reviewSummaryMd: "All **checks** passed." });
+    cp.requestDecision(task.id, run.id, {
+      title: "Pick a caching strategy",
+      contextMd: "",
+      options: [],
+      allowFreeform: true,
+    });
     await new Promise((r) => setTimeout(r, 30));
 
     expect(delivered).toHaveLength(1);
-    expect(delivered[0]?.payload.title).toBe("Vael — Ready for review");
-    expect(delivered[0]?.payload.body).toContain("Ship mobile PWA");
+    expect(delivered[0]?.payload.title).toBe("Vael — Decision needed");
+    expect(delivered[0]?.payload.body).toContain("Pick a caching strategy");
     expect(delivered[0]?.payload.taskId).toBe(task.id);
     expect(delivered[0]?.payload.url).toBe(`/?task=${encodeURIComponent(task.id)}`);
 

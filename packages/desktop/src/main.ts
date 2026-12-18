@@ -133,9 +133,6 @@ function buildTrayLabel(badge: TrayBadgePayload): string {
   if (badge.needsDecisionCount > 0) {
     parts.push(`!${badge.needsDecisionCount}`);
   }
-  if (badge.readyReviewCount > 0) {
-    parts.push(`✓${badge.readyReviewCount}`);
-  }
   if (badge.activeCount > 0 && parts.length === 0) {
     parts.push(`${badge.activeCount}`);
   }
@@ -186,7 +183,7 @@ function registerIpcHandlers(): void {
       tray.setTitle(label ? ` ${label}` : "");
     }
     tray.setToolTip(
-      `Vael — ${payload.needsDecisionCount} decision · ${payload.readyReviewCount} review · ${payload.activeCount} active`,
+      `Vael — ${payload.needsDecisionCount} decision · ${payload.activeCount} active`,
     );
   });
 

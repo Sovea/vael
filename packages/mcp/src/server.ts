@@ -420,49 +420,21 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 9. vael_mark_ready
-  server.registerTool(
-    "vael_mark_ready",
-    {
-      title: "Mark Task Ready for Human Review",
-      description:
-        "Submit a concise Decision Brief and move the task to ready_for_review in the human Decision Inbox.",
-      inputSchema: {
-        reviewSummaryMd: z
-          .string()
-          .min(1)
-          .describe("Decision Brief markdown summarizing changes, trade-offs, and checks"),
-      },
-    },
-    async (args) => {
-      const data = await callHubMcpEndpoint(options, "POST", "/api/mcp/mark-ready", args);
-      return asTextResult(data);
-    },
-  );
-
-  // 10. vael_list_tasks
+  // 9. vael_list_tasks
   server.registerTool(
     "vael_list_tasks",
     {
       title: "Search & List Vael Tasks (Read-Only)",
       description:
-        "Search or list Vael tasks (active, ready for review, or completed) by keyword, repo slug, or status. Returns lightweight summaries and clickable in-app markdown links. Use vael_read_task_history(taskId=...) to read a task's turns.",
+        "Search or list Vael tasks (open or closed) by keyword, repo slug, or status. Returns lightweight summaries and clickable in-app markdown links. Use vael_read_task_history(taskId=...) to read a task's turns.",
       inputSchema: {
         query: z
           .string()
           .optional()
-          .describe("Optional keyword filter across task ID, title, spec, summary, and repo slugs"),
+          .describe("Optional keyword filter across task ID, title, spec, and repo slugs"),
         repo: z.string().optional().describe("Optional mounted repo slug filter (e.g. 'vael')"),
         status: z
-          .enum([
-            "active",
-            "needs_decision",
-            "ready_for_review",
-            "idle",
-            "failed",
-            "completed",
-            "killed",
-          ])
+          .enum(["active", "needs_decision", "failed", "completed", "killed"])
           .optional()
           .describe("Optional task status filter"),
         limit: z
@@ -486,7 +458,7 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 11. vael_read_task_history
+  // 10. vael_read_task_history
   server.registerTool(
     "vael_read_task_history",
     {

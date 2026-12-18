@@ -13,7 +13,6 @@ import {
   Network,
   Pin,
   Plus,
-  Sparkles,
   Terminal,
   Trash2,
   Wrench,
@@ -34,7 +33,6 @@ import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
 import { FilePreviewPane } from "./FilePreviewPane.js";
-import { MarkdownView } from "./MarkdownView.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 import { TaskFilesPane } from "./TaskFilesPane.js";
 import { TaskTerminalWorkbench } from "./TaskTerminalWorkbench.js";
@@ -43,20 +41,14 @@ interface ToolMeta {
   id: InspectorToolId;
   label: string;
   description: string;
-  icon: (accent?: boolean) => React.ReactNode;
+  icon: () => React.ReactNode;
 }
 
 const TOOL_CATALOG: ToolMeta[] = [
   {
-    id: "brief",
-    label: "Brief",
-    description: "Delivery summary, resolved decisions, and published artifacts.",
-    icon: (accent) => <Sparkles size={13} color={accent ? "var(--status-review)" : undefined} />,
-  },
-  {
     id: "diff",
     label: "Diff",
-    description: "Inspect cross-repo code changes, commit, push, and open PRs.",
+    description: "Inspect cross-repo code changes.",
     icon: () => <FileDiff size={13} />,
   },
   {
@@ -186,8 +178,6 @@ export function TaskInspectorDrawer({
 
   const isClosed = task.status === "completed" || task.status === "killed";
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
-  const resolvedDecisions = task.decisions.filter((d) => d.status !== "pending");
-  const nonBriefArtifacts = task.artifacts.filter((a) => a.kind !== "brief");
   const taskEvents = events
     .filter((e) => e.taskId === task.id && e.type !== "run.delta")
     .slice(-80)
@@ -211,13 +201,6 @@ export function TaskInspectorDrawer({
   }
 
   function renderToolBadge(toolId: InspectorToolId): React.ReactNode {
-    if (toolId === "brief" && task.status === "ready_for_review") {
-      return (
-        <span className={ui.badge} data-tone="review">
-          Ready
-        </span>
-      );
-    }
     if (toolId === "workspace" && activeMounts.length > 0) {
       return <span className={ui.countPill}>{activeMounts.length}</span>;
     }
@@ -310,7 +293,6 @@ export function TaskInspectorDrawer({
 
               const meta = TOOL_BY_ID.get(tab.tool as InspectorToolId);
               if (!meta) return null;
-              const accentIcon = tab.tool === "brief" && task.status === "ready_for_review";
               return (
                 <div key={tab.id} className={styles.tabChip} data-active={isActive}>
                   <button
@@ -318,7 +300,7 @@ export function TaskInspectorDrawer({
                     className={styles.tabChipMain}
                     onClick={() => setActiveInspectorTab(tab.id)}
                   >
-                    {meta.icon(accentIcon)}
+                    {meta.icon()}
                     <span>{meta.label}</span>
                     {tab.tool === "workspace" && activeMounts.length > 0 && (
                       <span className={ui.countPill}>{activeMounts.length}</span>
@@ -330,16 +312,6 @@ export function TaskInspectorDrawer({
                           height: 6,
                           borderRadius: "50%",
                           background: "var(--status-active)",
-                        }}
-                      />
-                    )}
-                    {tab.tool === "brief" && task.status === "ready_for_review" && (
-                      <span
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: "50%",
-                          background: "var(--status-review)",
                         }}
                       />
                     )}
@@ -372,7 +344,6 @@ export function TaskInspectorDrawer({
                 <Popover.Popup className={prim.menuPopup} style={{ minWidth: 220 }}>
                   {TOOL_CATALOG.map((tool) => {
                     const alreadyOpen = inspectorTabs.some((t) => t.tool === tool.id);
-                    const accentIcon = tool.id === "brief" && task.status === "ready_for_review";
                     return (
                       <button
                         key={tool.id}
@@ -389,7 +360,7 @@ export function TaskInspectorDrawer({
                         }}
                       >
                         <span className={ui.row} style={{ gap: 8 }}>
-                          {tool.icon(accentIcon)}
+                          {tool.icon()}
                           <span>{tool.label}</span>
                         </span>
                         <span className={ui.row} style={{ gap: 6 }}>
@@ -432,7 +403,6 @@ export function TaskInspectorDrawer({
 
           <div className={styles.toolLauncherList}>
             {TOOL_CATALOG.map((tool) => {
-              const accentIcon = tool.id === "brief" && task.status === "ready_for_review";
               return (
                 <button
                   key={tool.id}
@@ -448,7 +418,7 @@ export function TaskInspectorDrawer({
                   }}
                 >
                   <div className={styles.toolCardLeft}>
-                    <span className={styles.toolCardIcon}>{tool.icon(accentIcon)}</span>
+                    <span className={styles.toolCardIcon}>{tool.icon()}</span>
                     <div className={styles.toolCardText}>
                       <span className={styles.toolCardTitle}>{tool.label}</span>
                       <span className={styles.toolCardDesc}>{tool.description}</span>
@@ -459,128 +429,6 @@ export function TaskInspectorDrawer({
               );
             })}
           </div>
-        </div>
-      ) : activeTab.tool === "brief" ? (
-        <div className={styles.scroll}>
-          {task.reviewSummaryMd ? (
-            <div
-              className={styles.briefCard}
-              data-stale={task.status !== "ready_for_review" ? "true" : "false"}
-            >
-              <div className={ui.rowBetween}>
-                <div className={ui.row} style={{ gap: 7 }}>
-                  <Sparkles
-                    size={14}
-                    color={
-                      task.status === "ready_for_review"
-                        ? "var(--status-review)"
-                        : "var(--text-muted)"
-                    }
-                  />
-                  <strong style={{ fontSize: 13.5 }}>Review brief</strong>
-                </div>
-                <span
-                  className={ui.badge}
-                  data-tone={task.status === "ready_for_review" ? "review" : "closed"}
-                >
-                  {task.status === "ready_for_review" ? "Ready for review" : "Previous brief"}
-                </span>
-              </div>
-              <MarkdownView
-                content={task.reviewSummaryMd}
-                onOpenFile={(ref) => openFileInPreview(ref)}
-              />
-            </div>
-          ) : (
-            <div className={ui.emptyState} style={{ padding: "28px 16px" }}>
-              <Sparkles size={20} />
-              <span>
-                No review brief submitted yet. When an agent calls{" "}
-                <code className="mono">vael_mark_ready</code>, its delivery summary will appear
-                here.
-              </span>
-            </div>
-          )}
-
-          {resolvedDecisions.length > 0 && (
-            <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
-              <strong>Resolved Decisions ({resolvedDecisions.length})</strong>
-              {resolvedDecisions.map((d) => (
-                <div
-                  key={d.id}
-                  style={{
-                    borderTop: "1px solid var(--border-subtle)",
-                    paddingTop: 8,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                  }}
-                >
-                  <div className={ui.rowBetween}>
-                    <span style={{ fontSize: 12.5, fontWeight: 560 }}>{d.title}</span>
-                    {d.selectedOption && (
-                      <span className={ui.badge} data-tone="review">
-                        {d.selectedOption}
-                      </span>
-                    )}
-                  </div>
-                  {d.answerText && (
-                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                      {d.answerText}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {nonBriefArtifacts.length > 0 && (
-            <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
-              <strong>Artifacts ({nonBriefArtifacts.length})</strong>
-              {nonBriefArtifacts.map((a) => (
-                <div
-                  key={a.id}
-                  className={ui.rowBetween}
-                  style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}
-                >
-                  <div className={ui.row}>
-                    <span
-                      className={ui.badge}
-                      data-tone={
-                        a.status === "pass" ? "review" : a.status === "fail" ? "failed" : "active"
-                      }
-                    >
-                      {a.kind}
-                    </span>
-                    <span style={{ fontSize: 12.5 }}>{a.title}</span>
-                  </div>
-                  {a.pathOrUrl &&
-                    (/^https?:\/\//i.test(a.pathOrUrl) ? (
-                      <a
-                        href={a.pathOrUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className={ui.monoChip}
-                        style={{ textDecoration: "none", color: "var(--brand-gold)" }}
-                      >
-                        {a.pathOrUrl}
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        className={ui.monoChip}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => {
-                          if (a.pathOrUrl) openFileInPreview({ path: a.pathOrUrl });
-                        }}
-                      >
-                        {a.pathOrUrl}
-                      </button>
-                    ))}
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       ) : activeTab.tool === "preview" && activeTab.preview ? (
         <FilePreviewPane

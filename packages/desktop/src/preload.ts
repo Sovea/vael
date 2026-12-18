@@ -3,7 +3,6 @@ import { contextBridge, ipcRenderer } from "electron";
 export interface TrayBadgePayload {
   activeCount: number;
   needsDecisionCount: number;
-  readyReviewCount: number;
 }
 
 export interface DesktopNotifyPayload {

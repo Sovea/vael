@@ -1,5 +1,5 @@
 import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/shared";
-import { stripMarkdownToPlainText, VaelError } from "@vael/shared";
+import { VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
@@ -255,15 +255,6 @@ export class ControlPlaneContext {
       title = "Vael — Decision needed";
       body = String(ev.payload.title ?? "An agent is waiting for your decision.");
       tag = `vael-decision-${ev.taskId ?? ev.seq}`;
-    } else if (ev.type === "task.ready_for_review") {
-      title = "Vael — Ready for review";
-      const taskTitle = String(ev.payload.title ?? "Task ready for review");
-      const rawSummary =
-        typeof ev.payload.reviewSummaryMd === "string"
-          ? stripMarkdownToPlainText(ev.payload.reviewSummaryMd, 120)
-          : "";
-      body = rawSummary ? `${taskTitle} — ${rawSummary}` : taskTitle;
-      tag = `vael-review-${ev.taskId ?? ev.seq}`;
     } else if (ev.type === "run.failed") {
       title = "Vael — Run failed";
       body = String(ev.payload.error ?? "An agent run encountered an error.");

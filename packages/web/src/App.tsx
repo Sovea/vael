@@ -1,5 +1,5 @@
 import { Popover } from "@base-ui/react/popover";
-import { stripMarkdownToPlainText, type TaskDetail } from "@vael/shared";
+import type { TaskDetail } from "@vael/shared";
 import {
   Check,
   ChevronDown,
@@ -40,7 +40,7 @@ import {
 import layout from "./styles/layout.module.css";
 import ui from "./styles/ui.module.css";
 
-type TaskTone = "decision" | "review" | "active" | "idle" | "failed" | "closed";
+type TaskTone = "decision" | "active" | "idle" | "failed" | "closed";
 
 function isTaskWorking(task: TaskDetail): boolean {
   return task.runs.some((r) => r.status === "running" || r.status === "starting");
@@ -58,8 +58,6 @@ function getTaskTone(task: TaskDetail): TaskTone {
   switch (task.status) {
     case "needs_decision":
       return "decision";
-    case "ready_for_review":
-      return "review";
     case "failed":
       return "failed";
     case "completed":
@@ -116,10 +114,6 @@ function SidebarTaskRow({
 }) {
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const isWorking = isTaskWorking(task);
-  const reviewTooltip =
-    tone === "review" && task.reviewSummaryMd
-      ? stripMarkdownToPlainText(task.reviewSummaryMd, 160) || undefined
-      : undefined;
   const showMounts = !hideRepoMeta && activeMounts.length > 0;
 
   return (
@@ -128,7 +122,6 @@ function SidebarTaskRow({
       className={layout.taskRow}
       data-selected={selected}
       data-decision={tone === "decision"}
-      title={reviewTooltip}
       onClick={onSelect}
     >
       <div className={layout.taskRowTop}>
@@ -440,12 +433,8 @@ export function App() {
     () => filteredTasks.filter((t) => t.status === "needs_decision"),
     [filteredTasks],
   );
-  const readyReviewTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "ready_for_review"),
-    [filteredTasks],
-  );
   const activeTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "active" || t.status === "idle"),
+    () => filteredTasks.filter((t) => t.status === "active"),
     [filteredTasks],
   );
   const runningTasks = useMemo(() => activeTasks.filter((t) => isTaskWorking(t)), [activeTasks]);
@@ -461,7 +450,7 @@ export function App() {
 
   // Repository-grouped view sections (pinned attention + single-occurrence repo groups)
   const repoGroupedView = useMemo(() => {
-    const attention = [...needsDecisionTasks, ...readyReviewTasks];
+    const attention = [...needsDecisionTasks];
     const restOpen = [...activeTasks, ...failedTasks];
 
     type RepoGroupBucket = {
@@ -518,7 +507,7 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsDecisionTasks, readyReviewTasks, activeTasks, failedTasks]);
+  }, [needsDecisionTasks, activeTasks, failedTasks]);
 
   const activeScopeChipLabel = useMemo(() => {
     if (scopeFilter.kind === "repoless") return "Repo-less";
@@ -1135,24 +1124,6 @@ export function App() {
                   </div>
                 )}
 
-                {readyReviewTasks.length > 0 && (
-                  <div className={layout.groupSection}>
-                    <div className={layout.groupHeader}>
-                      <span>Ready to review</span>
-                      <span className={ui.countPill}>{readyReviewTasks.length}</span>
-                    </div>
-                    {readyReviewTasks.map((t) => (
-                      <SidebarTaskRow
-                        key={t.id}
-                        task={t}
-                        tone="review"
-                        selected={!isSettingsView && selectedTask?.id === t.id}
-                        onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                      />
-                    ))}
-                  </div>
-                )}
-
                 {runningTasks.length > 0 && (
                   <div className={layout.groupSection}>
                     <div className={layout.groupHeader}>
@@ -1174,7 +1145,6 @@ export function App() {
                 {(idleTasks.length > 0 ||
                   (runningTasks.length === 0 &&
                     needsDecisionTasks.length === 0 &&
-                    readyReviewTasks.length === 0 &&
                     failedTasks.length === 0)) && (
                   <div className={layout.groupSection}>
                     <div className={layout.groupHeader}>

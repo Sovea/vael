@@ -6,7 +6,6 @@ import type {
   CreateTerminalInput,
   DiscoveredSkill,
   ListTaskFilesInput,
-  MarkTaskReadyInput,
   MountGitStatus,
   MountTaskRepoInput,
   NodeCleanupTaskRequest,
@@ -14,7 +13,6 @@ import type {
   NodeListTaskFilesResult,
   NodeReadTaskFileResult,
   NodeRetargetMountResult,
-  NodeShipMountResult,
   NodeTerminalAttachResult,
   PortLease,
   ProcessGroupRecord,
@@ -25,7 +23,6 @@ import type {
   RepoRefsResult,
   RepoWithLocations,
   RetargetTaskMountInput,
-  ShipMountInput,
   TaskDetail,
   TaskRecord,
   TaskRepoDiff,
@@ -184,7 +181,6 @@ export class TaskService extends ControlPlaneService {
           preferredNodeId: input.preferredNodeId ?? nodeId,
           defaultAgentId: input.defaultAgentId ?? initialProfile?.agentId ?? null,
           defaultModel: input.defaultModel ?? initialProfile?.model ?? null,
-          reviewSummaryMd: null,
           createdAt: now,
           updatedAt: now,
           closedAt: null,
@@ -432,18 +428,14 @@ export class TaskService extends ControlPlaneService {
 
   getInbox(): {
     needsDecision: TaskDetail[];
-    readyForReview: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];
-    idle: TaskDetail[];
   } {
     const all = this.listTasks();
     return {
       needsDecision: all.filter((t) => t.status === "needs_decision"),
-      readyForReview: all.filter((t) => t.status === "ready_for_review"),
       failed: all.filter((t) => t.status === "failed"),
       active: all.filter((t) => t.status === "active"),
-      idle: all.filter((t) => t.status === "idle"),
     };
   }
 
@@ -1219,7 +1211,7 @@ export class TaskService extends ControlPlaneService {
     );
   }
 
-  async getTaskShipStatus(taskId: string): Promise<MountGitStatus[]> {
+  async getTaskGitStatus(taskId: string): Promise<MountGitStatus[]> {
     const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!task) {
       throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -1265,85 +1257,6 @@ export class TaskService extends ControlPlaneService {
         });
       }),
     );
-  }
-
-  async shipTaskMount(
-    taskId: string,
-    mountId: string,
-    input: ShipMountInput,
-  ): Promise<NodeShipMountResult> {
-    const mount = this.ctx.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.id, mountId)))
-      .get();
-    if (mount?.status !== "mounted") {
-      throw new VaelError("NOT_FOUND", `Mounted repository '${mountId}' not found on task`);
-    }
-    const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
-    if (!executor.shipMount) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Node '${mount.nodeId}' does not support Git shipping`,
-      );
-    }
-
-    const result = await executor.shipMount({
-      repoId: mount.repoId,
-      mountId: mount.id,
-      mountSlug: mount.mountSlug,
-      mountKind: (mount.mountKind as RepoMountKind) || "worktree",
-      worktreePath: mount.worktreePath,
-      branchName: mount.branchName,
-      baseRef: mount.baseRef,
-      action: input.action,
-      commitMessage: input.commitMessage,
-      prTitle: input.prTitle,
-      prBody: input.prBody,
-      draft: input.draft,
-    });
-
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.ctx.insertEventInTx({
-        taskId,
-        nodeId: mount.nodeId,
-        type: "task.repo.shipped",
-        payload: {
-          mountId: mount.id,
-          mountSlug: mount.mountSlug,
-          action: result.action,
-          branchName: result.branchName,
-          committed: result.committed,
-          commitSha: result.commitSha,
-          pushed: result.pushed,
-          prUrl: result.prUrl,
-          message: result.message,
-        },
-        now,
-      });
-    });
-
-    if (result.prUrl) {
-      this.publishArtifact(
-        taskId,
-        {
-          kind: "pr",
-          title: input.prTitle?.trim() || `PR: ${mount.mountSlug} (${mount.branchName})`,
-          status: "info",
-          pathOrUrl: result.prUrl,
-          metadata: {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            branchName: mount.branchName,
-            commitSha: result.commitSha,
-          },
-        },
-        { nodeId: mount.nodeId },
-      );
-    }
-
-    return result;
   }
 
   async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
@@ -1462,58 +1375,6 @@ export class TaskService extends ControlPlaneService {
       .map((r) => this.mapArtifactRow(r));
   }
 
-  markTaskReady(
-    taskId: string,
-    input: MarkTaskReadyInput,
-    refs: { runId?: string | null; nodeId?: string | null } = {},
-  ): TaskDetail {
-    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-    if (task.status === "completed" || task.status === "killed") {
-      throw new VaelError("CONFLICT", `Task '${taskId}' is already closed`);
-    }
-
-    const now = Date.now();
-
-    this.ctx.uow.run(() => {
-      this.ctx.transitionTaskInTx(taskId, "ready_for_review", {
-        reviewSummaryMd: input.reviewSummaryMd,
-        updatedAt: now,
-      });
-
-      this.ctx.db
-        .insert(artifacts)
-        .values({
-          id: createPrefixedId("art"),
-          taskId,
-          runId: refs.runId ?? null,
-          nodeId: refs.nodeId ?? null,
-          kind: "brief",
-          title: "Decision Brief",
-          status: "info",
-          pathOrUrl: null,
-          metadataJson: JSON.stringify({ markdown: input.reviewSummaryMd }),
-          createdAt: now,
-        })
-        .run();
-
-      this.ctx.insertEventInTx({
-        taskId,
-        runId: refs.runId ?? null,
-        nodeId: refs.nodeId ?? null,
-        type: "task.ready_for_review",
-        payload: {
-          taskId,
-          title: task.title,
-          reviewSummaryMd: input.reviewSummaryMd,
-        },
-        now,
-      });
-    });
-
-    return this.getTask(taskId);
-  }
-
   // --- Close & Burn-After-Use GC ---
 
   async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
@@ -1528,7 +1389,7 @@ export class TaskService extends ControlPlaneService {
 
       // Guard against silently discarding uncommitted worktree edits when completing a task
       if (input.mode === "completed" && !input.force) {
-        const statuses = await this.getTaskShipStatus(taskId);
+        const statuses = await this.getTaskGitStatus(taskId);
         const dirtyMounts = statuses.filter((s) => s.dirtyFilesCount > 0);
         if (dirtyMounts.length > 0) {
           const summary = dirtyMounts
@@ -1536,7 +1397,7 @@ export class TaskService extends ControlPlaneService {
             .join(", ");
           throw new VaelError(
             "CONFLICT",
-            `Cannot clean up completed task while worktrees have uncommitted changes: ${summary}. Commit/push in Diff Inspector first, or pass force=true to discard.`,
+            `Cannot clean up completed task while worktrees have uncommitted changes: ${summary}. Ask the agent to commit them first, or pass force=true to discard.`,
             { dirtyMounts },
           );
         }
@@ -1819,7 +1680,6 @@ export class TaskService extends ControlPlaneService {
       preferredNodeId: row.preferredNodeId,
       defaultAgentId: row.defaultAgentId,
       defaultModel: row.defaultModel,
-      reviewSummaryMd: row.reviewSummaryMd,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       closedAt: row.closedAt,

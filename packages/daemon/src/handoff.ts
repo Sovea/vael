@@ -235,14 +235,10 @@ function formatWorkspaceEventLine(ev: VaelEvent): string | null {
       return `- [seq=${ev.seq}] Retargeted repo \`${String(p.mountSlug)}\` from \`${String(p.previousBaseRef)}\` to \`${String(p.baseRef)}\` (${String(p.strategyUsed ?? "reset")}${p.headSha ? `, HEAD ${String(p.headSha)}` : ""})`;
     case "task.repo.unmounted":
       return `- [seq=${ev.seq}] Unmounted repo \`${String(p.mountSlug ?? "repo")}\``;
-    case "task.repo.shipped":
-      return `- [seq=${ev.seq}] Shipped repo \`${String(p.mountSlug ?? p.branchName ?? "repo")}\` (${String(p.action ?? "ship")}): ${String(p.message ?? "done")}`;
     case "decision.answered":
       return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")}${p.answerText ? ` text=${String(p.answerText)}` : ""}`;
     case "artifact.published":
       return `- [seq=${ev.seq}] Artifact published [${String(p.kind)}]: ${String(p.title)}`;
-    case "task.ready_for_review":
-      return `- [seq=${ev.seq}] Task marked ready for review`;
     default:
       return null;
   }
@@ -252,14 +248,12 @@ export const HANDOFF_DELTA_EVENT_TYPES = new Set([
   "task.repo.mounted",
   "task.repo.retargeted",
   "task.repo.unmounted",
-  "task.repo.shipped",
   "run.completed",
   "run.failed",
   "run.cancelled",
   "decision.requested",
   "decision.answered",
   "artifact.published",
-  "task.ready_for_review",
 ]);
 
 function buildWorkspaceSnapshotLines(

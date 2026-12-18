@@ -129,7 +129,7 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
     expect(diffs[0]?.files.map((f) => f.path)).toEqual(["hello.txt"]);
   });
 
-  it("supports non-Git directories via direct symlink mount, projects instructions/skills, degrades diff/ship, and NEVER deletes original files on cleanup", async () => {
+  it("supports non-Git directories via direct symlink mount, projects instructions/skills, degrades diff/git status, and NEVER deletes original files on cleanup", async () => {
     const parentDir = path.join(tmpRoot, "plain-projects");
     const repo = await cp.createAndRegisterRepo({
       parentDir,
@@ -167,22 +167,17 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
       "scratch-notes--summarize",
     ]);
 
-    // Diff & ship status degrade cleanly without errors
+    // Diff & git status degrade cleanly without errors
     const diffs = await cp.getTaskDiff(task.id);
     expect(diffs).toHaveLength(1);
     expect(diffs[0]?.mountKind).toBe("direct");
     expect(diffs[0]?.error).toBeNull();
     expect(diffs[0]?.files).toEqual([]);
 
-    const statuses = await cp.getTaskShipStatus(task.id);
+    const statuses = await cp.getTaskGitStatus(task.id);
     expect(statuses).toHaveLength(1);
     expect(statuses[0]?.mountKind).toBe("direct");
     expect(statuses[0]?.error).toBeNull();
-
-    // Shipping a non-Git mount fails cleanly with a clear validation error
-    await expect(
-      cp.shipTaskMount(task.id, detailed.mount.id, { action: "commit", draft: false }),
-    ).rejects.toThrow(/non-Git/i);
 
     // Unmounting removes only the symlink and preserves the user's original directory
     await cp.unmountTaskRepo(task.id, "scratch-notes");

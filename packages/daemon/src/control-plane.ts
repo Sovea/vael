@@ -23,7 +23,6 @@ import type {
   GlobalSettings,
   GlobalSkillRecord,
   ListTaskFilesInput,
-  MarkTaskReadyInput,
   MountGitStatus,
   MountTaskRepoInput,
   NodeDrainRequest,
@@ -34,7 +33,6 @@ import type {
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
-  NodeShipMountResult,
   NodeTerminalAttachResult,
   NormalizedRunEvent,
   OrchestratorPreview,
@@ -67,7 +65,6 @@ import type {
   RunRecord,
   RunRewindPreview,
   RunStatus,
-  ShipMountInput,
   StartAgentAuthInput,
   StartRunInput,
   TaskDetail,
@@ -532,10 +529,8 @@ export class VaelControlPlane {
 
   getInbox(): {
     needsDecision: TaskDetail[];
-    readyForReview: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];
-    idle: TaskDetail[];
   } {
     return this.services.tasks.getInbox();
   }
@@ -620,16 +615,8 @@ export class VaelControlPlane {
     return this.services.tasks.getTaskDiff(taskId);
   }
 
-  getTaskShipStatus(taskId: string): Promise<MountGitStatus[]> {
-    return this.services.tasks.getTaskShipStatus(taskId);
-  }
-
-  shipTaskMount(
-    taskId: string,
-    mountId: string,
-    input: ShipMountInput,
-  ): Promise<NodeShipMountResult> {
-    return this.services.tasks.shipTaskMount(taskId, mountId, input);
+  getTaskGitStatus(taskId: string): Promise<MountGitStatus[]> {
+    return this.services.tasks.getTaskGitStatus(taskId);
   }
 
   listPendingPermissions(taskId?: string): PendingPermissionRequest[] {
@@ -732,7 +719,6 @@ export class VaelControlPlane {
       link: string;
       repos: string[];
       turnCount: number;
-      reviewSummaryPreview: string | null;
       createdAt: number;
       updatedAt: number;
     }[];
@@ -770,7 +756,6 @@ export class VaelControlPlane {
         field: HistoryReadField;
         urlPath?: undefined;
         repos?: undefined;
-        reviewSummaryMd?: undefined;
         totalTurns?: undefined;
         turns?: undefined;
       }
@@ -781,7 +766,6 @@ export class VaelControlPlane {
         urlPath: string;
         link: string;
         repos: string[];
-        reviewSummaryMd: string | null;
         totalTurns: number;
         turns: {
           turnNumber: number;
@@ -990,17 +974,6 @@ export class VaelControlPlane {
 
   listArtifacts(taskId: string): ArtifactRecord[] {
     return this.services.tasks.listArtifacts(taskId);
-  }
-
-  markTaskReady(
-    taskId: string,
-    input: MarkTaskReadyInput,
-    refs?: {
-      runId?: string | null;
-      nodeId?: string | null;
-    },
-  ): TaskDetail {
-    return this.services.tasks.markTaskReady(taskId, input, refs);
   }
 
   closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {

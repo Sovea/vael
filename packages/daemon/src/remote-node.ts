@@ -41,8 +41,6 @@ import {
   type NodeRestoreCheckpointResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
-  type NodeShipMountRequest,
-  type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeTerminalExitEvent,
@@ -334,10 +332,6 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   getMountGitStatus(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus> {
     return this.call<MountGitStatus>("node.getMountGitStatus", input, 30_000);
-  }
-
-  shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
-    return this.call<NodeShipMountResult>("node.shipMount", input, 120_000);
   }
 
   listTaskFiles(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult> {

@@ -250,7 +250,6 @@ export class PromptComposer extends ControlPlaneService {
         t.id.toLowerCase().includes(q) ||
         t.title.toLowerCase().includes(q) ||
         t.specMd.toLowerCase().includes(q) ||
-        (t.reviewSummaryMd?.toLowerCase().includes(q) ?? false) ||
         taskRepoList.some((slug) => slug.toLowerCase().includes(q))
       );
     });
@@ -270,11 +269,6 @@ export class PromptComposer extends ControlPlaneService {
           link: `[${safeTitle || t.id}](${urlPath})`,
           repos: [...(reposByTask.get(t.id) ?? [])],
           turnCount: turnCountByTask.get(t.id) ?? 0,
-          reviewSummaryPreview: t.reviewSummaryMd
-            ? t.reviewSummaryMd.length > 320
-              ? `${t.reviewSummaryMd.slice(0, 317)}...`
-              : t.reviewSummaryMd
-            : null,
           createdAt: t.createdAt,
           updatedAt: t.updatedAt,
         };
@@ -365,7 +359,6 @@ export class PromptComposer extends ControlPlaneService {
       urlPath: taskUrlPath,
       link: taskLink,
       repos: taskRepoSlugs,
-      reviewSummaryMd: taskRow.reviewSummaryMd ?? null,
       totalTurns: indexed.length,
       turns: slice.map((t) => ({
         turnNumber: t.turnNumber,

@@ -41,7 +41,7 @@ describe("run / task state machine tables", () => {
     expect(canTransitionRun("waiting_children", "completed")).toBe(true);
     expect(canTransitionRun("waiting_decision", "running")).toBe(false);
     expect(canTransitionRun("queued", "completed")).toBe(false);
-    expect(canTransitionTask("ready_for_review", "active")).toBe(true);
+    expect(canTransitionTask("needs_decision", "active")).toBe(true);
     expect(canTransitionTask("failed", "active")).toBe(true);
   });
 

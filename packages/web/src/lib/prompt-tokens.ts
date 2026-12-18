@@ -49,7 +49,6 @@ const DEFAULT_BUILTIN_COMMANDS: Array<{ name: string; description: string }> = [
   { name: "repos", description: "Open Repositories & Topology" },
   { name: "diff", description: "Open Changes & Diff Inspector" },
   { name: "review", description: "Switch to Diff & Review" },
-  { name: "ship", description: "Commit, push, or create a PR" },
   { name: "settings", description: "Open Vael Settings" },
 ];
 

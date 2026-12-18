@@ -187,13 +187,11 @@ export function CommandPalette({
             background:
               t.status === "needs_decision"
                 ? "var(--status-decision)"
-                : t.status === "ready_for_review"
-                  ? "var(--status-review)"
-                  : t.status === "failed"
-                    ? "var(--status-failed)"
-                    : t.status === "active"
-                      ? "var(--status-active)"
-                      : "var(--status-closed)",
+                : t.status === "failed"
+                  ? "var(--status-failed)"
+                  : t.status === "active"
+                    ? "var(--status-active)"
+                    : "var(--status-closed)",
           }}
         />
       ),

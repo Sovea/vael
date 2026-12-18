@@ -99,13 +99,7 @@ export interface MountTaskRepoDetailedResult {
   discoveredSkills: DiscoveredSkill[];
 }
 
-export const ACTIVE_TASK_STATUSES: TaskStatus[] = [
-  "active",
-  "needs_decision",
-  "ready_for_review",
-  "idle",
-  "failed",
-];
+export const ACTIVE_TASK_STATUSES: TaskStatus[] = ["active", "needs_decision", "failed"];
 
 export function normalizeRemoteUrl(url: string | null | undefined): string | null {
   if (!url) return null;

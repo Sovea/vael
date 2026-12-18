@@ -162,17 +162,10 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       // Lead turn 2 (reactive auto-wakeup after both children settled!)
       if (ctx.request.alias === "lead" && leadTurn === 1) {
         leadTurn += 1;
-        await fetch(`${hubUrl}/api/mcp/mark-ready`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            reviewSummaryMd: "Sidekick implemented and tested; Oracle audit passed.",
-          }),
-        });
         await ctx.onEvent({
           kind: "finished",
           stopReason: "end_turn",
-          summary: "Synthesized delegated outputs and marked ready for review.",
+          summary: "Synthesized delegated outputs: sidekick tested, oracle audit passed.",
           providerSessionId: sessionId,
         });
       }
@@ -236,13 +229,17 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
         autoStart: true,
       });
 
-      // Wait for full autonomous loop: Lead1 -> (Sidekick + Oracle) -> reactive Lead2 -> ready_for_review
-      await waitUntil(() => cp.getTask(task.id).status === "ready_for_review");
+      // Wait for full autonomous loop: Lead1 -> (Sidekick + Oracle) -> reactive Lead2 settles
+      const isSettled = (status: string) => ["completed", "failed", "cancelled"].includes(status);
+      await waitUntil(() => {
+        const t = cp.getTask(task.id);
+        return t.runs.length === 4 && t.runs.every((r) => isSettled(r.status));
+      });
 
       const finalTask = cp.getTask(task.id);
-      expect(finalTask.status).toBe("ready_for_review");
-      expect(finalTask.reviewSummaryMd).toContain("Oracle audit passed");
+      expect(finalTask.status).toBe("active");
       expect(finalTask.runs.length).toBe(4); // Lead1, Sidekick, Oracle, Lead2
+      expect(finalTask.runs.every((r) => r.status === "completed")).toBe(true);
 
       const lead1 = observedRuns.find((r) => r.alias === "lead" && !r.resumeProviderSessionId);
       const sidekickRun = observedRuns.find((r) => r.alias === "sidekick");

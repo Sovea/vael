@@ -37,8 +37,6 @@ import {
   type NodeRestoreCheckpointResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
-  type NodeShipMountRequest,
-  type NodeShipMountResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
@@ -284,10 +282,6 @@ export class LocalInProcessNode implements NodeExecutor {
 
   getMountGitStatus(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus> {
     return this.worktreeManager.getMountGitStatus(input);
-  }
-
-  shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
-    return this.worktreeManager.shipMount(input);
   }
 
   listTaskFiles(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult> {

@@ -66,7 +66,7 @@ export function terminalRunPatch(
  *
  * Only a lead run failure fails the task, and only while the task is `active`: a worker failure is
  * reported back to its parent run (which decides what to do next), and a task that is waiting on a
- * human decision, already under review, or closed keeps its status.
+ * human decision or closed keeps its status.
  */
 export function taskStatusAfterRunFailure(input: {
   role: RunRole | string;
@@ -102,24 +102,16 @@ export const RUN_TRANSITIONS: Readonly<Record<RunStatus, readonly RunStatus[]>> 
   cancelled: [],
 };
 
-const OPEN_TASK_STATUSES = [
-  "active",
-  "needs_decision",
-  "ready_for_review",
-  "idle",
-  "failed",
-] as const satisfies TaskStatus[];
+const OPEN_TASK_STATUSES = ["active", "needs_decision", "failed"] as const satisfies TaskStatus[];
 const ANY_TASK_TARGET = [...OPEN_TASK_STATUSES, "completed", "killed"] as const;
 
 /**
  * Legal task status transitions. A task's attention status moves freely while it is open (agents
- * and humans can always re-activate, ask, or hand back for review); closing is final.
+ * and humans can always re-activate or ask); closing is final.
  */
 export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   active: ANY_TASK_TARGET,
   needs_decision: ANY_TASK_TARGET,
-  ready_for_review: ANY_TASK_TARGET,
-  idle: ANY_TASK_TARGET,
   failed: ANY_TASK_TARGET,
   completed: [],
   killed: [],

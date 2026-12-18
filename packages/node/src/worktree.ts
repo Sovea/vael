@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import {
   access,
   copyFile,
@@ -11,7 +10,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   type MountGitStatus,
   type NodeCleanupTaskRequest,
@@ -24,8 +22,6 @@ import {
   type NodeReconcileResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
-  type NodeShipMountRequest,
-  type NodeShipMountResult,
   type NodeUnmountRepoRequest,
   type RepoRefsResult,
   shortTaskId,
@@ -33,10 +29,7 @@ import {
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 
-const execFileAsync = promisify(execFile);
-
 import {
-  detectPrimaryRemote,
   execGit,
   execGitRaw,
   hasGitRef,
@@ -703,138 +696,6 @@ export class WorktreeManager {
         error: err instanceof Error ? err.message : String(err),
       };
     }
-  }
-
-  async shipMount(input: NodeShipMountRequest): Promise<NodeShipMountResult> {
-    if (input.mountKind === "direct") {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Cannot ship '${input.mountSlug}': it is mounted directly as a non-Git directory.`,
-      );
-    }
-    if (!(await pathExists(input.worktreePath))) {
-      throw new VaelError("NOT_FOUND", `Worktree '${input.worktreePath}' does not exist`);
-    }
-    if (!(await isGitDirectory(input.worktreePath))) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        `Cannot ship '${input.mountSlug}': directory is not a Git repository.`,
-      );
-    }
-
-    return this.repoLock.withLock(input.repoId, async () => {
-      const statusRes = await execGit(["status", "--porcelain=v1"], input.worktreePath);
-      const isDirty = statusRes.stdout.trim().length > 0;
-
-      let committed = false;
-      let commitSha: string | null = null;
-
-      if (isDirty) {
-        if (input.action === "commit" || input.commitMessage?.trim()) {
-          const message =
-            input.commitMessage?.trim() || `chore(${input.mountSlug}): ${input.branchName}`;
-          await execGit(["add", "-A"], input.worktreePath);
-          await execGit(["commit", "-m", message], input.worktreePath);
-          const shaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
-          commitSha = shaRes?.stdout || null;
-          committed = true;
-        } else {
-          throw new VaelError(
-            "VALIDATION_ERROR",
-            `Worktree '${input.mountSlug}' has uncommitted changes. Commit them or provide a commit message before pushing.`,
-          );
-        }
-      } else {
-        const shaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
-        commitSha = shaRes?.stdout || null;
-      }
-
-      if (input.action === "commit") {
-        return {
-          action: "commit",
-          branchName: input.branchName,
-          committed,
-          commitSha,
-          pushed: false,
-          prUrl: null,
-          message: committed
-            ? `Committed changes as ${commitSha ?? "HEAD"} on ${input.branchName}.`
-            : `Working tree is already clean on ${input.branchName}.`,
-        };
-      }
-
-      // Push branch to the repository's primary configured remote
-      const remoteName = await detectPrimaryRemote(input.worktreePath);
-      if (!remoteName) {
-        throw new VaelError(
-          "GIT_ERROR",
-          `Cannot push branch '${input.branchName}': no Git remote is configured for this repository.`,
-        );
-      }
-      await execGit(["push", "-u", remoteName, input.branchName], input.worktreePath, 120_000);
-
-      if (input.action === "push") {
-        return {
-          action: "push",
-          branchName: input.branchName,
-          committed,
-          commitSha,
-          pushed: true,
-          prUrl: null,
-          message: `Pushed branch ${input.branchName} to ${remoteName}.`,
-        };
-      }
-
-      // Create pull request via gh CLI
-      const title = input.prTitle?.trim() || input.commitMessage?.trim() || input.branchName;
-      const body =
-        input.prBody?.trim() || `Automated changes from Vael branch \`${input.branchName}\`.`;
-      const ghArgs = ["pr", "create", "--head", input.branchName, "--title", title, "--body", body];
-      if (input.draft) ghArgs.push("--draft");
-
-      try {
-        const { stdout } = await execFileAsync("gh", ghArgs, {
-          cwd: input.worktreePath,
-          timeout: 60_000,
-          env: { ...process.env, GH_PROMPT_DISABLED: "1" },
-        });
-        const stdoutLines = stdout
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        let prUrl: string | null = null;
-        for (let i = stdoutLines.length - 1; i >= 0; i -= 1) {
-          const candidate = stdoutLines[i] ?? "";
-          if (/^https?:\/\/\S+$/i.test(candidate)) {
-            prUrl = candidate;
-            break;
-          }
-        }
-        return {
-          action: "pr",
-          branchName: input.branchName,
-          committed,
-          commitSha,
-          pushed: true,
-          prUrl,
-          message: prUrl
-            ? `Created pull request: ${prUrl}`
-            : `Pushed ${input.branchName} and created pull request.`,
-        };
-      } catch (err) {
-        const e = err as Error & { stderr?: string };
-        const detail = (e.stderr ?? e.message ?? "").trim();
-        return {
-          action: "pr",
-          branchName: input.branchName,
-          committed,
-          commitSha,
-          pushed: true,
-          prUrl: null,
-          message: `Branch ${input.branchName} was pushed to ${remoteName}, but 'gh pr create' failed: ${detail.slice(0, 260)}`,
-        };
-      }
-    });
   }
 
   async reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {

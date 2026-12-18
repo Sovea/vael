@@ -1,21 +1,16 @@
 import { PatchDiff } from "@pierre/diffs/react";
-import type { MountGitStatus, ShipMountAction, TaskDiffFile, TaskRepoDiff } from "@vael/shared";
+import type { MountGitStatus, TaskDiffFile, TaskRepoDiff } from "@vael/shared";
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   Columns2,
-  ExternalLink,
   FileCode2,
   FileDiff,
   GitBranch,
-  GitCommitHorizontal,
-  GitPullRequest,
   RefreshCw,
   Rows2,
-  Upload,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -134,18 +129,10 @@ export function DiffInspectorDrawer({
 }) {
   const theme = useVaelStore((s) => s.theme);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
-  const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const diffFocusTarget = useVaelStore((s) => s.diffFocusTarget);
   const clearDiffFocusTarget = useVaelStore((s) => s.clearDiffFocusTarget);
   const [diffs, setDiffs] = useState<TaskRepoDiff[]>([]);
   const [statusesByMount, setStatusesByMount] = useState<Record<string, MountGitStatus>>({});
-  const [openShipMountId, setOpenShipMountId] = useState<string | null>(null);
-  const [commitMsgByMount, setCommitMsgByMount] = useState<Record<string, string>>({});
-  const [prTitleByMount, setPrTitleByMount] = useState<Record<string, string>>({});
-  const [shippingMountId, setShippingMountId] = useState<string | null>(null);
-  const [shipResultByMount, setShipResultByMount] = useState<
-    Record<string, { kind: "ok" | "error"; message: string; prUrl?: string | null }>
-  >({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">(uiPreferences.diffDefaultStyle);
@@ -181,7 +168,7 @@ export function DiffInspectorDrawer({
     try {
       const [diffRes, statusRes] = await Promise.all([
         vaelApi.getTaskDiff(taskId),
-        vaelApi.getTaskShipStatus(taskId),
+        vaelApi.getTaskGitStatus(taskId),
       ]);
       setDiffs(diffRes.diffs);
       const map: Record<string, MountGitStatus> = {};
@@ -195,42 +182,6 @@ export function DiffInspectorDrawer({
       setLoading(false);
     }
   }, [taskId]);
-
-  async function handleShip(repo: TaskRepoDiff, action: ShipMountAction) {
-    setShippingMountId(repo.mountId);
-    setShipResultByMount((prev) => {
-      const next = { ...prev };
-      delete next[repo.mountId];
-      return next;
-    });
-    try {
-      const { result } = await vaelApi.shipTaskMount(taskId, repo.mountId, {
-        action,
-        commitMessage: commitMsgByMount[repo.mountId]?.trim() || undefined,
-        prTitle: prTitleByMount[repo.mountId]?.trim() || undefined,
-        draft: false,
-      });
-      setShipResultByMount((prev) => ({
-        ...prev,
-        [repo.mountId]: {
-          kind: "ok",
-          message: result.message,
-          prUrl: result.prUrl,
-        },
-      }));
-      await Promise.all([load(), refreshTasks()]);
-    } catch (err) {
-      setShipResultByMount((prev) => ({
-        ...prev,
-        [repo.mountId]: {
-          kind: "error",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      }));
-    } finally {
-      setShippingMountId(null);
-    }
-  }
 
   useEffect(() => {
     if (refreshKey >= 0) {
@@ -368,9 +319,6 @@ export function DiffInspectorDrawer({
           diffs.map((repo) => {
             const isDirect = repo.mountKind === "direct";
             const gitStatus = statusesByMount[repo.mountId];
-            const shipOpen = !isDirect && openShipMountId === repo.mountId;
-            const shipResult = shipResultByMount[repo.mountId];
-            const isShipping = shippingMountId === repo.mountId;
 
             return (
               <div key={repo.mountId} className={styles.repoGroup}>
@@ -404,122 +352,17 @@ export function DiffInspectorDrawer({
                     )}
                   </div>
                   {!isDirect && (
-                    <div className={ui.row} style={{ gap: 8 }}>
-                      <span className={styles.stats}>
-                        <span className={styles.add}>+{repo.totalAdditions}</span>
-                        <span className={styles.del}>-{repo.totalDeletions}</span>
-                      </span>
-                      <button
-                        type="button"
-                        className={shipOpen ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                        style={{ padding: "3px 8px", fontSize: 11.5 }}
-                        onClick={() => setOpenShipMountId(shipOpen ? null : repo.mountId)}
-                      >
-                        <Upload size={11} /> Ship
-                      </button>
-                    </div>
+                    <span className={styles.stats}>
+                      <span className={styles.add}>+{repo.totalAdditions}</span>
+                      <span className={styles.del}>-{repo.totalDeletions}</span>
+                    </span>
                   )}
                 </div>
-
-                {shipOpen && (
-                  <div
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: "var(--radius-md)",
-                      border: "1px solid var(--border-subtle)",
-                      background: "var(--bg-surface)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
-                    <input
-                      className={ui.input}
-                      style={{ fontSize: 12, padding: "6px 9px" }}
-                      placeholder={`Commit message (e.g. feat(${repo.mountSlug}): ...)`}
-                      value={commitMsgByMount[repo.mountId] ?? ""}
-                      onChange={(e) =>
-                        setCommitMsgByMount((prev) => ({ ...prev, [repo.mountId]: e.target.value }))
-                      }
-                    />
-                    <input
-                      className={ui.input}
-                      style={{ fontSize: 12, padding: "6px 9px" }}
-                      placeholder="Optional PR title (defaults to commit message)"
-                      value={prTitleByMount[repo.mountId] ?? ""}
-                      onChange={(e) =>
-                        setPrTitleByMount((prev) => ({ ...prev, [repo.mountId]: e.target.value }))
-                      }
-                    />
-                    <div className={ui.row} style={{ gap: 6 }}>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        style={{ fontSize: 12, padding: "5px 10px" }}
-                        disabled={isShipping}
-                        onClick={() => void handleShip(repo, "commit")}
-                      >
-                        <GitCommitHorizontal size={12} /> Commit
-                      </button>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        style={{ fontSize: 12, padding: "5px 10px" }}
-                        disabled={isShipping}
-                        onClick={() => void handleShip(repo, "push")}
-                      >
-                        <Upload size={12} /> Push
-                      </button>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnPrimary}`}
-                        style={{ fontSize: 12, padding: "5px 10px" }}
-                        disabled={isShipping}
-                        onClick={() => void handleShip(repo, "pr")}
-                      >
-                        <GitPullRequest size={12} /> {isShipping ? "Shipping..." : "Push & PR"}
-                      </button>
-                    </div>
-                    {shipResult && (
-                      <div
-                        style={{
-                          fontSize: 12,
-                          color:
-                            shipResult.kind === "ok"
-                              ? "var(--status-active)"
-                              : "var(--status-failed)",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        {shipResult.kind === "ok" && <Check size={12} />}
-                        <span>{shipResult.message}</span>
-                        {shipResult.prUrl && (
-                          <a
-                            href={shipResult.prUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{
-                              color: "var(--brand-gold)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            Open PR <ExternalLink size={11} />
-                          </a>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 {isDirect ? (
                   <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
                     Mounted directly as a non-Git folder. Edits are written directly to disk;
-                    initialize Git to enable worktree isolation, diffs, and shipping.
+                    initialize Git to enable worktree isolation and diffs.
                   </div>
                 ) : repo.error ? (
                   <div

@@ -115,22 +115,6 @@
   font-size: 12px;
 }
 
-.briefCard {
-  border: 1px solid var(--border-subtle);
-  border-left: 2.5px solid var(--status-review);
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-.briefCard[data-stale="true"] {
-  border-left-color: var(--border-strong);
-}
-
 .tabBar {
   display: flex;
   align-items: stretch;

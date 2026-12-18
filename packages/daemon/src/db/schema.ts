@@ -96,7 +96,6 @@ export const tasks = sqliteTable("tasks", {
   preferredNodeId: text("preferred_node_id").references(() => nodes.id),
   defaultAgentId: text("default_agent_id"),
   defaultModel: text("default_model"),
-  reviewSummaryMd: text("review_summary_md"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   closedAt: integer("closed_at"),

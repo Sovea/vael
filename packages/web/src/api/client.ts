@@ -17,7 +17,6 @@ import type {
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
-  NodeShipMountResult,
   OrchestratorPreview,
   PendingPermissionRequest,
   PushStatus,
@@ -36,7 +35,6 @@ import type {
   RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
-  ShipMountInput,
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
@@ -505,16 +503,10 @@ export const vaelApi = {
       "DELETE",
       `/api/tasks/${encodeURIComponent(taskId)}/terminals/${encodeURIComponent(sessionId)}`,
     ),
-  getTaskShipStatus: (taskId: string) =>
+  getTaskGitStatus: (taskId: string) =>
     apiFetch<{ statuses: MountGitStatus[] }>(
       "GET",
-      `/api/tasks/${encodeURIComponent(taskId)}/ship-status`,
-    ),
-  shipTaskMount: (taskId: string, mountId: string, input: ShipMountInput) =>
-    apiFetch<{ result: NodeShipMountResult }>(
-      "POST",
-      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(mountId)}/ship`,
-      input,
+      `/api/tasks/${encodeURIComponent(taskId)}/git-status`,
     ),
   listPendingPermissions: (taskId?: string) =>
     apiFetch<{ permissions: PendingPermissionRequest[] }>(

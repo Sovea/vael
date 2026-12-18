@@ -143,7 +143,7 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
     expect(rootAgentsMd).toContain('cwdScope: "repos/<slug>"');
   });
 
-  it("runs full repo-less autonomous loop: MCP search -> mount -> suspend decision -> human resume -> repo-scoped worker -> ready_for_review", async () => {
+  it("runs full repo-less autonomous loop: MCP search -> mount -> suspend decision -> human resume -> repo-scoped worker -> turn completes", async () => {
     const webDir = path.join(reposRoot, "web-app");
     await initTempGitRepo(webDir, {
       "CLAUDE.md": "# Web Rules\n",
@@ -213,7 +213,7 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
         spawnedWorkerRunId = childRun.id;
         await cp.waitForRun(spawnedWorkerRunId);
 
-        // Publish check artifact & mark ready for review
+        // Publish check artifact
         const art = await callMcp(hub, token, "POST", "/api/mcp/artifacts", {
           kind: "check",
           title: "pnpm test",
@@ -222,15 +222,10 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
         });
         expect(art.status).toBe(201);
 
-        const ready = await callMcp(hub, token, "POST", "/api/mcp/mark-ready", {
-          reviewSummaryMd: "## Decision Brief\nImplemented HttpOnly cookie auth in `web-app`.",
-        });
-        expect(ready.status).toBe(200);
-
         await ctx.onEvent({
           kind: "finished",
           stopReason: "end_turn",
-          summary: "Completed implementation and submitted Decision Brief",
+          summary: "Implemented HttpOnly cookie auth in web-app",
         });
         return;
       }
@@ -283,13 +278,12 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
       path.join(dataDir, "tasks", created.id, "workspace", "repos", "web-app"),
     );
 
-    // Verify task landed in ready_for_review with Decision Brief & check artifact
+    // Verify the resumed turn completed, published its check, and handed control back
+    expect(cp.getRun(responded.resumedRun?.id ?? "").status).toBe("completed");
     const finalTask = cp.getTask(created.id);
-    expect(finalTask.status).toBe("ready_for_review");
-    expect(finalTask.reviewSummaryMd).toContain("HttpOnly cookie auth");
+    expect(finalTask.status).toBe("active");
     expect(finalTask.artifacts.some((a) => a.kind === "check" && a.status === "pass")).toBe(true);
-    expect(finalTask.artifacts.some((a) => a.kind === "brief")).toBe(true);
-    expect(cp.getInbox().readyForReview.map((t) => t.id)).toContain(created.id);
+    expect(cp.getInbox().needsDecision).toHaveLength(0);
   });
 
   it("preserves provider session and injects only cross-model delta events when switching models back and forth", async () => {

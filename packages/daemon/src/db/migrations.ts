@@ -505,6 +505,18 @@ DELETE FROM events
    );
 `,
   },
+  {
+    version: 22,
+    name: "022_remove_review_and_idle_statuses",
+    // The `vael_mark_ready` hand-off was removed: a finished turn already returns control to the
+    // human. Tasks parked in `ready_for_review` go back to `active`, and the brief column goes.
+    // `idle` was never written by the control plane (the UI derives it from `active`), so any
+    // stray rows are folded into `active` too.
+    sql: `
+UPDATE tasks SET status = 'active' WHERE status IN ('ready_for_review', 'idle');
+ALTER TABLE tasks DROP COLUMN review_summary_md;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

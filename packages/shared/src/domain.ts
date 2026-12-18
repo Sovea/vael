@@ -18,8 +18,6 @@ export type RepoMountKind = z.infer<typeof RepoMountKindSchema>;
 export const TaskStatusSchema = z.enum([
   "active",
   "needs_decision",
-  "ready_for_review",
-  "idle",
   "failed",
   "completed",
   "killed",
@@ -350,7 +348,6 @@ export const TaskRecordSchema = z.object({
   preferredNodeId: z.string().nullable(),
   defaultAgentId: z.string().nullable(),
   defaultModel: z.string().nullable(),
-  reviewSummaryMd: z.string().nullable(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
   closedAt: z.number().int().nullable(),

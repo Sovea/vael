@@ -198,15 +198,13 @@ function createProgram(): Command {
   // --- inbox (Attention-First view) ---
   program
     .command("inbox")
-    .description("Show the Attention-First Decision & Review Inbox")
+    .description("Show the Attention-First Decision Inbox")
     .action(async () => {
       const res = await getClient().request<{
         inbox: {
           needsDecision: TaskDetail[];
-          readyForReview: TaskDetail[];
           failed: TaskDetail[];
           active: TaskDetail[];
-          idle: TaskDetail[];
         };
       }>("GET", "/api/inbox");
       printOutput(res, () => {
@@ -223,7 +221,6 @@ function createProgram(): Command {
           }
         };
         printSection("NEEDS DECISION", inbox.needsDecision);
-        printSection("READY FOR REVIEW", inbox.readyForReview);
         printSection("FAILED", inbox.failed);
         printSection("ACTIVE", inbox.active);
       });

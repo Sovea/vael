@@ -680,22 +680,22 @@ describe("WorktreeManager", () => {
     );
   });
 
-  it("reports mount git status and ships commits and pushes to a local bare remote", async () => {
+  it("reports mount git status before and after committing and pushing", async () => {
     const bareRemote = path.join(tmpRoot, "remote.git");
     await mkdir(bareRemote, { recursive: true });
     await execGit(["init", "--bare", "-b", "main"], bareRemote);
 
-    const repoDir = path.join(tmpRoot, "repo-ship");
+    const repoDir = path.join(tmpRoot, "repo-status");
     await initTempGitRepo(repoDir, { "index.ts": "export const x = 1;\n" });
     await execGit(["remote", "add", "origin", bareRemote], repoDir);
     await execGit(["push", "-u", "origin", "main"], repoDir);
 
-    const taskId = "task_ship01";
+    const taskId = "task_status01";
     const mount = await manager.mountRepo({
       taskId,
-      repoId: "r_ship",
-      repoSlug: "ship",
-      mountSlug: "ship",
+      repoId: "r_status",
+      repoSlug: "status",
+      mountSlug: "status",
       sourceMode: "local",
       vcsKind: "git",
       baseStrategy: "remote_default",
@@ -705,7 +705,7 @@ describe("WorktreeManager", () => {
       defaultBranch: "main",
       fetchRemote: false,
       envCopyPatterns: [],
-      specMd: "Ship test",
+      specMd: "Git status test",
       portSlot: defaultPortSlot,
     });
 
@@ -715,7 +715,7 @@ describe("WorktreeManager", () => {
 
     const status = await manager.getMountGitStatus({
       mountId: "mnt_1",
-      mountSlug: "ship",
+      mountSlug: "status",
       nodeId: "node_local",
       mountKind: "worktree",
       worktreePath: mount.worktreePath,
@@ -740,66 +740,25 @@ describe("WorktreeManager", () => {
     });
     expect(missingStatus.error).toContain("not found");
 
-    // Push without commit message while dirty fails validation
-    await expect(
-      manager.shipMount({
-        mountId: "mnt_1",
-        repoId: "r_ship",
-        mountSlug: "ship",
-        mountKind: "worktree",
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        baseRef: mount.baseRef,
-        action: "push",
-        draft: false,
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-
-    // Commit action commits all changes
-    const commitRes = await manager.shipMount({
-      mountId: "mnt_1",
-      repoId: "r_ship",
-      mountSlug: "ship",
-      mountKind: "worktree",
-      worktreePath: mount.worktreePath,
-      branchName: mount.branchName,
-      baseRef: mount.baseRef,
-      action: "commit",
-      commitMessage: "feat: add staged and untracked files",
-      draft: false,
-    });
-    expect(commitRes.committed).toBe(true);
-    expect(commitRes.pushed).toBe(false);
-    expect(commitRes.commitSha).toBeTruthy();
-
-    // Second commit on clean tree reports committed: false
-    const cleanCommitRes = await manager.shipMount({
-      mountId: "mnt_1",
-      repoId: "r_ship",
-      mountSlug: "ship",
-      mountKind: "worktree",
-      worktreePath: mount.worktreePath,
-      branchName: mount.branchName,
-      baseRef: mount.baseRef,
-      action: "commit",
-      draft: false,
-    });
-    expect(cleanCommitRes.committed).toBe(false);
-
-    // Push to local bare remote succeeds
-    const pushRes = await manager.shipMount({
-      mountId: "mnt_1",
-      repoId: "r_ship",
-      mountSlug: "ship",
-      mountKind: "worktree",
-      worktreePath: mount.worktreePath,
-      branchName: mount.branchName,
-      baseRef: mount.baseRef,
-      action: "push",
-      draft: false,
-    });
-    expect(pushRes.pushed).toBe(true);
+    // Committing and pushing from the worktree is reflected in the status
+    await execGit(["add", "-A"], mount.worktreePath);
+    await execGit(["commit", "-m", "feat: add staged and untracked files"], mount.worktreePath);
+    await execGit(["push", "-u", "origin", mount.branchName], mount.worktreePath);
     expect(await hasGitRef(bareRemote, `refs/heads/${mount.branchName}`)).toBe(true);
+
+    const pushedStatus = await manager.getMountGitStatus({
+      mountId: "mnt_1",
+      mountSlug: "status",
+      nodeId: "node_local",
+      mountKind: "worktree",
+      worktreePath: mount.worktreePath,
+      branchName: mount.branchName,
+      baseRef: mount.baseRef,
+    });
+    expect(pushedStatus.dirtyFilesCount).toBe(0);
+    expect(pushedStatus.aheadCount).toBe(1);
+    expect(pushedStatus.hasUpstream).toBe(true);
+    expect(pushedStatus.error).toBeNull();
   });
 
   // Regression: porcelain output must not be trimmed, or a leading ' ' (unstaged) is lost.

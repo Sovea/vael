@@ -18,7 +18,6 @@ import {
   type NodeReattachRunRequest,
   type NodeReattachRunResult,
   type NodeReconcileRequest,
-  type NodeShipMountRequest,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -782,8 +781,6 @@ export class VaelNodeWsClient {
         return await this.localNode.getRepoDiff(params as NodeGetRepoDiffRequest);
       case "node.getMountGitStatus":
         return await this.localNode.getMountGitStatus(params as NodeGetMountGitStatusRequest);
-      case "node.shipMount":
-        return await this.localNode.shipMount(params as NodeShipMountRequest);
       case "node.listTaskFiles":
         return await this.localNode.listTaskFiles(
           params as import("@vael/shared").NodeListTaskFilesRequest,

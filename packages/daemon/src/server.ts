@@ -22,7 +22,6 @@ import {
   JsonRpcRequestSchema,
   type JsonRpcSuccessResponse,
   ListTaskFilesInputSchema,
-  MarkTaskReadyInputSchema,
   MountTaskRepoInputSchema,
   type NodeDescriptor,
   NodeDrainRequestSchema,
@@ -45,7 +44,6 @@ import {
   RespondPermissionInputSchema,
   RetargetTaskMountInputSchema,
   RewindRunInputSchema,
-  ShipMountInputSchema,
   StartAgentAuthInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
@@ -502,19 +500,9 @@ export class VaelServer {
       return c.json({ diffs });
     });
 
-    app.get("/api/tasks/:id/ship-status", async (c) => {
-      const statuses = await this.controlPlane.getTaskShipStatus(c.req.param("id"));
+    app.get("/api/tasks/:id/git-status", async (c) => {
+      const statuses = await this.controlPlane.getTaskGitStatus(c.req.param("id"));
       return c.json({ statuses });
-    });
-
-    app.post("/api/tasks/:id/mounts/:mountId/ship", async (c) => {
-      const body = ShipMountInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.shipTaskMount(
-        c.req.param("id"),
-        c.req.param("mountId"),
-        body,
-      );
-      return c.json({ result });
     });
 
     app.get("/api/permissions", (c) => {
@@ -662,12 +650,6 @@ export class VaelServer {
       const body = PublishArtifactInputSchema.parse(await c.req.json());
       const artifact = this.controlPlane.publishArtifact(c.req.param("id"), body);
       return c.json({ artifact }, 201);
-    });
-
-    app.post("/api/tasks/:id/ready", async (c) => {
-      const body = MarkTaskReadyInputSchema.parse(await c.req.json());
-      const task = this.controlPlane.markTaskReady(c.req.param("id"), body);
-      return c.json({ task });
     });
 
     // --- Run-Scoped MCP Bridge Endpoints (/api/mcp/*) ---
@@ -828,16 +810,6 @@ export class VaelServer {
         nodeId: claims.nodeId,
       });
       return c.json({ artifact }, 201);
-    });
-
-    app.post("/api/mcp/mark-ready", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const body = MarkTaskReadyInputSchema.parse(await c.req.json());
-      const task = this.controlPlane.markTaskReady(claims.taskId, body, {
-        runId: claims.runId,
-        nodeId: claims.nodeId,
-      });
-      return c.json({ task });
     });
 
     app.get("/api/mcp/attachments/:id", async (c) => {

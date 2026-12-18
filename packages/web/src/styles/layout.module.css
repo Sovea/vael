@@ -632,10 +632,6 @@
   background: var(--status-decision);
 }
 
-.taskDot[data-tone="review"] {
-  background: var(--status-review);
-}
-
 .taskDot[data-tone="active"] {
   background: var(--status-active);
 }

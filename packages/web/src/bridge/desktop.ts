@@ -8,11 +8,7 @@ export interface AuthLoopbackBridgePayload {
 
 export interface VaelDesktopBridge {
   readonly isElectron: boolean;
-  setTrayBadge(payload: {
-    activeCount: number;
-    needsDecisionCount: number;
-    readyReviewCount: number;
-  }): void;
+  setTrayBadge(payload: { activeCount: number; needsDecisionCount: number }): void;
   notify(payload: { title: string; body: string; taskId?: string }): void;
   openIde(payload: {
     worktreePath: string;

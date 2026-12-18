@@ -289,11 +289,6 @@ export const PublishArtifactInputSchema = z.object({
 });
 export type PublishArtifactInput = z.infer<typeof PublishArtifactInputSchema>;
 
-export const MarkTaskReadyInputSchema = z.object({
-  reviewSummaryMd: z.string().min(1),
-});
-export type MarkTaskReadyInput = z.infer<typeof MarkTaskReadyInputSchema>;
-
 // --- Normalized Agent Run Events (Isolates ACP v1/v2 & Mock Wire Formats) ---
 
 /**
@@ -646,18 +641,6 @@ export const RespondPermissionInputSchema = z.object({
 });
 export type RespondPermissionInput = z.infer<typeof RespondPermissionInputSchema>;
 
-export const ShipMountActionSchema = z.enum(["commit", "push", "pr"]);
-export type ShipMountAction = z.infer<typeof ShipMountActionSchema>;
-
-export const ShipMountInputSchema = z.object({
-  action: ShipMountActionSchema,
-  commitMessage: z.string().max(500).optional(),
-  prTitle: z.string().max(200).optional(),
-  prBody: z.string().max(8000).optional(),
-  draft: z.boolean().default(false),
-});
-export type ShipMountInput = z.infer<typeof ShipMountInputSchema>;
-
 export const NodeGetMountGitStatusRequestSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
@@ -668,33 +651,6 @@ export const NodeGetMountGitStatusRequestSchema = z.object({
   baseRef: z.string(),
 });
 export type NodeGetMountGitStatusRequest = z.infer<typeof NodeGetMountGitStatusRequestSchema>;
-
-export const NodeShipMountRequestSchema = z.object({
-  repoId: z.string(),
-  mountId: z.string(),
-  mountSlug: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
-  worktreePath: z.string(),
-  branchName: z.string(),
-  baseRef: z.string(),
-  action: ShipMountActionSchema,
-  commitMessage: z.string().optional(),
-  prTitle: z.string().optional(),
-  prBody: z.string().optional(),
-  draft: z.boolean().default(false),
-});
-export type NodeShipMountRequest = z.infer<typeof NodeShipMountRequestSchema>;
-
-export const NodeShipMountResultSchema = z.object({
-  action: ShipMountActionSchema,
-  branchName: z.string(),
-  committed: z.boolean(),
-  commitSha: z.string().nullable(),
-  pushed: z.boolean(),
-  prUrl: z.string().nullable(),
-  message: z.string(),
-});
-export type NodeShipMountResult = z.infer<typeof NodeShipMountResultSchema>;
 
 export const TaskFileEntrySchema = z.object({
   name: z.string(),
@@ -1001,7 +957,6 @@ export interface NodeExecutor {
   unmountRepo(input: NodeUnmountRepoRequest): Promise<void>;
   getRepoDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff>;
   getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;
-  shipMount?(input: NodeShipMountRequest): Promise<NodeShipMountResult>;
   listTaskFiles?(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult>;
   readTaskFile?(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult>;
   captureCheckpoint?(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult>;

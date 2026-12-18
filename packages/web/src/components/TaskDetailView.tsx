@@ -3420,22 +3420,13 @@ export function TaskDetailView({
                 <div className={styles.headerLifecycleGroup}>
                   <button
                     type="button"
-                    className={
-                      task.status === "ready_for_review"
-                        ? `${ui.btn} ${ui.btnPrimary}`
-                        : `${ui.btn} ${styles.headerApproveBtn}`
-                    }
+                    className={`${ui.btn} ${styles.headerApproveBtn}`}
                     title="Approve task and clean up worktrees"
                     aria-label="Approve and clean up"
                     disabled={closing}
                     onClick={() => void handleClose("completed")}
                   >
-                    <CheckCircle2
-                      size={14}
-                      color={
-                        task.status === "ready_for_review" ? "currentColor" : "var(--status-review)"
-                      }
-                    />
+                    <CheckCircle2 size={14} color="var(--status-review)" />
                     <span className={styles.headerBtnLabel}>Approve</span>
                   </button>
 
@@ -3519,19 +3510,8 @@ export function TaskDetailView({
             >
               <PanelRight size={14} />
               <span className={styles.headerBtnLabel}>Panel</span>
-              {inspectorTabs.length > 0 ? (
+              {inspectorTabs.length > 0 && (
                 <span className={ui.countPill}>{inspectorTabs.length}</span>
-              ) : (
-                task.status === "ready_for_review" && (
-                  <span
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: "50%",
-                      background: "var(--status-review)",
-                    }}
-                  />
-                )
               )}
             </button>
 
@@ -4101,7 +4081,7 @@ export function TaskDetailView({
                         onOpenInspectorTool("diff");
                       }}
                     >
-                      Open Diff & Ship
+                      Review diff
                     </button>
                     <button
                       type="button"
@@ -4850,7 +4830,7 @@ function MountedRepoChip({
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
-                    <PanelRight size={12} /> Inspect diff & ship
+                    <PanelRight size={12} /> Inspect diff
                   </span>
                 </button>
                 {!isClosed && (

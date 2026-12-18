@@ -1,28 +1,27 @@
-import {
-  type AgentCatalogEntry,
-  type AgentProbeResult,
-  type AgentProfile,
-  type AgentSetupProgress,
-  type AuthSessionState,
-  type GlobalSettings,
-  type GlobalSkillRecord,
-  type NodeRecord,
-  type PendingPermissionRequest,
-  type RelayAuthCallbackResult,
-  type RepoEdgeRecord,
-  type RepoStackRecord,
-  type RepoWithLocations,
-  type RespondAuthElicitationInput,
-  type RespondPermissionInput,
-  type RunRecord,
-  type RunStreamMessage,
-  type RunTranscript,
-  type StartAgentAuthInput,
-  stripMarkdownToPlainText,
-  type TaskDetail,
-  type TerminalSessionRecord,
-  type UpsertAgentProfileInput,
-  type VaelEvent,
+import type {
+  AgentCatalogEntry,
+  AgentProbeResult,
+  AgentProfile,
+  AgentSetupProgress,
+  AuthSessionState,
+  GlobalSettings,
+  GlobalSkillRecord,
+  NodeRecord,
+  PendingPermissionRequest,
+  RelayAuthCallbackResult,
+  RepoEdgeRecord,
+  RepoStackRecord,
+  RepoWithLocations,
+  RespondAuthElicitationInput,
+  RespondPermissionInput,
+  RunRecord,
+  RunStreamMessage,
+  RunTranscript,
+  StartAgentAuthInput,
+  TaskDetail,
+  TerminalSessionRecord,
+  UpsertAgentProfileInput,
+  VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
 import { buildWsAuthParams, vaelApi } from "../api/client.js";
@@ -65,14 +64,7 @@ export interface UiPreferences {
   terminalBottomHeight: number;
 }
 
-export type InspectorToolId =
-  | "brief"
-  | "diff"
-  | "files"
-  | "topology"
-  | "workspace"
-  | "activity"
-  | "terminal";
+export type InspectorToolId = "diff" | "files" | "topology" | "workspace" | "activity" | "terminal";
 
 export type InspectorPreviewPayload =
   | {
@@ -118,7 +110,6 @@ const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   "preferences",
 ]);
 const VALID_TOOLS = new Set<InspectorToolId>([
-  "brief",
   "diff",
   "files",
   "topology",
@@ -616,11 +607,6 @@ interface VaelStoreState {
   connectWebSocket: () => () => void;
 }
 
-function extractBriefPreview(markdown: unknown, maxLen = 140): string {
-  if (typeof markdown !== "string") return "";
-  return stripMarkdownToPlainText(markdown, maxLen);
-}
-
 function maybeNotifyUser(ev: VaelEvent): void {
   let title: string | null = null;
   let body = "";
@@ -628,11 +614,6 @@ function maybeNotifyUser(ev: VaelEvent): void {
   if (ev.type === "decision.requested") {
     title = "Vael — Decision Needed";
     body = String(ev.payload.title ?? "An agent needs your decision");
-  } else if (ev.type === "task.ready_for_review") {
-    title = "Vael — Ready for Review";
-    const taskTitle = String(ev.payload.title ?? "A task is ready for review");
-    const preview = extractBriefPreview(ev.payload.reviewSummaryMd);
-    body = preview ? `${taskTitle} — ${preview}` : taskTitle;
   } else if (ev.type === "run.failed") {
     title = "Vael — Run Failed";
     body = String(ev.payload.error ?? "An agent run encountered an error");
@@ -660,7 +641,6 @@ function syncTrayBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
   if (!desktop) return;
   desktop.setTrayBadge({
     needsDecisionCount,
-    readyReviewCount: tasks.filter((t) => t.status === "ready_for_review").length,
     activeCount: tasks.filter((t) => t.status === "active").length,
   });
 }
@@ -990,7 +970,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const summaryTasks = tasksRes.tasks;
       const priorityTask =
         summaryTasks.find((t) => t.status === "needs_decision") ??
-        summaryTasks.find((t) => t.status === "ready_for_review") ??
         summaryTasks.find((t) => t.status === "active") ??
         summaryTasks[0] ??
         null;
