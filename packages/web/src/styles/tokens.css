@@ -47,15 +47,15 @@
   --status-closed: #7a7770;
   --status-closed-bg: rgba(122, 119, 112, 0.12);
 
-  /* Inline reference tokens ($skill, @repo, @stack, /command) */
+  /* Inline reference tokens ($skill, @repo, @task, /command) */
   --ref-skill-fg: #ecc065;
   --ref-skill-hover: rgba(236, 192, 101, 0.11);
 
   --ref-repo-fg: #6bcb9c;
   --ref-repo-hover: rgba(107, 203, 156, 0.11);
 
-  --ref-stack-fg: #82b6f0;
-  --ref-stack-hover: rgba(130, 182, 240, 0.11);
+  --ref-task-fg: #82b6f0;
+  --ref-task-hover: rgba(130, 182, 240, 0.11);
 
   --ref-cmd-fg: #dbd5cb;
   --ref-cmd-bg: rgba(242, 239, 233, 0.065);
@@ -124,15 +124,15 @@
   --status-closed: #75726a;
   --status-closed-bg: rgba(117, 114, 106, 0.1);
 
-  /* Inline reference tokens ($skill, @repo, @stack, /command) */
+  /* Inline reference tokens ($skill, @repo, @task, /command) */
   --ref-skill-fg: #9c6208;
   --ref-skill-hover: rgba(156, 98, 8, 0.09);
 
   --ref-repo-fg: #1c6044;
   --ref-repo-hover: rgba(28, 96, 68, 0.09);
 
-  --ref-stack-fg: #25548a;
-  --ref-stack-hover: rgba(37, 84, 138, 0.09);
+  --ref-task-fg: #25548a;
+  --ref-task-hover: rgba(37, 84, 138, 0.09);
 
   --ref-cmd-fg: #3e3a33;
   --ref-cmd-bg: rgba(24, 24, 22, 0.06);

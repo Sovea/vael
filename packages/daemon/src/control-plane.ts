@@ -53,7 +53,6 @@ import type {
   RepoEdgeRecord,
   RepoRefsResult,
   RepoRelationKind,
-  RepoStackRecord,
   RepoWithLocations,
   RequestDecisionInput,
   RespondAuthElicitationInput,
@@ -78,7 +77,6 @@ import type {
   UpdateTaskInput,
   UpsertAgentProfileInput,
   UpsertRepoEdgeInput,
-  UpsertRepoStackInput,
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
@@ -466,21 +464,6 @@ export class VaelControlPlane {
     return this.services.repos.deleteRepoEdge(edgeId);
   }
 
-  listRepoStacks(): RepoStackRecord[] {
-    return this.services.repos.listRepoStacks();
-  }
-
-  upsertRepoStack(input: UpsertRepoStackInput, stackId?: string): RepoStackRecord {
-    return this.services.repos.upsertRepoStack(input, stackId);
-  }
-
-  deleteRepoStack(stackId: string): {
-    deleted: boolean;
-    id: string;
-  } {
-    return this.services.repos.deleteRepoStack(stackId);
-  }
-
   searchReposWithTopology(query?: string): {
     repos: Array<
       RepoWithLocations & {
@@ -494,7 +477,6 @@ export class VaelControlPlane {
         }>;
       }
     >;
-    stacks: RepoStackRecord[];
   } {
     return this.services.repos.searchReposWithTopology(query);
   }

@@ -210,30 +210,30 @@
 
 /* In-app task deep links & task ID inline references */
 .markdown :global([data-markdown="a"][data-vael-task-link="true"]) {
-  color: var(--ref-stack-fg);
+  color: var(--ref-task-fg);
   text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--ref-stack-fg) 45%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--ref-task-fg) 45%, transparent);
   text-underline-offset: 3px;
   border-radius: 4px;
   padding: 0 3px;
-  background: var(--ref-stack-hover);
+  background: var(--ref-task-hover);
   transition: background 130ms var(--ease-out);
 }
 
 .markdown :global([data-markdown="a"][data-vael-task-link="true"]:hover) {
-  background: color-mix(in srgb, var(--ref-stack-fg) 18%, transparent);
+  background: color-mix(in srgb, var(--ref-task-fg) 18%, transparent);
 }
 
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]) {
-  color: var(--ref-stack-fg);
-  background: var(--ref-stack-hover);
-  border: 1px solid color-mix(in srgb, var(--ref-stack-fg) 30%, transparent);
+  color: var(--ref-task-fg);
+  background: var(--ref-task-hover);
+  border: 1px solid color-mix(in srgb, var(--ref-task-fg) 30%, transparent);
   cursor: pointer;
   transition: background 130ms var(--ease-out);
 }
 
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]:hover) {
-  background: color-mix(in srgb, var(--ref-stack-fg) 18%, transparent);
+  background: color-mix(in srgb, var(--ref-task-fg) 18%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -10,7 +10,6 @@ import type {
   PendingPermissionRequest,
   RelayAuthCallbackResult,
   RepoEdgeRecord,
-  RepoStackRecord,
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
@@ -512,7 +511,6 @@ interface VaelStoreState {
   pendingPermissions: PendingPermissionRequest[];
   repos: RepoWithLocations[];
   repoEdges: RepoEdgeRecord[];
-  repoStacks: RepoStackRecord[];
   globalSkills: GlobalSkillRecord[];
   tasks: TaskDetail[];
   events: VaelEvent[];
@@ -679,7 +677,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   pendingPermissions: [],
   repos: [],
   repoEdges: [],
-  repoStacks: [],
   globalSkills: [],
   tasks: [],
   events: [],
@@ -1037,16 +1034,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.getSettings().catch(() => null),
         vaelApi.listRepos().catch(() => null),
         vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
-        vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
         vaelApi.listSkills().catch(() => ({ skills: [] })),
         vaelApi.listProfiles(false).catch(() => null),
         vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
-      ]).then(([settingsRes, reposRes, edgesRes, stacksRes, skillsRes, profilesRes, permsRes]) => {
+      ]).then(([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, permsRes]) => {
         set((s) => ({
           settings: settingsRes?.settings ?? s.settings,
           repos: reposRes?.repos ?? s.repos,
           repoEdges: edgesRes.edges,
-          repoStacks: stacksRes.stacks,
           globalSkills: skillsRes.skills,
           profiles: profilesRes?.profiles ?? s.profiles,
           pendingPermissions: permsRes.permissions,
@@ -1376,15 +1371,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async refreshRepos() {
-    const [reposRes, edgesRes, stacksRes] = await Promise.all([
+    const [reposRes, edgesRes] = await Promise.all([
       vaelApi.listRepos(),
       vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
-      vaelApi.listRepoStacks().catch(() => ({ stacks: [] })),
     ]);
     set({
       repos: reposRes.repos,
       repoEdges: edgesRes.edges,
-      repoStacks: stacksRes.stacks,
     });
   },
 

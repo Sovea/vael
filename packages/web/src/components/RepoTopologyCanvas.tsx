@@ -26,12 +26,10 @@ import type {
 } from "@vael/shared";
 import {
   ArrowRight,
-  BookmarkPlus,
   Check,
   Columns2,
   FolderGit2,
   GitBranch,
-  Layers,
   Link2,
   Maximize2,
   Play,
@@ -250,7 +248,6 @@ function TopologyCanvasInner({
 }) {
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
-  const repoStacks = useVaelStore((s) => s.repoStacks);
   const tasks = useVaelStore((s) => s.tasks);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
@@ -259,7 +256,6 @@ function TopologyCanvasInner({
   const { fitView } = useReactFlow();
 
   const [direction, setDirection] = useState<TopologyDirection>(mode === "task" ? "TB" : "LR");
-  const [activeStackId, setActiveStackId] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [pendingConnect, setPendingConnect] = useState<{
@@ -271,8 +267,6 @@ function TopologyCanvasInner({
   const [edgeNoteDraft, setEdgeNoteDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [mountingSlug, setMountingSlug] = useState<string | null>(null);
-  const [saveStackOpen, setSaveStackOpen] = useState(false);
-  const [stackNameDraft, setStackNameDraft] = useState("");
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
 
   const isTaskClosed = task ? task.status === "completed" || task.status === "killed" : false;
@@ -340,11 +334,7 @@ function TopologyCanvasInner({
     };
   }, [mode, repos, repoEdges, activeMounts]);
 
-  // Compute Stack Lens or Node Impact Trace highlighting
-  const activeStack = useMemo(
-    () => repoStacks.find((s) => s.id === activeStackId) ?? null,
-    [repoStacks, activeStackId],
-  );
+  // Compute Node Impact Trace highlighting
 
   const highlightSet = useMemo(() => {
     if (selectedNodeId) {
@@ -365,17 +355,8 @@ function TopologyCanvasInner({
         };
       }
     }
-    if (activeStack) {
-      const memberSet = new Set(activeStack.repoIds);
-      const internalEdges = new Set(
-        visibleEdges
-          .filter((e) => memberSet.has(e.sourceRepoId) && memberSet.has(e.targetRepoId))
-          .map((e) => e.id),
-      );
-      return { active: true, nodes: memberSet, edges: internalEdges };
-    }
     return { active: false, nodes: new Set<string>(), edges: new Set<string>() };
-  }, [selectedNodeId, selectedEdgeId, activeStack, visibleEdges]);
+  }, [selectedNodeId, selectedEdgeId, visibleEdges]);
 
   const handleQuickMount = useCallback(
     async (slug: string) => {
@@ -586,27 +567,6 @@ function TopologyCanvasInner({
     }
   }
 
-  async function handleSaveStackFromCanvas(e: React.FormEvent) {
-    e.preventDefault();
-    if (!task || activeMounts.length < 2 || !stackNameDraft.trim()) return;
-    setBusy(true);
-    try {
-      await vaelApi.upsertRepoStack({
-        name: stackNameDraft.trim(),
-        description: "",
-        repoRefs: activeMounts.map((m) => m.repoId),
-        sourceTaskId: task.id,
-      });
-      await refreshRepos();
-      setSaveStackOpen(false);
-      setStackNameDraft("");
-      setStatusFeedback("Saved Repo Stack");
-      setTimeout(() => setStatusFeedback(null), 2400);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const selectedRepo = selectedNodeId ? (repos.find((r) => r.id === selectedNodeId) ?? null) : null;
   const selectedEdge = selectedEdgeId
     ? (repoEdges.find((e) => e.id === selectedEdgeId) ?? null)
@@ -716,32 +676,15 @@ function TopologyCanvasInner({
             color="var(--border-subtle)"
           />
 
-          {/* Top-Left: Stack Lens (global) or Mounted Summary (task) */}
+          {/* Top-Left: Repo count (global) or Mounted Summary (task) */}
           <Panel position="top-left">
             <div className={styles.topLeftPanel}>
               {mode === "global" ? (
-                <>
-                  <button
-                    type="button"
-                    className={styles.lensPill}
-                    data-active={activeStackId === null ? "true" : "false"}
-                    onClick={() => setActiveStackId(null)}
-                  >
-                    All ({repos.length})
-                  </button>
-                  {repoStacks.map((stk) => (
-                    <button
-                      key={stk.id}
-                      type="button"
-                      className={styles.lensPill}
-                      data-active={activeStackId === stk.id ? "true" : "false"}
-                      onClick={() => setActiveStackId((prev) => (prev === stk.id ? null : stk.id))}
-                    >
-                      <Layers size={11} color="var(--brand-gold)" />
-                      <span>{stk.name}</span>
-                    </button>
-                  ))}
-                </>
+                <span className={styles.summaryBadge}>
+                  <span>
+                    {repos.length} repo{repos.length === 1 ? "" : "s"}
+                  </span>
+                </span>
               ) : (
                 <span className={styles.summaryBadge}>
                   <span className={styles.nodeDot} data-state="mounted" />
@@ -786,27 +729,6 @@ function TopologyCanvasInner({
                 <Maximize2 size={12} />
                 <span>Fit</span>
               </button>
-              {mode === "task" && activeMounts.length >= 2 && (
-                <button
-                  type="button"
-                  className={styles.toolBtn}
-                  title="Save mounted repos as a reusable stack"
-                  onClick={() => {
-                    setSaveStackOpen((open) => !open);
-                    if (!stackNameDraft) {
-                      setStackNameDraft(
-                        activeMounts
-                          .map((m) => m.mountSlug)
-                          .slice(0, 3)
-                          .join(" + "),
-                      );
-                    }
-                  }}
-                >
-                  <BookmarkPlus size={12} />
-                  <span>Stack</span>
-                </button>
-              )}
             </div>
           </Panel>
         </ReactFlow>
@@ -823,42 +745,6 @@ function TopologyCanvasInner({
             topology automatically.
           </div>
         )}
-
-      {/* Save Stack Inline Card inside Task Topology */}
-      {saveStackOpen && task && (
-        <form className={styles.inspectorBar} onSubmit={(e) => void handleSaveStackFromCanvas(e)}>
-          <div className={styles.inspectorHeader}>
-            <span className={ui.row} style={{ gap: 6, fontSize: 12.5, fontWeight: 600 }}>
-              <Layers size={13} color="var(--brand-gold)" /> Save mounted repos as Stack
-            </span>
-            <button
-              type="button"
-              className={styles.inspectorCloseBtn}
-              aria-label="Close"
-              onClick={() => setSaveStackOpen(false)}
-            >
-              <X size={13} />
-            </button>
-          </div>
-          <div className={ui.row} style={{ gap: 8 }}>
-            <input
-              className={ui.input}
-              style={{ flex: 1, padding: "6px 9px", fontSize: 12.5 }}
-              placeholder="Stack name (e.g. Orders Fullstack)"
-              value={stackNameDraft}
-              onChange={(e) => setStackNameDraft(e.target.value)}
-              required
-            />
-            <button
-              type="submit"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              disabled={busy || !stackNameDraft.trim()}
-            >
-              Save
-            </button>
-          </div>
-        </form>
-      )}
 
       {/* Drag-to-Connect Relation Creator Card */}
       {pendingConnect && pendingSrcRepo && pendingTgtRepo && (

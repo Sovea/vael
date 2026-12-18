@@ -77,17 +77,6 @@ export const repoEdges = sqliteTable(
   ],
 );
 
-export const repoStacks = sqliteTable("repo_stacks", {
-  id: text("id").primaryKey(),
-  slug: text("slug").notNull().unique(),
-  name: text("name").notNull(),
-  description: text("description").notNull().default(""),
-  repoIdsJson: text("repo_ids_json").notNull().default("[]"),
-  sourceTaskId: text("source_task_id").references(() => tasks.id, { onDelete: "set null" }),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-});
-
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),

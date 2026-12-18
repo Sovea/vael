@@ -26,7 +26,6 @@ import type {
   RelayAuthCallbackResult,
   RepoEdgeRecord,
   RepoRefsResult,
-  RepoStackRecord,
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
@@ -45,7 +44,6 @@ import type {
   UpdateRepoInput,
   UpsertAgentProfileInput,
   UpsertRepoEdgeInput,
-  UpsertRepoStackInput,
   VaelEvent,
 } from "@vael/shared";
 
@@ -373,20 +371,6 @@ export const vaelApi = {
     apiFetch<{ deleted: boolean; id: string }>(
       "DELETE",
       `/api/repo-edges/${encodeURIComponent(edgeId)}`,
-    ),
-  listRepoStacks: () => apiFetch<{ stacks: RepoStackRecord[] }>("GET", "/api/repo-stacks"),
-  upsertRepoStack: (input: UpsertRepoStackInput) =>
-    apiFetch<{ stack: RepoStackRecord }>("POST", "/api/repo-stacks", input),
-  updateRepoStack: (stackId: string, input: UpsertRepoStackInput) =>
-    apiFetch<{ stack: RepoStackRecord }>(
-      "PATCH",
-      `/api/repo-stacks/${encodeURIComponent(stackId)}`,
-      input,
-    ),
-  deleteRepoStack: (stackId: string) =>
-    apiFetch<{ deleted: boolean; id: string }>(
-      "DELETE",
-      `/api/repo-stacks/${encodeURIComponent(stackId)}`,
     ),
   browseDirectory: (input?: { nodeId?: string; path?: string; showHidden?: boolean }) =>
     apiFetch<BrowseDirectoryResult>("POST", "/api/fs/browse", input ?? {}),

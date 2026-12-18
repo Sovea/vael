@@ -859,28 +859,6 @@ export const UpsertRepoEdgeInputSchema = z.object({
 });
 export type UpsertRepoEdgeInput = z.infer<typeof UpsertRepoEdgeInputSchema>;
 
-export const RepoStackRecordSchema = z.object({
-  id: z.string(),
-  slug: z.string(),
-  name: z.string(),
-  description: z.string().default(""),
-  repoIds: z.array(z.string()).default([]),
-  repoSlugs: z.array(z.string()).default([]),
-  sourceTaskId: z.string().nullable().optional(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-});
-export type RepoStackRecord = z.infer<typeof RepoStackRecordSchema>;
-
-export const UpsertRepoStackInputSchema = z.object({
-  name: z.string().min(1).max(80),
-  slug: z.string().min(1).max(64).optional(),
-  description: z.string().max(400).default(""),
-  repoRefs: z.array(z.string().min(1)).min(1),
-  sourceTaskId: z.string().optional(),
-});
-export type UpsertRepoStackInput = z.infer<typeof UpsertRepoStackInputSchema>;
-
 export const CrossRepoContractHintSchema = z.object({
   sourceSlug: z.string(),
   targetSlug: z.string(),

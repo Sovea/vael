@@ -2,12 +2,11 @@ import type {
   AgentSlashCommand,
   DiscoveredSkill,
   GlobalSkillRecord,
-  RepoStackRecord,
   RepoWithLocations,
   TaskRepoRecord,
 } from "@vael/shared";
 
-export type PromptReferenceKind = "skill" | "repo" | "stack" | "command" | "task";
+export type PromptReferenceKind = "skill" | "repo" | "command" | "task";
 
 export interface PromptTextSegment {
   kind: "text";
@@ -36,7 +35,6 @@ export type PromptSegment = PromptTextSegment | PromptReferenceSegment;
 export interface PromptReferenceCatalog {
   mountedRepos?: TaskRepoRecord[];
   repos?: RepoWithLocations[];
-  repoStacks?: RepoStackRecord[];
   globalSkills?: GlobalSkillRecord[];
   tasks?: Array<{ id: string; title: string; status: string }>;
   slashCommands?: AgentSlashCommand[];
@@ -54,7 +52,7 @@ const DEFAULT_BUILTIN_COMMANDS: Array<{ name: string; description: string }> = [
 
 /**
  * Tokenizes a user prompt into plain text and strictly verified inline references
- * (`$skill`, `@repo`, `@stack`, `/command`). Unknown `$ENV_VAR`, emails, or file paths
+ * (`$skill`, `@repo`, `@task`, `/command`). Unknown `$ENV_VAR`, emails, or file paths
  * stay plain text to prevent false-positive highlighting.
  */
 export function tokenizePromptReferences(
@@ -92,11 +90,6 @@ export function tokenizePromptReferences(
   const globalSkillMap = new Map<string, GlobalSkillRecord>();
   for (const gs of catalog.globalSkills ?? []) {
     globalSkillMap.set(gs.name.toLowerCase(), gs);
-  }
-
-  const stackMap = new Map<string, RepoStackRecord>();
-  for (const stk of catalog.repoStacks ?? []) {
-    stackMap.set(stk.slug.toLowerCase(), stk);
   }
 
   const repoMap = new Map<string, RepoWithLocations>();
@@ -202,52 +195,35 @@ export function tokenizePromptReferences(
       if (charBefore && /[a-zA-Z0-9._%+-]/.test(charBefore)) {
         continue;
       }
-      const stack = stackMap.get(lower);
-      if (stack) {
+      const repo = repoMap.get(lower);
+      const isMounted = mountedSlugSet.has(lower);
+      if (repo || isMounted) {
+        const slug = repo?.slug ?? trimmedBody;
         resolved = {
-          kind: "stack",
+          kind: "repo",
           start: startIdx,
           raw,
           sigil: "@",
           name: trimmedBody,
-          label: stack.slug,
-          tooltip:
-            stack.repoSlugs.length > 0
-              ? `Repo stack · ${stack.repoSlugs.join(", ")}`
-              : stack.description || stack.name,
+          label: slug,
+          tooltip: repo?.summary || (isMounted ? `Mounted at repos/${slug}` : `Repository ${slug}`),
+          mountedRepoSlug: isMounted ? slug : undefined,
         };
-      } else {
-        const repo = repoMap.get(lower);
-        const isMounted = mountedSlugSet.has(lower);
-        if (repo || isMounted) {
-          const slug = repo?.slug ?? trimmedBody;
-          resolved = {
-            kind: "repo",
-            start: startIdx,
-            raw,
-            sigil: "@",
-            name: trimmedBody,
-            label: slug,
-            tooltip:
-              repo?.summary || (isMounted ? `Mounted at repos/${slug}` : `Repository ${slug}`),
-            mountedRepoSlug: isMounted ? slug : undefined,
-          };
-        } else if (/^tsk_\d{8}_[a-z0-9]{6,16}$/i.test(trimmedBody)) {
-          const matchedTask = taskMap.get(lower);
-          const taskId = matchedTask?.id ?? trimmedBody;
-          resolved = {
-            kind: "task",
-            start: startIdx,
-            raw,
-            sigil: "@",
-            name: matchedTask ? matchedTask.title : trimmedBody,
-            label: matchedTask ? matchedTask.title : trimmedBody,
-            tooltip: matchedTask
-              ? `Task: ${matchedTask.title} (${matchedTask.id} · ${matchedTask.status})`
-              : `Task ${taskId}`,
-            taskId,
-          };
-        }
+      } else if (/^tsk_\d{8}_[a-z0-9]{6,16}$/i.test(trimmedBody)) {
+        const matchedTask = taskMap.get(lower);
+        const taskId = matchedTask?.id ?? trimmedBody;
+        resolved = {
+          kind: "task",
+          start: startIdx,
+          raw,
+          sigil: "@",
+          name: matchedTask ? matchedTask.title : trimmedBody,
+          label: matchedTask ? matchedTask.title : trimmedBody,
+          tooltip: matchedTask
+            ? `Task: ${matchedTask.title} (${matchedTask.id} · ${matchedTask.status})`
+            : `Task ${taskId}`,
+          taskId,
+        };
       }
     } else if (sigil === "/") {
       // Only treat /command as a slash command at the start of the prompt or a new line

@@ -517,6 +517,15 @@ UPDATE tasks SET status = 'active' WHERE status IN ('ready_for_review', 'idle');
 ALTER TABLE tasks DROP COLUMN review_summary_md;
 `,
   },
+  {
+    version: 23,
+    name: "023_drop_repo_stacks",
+    // Repo Stacks (hand-curated repo groups) were removed: repos that change together are already
+    // learned automatically as `co_changes_with` edges.
+    sql: `
+DROP TABLE IF EXISTS repo_stacks;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

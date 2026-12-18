@@ -7,7 +7,6 @@ import {
   Folder,
   FolderGit2,
   FolderPlus,
-  Layers,
   ListFilter,
   Moon,
   PanelLeft,
@@ -46,11 +45,7 @@ function isTaskWorking(task: TaskDetail): boolean {
   return task.runs.some((r) => r.status === "running" || r.status === "starting");
 }
 
-type SidebarScopeFilter =
-  | { kind: "all" }
-  | { kind: "repoless" }
-  | { kind: "repo"; slug: string }
-  | { kind: "stack"; stackId: string };
+type SidebarScopeFilter = { kind: "all" } | { kind: "repoless" } | { kind: "repo"; slug: string };
 
 const ARCHIVE_PAGE_SIZE = 20;
 
@@ -82,18 +77,6 @@ function getTaskMountSlugs(task: TaskDetail): string[] {
     if (!seen.has(m.mountSlug)) {
       seen.add(m.mountSlug);
       out.push(m.mountSlug);
-    }
-  }
-  return out;
-}
-
-function getTaskRepoIds(task: TaskDetail): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const m of getRelevantMounts(task)) {
-    if (!seen.has(m.repoId)) {
-      seen.add(m.repoId);
-      out.push(m.repoId);
     }
   }
   return out;
@@ -158,7 +141,6 @@ export function App() {
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const tasks = useVaelStore((s) => s.tasks);
   const repos = useVaelStore((s) => s.repos);
-  const repoStacks = useVaelStore((s) => s.repoStacks);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
@@ -218,17 +200,12 @@ export function App() {
     return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
   }, [selectTask]);
 
-  // Reset scope filter if the selected repo or stack was removed
+  // Reset scope filter if the selected repo was removed
   useEffect(() => {
     if (scopeFilter.kind === "repo" && !repos.some((r) => r.slug === scopeFilter.slug)) {
       setScopeFilter({ kind: "all" });
-    } else if (
-      scopeFilter.kind === "stack" &&
-      !repoStacks.some((st) => st.id === scopeFilter.stackId)
-    ) {
-      setScopeFilter({ kind: "all" });
     }
-  }, [repos, repoStacks, scopeFilter]);
+  }, [repos, scopeFilter]);
 
   const userSidebarCollapsed = uiPreferences.sidebarCollapsed;
   const desktopSidebarCollapsed = userSidebarCollapsed || autoCollapsedForInspector;
@@ -302,16 +279,9 @@ export function App() {
         openNewTaskDraftWithRepos([scopeFilter.slug]);
         return;
       }
-      if (scopeFilter.kind === "stack") {
-        const stack = repoStacks.find((st) => st.id === scopeFilter.stackId);
-        if (stack && stack.repoSlugs.length > 0) {
-          openNewTaskDraftWithRepos(stack.repoSlugs);
-          return;
-        }
-      }
       openNewTaskDraft();
     };
-  }, [openNewTaskDraft, openNewTaskDraftWithRepos, repoStacks, scopeFilter, isNarrowViewport]);
+  }, [openNewTaskDraft, openNewTaskDraftWithRepos, scopeFilter, isNarrowViewport]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K -> Command Palette, Cmd/Ctrl+B -> Toggle sidebar, Cmd/Ctrl+N -> New task
   useEffect(() => {
@@ -376,21 +346,6 @@ export function App() {
     return map;
   }, [openTasksAll]);
 
-  const stackTaskCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const stack of repoStacks) {
-      const idSet = new Set(stack.repoIds);
-      let count = 0;
-      for (const t of openTasksAll) {
-        if (getTaskRepoIds(t).some((id) => idSet.has(id))) {
-          count += 1;
-        }
-      }
-      map.set(stack.id, count);
-    }
-    return map;
-  }, [openTasksAll, repoStacks]);
-
   const repolessOpenCount = useMemo(
     () => openTasksAll.filter((t) => getTaskMountSlugs(t).length === 0).length,
     [openTasksAll],
@@ -401,21 +356,12 @@ export function App() {
   const hasActiveFilter = scopeFilter.kind !== "all" || normalizedSearch.length > 0;
 
   const filteredTasks = useMemo(() => {
-    const activeStack =
-      scopeFilter.kind === "stack"
-        ? repoStacks.find((st) => st.id === scopeFilter.stackId)
-        : undefined;
-    const activeStackRepoIds = activeStack ? new Set(activeStack.repoIds) : null;
-
     return tasks.filter((t) => {
       const slugs = getTaskMountSlugs(t);
       if (scopeFilter.kind === "repoless" && slugs.length > 0) {
         return false;
       }
       if (scopeFilter.kind === "repo" && !slugs.includes(scopeFilter.slug)) {
-        return false;
-      }
-      if (activeStackRepoIds && !getTaskRepoIds(t).some((id) => activeStackRepoIds.has(id))) {
         return false;
       }
 
@@ -427,7 +373,7 @@ export function App() {
 
       return true;
     });
-  }, [tasks, scopeFilter, repoStacks, normalizedSearch]);
+  }, [tasks, scopeFilter, normalizedSearch]);
 
   const needsDecisionTasks = useMemo(
     () => filteredTasks.filter((t) => t.status === "needs_decision"),
@@ -512,12 +458,8 @@ export function App() {
   const activeScopeChipLabel = useMemo(() => {
     if (scopeFilter.kind === "repoless") return "Repo-less";
     if (scopeFilter.kind === "repo") return scopeFilter.slug;
-    if (scopeFilter.kind === "stack") {
-      const stack = repoStacks.find((s) => s.id === scopeFilter.stackId);
-      return stack ? `Stack: ${stack.name}` : "Stack";
-    }
     return null;
-  }, [scopeFilter, repoStacks]);
+  }, [scopeFilter]);
 
   const configuredProviderCount = agents.filter((a) => a.configured && a.enabled).length;
   const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
@@ -871,42 +813,6 @@ export function App() {
                           </span>
                           <span className={ui.countPill}>{repolessOpenCount}</span>
                         </button>
-
-                        {repoStacks.length > 0 && (
-                          <>
-                            <span className={layout.filterSectionLabel} style={{ marginTop: 6 }}>
-                              Stacks
-                            </span>
-                            {repoStacks.map((st) => {
-                              const active =
-                                scopeFilter.kind === "stack" && scopeFilter.stackId === st.id;
-                              return (
-                                <button
-                                  key={st.id}
-                                  type="button"
-                                  className={layout.filterScopeItem}
-                                  data-active={active ? "true" : "false"}
-                                  onClick={() => {
-                                    setScopeFilter({ kind: "stack", stackId: st.id });
-                                    setFilterPopoverOpen(false);
-                                  }}
-                                >
-                                  <span className={layout.filterScopeItemLabel}>
-                                    <Layers
-                                      size={11}
-                                      color="var(--brand-gold)"
-                                      style={{ flexShrink: 0 }}
-                                    />
-                                    <span>{st.name}</span>
-                                  </span>
-                                  <span className={ui.countPill}>
-                                    {stackTaskCounts.get(st.id) ?? 0}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </>
-                        )}
 
                         {repos.length > 0 && (
                           <>

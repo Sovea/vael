@@ -24,7 +24,6 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowRightLeft,
-  BookmarkPlus,
   Brain,
   Check,
   CheckCircle2,
@@ -1539,7 +1538,6 @@ const RunTurn = memo(function RunTurn({
                   catalog={promptCatalog}
                   onOpenFile={(filePath) => onOpenFile({ path: filePath })}
                   onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                  onOpenTopology={() => onOpenInspectorTool("topology")}
                 />
               )}
               {(run.attachments?.length ?? 0) > 0 && (
@@ -1707,7 +1705,6 @@ const RunTurn = memo(function RunTurn({
                   catalog={promptCatalog}
                   onOpenFile={(filePath) => onOpenFile({ path: filePath })}
                   onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                  onOpenTopology={() => onOpenInspectorTool("topology")}
                 />
               </div>
             )}
@@ -1940,11 +1937,9 @@ export function TaskDetailView({
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
-  const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
   const repoEdges = useVaelStore((s) => s.repoEdges);
-  const repoStacks = useVaelStore((s) => s.repoStacks);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const runningTerminalCount = useVaelStore(
@@ -1956,12 +1951,11 @@ export function TaskDetailView({
     return {
       mountedRepos: task.mounts,
       repos,
-      repoStacks,
       tasks,
       globalSkills,
       slashCommands,
     };
-  }, [task.mounts, repos, repoStacks, tasks, globalSkills, agents]);
+  }, [task.mounts, repos, tasks, globalSkills, agents]);
 
   const [copiedTaskLink, setCopiedTaskLink] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -1982,11 +1976,6 @@ export function TaskDetailView({
     slug: string;
   } | null>(null);
   const [quickMountFetchRemote, setQuickMountFetchRemote] = useState(settings.fetchRemoteOnMount);
-  const [saveStackOpen, setSaveStackOpen] = useState(false);
-  const [stackNameDraft, setStackNameDraft] = useState("");
-  const [stackDescDraft, setStackDescDraft] = useState("");
-  const [savingStack, setSavingStack] = useState(false);
-  const [stackSavedMsg, setStackSavedMsg] = useState<string | null>(null);
   const [preferredCwdScope, setPreferredCwdScope] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [closeWarning, setCloseWarning] = useState<string | null>(null);
@@ -2643,22 +2632,6 @@ export function TaskDetailView({
     }
   }
 
-  async function handleMountStack(slugs: string[]) {
-    const mountedSet = new Set(activeMountSlugs);
-    const toMount = slugs.filter((s) => !mountedSet.has(s));
-    if (toMount.length === 0) return;
-    setQuickMountOpen(false);
-    for (const slug of toMount) {
-      setMountingSlug(slug);
-      try {
-        await vaelApi.mountRepo(task.id, { repoRef: slug });
-      } finally {
-        setMountingSlug(null);
-      }
-    }
-    await refreshTasks();
-  }
-
   async function handleUnmountRepo(mountSlug: string) {
     if (unmountingSlug) return;
     setUnmountingSlug(mountSlug);
@@ -2667,29 +2640,6 @@ export function TaskDetailView({
       await refreshTasks();
     } finally {
       setUnmountingSlug(null);
-    }
-  }
-
-  async function handleSaveStack(e: React.FormEvent) {
-    e.preventDefault();
-    const name = stackNameDraft.trim();
-    if (!name || activeMounts.length < 2) return;
-    setSavingStack(true);
-    try {
-      await vaelApi.upsertRepoStack({
-        name,
-        description: stackDescDraft.trim(),
-        repoRefs: activeMounts.map((m) => m.repoId),
-        sourceTaskId: task.id,
-      });
-      await refreshRepos();
-      setSaveStackOpen(false);
-      setStackNameDraft("");
-      setStackDescDraft("");
-      setStackSavedMsg(`Saved "${name}"`);
-      setTimeout(() => setStackSavedMsg(null), 2800);
-    } finally {
-      setSavingStack(false);
     }
   }
 
@@ -3718,7 +3668,7 @@ export function TaskDetailView({
                             <input
                               type="text"
                               className={ws.repoPickerSearchInput}
-                              placeholder="Search repos or stacks to mount..."
+                              placeholder="Search repos to mount..."
                               value={quickMountSearch}
                               onChange={(e) => setQuickMountSearch(e.target.value)}
                             />
@@ -3734,54 +3684,6 @@ export function TaskDetailView({
                             )}
                           </div>
                           <div className={ws.repoPickerScroll}>
-                            {repoStacks
-                              .filter(
-                                (stk) =>
-                                  stk.repoSlugs.length > 0 &&
-                                  (!quickMountSearch.trim() ||
-                                    stk.name
-                                      .toLowerCase()
-                                      .includes(quickMountSearch.trim().toLowerCase()) ||
-                                    stk.repoSlugs.some((s) =>
-                                      s
-                                        .toLowerCase()
-                                        .includes(quickMountSearch.trim().toLowerCase()),
-                                    )),
-                              )
-                              .map((stk) => {
-                                const unmountedCount = stk.repoSlugs.filter(
-                                  (s) => !activeMountSlugs.includes(s),
-                                ).length;
-                                return (
-                                  <button
-                                    key={stk.id}
-                                    type="button"
-                                    className={ws.repoPickerItem}
-                                    disabled={unmountedCount === 0 || Boolean(mountingSlug)}
-                                    onClick={() => void handleMountStack(stk.repoSlugs)}
-                                  >
-                                    <span className={ws.repoPickerItemText}>
-                                      <span className={ws.repoPickerItemName}>
-                                        <Layers
-                                          size={11}
-                                          color="var(--brand-gold)"
-                                          style={{ marginRight: 6, verticalAlign: "middle" }}
-                                        />
-                                        {stk.name}
-                                      </span>
-                                      <span className={`${ws.repoPickerItemSub} mono`}>
-                                        {stk.repoSlugs.join(" · ")}
-                                      </span>
-                                    </span>
-                                    {unmountedCount === 0 ? (
-                                      <Check size={12} color="var(--status-review)" />
-                                    ) : (
-                                      <span className={ws.mentionKindTag}>+{unmountedCount}</span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-
                             {repos
                               .filter(
                                 (r) =>
@@ -3862,81 +3764,6 @@ export function TaskDetailView({
                           </div>
                         </>
                       )}
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
-            )}
-
-            {/* Save Current Multi-Repo Assembly as Reusable Stack */}
-            {activeMounts.length >= 2 && (
-              <Popover.Root
-                open={saveStackOpen}
-                onOpenChange={(open) => {
-                  setSaveStackOpen(open);
-                  if (open && !stackNameDraft) {
-                    setStackNameDraft(activeMountSlugs.slice(0, 3).join(" + "));
-                  }
-                }}
-              >
-                <Popover.Trigger
-                  className={ws.stripActionBtn}
-                  title="Save mounted repos as a reusable stack"
-                >
-                  <BookmarkPlus size={12} />
-                  <span>{stackSavedMsg ?? "Save stack"}</span>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                    <Popover.Popup
-                      className={ws.repoPickerPopup}
-                      style={{ padding: 12, gap: 10 }}
-                      initialFocus={skipTouchInitialFocus}
-                    >
-                      <form
-                        onSubmit={(e) => void handleSaveStack(e)}
-                        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                      >
-                        <div style={{ fontSize: 12.5, fontWeight: 620 }}>
-                          Save as reusable Repo Stack
-                        </div>
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                          {activeMountSlugs.map((slug) => (
-                            <span key={slug} className={ui.monoChip}>
-                              {slug}
-                            </span>
-                          ))}
-                        </div>
-                        <input
-                          className={ui.input}
-                          placeholder="Stack name (e.g. Fullstack Checkout)"
-                          value={stackNameDraft}
-                          onChange={(e) => setStackNameDraft(e.target.value)}
-                          required
-                        />
-                        <input
-                          className={ui.input}
-                          placeholder="Short description (optional)"
-                          value={stackDescDraft}
-                          onChange={(e) => setStackDescDraft(e.target.value)}
-                        />
-                        <div className={ui.row} style={{ justifyContent: "flex-end" }}>
-                          <button
-                            type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            onClick={() => setSaveStackOpen(false)}
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="submit"
-                            className={`${ui.btn} ${ui.btnPrimary}`}
-                            disabled={savingStack || !stackNameDraft.trim()}
-                          >
-                            {savingStack ? "Saving..." : "Save stack"}
-                          </button>
-                        </div>
-                      </form>
                     </Popover.Popup>
                   </Popover.Positioner>
                 </Popover.Portal>

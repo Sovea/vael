@@ -117,15 +117,7 @@ export interface ChatComposerSubmitPayload {
 
 interface TriggerCandidate {
   section: string;
-  kind:
-    | "stack"
-    | "repo"
-    | "task"
-    | "profile"
-    | "vael_cmd"
-    | "acp_cmd"
-    | "repo_skill"
-    | "global_skill";
+  kind: "repo" | "task" | "profile" | "vael_cmd" | "acp_cmd" | "repo_skill" | "global_skill";
   key: string;
   token: string;
   title: string;
@@ -183,7 +175,6 @@ export function ChatComposer({
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
-  const repoStacks = useVaelStore((s) => s.repoStacks);
   const tasks = useVaelStore((s) => s.tasks);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const globalSkills = useVaelStore((s) => s.globalSkills);
@@ -561,12 +552,11 @@ export function ChatComposer({
     () => ({
       mountedRepos,
       repos,
-      repoStacks,
       tasks,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
     }),
-    [mountedRepos, repos, repoStacks, tasks, globalSkills, activeProvider?.commands],
+    [mountedRepos, repos, tasks, globalSkills, activeProvider?.commands],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -945,26 +935,6 @@ export function ChatComposer({
     }
 
     if (triggerState.trigger === "@") {
-      const stackItems: TriggerCandidate[] = repoStacks
-        .filter((stk) => stk.repoSlugs.length > 0)
-        .filter(
-          (stk) =>
-            !q ||
-            stk.slug.toLowerCase().includes(q) ||
-            stk.name.toLowerCase().includes(q) ||
-            stk.repoSlugs.some((s) => s.toLowerCase().includes(q)),
-        )
-        .map((stk) => ({
-          section: "Repo stacks",
-          kind: "stack",
-          key: `stack:${stk.id}`,
-          token: `@${stk.slug}`,
-          title: stk.name !== stk.slug ? `@${stk.slug} · ${stk.name}` : `@${stk.slug}`,
-          subtitle: stk.repoSlugs.join(" · "),
-          badge: `${stk.repoSlugs.length} repos`,
-          repoSlugs: stk.repoSlugs,
-        }));
-
       const repoItems: TriggerCandidate[] = repos
         .filter(
           (r) =>
@@ -1031,7 +1001,7 @@ export function ChatComposer({
           };
         });
 
-      return [...stackItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
+      return [...repoItems, ...taskItems, ...profileItems].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -1051,7 +1021,7 @@ export function ChatComposer({
         name: "mount",
         subtitle:
           mode === "draft"
-            ? "Pick repositories or stacks to pre-mount"
+            ? "Pick repositories to pre-mount"
             : "Mount another repository worktree into this task",
         action: "mount",
         available: mode === "draft" ? repos.length > 0 : Boolean(onOpenMountPicker),
@@ -1108,7 +1078,6 @@ export function ChatComposer({
     triggerState,
     mountedRepos,
     globalSkills,
-    repoStacks,
     repos,
     tasks,
     selectedTaskId,
@@ -1184,13 +1153,11 @@ export function ChatComposer({
     const refKind: PromptReferenceKind =
       candidate.kind === "repo_skill" || candidate.kind === "global_skill"
         ? "skill"
-        : candidate.kind === "stack"
-          ? "stack"
-          : candidate.kind === "repo"
-            ? "repo"
-            : candidate.kind === "task"
-              ? "task"
-              : "command";
+        : candidate.kind === "repo"
+          ? "repo"
+          : candidate.kind === "task"
+            ? "task"
+            : "command";
     const sigil = (candidate.token[0] ?? "$") as "$" | "@" | "/";
     const name =
       candidate.kind === "task" && candidate.taskTitle
@@ -1208,7 +1175,7 @@ export function ChatComposer({
           : candidate.subtitle,
     });
 
-    if ((candidate.kind === "stack" || candidate.kind === "repo") && candidate.repoSlugs) {
+    if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
         addInitialRepos(candidate.repoSlugs);
       } else if (mode === "reply") {
@@ -1346,18 +1313,6 @@ export function ChatComposer({
   }, []);
 
   const normalizedRepoSearch = repoSearch.trim().toLowerCase();
-  const filteredRepoStacks = useMemo(
-    () =>
-      repoStacks.filter(
-        (stk) =>
-          stk.repoSlugs.length > 0 &&
-          (!normalizedRepoSearch ||
-            stk.name.toLowerCase().includes(normalizedRepoSearch) ||
-            stk.slug.toLowerCase().includes(normalizedRepoSearch) ||
-            stk.repoSlugs.some((s) => s.toLowerCase().includes(normalizedRepoSearch))),
-      ),
-    [repoStacks, normalizedRepoSearch],
-  );
   const filteredReposForPicker = useMemo(
     () =>
       repos.filter(
@@ -1403,7 +1358,7 @@ export function ChatComposer({
               <span className={ws.mentionTriggerChar}>{triggerState.trigger}</span>
               <span>
                 {triggerState.trigger === "@"
-                  ? "Repos, stacks, tasks & presets"
+                  ? "Repos, tasks & presets"
                   : triggerState.trigger === "/"
                     ? "Commands & skills"
                     : "Skills"}
@@ -1420,7 +1375,7 @@ export function ChatComposer({
                 {triggerState.trigger === "@"
                   ? repos.length === 0 && tasks.length === 0
                     ? "No repositories or tasks yet."
-                    : "No matching repos, stacks, tasks, or presets."
+                    : "No matching repos, tasks, or presets."
                   : triggerState.trigger === "$"
                     ? "No skills found in mounted repos or ~/.agents/skills."
                     : "No matching commands or skills."}
@@ -1461,12 +1416,10 @@ export function ChatComposer({
                       }}
                     >
                       <span className={ws.mentionRowMain}>
-                        {cand.kind === "stack" ? (
-                          <Layers size={14} color="var(--ref-stack-fg)" />
-                        ) : cand.kind === "repo" ? (
+                        {cand.kind === "repo" ? (
                           <FolderGit2 size={14} color="var(--ref-repo-fg)" />
                         ) : cand.kind === "task" ? (
-                          <MessageSquare size={14} color="var(--ref-stack-fg)" />
+                          <MessageSquare size={14} color="var(--ref-task-fg)" />
                         ) : cand.kind === "profile" ||
                           cand.kind === "repo_skill" ||
                           cand.kind === "global_skill" ? (
@@ -2268,7 +2221,7 @@ export function ChatComposer({
               </Popover.Portal>
             </Popover.Root>
 
-            {/* Quiet Task Context Trigger: Auto repos / Repo Stacks (draft) or CWD scope (reply) */}
+            {/* Quiet Task Context Trigger: Auto repos (draft) or CWD scope (reply) */}
             {mode === "draft" && repos.length === 0 && (
               <button
                 type="button"
@@ -2308,7 +2261,7 @@ export function ChatComposer({
                         <input
                           type="text"
                           className={ws.repoPickerSearchInput}
-                          placeholder="Filter repos or stacks..."
+                          placeholder="Filter repos..."
                           value={repoSearch}
                           onChange={(e) => setRepoSearch(e.target.value)}
                         />
@@ -2325,44 +2278,6 @@ export function ChatComposer({
                       </div>
 
                       <div className={ws.repoPickerScroll}>
-                        {filteredRepoStacks.length > 0 && (
-                          <>
-                            <div className={ws.repoPickerSection}>
-                              <span>Repo stacks</span>
-                              <span className="mono">{filteredRepoStacks.length}</span>
-                            </div>
-                            {filteredRepoStacks.map((stk) => {
-                              const allPicked = stk.repoSlugs.every((s) =>
-                                selectedRepos.includes(s),
-                              );
-                              return (
-                                <button
-                                  key={stk.id}
-                                  type="button"
-                                  className={ws.repoPickerItem}
-                                  data-selected={allPicked ? "true" : "false"}
-                                  onClick={() => addInitialRepos(stk.repoSlugs)}
-                                >
-                                  <span className={ws.repoPickerItemText}>
-                                    <span className={ws.repoPickerItemName}>
-                                      <Layers
-                                        size={11}
-                                        color="var(--brand-gold)"
-                                        style={{ marginRight: 6, verticalAlign: "middle" }}
-                                      />
-                                      {stk.name}
-                                    </span>
-                                    <span className={`${ws.repoPickerItemSub} mono`}>
-                                      {stk.repoSlugs.join(" · ")}
-                                    </span>
-                                  </span>
-                                  {allPicked && <Check size={13} color="var(--brand-gold)" />}
-                                </button>
-                              );
-                            })}
-                          </>
-                        )}
-
                         {draftRelatedSuggestions.length > 0 && !normalizedRepoSearch && (
                           <>
                             <div className={ws.repoPickerSection}>

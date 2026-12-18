@@ -174,20 +174,12 @@
   background: var(--ref-repo-hover);
 }
 
-.vref[data-kind="stack"] {
-  color: var(--ref-stack-fg);
-}
-
-.vref[data-kind="stack"]:hover {
-  background: var(--ref-stack-hover);
-}
-
 .vref[data-kind="task"] {
-  color: var(--ref-stack-fg);
+  color: var(--ref-task-fg);
 }
 
 .vref[data-kind="task"]:hover {
-  background: var(--ref-stack-hover);
+  background: var(--ref-task-hover);
 }
 
 .vref[data-kind="command"] {

@@ -51,7 +51,6 @@ import {
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
   UpsertRepoEdgeInputSchema,
-  UpsertRepoStackInputSchema,
   VaelError,
   WaitRunsInputSchema,
 } from "@vael/shared";
@@ -422,7 +421,7 @@ export class VaelServer {
       return c.json(result);
     });
 
-    // --- M8: Repo Topology Edges & Reusable Stacks ---
+    // --- M8: Repo Topology Edges ---
     app.get("/api/repo-edges", (c) => {
       const repo = c.req.query("repo");
       return c.json({ edges: this.controlPlane.listRepoEdges(repo) });
@@ -436,27 +435,6 @@ export class VaelServer {
 
     app.delete("/api/repo-edges/:id", (c) => {
       const result = this.controlPlane.deleteRepoEdge(c.req.param("id"));
-      return c.json(result);
-    });
-
-    app.get("/api/repo-stacks", (c) => {
-      return c.json({ stacks: this.controlPlane.listRepoStacks() });
-    });
-
-    app.post("/api/repo-stacks", async (c) => {
-      const body = UpsertRepoStackInputSchema.parse(await c.req.json());
-      const stack = this.controlPlane.upsertRepoStack(body);
-      return c.json({ stack }, 201);
-    });
-
-    app.patch("/api/repo-stacks/:id", async (c) => {
-      const body = UpsertRepoStackInputSchema.parse(await c.req.json());
-      const stack = this.controlPlane.upsertRepoStack(body, c.req.param("id"));
-      return c.json({ stack });
-    });
-
-    app.delete("/api/repo-stacks/:id", (c) => {
-      const result = this.controlPlane.deleteRepoStack(c.req.param("id"));
       return c.json(result);
     });
 

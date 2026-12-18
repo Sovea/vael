@@ -131,25 +131,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
       const remounted = await cp.mountTaskRepoDetailed(task1.id, { repoRef: "orders-api" });
       expect(remounted.mount.status).toBe("mounted");
 
-      // 4) Save the task's mounted repos as a reusable Repo Stack via REST API
-      const createStackRes = await fetch(`${baseUrl}/api/repo-stacks`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: "Orders Fullstack",
-          description: "API + SDK bundle",
-          repoRefs: ["orders-api", "orders-sdk"],
-          sourceTaskId: task1.id,
-        }),
-      });
-      expect(createStackRes.status).toBe(201);
-      const { stack } = (await createStackRes.json()) as {
-        stack: { id: string; slug: string; repoSlugs: string[] };
-      };
-      expect(stack.slug).toBe("orders-fullstack");
-      expect(stack.repoSlugs).toEqual(["orders-api", "orders-sdk"]);
-
-      // 5) Complete Task 1 -> automatically records co_changes_with weight=1
+      // 4) Complete Task 1 -> automatically records co_changes_with weight=1
       await cp.closeTask(task1.id, { mode: "completed", deleteBranches: true, force: true });
       const edgesAfterT1 = cp.listRepoEdges();
       const coChange1 = edgesAfterT1.find(
@@ -161,7 +143,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
       expect(coChange1?.weight).toBe(1);
       expect(coChange1?.lastSeenTaskId).toBe(task1.id);
 
-      // 6) Complete Task 2 on the same pair -> increments co_changes_with weight=2
+      // 5) Complete Task 2 on the same pair -> increments co_changes_with weight=2
       const task2 = await cp.createTask({ title: "Second coordinated orders release" });
       await cp.mountTaskRepoDetailed(task2.id, { repoRef: "orders-sdk" });
       await cp.mountTaskRepoDetailed(task2.id, { repoRef: "orders-api" });
@@ -187,9 +169,8 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
         note: "Storefront imports @acme/orders-sdk client",
       });
 
-      // 7) Verify enriched topology search returned to MCP `vael_search_repos`
+      // 6) Verify enriched topology search returned to MCP `vael_search_repos`
       const topology = cp.searchReposWithTopology();
-      expect(topology.stacks).toHaveLength(1);
       const sdkEntry = topology.repos.find((r) => r.slug === "orders-sdk");
       expect(sdkEntry?.relatedRepos).toEqual(
         expect.arrayContaining([
@@ -212,14 +193,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
         ]),
       );
 
-      // 8) Clean up stack & edge via DELETE REST APIs
-      const delStackRes = await fetch(`${baseUrl}/api/repo-stacks/${stack.id}`, {
-        method: "DELETE",
-      });
-      expect(delStackRes.status).toBe(200);
-      expect(cp.listRepoStacks()).toHaveLength(0);
-
-      // 9) Verify /api/skills endpoint returns valid structure & discoverGlobalSkills scans SKILL.md frontmatter
+      // 7) Verify /api/skills endpoint returns valid structure & discoverGlobalSkills scans SKILL.md frontmatter
       const skillsRes = await fetch(`${baseUrl}/api/skills`);
       expect(skillsRes.status).toBe(200);
       const skillsPayload = (await skillsRes.json()) as { skills: unknown[] };

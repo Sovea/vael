@@ -10,16 +10,14 @@ import type {
   RepoEdgeRecord,
   RepoRecord,
   RepoRelationKind,
-  RepoStackRecord,
   RepoVcsKind,
   RepoWithLocations,
   UpdateRepoInput,
   UpsertRepoEdgeInput,
-  UpsertRepoStackInput,
 } from "@vael/shared";
 import { createPrefixedId, slugify, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
-import { nodeRepos, repoEdges, repoStacks, repos, taskRepos } from "../db/index.js";
+import { nodeRepos, repoEdges, repos, taskRepos } from "../db/index.js";
 import { ControlPlaneService } from "./base.js";
 import { normalizeRemoteUrl, parseJsonArray } from "./support.js";
 
@@ -323,7 +321,7 @@ export class RepoService extends ControlPlaneService {
       });
   }
 
-  // --- M8: Repo Topology Edges & Reusable Repo Stacks ---
+  // --- M8: Repo Topology Edges ---
 
   private resolveRepoByRef(repoRef: string): typeof repos.$inferSelect {
     const trimmed = repoRef.trim();
@@ -548,122 +546,6 @@ export class RepoService extends ControlPlaneService {
       }));
   }
 
-  listRepoStacks(): RepoStackRecord[] {
-    const allRepos = this.ctx.db.select().from(repos).all();
-    const slugById = new Map(allRepos.map((r) => [r.id, r.slug]));
-    const rows = this.ctx.db.select().from(repoStacks).orderBy(asc(repoStacks.name)).all();
-
-    return rows.map((row) => {
-      const repoIds = parseJsonArray(row.repoIdsJson).filter((id) => slugById.has(id));
-      const repoSlugs = repoIds
-        .map((id) => slugById.get(id))
-        .filter((s): s is string => Boolean(s));
-      return {
-        id: row.id,
-        slug: row.slug,
-        name: row.name,
-        description: row.description,
-        repoIds,
-        repoSlugs,
-        sourceTaskId: row.sourceTaskId ?? null,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
-    });
-  }
-
-  upsertRepoStack(input: UpsertRepoStackInput, stackId?: string): RepoStackRecord {
-    const resolvedRepos = input.repoRefs.map((ref) => this.resolveRepoByRef(ref));
-    const uniqueRepoIds = Array.from(new Set(resolvedRepos.map((r) => r.id)));
-    if (uniqueRepoIds.length === 0) {
-      throw new VaelError(
-        "VALIDATION_ERROR",
-        "A repo stack requires at least one valid repository",
-      );
-    }
-
-    const now = Date.now();
-    const baseSlug = slugify(input.slug ?? input.name);
-    let targetId = stackId ?? "";
-
-    this.ctx.uow.run(() => {
-      if (stackId) {
-        const existing = this.ctx.db
-          .select()
-          .from(repoStacks)
-          .where(eq(repoStacks.id, stackId))
-          .get();
-        if (!existing) {
-          throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
-        }
-        this.ctx.db
-          .update(repoStacks)
-          .set({
-            slug: baseSlug,
-            name: input.name.trim(),
-            description: input.description.trim(),
-            repoIdsJson: JSON.stringify(uniqueRepoIds),
-            updatedAt: now,
-          })
-          .where(eq(repoStacks.id, stackId))
-          .run();
-      } else {
-        let candidateSlug = baseSlug;
-        let suffix = 2;
-        while (
-          this.ctx.db.select().from(repoStacks).where(eq(repoStacks.slug, candidateSlug)).get()
-        ) {
-          candidateSlug = `${baseSlug}-${suffix}`;
-          suffix += 1;
-        }
-        targetId = createPrefixedId("stk");
-        this.ctx.db
-          .insert(repoStacks)
-          .values({
-            id: targetId,
-            slug: candidateSlug,
-            name: input.name.trim(),
-            description: input.description.trim(),
-            repoIdsJson: JSON.stringify(uniqueRepoIds),
-            sourceTaskId: input.sourceTaskId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId: input.sourceTaskId,
-        type: "repo.stack.upserted",
-        payload: { stackId: targetId, name: input.name.trim(), repoCount: uniqueRepoIds.length },
-        now,
-      });
-    });
-
-    const saved = this.listRepoStacks().find((s) => s.id === targetId);
-    if (!saved) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load repo stack '${targetId}'`);
-    }
-    return saved;
-  }
-
-  deleteRepoStack(stackId: string): { deleted: boolean; id: string } {
-    const existing = this.ctx.db.select().from(repoStacks).where(eq(repoStacks.id, stackId)).get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Repo stack '${stackId}' not found`);
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.ctx.db.delete(repoStacks).where(eq(repoStacks.id, stackId)).run();
-      this.ctx.insertEventInTx({
-        type: "repo.stack.deleted",
-        payload: { stackId, slug: existing.slug },
-        now,
-      });
-    });
-    return { deleted: true, id: stackId };
-  }
-
   searchReposWithTopology(query?: string): {
     repos: Array<
       RepoWithLocations & {
@@ -677,11 +559,9 @@ export class RepoService extends ControlPlaneService {
         }>;
       }
     >;
-    stacks: RepoStackRecord[];
   } {
     const repoList = this.listRepos(query);
     const allEdges = this.listRepoEdges();
-    const stacks = this.listRepoStacks();
 
     const enriched = repoList.map((repo) => {
       const relatedRepos = allEdges
@@ -708,7 +588,7 @@ export class RepoService extends ControlPlaneService {
       };
     });
 
-    return { repos: enriched, stacks };
+    return { repos: enriched };
   }
 
   // --- Internal Mappers ---

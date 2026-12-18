@@ -36,24 +36,6 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
       </svg>
     );
   }
-  if (kind === "stack") {
-    return (
-      <svg
-        className={styles.vrefIcon}
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-      >
-        <path d="M8 2.2 14 5.4 8 8.6 2 5.4Z" />
-        <path d="M2 8.8 8 12l6-3.2" />
-        <path d="M2 11.6 8 14.4l6-2.8" />
-      </svg>
-    );
-  }
   if (kind === "task") {
     return (
       <svg

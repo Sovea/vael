@@ -8,7 +8,6 @@ describe("prompt reference tokenization for cross-task mentions", () => {
       {
         mountedRepos: [],
         repos: [],
-        repoStacks: [],
         globalSkills: [],
         tasks: [
           {

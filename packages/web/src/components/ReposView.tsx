@@ -4,7 +4,6 @@ import {
   Check,
   Folder,
   GitBranch,
-  Layers,
   Link2,
   Network,
   Pencil,
@@ -22,14 +21,12 @@ import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 
-type ReposSubTab = "repos" | "map" | "stacks" | "relations";
+type ReposSubTab = "repos" | "map" | "relations";
 
 export function ReposView() {
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
-  const repoStacks = useVaelStore((s) => s.repoStacks);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
-  const selectTask = useVaelStore((s) => s.selectTask);
   const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
 
   const [subTab, setSubTab] = useState<ReposSubTab>("repos");
@@ -40,11 +37,6 @@ export function ReposView() {
   const [editBranch, setEditBranch] = useState("");
   const [editPatterns, setEditPatterns] = useState("");
   const [editSummary, setEditSummary] = useState("");
-
-  // Stack creation form
-  const [stackName, setStackName] = useState("");
-  const [stackDesc, setStackDesc] = useState("");
-  const [stackRepoIds, setStackRepoIds] = useState<string[]>([]);
 
   // Relation creation form
   const [edgeSource, setEdgeSource] = useState("");
@@ -98,49 +90,6 @@ export function ReposView() {
     }
   }
 
-  function toggleStackRepo(repoId: string) {
-    setStackRepoIds((prev) =>
-      prev.includes(repoId) ? prev.filter((id) => id !== repoId) : [...prev, repoId],
-    );
-  }
-
-  async function handleCreateStack(e: React.FormEvent) {
-    e.preventDefault();
-    if (!stackName.trim() || stackRepoIds.length === 0) return;
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      const { stack } = await vaelApi.upsertRepoStack({
-        name: stackName.trim(),
-        description: stackDesc.trim(),
-        repoRefs: stackRepoIds,
-      });
-      await refreshRepos();
-      setStackName("");
-      setStackDesc("");
-      setStackRepoIds([]);
-      setStatusMsg(`Saved stack "${stack.name}".`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteStack(stackId: string, name: string) {
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      await vaelApi.deleteRepoStack(stackId);
-      await refreshRepos();
-      setStatusMsg(`Removed stack "${name}".`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleCreateEdge(e: React.FormEvent) {
     e.preventDefault();
     if (!edgeSource || !edgeTarget || edgeSource === edgeTarget) return;
@@ -186,8 +135,7 @@ export function ReposView() {
               Repositories & Topology
             </h2>
             <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-              Manage your repository pool, reusable multi-repo stacks, and cross-repo contracts that
-              compound across tasks.
+              Manage your repository pool and the cross-repo contracts that compound across tasks.
             </p>
           </div>
           <button
@@ -217,16 +165,6 @@ export function ReposView() {
           >
             <Network size={13} />
             <span>Map</span>
-          </button>
-          <button
-            type="button"
-            className={ws.subTabBtn}
-            data-active={subTab === "stacks" ? "true" : "false"}
-            onClick={() => setSubTab("stacks")}
-          >
-            <Layers size={13} />
-            <span>Stacks</span>
-            <span className={ui.countPill}>{repoStacks.length}</span>
           </button>
           <button
             type="button"
@@ -420,131 +358,6 @@ export function ReposView() {
                   </div>
                 );
               })
-            )}
-          </div>
-        )}
-
-        {subTab === "stacks" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-            <form
-              onSubmit={(e) => void handleCreateStack(e)}
-              style={{
-                padding: "16px",
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <span style={{ fontSize: 13, fontWeight: 600 }}>Create a reusable Repo Stack</span>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <input
-                  className={ui.input}
-                  placeholder="Stack name (e.g. Fullstack Checkout)"
-                  value={stackName}
-                  onChange={(e) => setStackName(e.target.value)}
-                  required
-                />
-                <input
-                  className={ui.input}
-                  placeholder="Description (optional)"
-                  value={stackDesc}
-                  onChange={(e) => setStackDesc(e.target.value)}
-                />
-              </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                {repos.map((r) => {
-                  const picked = stackRepoIds.includes(r.id);
-                  return (
-                    <button
-                      key={r.id}
-                      type="button"
-                      className={ui.btn}
-                      style={{
-                        padding: "4px 9px",
-                        fontSize: 12,
-                        borderColor: picked ? "var(--brand-gold)" : undefined,
-                        background: picked ? "var(--status-decision-bg)" : undefined,
-                      }}
-                      onClick={() => toggleStackRepo(r.id)}
-                    >
-                      {picked && <Check size={11} color="var(--brand-gold)" />}
-                      <span className="mono">{r.slug}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div>
-                <button
-                  type="submit"
-                  className={`${ui.btn} ${ui.btnPrimary}`}
-                  disabled={busy || !stackName.trim() || stackRepoIds.length === 0}
-                >
-                  <Plus size={13} /> Save stack
-                </button>
-              </div>
-            </form>
-
-            {repoStacks.length === 0 ? (
-              <div className={ui.emptyState}>
-                <span>
-                  No saved stacks yet. Create one above, or click &ldquo;Save stack&rdquo; inside
-                  any multi-repo task.
-                </span>
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {repoStacks.map((stk) => (
-                  <div key={stk.id} className={ws.relationCard}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                      <div className={ui.row} style={{ gap: 8 }}>
-                        <Layers size={13} color="var(--brand-gold)" />
-                        <strong style={{ fontSize: 13.5 }}>{stk.name}</strong>
-                        <span
-                          className="mono"
-                          style={{ fontSize: 11.5, color: "var(--text-muted)" }}
-                        >
-                          @{stk.slug}
-                        </span>
-                        {stk.sourceTaskId && (
-                          <button
-                            type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            style={{ padding: "2px 6px", fontSize: 11 }}
-                            onClick={() => selectTask(stk.sourceTaskId ?? null)}
-                          >
-                            from task
-                          </button>
-                        )}
-                      </div>
-                      {stk.description && (
-                        <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                          {stk.description}
-                        </span>
-                      )}
-                      <div className={ui.row} style={{ gap: 6, flexWrap: "wrap" }}>
-                        {stk.repoSlugs.map((slug) => (
-                          <span key={slug} className={ui.monoChip}>
-                            {slug}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnGhost}`}
-                      style={{ padding: "4px 6px", color: "var(--status-failed)" }}
-                      title="Delete stack"
-                      disabled={busy}
-                      onClick={() => void handleDeleteStack(stk.id, stk.name)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
             )}
           </div>
         )}

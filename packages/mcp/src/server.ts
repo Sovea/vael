@@ -156,7 +156,7 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     {
       title: "Search Registered Repositories & Topology",
       description:
-        "Search the cross-device repository registry. Returns repo summaries, tech stacks, related repository edges (dependencies, API contracts, historical co-changes), and saved reusable Repo Stacks.",
+        "Search the cross-device repository registry. Returns repo summaries, tech stacks, and related repository edges (dependencies, API contracts, historical co-changes).",
       inputSchema: {
         query: z.string().optional().describe("Optional keyword, repo slug, or tech stack filter"),
       },
