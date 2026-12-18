@@ -31,7 +31,7 @@ Vael/
 ├── packages/
 │   ├── shared/              # Zod schemas, domain types, KeyedAsyncLock, JSON-RPC & NodeExecutor contracts
 │   ├── node/                # Repo scanner, worktree+mutex+GC, workspace projection, ACP Registry/Runner, outbound WS client
-│   ├── mcp/                 # vael-mcp stdio MCP bridge exposing 9 orchestration primitives
+│   ├── mcp/                 # vael-mcp stdio MCP bridge exposing orchestration primitives to agents
 │   ├── daemon/              # vaeld control plane: SQLite WAL + Drizzle, Outbox, Hono HTTP + WS, same-origin Web hosting
 │   ├── cli/                 # vael CLI (daemon, repo, task, run, inbox, decide, agent, node)
 │   ├── web/                 # React 19 + Vite + @base-ui/react + CSS Modules Mission Control UI

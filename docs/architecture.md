@@ -14,9 +14,31 @@
    - **Control Plane (`vaeld`)**: Owns durable state and the append-only `events(seq)` ledger. **The Task Log is not a single agent's context window**—agent crashes, model switches, or device sleep never lose task state or decision history.
    - **Brain (`Run`)**: Underlying coding agents (Claude, Codex, Gemini, OpenCode, Antigravity, etc.) are interchangeable cattle. A single task can mix multiple agents/models while preserving each session's prompt cache via Dual-Layer Delta Sync.
    - **Hand (`vael-node`)**: Every execution machine (always-on VPS, MacBook, GPU workstation) is a pluggable execution node. A single task can span multiple devices simultaneously.
-3. **Orchestrator, Not Harness**: Vael does not implement custom LLM loops or code-editing harnesses. It drives external agents via **ACP-First + ACP Registry** and equips them with a minimal 9-tool `vael-mcp` orchestration bridge.
-4. **Autonomous Planning in v1**: The engine exposes deterministic infrastructure primitives while leaving planning and coordination to the Lead Agent—avoiding premature static workflow/gate DSLs.
+3. **Orchestrator, Not Harness**: Vael does not implement custom LLM loops or code-editing harnesses. It drives external agents via **ACP-First + ACP Registry** and equips them with a small `vael-mcp` orchestration bridge ([§5.2](#52-the-vael-mcp-primitives)).
+4. **Agents Plan, the Control Plane Routes**: Planning and judgment stay with the agents. Decisions a rule can make—who handles a turn, when a checkpoint fires, what a run is allowed to do—are made deterministically by `vaeld`, never left to prompt guidance. Vael still runs no LLM loop of its own and adopts no static workflow/gate DSL (see [Orchestration Principles](#orchestration-principles)).
 5. **Delegate-and-Forget UX**: A thin desktop shell provides ambient tray badges, high-signal click-to-focus native notifications, and a global quick-delegate shortcut—interrupting humans only for decisions, review readiness, or failures.
+
+### Orchestration Principles
+
+Vael orchestrates only what a single agent cannot do on its own. Work that fits inside one agent session—planning, the tool loop, context compaction, native search, and native subagents—belongs to the agent: Vael neither duplicates it nor uses prompt guidance to pull it out of the agent. Vael's job is to cross the boundaries a single agent cannot:
+
+| Boundary     | Why a single agent cannot cross it                                 | Vael capability                                           |
+| :----------- | :----------------------------------------------------------------- | :-------------------------------------------------------- |
+| Models       | It cannot see its own blind spots                                  | Cross-family review, per-turn model choice                |
+| Devices      | It runs on one machine                                             | Multi-node execution, tag-based placement                 |
+| Repositories | It loads only the instructions and skills of its startup `cwd`     | On-demand mounts, repo-scoped worker runs                 |
+| Time         | Its context ends with its process                                  | Durable tasks, event log, async decisions, crash recovery |
+| People       | It does not know when to stop and ask, or when its work is trusted | Decision cards, review findings to act on or dismiss      |
+
+Every Orchestrator change is checked against these principles:
+
+1. **Rules where rules suffice, agents where judgment is needed.** A decision a rule can make is not delegated to prompt guidance, and a decision that needs judgment is not encoded as a rule. The first failure mode leaves features unused; the second drifts toward a workflow DSL and a harness.
+2. **Intelligence by composition, not by prompting.** Vael gets smarter by combining agents—such as a different model family reviewing a diff—not by growing injected prompts. A feature that only works by lengthening injected guidance is suspect.
+3. **Attach to actions people already take.** Orchestration is triggered by actions that reliably happen (a turn ending with new commits, closing a task, naming a preset in a message), not by tools an agent must remember to call.
+4. **Useful with zero configuration.** Defaults choose sensibly from ready providers; presets refine behavior rather than enable it. Capabilities such as network or write access are derived from provider configuration instead of being declared by hand.
+5. **Every routing decision is visible and overridable.** The UI shows who handled a turn, why, and how to change it in one step. Vael never switches models silently.
+6. **Agents are users too.** The `vael-mcp` surface stays small and sharp: tool descriptions say when to use a tool, results suggest the next step, and rejections explain how to fix the call.
+7. **Evolve from evidence.** Orchestration outcomes—delegation rate, review findings acted on, routing overrides—are measured from the event log, and changes follow that data.
 
 ### Explicit v1 Non-Goals
 
@@ -234,21 +256,27 @@ Coding agents discover `CLAUDE.md`, `AGENTS.md`, `.claude/skills/`, `.agents/ski
   - Session continuity: a requested `session/fork` or `session/resume` (then `session/load`, with its history replay kept out of the run) falls back to a fresh `session/new` only when the agent rejects the request with a JSON-RPC error; transport failures fail the run. The fresh session is seeded with the hub's fallback handoff (`forkFallbackContextMd`, a full task handoff for resumes), and the hub records `run.session_fallback` on the run's timeline. `started.sessionContinuity` reports how the session was obtained.
 - Built-in `MockProviderAdapter` powers zero-token end-to-end integration tests.
 
-### 5.2 The 11 `vael-mcp` Primitives
+### 5.2 The `vael-mcp` Primitives
 
-| Tool                    | Purpose                                                                                           |
-| :---------------------- | :------------------------------------------------------------------------------------------------ |
-| `vael_list_nodes`       | Discover registered execution nodes across devices (OS, tags, online status)                      |
-| `vael_list_profiles`    | Discover user-defined Agent Profiles (`id`, `description`, `readOnly`, `nodeTags`) & ready models |
-| `vael_search_repos`     | Search cross-device repository metadata for repo-less planning                                    |
-| `vael_mount_repo`       | Mount a repo worktree on demand; returns path, branch, instructions & skills                      |
-| `vael_spawn_run`        | Delegate a child run by `profileId` or explicit `agentId`/`model`/`nodeId`/`alias`/`cwdScope`     |
-| `vael_wait_runs`        | Suspend the parent run cleanly (`waiting_children`); Control Plane auto-resumes via Delta Sync    |
-| `vael_get_run`          | Read status and summary of a run within the same task                                             |
-| `vael_get_task_events`  | Slice the durable task event log by `seq` for cross-brain context recovery                        |
-| `vael_request_decision` | Post a structured Decision Card and asynchronously suspend the current run                        |
-| `vael_publish_artifact` | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot                         |
-| `vael_mark_ready`       | Publish the final Decision Brief and transition the task to `ready_for_review`                    |
+The bridge exposes the following tools, registered in `packages/mcp/src/server.ts`:
+
+| Tool                        | Purpose                                                                                                                                   |
+| :-------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `vael_list_nodes`           | Discover registered execution nodes across devices (OS, tags, online status)                                                              |
+| `vael_list_profiles`        | Discover the delegation policy, Execution Presets (`id`, agent/model, options, `readOnly`, `nodeTags`, `useFor`) & ready providers/models |
+| `vael_search_repos`         | Search cross-device repository metadata for repo-less planning                                                                            |
+| `vael_record_repo_relation` | Persist a discovered cross-repo dependency, API contract, or shared schema so future tasks inherit it                                     |
+| `vael_list_repo_refs`       | Inspect a repo's default, active-task, local, and remote branches before mounting with a `baseRef`                                        |
+| `vael_mount_repo`           | Mount a repo worktree on demand; returns path, branch, instructions & skills                                                              |
+| `vael_spawn_run`            | Delegate a child run by `profileId` or explicit `agentId`/`model`/`nodeId`/`alias`/`cwdScope`                                             |
+| `vael_wait_runs`            | Suspend the parent run cleanly (`waiting_children`); Control Plane auto-resumes via Delta Sync                                            |
+| `vael_get_run`              | Read status and summary of a run within the same task                                                                                     |
+| `vael_get_task_events`      | Slice the durable task event log by `seq` for cross-brain context recovery                                                                |
+| `vael_request_decision`     | Post a structured Decision Card and asynchronously suspend the current run                                                                |
+| `vael_publish_artifact`     | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot                                                                 |
+| `vael_mark_ready`           | Publish the final Decision Brief and transition the task to `ready_for_review`                                                            |
+| `vael_list_tasks`           | Search or list tasks by keyword, repo slug, or status, with in-app links                                                                  |
+| `vael_read_task_history`    | Read the turns of this or another task, or recover one run's prompt, reply, and tool calls                                                |
 
 ---
 
