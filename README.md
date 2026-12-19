@@ -17,7 +17,7 @@ Instead of wrapping a single IDE or a single Git repository, Vael decouples **th
   - **Transactional Outbox + Dispatch ID Fencing** guarantees crash-safe delivery, offline-node delayed GC, and stale-worker isolation;
   - **Async Suspend & Resume Decisions** release the agent process while waiting for human input and automatically resume once answered.
 - **Multi-Device Outbound Nodes (`vael node join`)**: Connect laptops, macOS build hosts, GPU boxes, or secondary servers outbound over WebSocket (`/ws/node`) with zero inbound ports required.
-- **Attention-First Mission Control UI & Thin Desktop Shell**: Custom React 19 + `@base-ui/react` + CSS Modules interface styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette, served same-origin by `vaeld` and optionally wrapped by a thin Electron shell (`packages/desktop`) for tray badges, click-to-focus native notifications, and global `Cmd/Ctrl+Shift+V` delegation.
+- **Attention-First Mission Control UI**: Custom React 19 + `@base-ui/react` + CSS Modules interface styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette, served same-origin by `vaeld` to desktop and mobile browsers, with app badges, browser notifications, and Web Push for decisions and failures.
 
 ---
 
@@ -34,8 +34,7 @@ Vael/
 │   ├── mcp/                 # vael-mcp stdio MCP bridge exposing orchestration primitives to agents
 │   ├── daemon/              # vaeld control plane: SQLite WAL + Drizzle, Outbox, Hono HTTP + WS, same-origin Web hosting
 │   ├── cli/                 # vael CLI (daemon, repo, task, run, inbox, decide, agent, node)
-│   ├── web/                 # React 19 + Vite + @base-ui/react + CSS Modules Mission Control UI
-│   └── desktop/             # Thin Electron shell (tray badge, native notifications, global hotkey, IDE launcher)
+│   └── web/                 # React 19 + Vite + @base-ui/react + CSS Modules Mission Control UI
 ├── AGENTS.md                # Guidelines for AI coding agents working in this repo
 └── package.json
 ```
@@ -90,14 +89,6 @@ pnpm vael node join https://<your-hub-host>:7420 \
   --tags darwin,macos-gui,xcode \
   --ssh-host macbook.tailnet \
   --token <your-auth-token>
-```
-
-### Run the Electron Desktop Shell (macOS / Windows / Desktop Linux)
-
-On a desktop workstation, enable Electron binary download in `pnpm-workspace.yaml` (`electron: true`), reinstall, and launch against your local or remote `vaeld` hub:
-
-```bash
-VAEL_HUB_URL=http://127.0.0.1:7420 pnpm --filter @vael/desktop start
 ```
 
 ---

@@ -50,7 +50,6 @@ import {
   UpdateRepoInputSchema,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
-  UpsertRepoEdgeInputSchema,
   VaelError,
   WaitRunsInputSchema,
 } from "@vael/shared";
@@ -421,21 +420,10 @@ export class VaelServer {
       return c.json(result);
     });
 
-    // --- M8: Repo Topology Edges ---
+    // --- M8: Repo Co-change Edges ---
     app.get("/api/repo-edges", (c) => {
       const repo = c.req.query("repo");
       return c.json({ edges: this.controlPlane.listRepoEdges(repo) });
-    });
-
-    app.post("/api/repo-edges", async (c) => {
-      const body = UpsertRepoEdgeInputSchema.parse(await c.req.json());
-      const edge = this.controlPlane.upsertRepoEdge(body);
-      return c.json({ edge }, 201);
-    });
-
-    app.delete("/api/repo-edges/:id", (c) => {
-      const result = this.controlPlane.deleteRepoEdge(c.req.param("id"));
-      return c.json(result);
     });
 
     // --- Tasks ---
@@ -661,16 +649,6 @@ export class VaelServer {
         excludeTaskId: claims.taskId,
       });
       return c.json(result);
-    });
-
-    app.post("/api/mcp/repo-relations", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const body = UpsertRepoEdgeInputSchema.parse(await c.req.json());
-      const edge = this.controlPlane.upsertRepoEdge(
-        { ...body, origin: "agent" },
-        { taskId: claims.taskId },
-      );
-      return c.json({ edge }, 201);
     });
 
     app.post("/api/mcp/mount-repo", async (c) => {

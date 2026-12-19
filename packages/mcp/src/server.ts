@@ -156,7 +156,7 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     {
       title: "Search Registered Repositories & Topology",
       description:
-        "Search the cross-device repository registry. Returns repo summaries, tech stacks, and related repository edges (dependencies, API contracts, historical co-changes).",
+        "Search the cross-device repository registry. Returns repo summaries, tech stacks, and the repositories each one was historically changed together with (co-change counts from completed tasks).",
       inputSchema: {
         query: z.string().optional().describe("Optional keyword, repo slug, or tech stack filter"),
       },
@@ -164,33 +164,6 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     async ({ query }) => {
       const qs = query ? `?q=${encodeURIComponent(query)}` : "";
       const data = await callHubMcpEndpoint(options, "GET", `/api/mcp/repos${qs}`);
-      return asTextResult(data);
-    },
-  );
-
-  // 2b. vael_record_repo_relation
-  server.registerTool(
-    "vael_record_repo_relation",
-    {
-      title: "Record Cross-Repo Relationship & Contract",
-      description:
-        "Persist a discovered cross-repository dependency, API contract, or shared schema relationship so future tasks automatically know which repos relate and inherit the contract note.",
-      inputSchema: {
-        sourceRepoRef: z.string().min(1).describe("Source repository slug or ID (e.g. 'web')"),
-        targetRepoRef: z.string().min(1).describe("Target repository slug or ID (e.g. 'backend')"),
-        relation: z
-          .enum(["depends_on", "consumes_api", "shares_contract", "co_changes_with"])
-          .default("shares_contract")
-          .describe("Semantic relationship between source and target"),
-        note: z
-          .string()
-          .max(600)
-          .default("")
-          .describe("Concise cross-repo contract or coordination note for future runs"),
-      },
-    },
-    async (args) => {
-      const data = await callHubMcpEndpoint(options, "POST", "/api/mcp/repo-relations", args);
       return asTextResult(data);
     },
   );

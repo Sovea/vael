@@ -118,18 +118,8 @@ describe("Workspace Projection & Skills Discovery", () => {
       workspaceDir,
       specMd: "Coordinate frontend and backend.",
       portSlot: { slotId: 3, portBase: 4300, portEnd: 4399 },
-      crossRepoContracts: [
-        {
-          sourceSlug: "frontend",
-          targetSlug: "backend",
-          relation: "consumes_api",
-          note: "REST v2",
-          weight: 3,
-        },
-      ],
       mountMetaBySlug: {
-        backend: { mountKind: "worktree", branchName: "vael/proj01/backend", baseRef: "main" },
-        frontend: { mountKind: "direct" },
+        backend: { branchName: "vael/proj01/backend", baseRef: "main" },
       },
     });
 
@@ -142,10 +132,7 @@ describe("Workspace Projection & Skills Discovery", () => {
       expect(content).toContain("`repos/backend/AGENTS.md`");
       expect(content).toContain("`frontend--release`");
       expect(content).toContain("`backend--release`");
-      expect(content).toContain(
-        "`frontend` --consumes_api--> `backend` (seen in 3 tasks): REST v2",
-      );
-      expect(content).toContain("_(direct folder, no Git)_");
+      expect(content).toContain("`repos/backend/` (branch `main`, based on `main`, HEAD `");
       expect(content).not.toContain(frontSecretBody);
       expect(content).not.toContain(backSecretBody);
     }

@@ -374,19 +374,6 @@
   gap: 8px;
 }
 
-.relayBridgeBanner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  border-left: 2px solid var(--status-active);
-  background: var(--bg-surface);
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
 .relayDisclosure {
   font-size: 12px;
   color: var(--text-muted);

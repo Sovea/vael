@@ -18,7 +18,7 @@ This file defines engineering standards, architectural invariants, and workflow 
 2. **Control Plane / Brain / Hand Decoupling**:
    - `packages/daemon` (`vaeld`) owns SQLite state, append-only `events(seq)`, Transactional Outbox (`outbox_commands`), and client/node transports.
    - `packages/node` (`vael-node`) MUST NOT depend on SQLite; it implements `NodeExecutor` identically for both `LocalInProcessNode` and outbound `VaelNodeWsClient`.
-   - `packages/web` MUST remain 100% decoupled from Electron; desktop capabilities are accessed strictly through the optional `getDesktopBridge()` progressive enhancement layer (`packages/web/src/bridge/desktop.ts`).
+   - `packages/web` is a plain browser SPA served same-origin by `vaeld`; it MUST NOT depend on a native shell. Use standard Web platform APIs (Notifications, Badging, Service Worker Web Push) for OS integration.
 3. **Atomic State + Event + Outbox Transactions**:
    - Every control-plane state mutation, `events` insertion, and `outbox_commands` enqueue MUST commit inside a single synchronous `better-sqlite3` transaction. Broadcast events to subscribers only after the transaction succeeds.
 4. **Concurrency & Fault Tolerance**:

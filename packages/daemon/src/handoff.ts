@@ -33,7 +33,6 @@ export interface HandoffRunInput {
 
 export interface HandoffMountInput {
   mountSlug: string;
-  mountKind: string;
   branchName: string;
   baseRef: string | null;
 }
@@ -265,10 +264,9 @@ function buildWorkspaceSnapshotLines(
 
   if (mounts.length > 0) {
     const repoList = mounts
-      .map((m) =>
-        m.mountKind === "direct"
-          ? `\`repos/${m.mountSlug}\` (direct folder)`
-          : `\`repos/${m.mountSlug}\` (\`${m.branchName}\`${m.baseRef ? ` ← \`${m.baseRef}\`` : ""})`,
+      .map(
+        (m) =>
+          `\`repos/${m.mountSlug}\` (\`${m.branchName}\`${m.baseRef ? ` ← \`${m.baseRef}\`` : ""})`,
       )
       .join(", ");
     lines.push(`Mounted repositories: ${repoList}`);

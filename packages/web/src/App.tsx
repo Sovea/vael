@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Folder,
   FolderGit2,
   FolderPlus,
   ListFilter,
@@ -18,7 +17,6 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getDesktopBridge } from "./bridge/desktop.js";
 import { AddRepoDialog } from "./components/AddRepoDialog.js";
 import { CommandPalette } from "./components/CommandPalette.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
@@ -310,20 +308,10 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
 
-    const desktop = getDesktopBridge();
-    const unsubQuick = desktop?.onQuickDelegate(() => {
-      handleNewTaskClick();
-    });
-    const unsubFocus = desktop?.onFocusTask((taskId) => {
-      selectTask(taskId);
-    });
-
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      unsubQuick?.();
-      unsubFocus?.();
     };
-  }, [handleNewTaskClick, selectTask, toggleSidebar]);
+  }, [handleNewTaskClick, toggleSidebar]);
 
   const allNeedsDecisionTasks = useMemo(
     () => tasks.filter((t) => t.status === "needs_decision"),
@@ -834,19 +822,11 @@ export function App() {
                                   }}
                                 >
                                   <span className={`${layout.filterScopeItemLabel} mono`}>
-                                    {r.vcsKind === "none" ? (
-                                      <Folder
-                                        size={11}
-                                        color="var(--text-muted)"
-                                        style={{ flexShrink: 0 }}
-                                      />
-                                    ) : (
-                                      <FolderGit2
-                                        size={11}
-                                        color="var(--text-secondary)"
-                                        style={{ flexShrink: 0 }}
-                                      />
-                                    )}
+                                    <FolderGit2
+                                      size={11}
+                                      color="var(--text-secondary)"
+                                      style={{ flexShrink: 0 }}
+                                    />
                                     <span>{r.slug}</span>
                                   </span>
                                   <span className={ui.countPill}>

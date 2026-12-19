@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -73,7 +73,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("registers local repos via pure git inspection, compounds co-change weights across completed tasks, and projects cross-repo contracts into workspaces", async () => {
+  it("registers local repos via pure git inspection, and compounds co-change weights across completed tasks", async () => {
     const cp = new VaelControlPlane({
       dataDir,
       localNode: new LocalInProcessNode({
@@ -100,100 +100,50 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
       expect(cp.listRepos().map((r) => r.slug)).toEqual(["orders-api", "orders-sdk", "orders-web"]);
       expect(cp.listRepoEdges()).toEqual([]);
 
-      // 2) Record an explicit cross-repo API contract via REST API
-      const createEdgeRes = await fetch(`${baseUrl}/api/repo-edges`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourceRepoRef: "orders-sdk",
-          targetRepoRef: "orders-api",
-          relation: "consumes_api",
-          note: "Any new field on GET /orders must be added to sdk/src/types.ts",
-        }),
-      });
-      expect(createEdgeRes.status).toBe(201);
-
-      // 3) Create Task 1 mounting orders-api + orders-sdk, verify cross-repo contract is projected into workspace/.vael-context.md
+      // 2) Create Task 1 mounting orders-api + orders-sdk
       const task1 = await cp.createTask({ title: "Add priority field to orders" });
       const m1 = await cp.mountTaskRepoDetailed(task1.id, { repoRef: "orders-api" });
-      const m2 = await cp.mountTaskRepoDetailed(task1.id, { repoRef: "orders-sdk" });
-
-      const workspaceDir = path.resolve(m2.mount.worktreePath, "..", "..");
-      const projectedMd = await readFile(path.join(workspaceDir, ".vael-context.md"), "utf8");
-      expect(projectedMd).toContain("## Cross-Repo Contracts & Topology");
-      expect(projectedMd).toContain("`orders-sdk` --consumes_api--> `orders-api`");
-      expect(projectedMd).toContain(
-        "Any new field on GET /orders must be added to sdk/src/types.ts",
-      );
+      await cp.mountTaskRepoDetailed(task1.id, { repoRef: "orders-sdk" });
 
       // Verify unmount + clean re-mount in the same task works without unique constraint collision
       await cp.unmountTaskRepo(task1.id, m1.mount.mountSlug, true);
       const remounted = await cp.mountTaskRepoDetailed(task1.id, { repoRef: "orders-api" });
       expect(remounted.mount.status).toBe("mounted");
 
-      // 4) Complete Task 1 -> automatically records co_changes_with weight=1
+      // 3) Complete Task 1 -> automatically records a co-change edge with weight=1
       await cp.closeTask(task1.id, { mode: "completed", deleteBranches: true, force: true });
       const edgesAfterT1 = cp.listRepoEdges();
       const coChange1 = edgesAfterT1.find(
-        (e) =>
-          e.relation === "co_changes_with" &&
-          e.sourceSlug === "orders-api" &&
-          e.targetSlug === "orders-sdk",
+        (e) => e.sourceSlug === "orders-api" && e.targetSlug === "orders-sdk",
       );
       expect(coChange1?.weight).toBe(1);
       expect(coChange1?.lastSeenTaskId).toBe(task1.id);
 
-      // 5) Complete Task 2 on the same pair -> increments co_changes_with weight=2
+      // 4) Complete Task 2 on the same pair (mounted in reverse order) -> increments weight=2
       const task2 = await cp.createTask({ title: "Second coordinated orders release" });
       await cp.mountTaskRepoDetailed(task2.id, { repoRef: "orders-sdk" });
       await cp.mountTaskRepoDetailed(task2.id, { repoRef: "orders-api" });
       await cp.closeTask(task2.id, { mode: "completed", deleteBranches: true, force: true });
 
-      const coChange2 = cp
-        .listRepoEdges()
-        .find(
-          (e) =>
-            e.relation === "co_changes_with" &&
-            e.sourceSlug === "orders-api" &&
-            e.targetSlug === "orders-sdk",
-        );
-      expect(coChange2?.weight).toBe(2);
-      expect(coChange2?.lastSeenTaskId).toBe(task2.id);
-
-      // Record an explicit agent-discovered dependency edge to verify inbound topology traversal
-      cp.upsertRepoEdge({
-        sourceRepoRef: "orders-web",
-        targetRepoRef: "orders-sdk",
-        relation: "depends_on",
-        origin: "agent",
-        note: "Storefront imports @acme/orders-sdk client",
+      const edgesAfterT2 = cp.listRepoEdges();
+      expect(edgesAfterT2).toHaveLength(1);
+      expect(edgesAfterT2[0]).toMatchObject({
+        sourceSlug: "orders-api",
+        targetSlug: "orders-sdk",
+        weight: 2,
+        lastSeenTaskId: task2.id,
       });
 
-      // 6) Verify enriched topology search returned to MCP `vael_search_repos`
+      // 5) Verify enriched topology search returned to MCP `vael_search_repos`
       const topology = cp.searchReposWithTopology();
       const sdkEntry = topology.repos.find((r) => r.slug === "orders-sdk");
-      expect(sdkEntry?.relatedRepos).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            slug: "orders-api",
-            relation: "consumes_api",
-            direction: "outbound",
-          }),
-          expect.objectContaining({
-            slug: "orders-api",
-            relation: "co_changes_with",
-            direction: "bidirectional",
-            weight: 2,
-          }),
-          expect.objectContaining({
-            slug: "orders-web",
-            relation: "depends_on",
-            direction: "inbound",
-          }),
-        ]),
-      );
+      expect(sdkEntry?.coChangedWith).toEqual([
+        { repoId: expect.any(String), slug: "orders-api", taskCount: 2 },
+      ]);
+      const webEntry = topology.repos.find((r) => r.slug === "orders-web");
+      expect(webEntry?.coChangedWith).toEqual([]);
 
-      // 7) Verify /api/skills endpoint returns valid structure & discoverGlobalSkills scans SKILL.md frontmatter
+      // 6) Verify /api/skills endpoint returns valid structure & discoverGlobalSkills scans SKILL.md frontmatter
       const skillsRes = await fetch(`${baseUrl}/api/skills`);
       expect(skillsRes.status).toBe(200);
       const skillsPayload = (await skillsRes.json()) as { skills: unknown[] };

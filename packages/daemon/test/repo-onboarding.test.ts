@@ -1,4 +1,4 @@
-import { access, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode } from "@vael/node";
@@ -28,7 +28,7 @@ async function initTempGitRepo(dir: string, files: Record<string, string>): Prom
   await execGit(["commit", "-m", "initial commit"], dir);
 }
 
-describe("Repository onboarding: browse, clone, create, and non-Git direct mount", () => {
+describe("Repository onboarding: browse, clone, create, and Git-only registration", () => {
   let tmpRoot: string;
   let dataDir: string;
   let cp: VaelControlPlane;
@@ -85,7 +85,6 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
     });
 
     expect(repo.slug).toBe("demo-lib");
-    expect(repo.vcsKind).toBe("git");
     expect(repo.defaultBranch).toBe("main");
     expect(repo.locations[0]?.localPath).toBe(path.join(parentDir, "demo-lib"));
     expect(await exists(path.join(parentDir, "demo-lib", "README.md"))).toBe(true);
@@ -97,7 +96,6 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
 
     const task = await cp.createTask({ title: "Work on cloned repo", specMd: "" });
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "demo-lib", fetchRemote: false });
-    expect(mount.mountKind).toBe("worktree");
     expect(mount.branchName).toContain("vael/");
     expect(await exists(path.join(mount.worktreePath, "README.md"))).toBe(true);
   });
@@ -107,11 +105,9 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
     const repo = await cp.createAndRegisterRepo({
       parentDir,
       name: "brand-new-app",
-      initGit: true,
     });
 
     expect(repo.slug).toBe("brand-new-app");
-    expect(repo.vcsKind).toBe("git");
     expect(repo.defaultBranch).toBe("main");
     expect(await exists(path.join(parentDir, "brand-new-app", ".git"))).toBe(true);
 
@@ -120,79 +116,22 @@ describe("Repository onboarding: browse, clone, create, and non-Git direct mount
       repoRef: "brand-new-app",
       fetchRemote: false,
     });
-    expect(mount.mountKind).toBe("worktree");
 
     await writeFile(path.join(mount.worktreePath, "hello.txt"), "hi\n", "utf8");
     const diffs = await cp.getTaskDiff(task.id);
     expect(diffs).toHaveLength(1);
-    expect(diffs[0]?.mountKind).toBe("worktree");
     expect(diffs[0]?.files.map((f) => f.path)).toEqual(["hello.txt"]);
   });
 
-  it("supports non-Git directories via direct symlink mount, projects instructions/skills, degrades diff/git status, and NEVER deletes original files on cleanup", async () => {
-    const parentDir = path.join(tmpRoot, "plain-projects");
-    const repo = await cp.createAndRegisterRepo({
-      parentDir,
-      name: "scratch-notes",
-      initGit: false,
-    });
+  it("rejects registering a plain folder that is not a Git repository", async () => {
+    const plainDir = path.join(tmpRoot, "plain-projects", "scratch-notes");
+    await mkdir(plainDir, { recursive: true });
+    await writeFile(path.join(plainDir, "important.md"), "# Keep this safe\n", "utf8");
 
-    expect(repo.slug).toBe("scratch-notes");
-    expect(repo.vcsKind).toBe("none");
-    expect(repo.defaultBranch).toBe("");
-
-    const originalDir = path.join(parentDir, "scratch-notes");
-    const importantFile = path.join(originalDir, "important.md");
-    await writeFile(importantFile, "# Keep this safe\n", "utf8");
-    await writeFile(path.join(originalDir, "AGENTS.md"), "# Scratch Rules\n", "utf8");
-    await mkdir(path.join(originalDir, ".agents", "skills", "summarize"), { recursive: true });
-    await writeFile(
-      path.join(originalDir, ".agents", "skills", "summarize", "SKILL.md"),
-      "---\ndescription: Summarize notes\n---\n# Summarize\n",
-      "utf8",
+    await expect(cp.registerLocalOrRemoteRepo({ localPath: plainDir })).rejects.toThrow(
+      /not a Git repository.*git init/i,
     );
-
-    const task = await cp.createTask({ title: "Organize scratch notes", specMd: "" });
-    const detailed = await cp.mountTaskRepoDetailed(task.id, {
-      repoRef: "scratch-notes",
-      fetchRemote: false,
-    });
-
-    expect(detailed.mount.mountKind).toBe("direct");
-    expect(detailed.mount.branchName).toBe("");
-    expect((await lstat(detailed.mount.worktreePath)).isSymbolicLink()).toBe(true);
-    // Instructions and skills inside the symlinked non-Git dir are still discovered and projected!
-    expect(detailed.discoveredInstructions).toEqual(["repos/scratch-notes/AGENTS.md"]);
-    expect(detailed.discoveredSkills.map((s) => s.namespacedName)).toEqual([
-      "scratch-notes--summarize",
-    ]);
-
-    // Diff & git status degrade cleanly without errors
-    const diffs = await cp.getTaskDiff(task.id);
-    expect(diffs).toHaveLength(1);
-    expect(diffs[0]?.mountKind).toBe("direct");
-    expect(diffs[0]?.error).toBeNull();
-    expect(diffs[0]?.files).toEqual([]);
-
-    const statuses = await cp.getTaskGitStatus(task.id);
-    expect(statuses).toHaveLength(1);
-    expect(statuses[0]?.mountKind).toBe("direct");
-    expect(statuses[0]?.error).toBeNull();
-
-    // Unmounting removes only the symlink and preserves the user's original directory
-    await cp.unmountTaskRepo(task.id, "scratch-notes");
-    expect(await exists(detailed.mount.worktreePath)).toBe(false);
-    expect(await readFile(importantFile, "utf8")).toBe("# Keep this safe\n");
-
-    // Re-mount and kill task (burn-after-use GC) -> MUST still preserve the original directory!
-    const remount = await cp.mountTaskRepo(task.id, {
-      repoRef: "scratch-notes",
-      fetchRemote: false,
-    });
-    expect(remount.mountKind).toBe("direct");
-
-    await cp.closeTask(task.id, { mode: "killed", deleteBranches: true });
-    expect(await exists(path.join(dataDir, "tasks", task.id, "workspace"))).toBe(false);
-    expect(await readFile(importantFile, "utf8")).toBe("# Keep this safe\n");
+    expect(cp.listRepos()).toEqual([]);
+    expect(await readFile(path.join(plainDir, "important.md"), "utf8")).toBe("# Keep this safe\n");
   });
 });

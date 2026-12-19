@@ -317,7 +317,6 @@ export function DiffInspectorDrawer({
           </div>
         ) : (
           diffs.map((repo) => {
-            const isDirect = repo.mountKind === "direct";
             const gitStatus = statusesByMount[repo.mountId];
 
             return (
@@ -325,46 +324,33 @@ export function DiffInspectorDrawer({
                 <div className={styles.repoHeader}>
                   <div className={ui.row} style={{ minWidth: 0, flexWrap: "wrap" }}>
                     <strong className="mono">{repo.mountSlug}</strong>
-                    {isDirect ? (
-                      <span className={ui.badge} data-tone="closed">
-                        Direct folder · No Git
-                      </span>
-                    ) : (
-                      <span className={ui.monoChip}>
-                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                        {repo.branchName}
-                      </span>
-                    )}
-                    {!isDirect && gitStatus && gitStatus.dirtyFilesCount > 0 && (
+                    <span className={ui.monoChip}>
+                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                      {repo.branchName}
+                    </span>
+                    {gitStatus && gitStatus.dirtyFilesCount > 0 && (
                       <span className={ui.badge} data-tone="decision">
                         {gitStatus.dirtyFilesCount} uncommitted
                       </span>
                     )}
-                    {!isDirect && gitStatus && gitStatus.aheadCount > 0 && (
+                    {gitStatus && gitStatus.aheadCount > 0 && (
                       <span className={ui.badge} data-tone="active">
                         {gitStatus.aheadCount} ahead
                       </span>
                     )}
-                    {!isDirect && gitStatus?.hasUpstream && (
+                    {gitStatus?.hasUpstream && (
                       <span className={ui.badge} data-tone="review">
                         pushed
                       </span>
                     )}
                   </div>
-                  {!isDirect && (
-                    <span className={styles.stats}>
-                      <span className={styles.add}>+{repo.totalAdditions}</span>
-                      <span className={styles.del}>-{repo.totalDeletions}</span>
-                    </span>
-                  )}
+                  <span className={styles.stats}>
+                    <span className={styles.add}>+{repo.totalAdditions}</span>
+                    <span className={styles.del}>-{repo.totalDeletions}</span>
+                  </span>
                 </div>
 
-                {isDirect ? (
-                  <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                    Mounted directly as a non-Git folder. Edits are written directly to disk;
-                    initialize Git to enable worktree isolation and diffs.
-                  </div>
-                ) : repo.error ? (
+                {repo.error ? (
                   <div
                     className={ui.card}
                     style={{ padding: 10, fontSize: 12, color: "var(--status-decision)" }}

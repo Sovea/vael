@@ -1,19 +1,7 @@
-import type { RepoRelationKind, RepoWithLocations } from "@vael/shared";
-import {
-  ArrowRight,
-  Check,
-  Folder,
-  GitBranch,
-  Link2,
-  Network,
-  Pencil,
-  Plus,
-  Trash2,
-  X,
-} from "lucide-react";
+import type { RepoWithLocations } from "@vael/shared";
+import { Check, GitBranch, Network, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { formatRelationLabel } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
@@ -21,11 +9,10 @@ import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 
-type ReposSubTab = "repos" | "map" | "relations";
+type ReposSubTab = "repos" | "map";
 
 export function ReposView() {
   const repos = useVaelStore((s) => s.repos);
-  const repoEdges = useVaelStore((s) => s.repoEdges);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const openNewTaskDraftWithRepos = useVaelStore((s) => s.openNewTaskDraftWithRepos);
 
@@ -37,12 +24,6 @@ export function ReposView() {
   const [editBranch, setEditBranch] = useState("");
   const [editPatterns, setEditPatterns] = useState("");
   const [editSummary, setEditSummary] = useState("");
-
-  // Relation creation form
-  const [edgeSource, setEdgeSource] = useState("");
-  const [edgeTarget, setEdgeTarget] = useState("");
-  const [edgeRelation, setEdgeRelation] = useState<RepoRelationKind>("consumes_api");
-  const [edgeNote, setEdgeNote] = useState("");
 
   function beginEdit(repo: RepoWithLocations) {
     setEditingId(repo.id);
@@ -90,42 +71,6 @@ export function ReposView() {
     }
   }
 
-  async function handleCreateEdge(e: React.FormEvent) {
-    e.preventDefault();
-    if (!edgeSource || !edgeTarget || edgeSource === edgeTarget) return;
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      const { edge } = await vaelApi.upsertRepoEdge({
-        sourceRepoRef: edgeSource,
-        targetRepoRef: edgeTarget,
-        relation: edgeRelation,
-        note: edgeNote.trim(),
-      });
-      await refreshRepos();
-      setEdgeNote("");
-      setStatusMsg(`Saved relation ${edge.sourceSlug} → ${edge.targetSlug}.`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteEdge(edgeId: string) {
-    setBusy(true);
-    setStatusMsg(null);
-    try {
-      await vaelApi.deleteRepoEdge(edgeId);
-      await refreshRepos();
-      setStatusMsg("Removed relation.");
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <div style={{ height: "100%", overflowY: "auto" }}>
       <div className={layout.fullPage}>
@@ -135,7 +80,7 @@ export function ReposView() {
               Repositories & Topology
             </h2>
             <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-              Manage your repository pool and the cross-repo contracts that compound across tasks.
+              Manage your repository pool and see which repositories change together across tasks.
             </p>
           </div>
           <button
@@ -166,16 +111,6 @@ export function ReposView() {
             <Network size={13} />
             <span>Map</span>
           </button>
-          <button
-            type="button"
-            className={ws.subTabBtn}
-            data-active={subTab === "relations" ? "true" : "false"}
-            onClick={() => setSubTab("relations")}
-          >
-            <Link2 size={13} />
-            <span>Relations</span>
-            <span className={ui.countPill}>{repoEdges.length}</span>
-          </button>
         </div>
 
         {statusMsg && (
@@ -196,8 +131,8 @@ export function ReposView() {
             {repos.length === 0 ? (
               <div className={ui.emptyState}>
                 <span>
-                  No repositories registered yet. Open a local folder, clone a Git URL, or create a
-                  new workspace folder.
+                  No repositories registered yet. Add a local Git repository, clone a Git URL, or
+                  create a new repository.
                 </span>
                 <button
                   type="button"
@@ -226,25 +161,19 @@ export function ReposView() {
                         <strong className="mono" style={{ fontSize: 13.5 }}>
                           {r.slug}
                         </strong>
-                        {r.vcsKind === "none" ? (
-                          <span className={ui.badge} data-tone="closed">
-                            <Folder size={10} /> No Git
-                          </span>
-                        ) : (
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: 12,
-                              color: "var(--text-muted)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            <GitBranch size={11} />
-                            {r.defaultBranch}
-                          </span>
-                        )}
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 12,
+                            color: "var(--text-muted)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                          }}
+                        >
+                          <GitBranch size={11} />
+                          {r.defaultBranch}
+                        </span>
                       </div>
 
                       <div className={ui.row} style={{ gap: 6 }}>
@@ -358,127 +287,6 @@ export function ReposView() {
                   </div>
                 );
               })
-            )}
-          </div>
-        )}
-
-        {subTab === "relations" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-            <form
-              onSubmit={(e) => void handleCreateEdge(e)}
-              style={{
-                padding: "16px",
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <span style={{ fontSize: 13, fontWeight: 600 }}>Record a cross-repo relation</span>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                <select
-                  className={ui.select}
-                  value={edgeSource}
-                  onChange={(e) => setEdgeSource(e.target.value)}
-                  required
-                >
-                  <option value="">Source repo...</option>
-                  {repos.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.slug}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  className={ui.select}
-                  value={edgeRelation}
-                  onChange={(e) => setEdgeRelation(e.target.value as RepoRelationKind)}
-                >
-                  <option value="consumes_api">consumes_api</option>
-                  <option value="depends_on">depends_on</option>
-                  <option value="shares_contract">shares_contract</option>
-                  <option value="co_changes_with">co_changes_with</option>
-                </select>
-                <select
-                  className={ui.select}
-                  value={edgeTarget}
-                  onChange={(e) => setEdgeTarget(e.target.value)}
-                  required
-                >
-                  <option value="">Target repo...</option>
-                  {repos.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.slug}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <input
-                className={ui.input}
-                placeholder="Cross-repo contract note (projected into workspaces when both repos mount)"
-                value={edgeNote}
-                onChange={(e) => setEdgeNote(e.target.value)}
-              />
-              <div>
-                <button
-                  type="submit"
-                  className={`${ui.btn} ${ui.btnPrimary}`}
-                  disabled={busy || !edgeSource || !edgeTarget || edgeSource === edgeTarget}
-                >
-                  <Plus size={13} /> Save relation
-                </button>
-              </div>
-            </form>
-
-            {repoEdges.length === 0 ? (
-              <div className={ui.emptyState}>
-                <span>
-                  No cross-repo relations yet. Scan local folders, complete multi-repo tasks, or add
-                  a contract above.
-                </span>
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {repoEdges.map((edge) => (
-                  <div key={edge.id} className={ws.relationCard}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 5, minWidth: 0 }}>
-                      <div className={ws.relationEdgeLine}>
-                        <span className="mono" style={{ fontWeight: 600 }}>
-                          {edge.sourceSlug}
-                        </span>
-                        <ArrowRight size={13} color="var(--text-muted)" />
-                        <span className={ws.relationKindBadge}>
-                          {formatRelationLabel(edge.relation, edge.weight)}
-                        </span>
-                        <ArrowRight size={13} color="var(--text-muted)" />
-                        <span className="mono" style={{ fontWeight: 600 }}>
-                          {edge.targetSlug}
-                        </span>
-                        <span className={ui.monoChip} style={{ opacity: 0.78 }}>
-                          {edge.origin}
-                        </span>
-                      </div>
-                      {edge.note && (
-                        <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                          {edge.note}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnGhost}`}
-                      style={{ padding: "4px 6px", color: "var(--status-failed)" }}
-                      title="Delete relation"
-                      disabled={busy}
-                      onClick={() => void handleDeleteEdge(edge.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
             )}
           </div>
         )}

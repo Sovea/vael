@@ -1,5 +1,4 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { Switch } from "@base-ui/react/switch";
 import { Tabs } from "@base-ui/react/tabs";
 import type { BrowseDirectoryResult, RepoWithLocations } from "@vael/shared";
 import { FolderGit2, FolderOpen, FolderPlus, GitBranch, Server, X } from "lucide-react";
@@ -92,7 +91,6 @@ export function AddRepoDialog({
   // Create new tab state
   const [createName, setCreateName] = useState("");
   const [createParentDir, setCreateParentDir] = useState<string>(() => getSavedBrowseDir());
-  const [createInitGit, setCreateInitGit] = useState(true);
   const [showCreateBrowser, setShowCreateBrowser] = useState(false);
 
   useEffect(() => {
@@ -146,11 +144,7 @@ export function AddRepoDialog({
       await refreshRepos();
       const parentOfAdded = currentDir?.parentPath ?? currentDir?.currentPath ?? "";
       if (parentOfAdded) saveBrowseDir(parentOfAdded);
-      const label =
-        repo.vcsKind === "none"
-          ? `Added folder ${repo.slug} (direct mount, no Git).`
-          : `Added repository ${repo.slug} (${repo.defaultBranch}).`;
-      onAdded?.(repo, label);
+      onAdded?.(repo, `Added repository ${repo.slug} (${repo.defaultBranch}).`);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -195,18 +189,13 @@ export function AddRepoDialog({
       const { repo } = await vaelApi.createRepo({
         parentDir: createParentDir.trim(),
         name: createName.trim(),
-        initGit: createInitGit,
         nodeId: targetNodeId,
       });
       saveBrowseDir(createParentDir.trim());
       await refreshRepos();
       setCreateName("");
       setShowCreateBrowser(false);
-      const label =
-        repo.vcsKind === "none"
-          ? `Created folder ${repo.slug} (no Git).`
-          : `Created Git repository ${repo.slug} (${repo.defaultBranch}).`;
-      onAdded?.(repo, label);
+      onAdded?.(repo, `Created Git repository ${repo.slug} (${repo.defaultBranch}).`);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -227,7 +216,7 @@ export function AddRepoDialog({
             <div style={{ flex: 1, minWidth: 0 }}>
               <Dialog.Title className={ui.dialogTitle}>Add repository</Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
-                Open a local folder, clone from Git, or create a new workspace folder.
+                Add a local Git repository, clone one, or create a new one.
               </Dialog.Description>
             </div>
             <Dialog.Close
@@ -305,6 +294,7 @@ export function AddRepoDialog({
                 nodeId={targetNodeId}
                 initialPath={initialBrowseDir || undefined}
                 quickSelectLabel="Add"
+                quickSelectGitOnly={true}
                 onDirectoryLoaded={(res) => {
                   setCurrentDir(res);
                   saveBrowseDir(res.currentPath);
@@ -314,8 +304,8 @@ export function AddRepoDialog({
 
               {currentDir && !currentDir.isGitRepo && (
                 <div className={styles.noteText}>
-                  This folder is not a Git repository. You can still add it—tasks will edit files
-                  directly without worktree isolation or Git diffs.
+                  This folder is not a Git repository. Run <code>git init</code> in it and create an
+                  initial commit, or start a new repository from the Create new tab.
                 </div>
               )}
 
@@ -326,7 +316,7 @@ export function AddRepoDialog({
                 <button
                   type="button"
                   className={`${ui.btn} ${ui.btnPrimary}`}
-                  disabled={busy || !currentDir}
+                  disabled={busy || !currentDir?.isGitRepo}
                   onClick={() => {
                     if (currentDir) void addLocalPath(currentDir.currentPath);
                   }}
@@ -493,46 +483,6 @@ export function AddRepoDialog({
                     }}
                   />
                 )}
-
-                <div
-                  className={ui.rowBetween}
-                  style={{
-                    flexWrap: "nowrap",
-                    gap: 14,
-                    padding: "10px 12px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-canvas)",
-                  }}
-                >
-                  <div
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 2,
-                    }}
-                  >
-                    <span style={{ fontSize: 12.5, fontWeight: 560 }}>
-                      Initialize Git repository
-                    </span>
-                    <span className={styles.noteText}>
-                      {createInitGit
-                        ? "Runs git init with an initial commit so tasks can use isolated worktrees and diffs immediately."
-                        : "Creates a plain folder. Tasks will edit files directly without worktree isolation."}
-                    </span>
-                  </div>
-                  <Switch.Root
-                    className={ui.switchRoot}
-                    style={{ flexShrink: 0 }}
-                    checked={createInitGit}
-                    onCheckedChange={(checked) => setCreateInitGit(Boolean(checked))}
-                    aria-label="Initialize Git repository"
-                  >
-                    <Switch.Thumb className={ui.switchThumb} />
-                  </Switch.Root>
-                </div>
 
                 {createParentDir.trim() && createName.trim() && (
                   <div className={styles.previewBox}>

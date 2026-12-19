@@ -3,17 +3,13 @@ import type {
   BrowseDirectoryResult,
   CloneRepoInput,
   CreateRepoInput,
-  CrossRepoContractHint,
   NodeRepoRecord,
   RegisterRepoInput,
-  RepoEdgeOrigin,
+  RepoCoChangeNeighbor,
   RepoEdgeRecord,
   RepoRecord,
-  RepoRelationKind,
-  RepoVcsKind,
   RepoWithLocations,
   UpdateRepoInput,
-  UpsertRepoEdgeInput,
 } from "@vael/shared";
 import { createPrefixedId, slugify, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
@@ -46,7 +42,6 @@ export class RepoService extends ControlPlaneService {
       localPath: inspected.localPath,
       name: inspected.name,
       slug: input.slug ?? inspected.slug,
-      vcsKind: inspected.vcsKind,
       remoteUrl: inspected.remoteUrl ?? input.remoteUrl,
       defaultBranch: inspected.defaultBranch,
       summary: inspected.summary,
@@ -59,14 +54,12 @@ export class RepoService extends ControlPlaneService {
     const inspected = await executor.createLocalRepo({
       parentDir: input.parentDir,
       name: input.name,
-      initGit: input.initGit,
     });
     return this.registerRepo({
       nodeId,
       localPath: inspected.localPath,
       name: inspected.name,
       slug: input.slug ?? inspected.slug,
-      vcsKind: inspected.vcsKind,
       remoteUrl: inspected.remoteUrl ?? undefined,
       defaultBranch: inspected.defaultBranch,
       summary: inspected.summary,
@@ -84,7 +77,6 @@ export class RepoService extends ControlPlaneService {
         localPath: inspected.localPath,
         name: input.name ?? inspected.name,
         slug: input.slug ?? inspected.slug,
-        vcsKind: input.vcsKind ?? inspected.vcsKind,
         remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
         defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
         summary: input.summary ?? inspected.summary,
@@ -102,7 +94,6 @@ export class RepoService extends ControlPlaneService {
     }
 
     const nodeId = this.services.nodes.resolveTargetNodeId(input.nodeId);
-    const vcsKind: RepoVcsKind = input.vcsKind ?? "git";
     const normRemote = normalizeRemoteUrl(input.remoteUrl);
     const deriveBasename = (raw: string): string | undefined => {
       const normalized = raw.replace(/[\\/]+$/, "");
@@ -123,8 +114,7 @@ export class RepoService extends ControlPlaneService {
           : undefined) ??
       "repo";
     const slug = slugify(input.slug ?? derivedName);
-    const resolvedDefaultBranch =
-      input.defaultBranch !== undefined ? input.defaultBranch : vcsKind === "git" ? "main" : "";
+    const resolvedDefaultBranch = input.defaultBranch !== undefined ? input.defaultBranch : "main";
     const now = Date.now();
 
     let repoId!: string;
@@ -141,7 +131,6 @@ export class RepoService extends ControlPlaneService {
           .update(repos)
           .set({
             name: input.name ?? existing.name,
-            vcsKind: input.vcsKind ?? existing.vcsKind,
             remoteUrl: normRemote ?? existing.remoteUrl,
             defaultBranch:
               input.defaultBranch !== undefined ? input.defaultBranch : existing.defaultBranch,
@@ -161,7 +150,6 @@ export class RepoService extends ControlPlaneService {
             id: repoId,
             slug,
             name: derivedName,
-            vcsKind,
             remoteUrl: normRemote,
             defaultBranch: resolvedDefaultBranch,
             stackJson: "[]",
@@ -321,7 +309,7 @@ export class RepoService extends ControlPlaneService {
       });
   }
 
-  // --- M8: Repo Topology Edges ---
+  // --- M8: Repo Co-change Edges ---
 
   private resolveRepoByRef(repoRef: string): typeof repos.$inferSelect {
     const trimmed = repoRef.trim();
@@ -358,117 +346,11 @@ export class RepoService extends ControlPlaneService {
         targetRepoId: row.targetRepoId,
         sourceSlug: slugById.get(row.sourceRepoId) ?? row.sourceRepoId,
         targetSlug: slugById.get(row.targetRepoId) ?? row.targetRepoId,
-        relation: row.relation as RepoRelationKind,
-        origin: row.origin as RepoEdgeOrigin,
         weight: row.weight,
-        note: row.note,
         lastSeenTaskId: row.lastSeenTaskId ?? null,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       }));
-  }
-
-  upsertRepoEdge(input: UpsertRepoEdgeInput, context?: { taskId?: string }): RepoEdgeRecord {
-    const source = this.resolveRepoByRef(input.sourceRepoRef);
-    const target = this.resolveRepoByRef(input.targetRepoRef);
-    if (source.id === target.id) {
-      throw new VaelError("VALIDATION_ERROR", "Source and target repositories must be different");
-    }
-
-    // Canonicalize symmetric co_changes_with ordering so (A, B) never duplicates (B, A)
-    let src = source;
-    let tgt = target;
-    if (input.relation === "co_changes_with" && src.slug.localeCompare(tgt.slug) > 0) {
-      [src, tgt] = [tgt, src];
-    }
-
-    const now = Date.now();
-    const origin: RepoEdgeOrigin = input.origin ?? "manual";
-    const note = input.note.trim();
-    let edgeId = "";
-
-    this.ctx.uow.run(() => {
-      const existing = this.ctx.db
-        .select()
-        .from(repoEdges)
-        .where(
-          and(
-            eq(repoEdges.sourceRepoId, src.id),
-            eq(repoEdges.targetRepoId, tgt.id),
-            eq(repoEdges.relation, input.relation),
-          ),
-        )
-        .get();
-
-      if (existing) {
-        edgeId = existing.id;
-        this.ctx.db
-          .update(repoEdges)
-          .set({
-            origin: origin === "manual" ? "manual" : existing.origin,
-            weight: existing.weight + (origin === "co_change" ? 1 : 0),
-            note: note || existing.note,
-            lastSeenTaskId: context?.taskId ?? existing.lastSeenTaskId,
-            updatedAt: now,
-          })
-          .where(eq(repoEdges.id, existing.id))
-          .run();
-      } else {
-        edgeId = createPrefixedId("redge");
-        this.ctx.db
-          .insert(repoEdges)
-          .values({
-            id: edgeId,
-            sourceRepoId: src.id,
-            targetRepoId: tgt.id,
-            relation: input.relation,
-            origin,
-            weight: 1,
-            note,
-            lastSeenTaskId: context?.taskId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-      }
-
-      this.ctx.insertEventInTx({
-        taskId: context?.taskId,
-        type: "repo.edge.upserted",
-        payload: {
-          edgeId,
-          sourceSlug: src.slug,
-          targetSlug: tgt.slug,
-          relation: input.relation,
-          origin,
-          note,
-        },
-        now,
-      });
-    });
-
-    const saved = this.listRepoEdges().find((e) => e.id === edgeId);
-    if (!saved) {
-      throw new VaelError("INTERNAL_ERROR", `Failed to load repo edge '${edgeId}'`);
-    }
-    return saved;
-  }
-
-  deleteRepoEdge(edgeId: string): { deleted: boolean; id: string } {
-    const existing = this.ctx.db.select().from(repoEdges).where(eq(repoEdges.id, edgeId)).get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Repo relation '${edgeId}' not found`);
-    }
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      this.ctx.db.delete(repoEdges).where(eq(repoEdges.id, edgeId)).run();
-      this.ctx.insertEventInTx({
-        type: "repo.edge.deleted",
-        payload: { edgeId },
-        now,
-      });
-    });
-    return { deleted: true, id: edgeId };
   }
 
   recordCoChangeEdgesInTx(taskId: string, repoIds: string[], now: number): void {
@@ -491,13 +373,7 @@ export class RepoService extends ControlPlaneService {
         const existing = this.ctx.db
           .select()
           .from(repoEdges)
-          .where(
-            and(
-              eq(repoEdges.sourceRepoId, left.id),
-              eq(repoEdges.targetRepoId, right.id),
-              eq(repoEdges.relation, "co_changes_with"),
-            ),
-          )
+          .where(and(eq(repoEdges.sourceRepoId, left.id), eq(repoEdges.targetRepoId, right.id)))
           .get();
 
         if (existing) {
@@ -517,10 +393,7 @@ export class RepoService extends ControlPlaneService {
               id: createPrefixedId("redge"),
               sourceRepoId: left.id,
               targetRepoId: right.id,
-              relation: "co_changes_with",
-              origin: "co_change",
               weight: 1,
-              note: "",
               lastSeenTaskId: taskId,
               createdAt: now,
               updatedAt: now,
@@ -531,61 +404,24 @@ export class RepoService extends ControlPlaneService {
     }
   }
 
-  collectCrossRepoContractsForRepos(repoIds: string[]): CrossRepoContractHint[] {
-    const idSet = new Set(repoIds);
-    if (idSet.size < 2) return [];
-    const allEdges = this.listRepoEdges();
-    return allEdges
-      .filter((edge) => idSet.has(edge.sourceRepoId) && idSet.has(edge.targetRepoId))
-      .map((edge) => ({
-        sourceSlug: edge.sourceSlug,
-        targetSlug: edge.targetSlug,
-        relation: edge.relation,
-        weight: edge.weight,
-        note: edge.note,
-      }));
-  }
-
   searchReposWithTopology(query?: string): {
-    repos: Array<
-      RepoWithLocations & {
-        relatedRepos: Array<{
-          repoId: string;
-          slug: string;
-          relation: RepoRelationKind;
-          direction: "outbound" | "inbound" | "bidirectional";
-          weight: number;
-          note: string;
-        }>;
-      }
-    >;
+    repos: Array<RepoWithLocations & { coChangedWith: RepoCoChangeNeighbor[] }>;
   } {
     const repoList = this.listRepos(query);
     const allEdges = this.listRepoEdges();
 
     const enriched = repoList.map((repo) => {
-      const relatedRepos = allEdges
+      const coChangedWith = allEdges
         .filter((e) => e.sourceRepoId === repo.id || e.targetRepoId === repo.id)
         .map((e) => {
           const isSource = e.sourceRepoId === repo.id;
           return {
             repoId: isSource ? e.targetRepoId : e.sourceRepoId,
             slug: isSource ? e.targetSlug : e.sourceSlug,
-            relation: e.relation,
-            direction:
-              e.relation === "co_changes_with"
-                ? ("bidirectional" as const)
-                : isSource
-                  ? ("outbound" as const)
-                  : ("inbound" as const),
-            weight: e.weight,
-            note: e.note,
+            taskCount: e.weight,
           };
         });
-      return {
-        ...repo,
-        relatedRepos,
-      };
+      return { ...repo, coChangedWith };
     });
 
     return { repos: enriched };
@@ -607,7 +443,6 @@ export class RepoService extends ControlPlaneService {
       id: row.id,
       slug: row.slug,
       name: row.name,
-      vcsKind: (row.vcsKind as RepoVcsKind) || "git",
       remoteUrl: row.remoteUrl,
       defaultBranch: row.defaultBranch,
       stack: parseJsonArray(row.stackJson),

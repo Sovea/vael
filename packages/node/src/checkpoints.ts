@@ -62,30 +62,12 @@ export async function captureWorkspaceCheckpoint(
   const repos: RunCheckpointRepoSnapshot[] = [];
 
   for (const mount of input.mounts) {
-    if (mount.mountKind === "direct") {
-      repos.push({
-        mountId: mount.mountId,
-        mountSlug: mount.mountSlug,
-        nodeId: mount.nodeId,
-        worktreePath: mount.worktreePath,
-        mountKind: mount.mountKind,
-        branchName: mount.branchName,
-        headSha: null,
-        treeSha: null,
-        snapshotCommitSha: null,
-        refName: null,
-        skippedReason: "non_git",
-      });
-      continue;
-    }
-
     if (!(await pathExists(mount.worktreePath))) {
       repos.push({
         mountId: mount.mountId,
         mountSlug: mount.mountSlug,
         nodeId: mount.nodeId,
         worktreePath: mount.worktreePath,
-        mountKind: mount.mountKind,
         branchName: mount.branchName,
         headSha: null,
         treeSha: null,
@@ -103,7 +85,6 @@ export async function captureWorkspaceCheckpoint(
         mountSlug: mount.mountSlug,
         nodeId: mount.nodeId,
         worktreePath: mount.worktreePath,
-        mountKind: mount.mountKind,
         branchName: mount.branchName,
         headSha: null,
         treeSha: null,
@@ -140,7 +121,6 @@ export async function captureWorkspaceCheckpoint(
         mountSlug: mount.mountSlug,
         nodeId: mount.nodeId,
         worktreePath: mount.worktreePath,
-        mountKind: mount.mountKind,
         branchName: mount.branchName,
         headSha,
         treeSha,
@@ -167,7 +147,6 @@ export async function inspectCheckpointDiff(
       repos.push({
         mountSlug: snap.mountSlug,
         nodeId: snap.nodeId,
-        mountKind: snap.mountKind,
         hasChanges: false,
         changedFilesCount: 0,
         headChanged: false,
@@ -182,7 +161,6 @@ export async function inspectCheckpointDiff(
       repos.push({
         mountSlug: snap.mountSlug,
         nodeId: snap.nodeId,
-        mountKind: snap.mountKind,
         hasChanges: false,
         changedFilesCount: 0,
         headChanged: false,
@@ -249,7 +227,6 @@ export async function inspectCheckpointDiff(
       return {
         mountSlug: snap.mountSlug,
         nodeId: snap.nodeId,
-        mountKind: snap.mountKind,
         hasChanges: changedFilesCount > 0 || headChanged,
         changedFilesCount,
         headChanged,

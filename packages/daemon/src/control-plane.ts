@@ -50,9 +50,9 @@ import type {
   RegisterRepoInput,
   RelayAuthCallbackInput,
   RelayAuthCallbackResult,
+  RepoCoChangeNeighbor,
   RepoEdgeRecord,
   RepoRefsResult,
-  RepoRelationKind,
   RepoWithLocations,
   RequestDecisionInput,
   RespondAuthElicitationInput,
@@ -76,7 +76,6 @@ import type {
   UpdateRepoInput,
   UpdateTaskInput,
   UpsertAgentProfileInput,
-  UpsertRepoEdgeInput,
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
@@ -448,35 +447,8 @@ export class VaelControlPlane {
     return this.services.repos.listRepoEdges(repoIdOrSlug);
   }
 
-  upsertRepoEdge(
-    input: UpsertRepoEdgeInput,
-    context?: {
-      taskId?: string;
-    },
-  ): RepoEdgeRecord {
-    return this.services.repos.upsertRepoEdge(input, context);
-  }
-
-  deleteRepoEdge(edgeId: string): {
-    deleted: boolean;
-    id: string;
-  } {
-    return this.services.repos.deleteRepoEdge(edgeId);
-  }
-
   searchReposWithTopology(query?: string): {
-    repos: Array<
-      RepoWithLocations & {
-        relatedRepos: Array<{
-          repoId: string;
-          slug: string;
-          relation: RepoRelationKind;
-          direction: "outbound" | "inbound" | "bidirectional";
-          weight: number;
-          note: string;
-        }>;
-      }
-    >;
+    repos: Array<RepoWithLocations & { coChangedWith: RepoCoChangeNeighbor[] }>;
   } {
     return this.services.repos.searchReposWithTopology(query);
   }

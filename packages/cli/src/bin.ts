@@ -343,7 +343,7 @@ function createProgram(): Command {
 
   repoCmd
     .command("add")
-    .description("Register a local directory (Git repo or plain folder) or remote URL")
+    .description("Register a local Git repository or a remote URL")
     .option("--path <dir>", "Local directory path")
     .option("--remote <url>", "Git remote URL")
     .option("--slug <slug>", "Custom slug")
@@ -394,18 +394,16 @@ function createProgram(): Command {
 
   repoCmd
     .command("create <name>")
-    .description("Create a new local folder (with optional Git init) and register it")
-    .option("--into <dir>", "Parent directory to create the folder in", process.cwd())
-    .option("--no-git", "Create a plain directory without initializing Git")
+    .description("Create a new local Git repository and register it")
+    .option("--into <dir>", "Parent directory to create the repository in", process.cwd())
     .option("--slug <slug>", "Custom slug")
-    .action(async (name: string, opts: { into: string; git: boolean; slug?: string }) => {
+    .action(async (name: string, opts: { into: string; slug?: string }) => {
       const res = await getClient().request<{ repo: RepoWithLocations }>(
         "POST",
         "/api/repos/create",
         {
           parentDir: path.resolve(opts.into),
           name,
-          initGit: opts.git,
           slug: opts.slug,
         },
       );
@@ -435,8 +433,7 @@ function createProgram(): Command {
           const locs = r.locations
             .map((l) => `${l.nodeId}:${l.sourceMode}(${l.localPath ?? l.barePath ?? "remote"})`)
             .join(", ");
-          const vcsLabel = r.vcsKind === "none" ? "no-git" : r.defaultBranch;
-          console.log(`${r.slug}  (${vcsLabel})  ${locs}`);
+          console.log(`${r.slug}  (${r.defaultBranch})  ${locs}`);
         }
       });
     });

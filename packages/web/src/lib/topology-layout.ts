@@ -112,90 +112,27 @@ export function computeTopologyLayout(
   return positions;
 }
 
-export interface ImpactTraceResult {
+export interface NeighborHighlight {
   highlightedNodeIds: Set<string>;
   highlightedEdgeIds: Set<string>;
-  upstreamIds: Set<string>;
-  downstreamIds: Set<string>;
 }
 
 /**
- * Computes transitive upstream & downstream nodes and edges from a focused repository node.
- * Treats `co_changes_with` edges as bidirectional.
+ * Highlights a focused repository and its direct co-change neighbors. Co-change edges are
+ * undirected and not transitive, so the highlight stops at one hop.
  */
-export function computeImpactTrace(
+export function computeNeighborHighlight(
   focusRepoId: string,
   edges: readonly RepoEdgeRecord[],
-): ImpactTraceResult {
+): NeighborHighlight {
   const highlightedNodeIds = new Set<string>([focusRepoId]);
   const highlightedEdgeIds = new Set<string>();
-  const upstreamIds = new Set<string>();
-  const downstreamIds = new Set<string>();
-
-  // Downstream BFS (following source -> target, plus bidirectional co_changes_with)
-  const downQueue = [focusRepoId];
-  const downVisited = new Set<string>([focusRepoId]);
-  while (downQueue.length > 0) {
-    const curr = downQueue.shift();
-    if (!curr) continue;
-    for (const edge of edges) {
-      if (edge.sourceRepoId === curr && !downVisited.has(edge.targetRepoId)) {
-        downVisited.add(edge.targetRepoId);
-        downstreamIds.add(edge.targetRepoId);
-        highlightedNodeIds.add(edge.targetRepoId);
-        highlightedEdgeIds.add(edge.id);
-        downQueue.push(edge.targetRepoId);
-      } else if (
-        edge.relation === "co_changes_with" &&
-        edge.targetRepoId === curr &&
-        !downVisited.has(edge.sourceRepoId)
-      ) {
-        downVisited.add(edge.sourceRepoId);
-        downstreamIds.add(edge.sourceRepoId);
-        highlightedNodeIds.add(edge.sourceRepoId);
-        highlightedEdgeIds.add(edge.id);
-        downQueue.push(edge.sourceRepoId);
-      }
-    }
-  }
-
-  // Upstream BFS (following target -> source)
-  const upQueue = [focusRepoId];
-  const upVisited = new Set<string>([focusRepoId]);
-  while (upQueue.length > 0) {
-    const curr = upQueue.shift();
-    if (!curr) continue;
-    for (const edge of edges) {
-      if (edge.targetRepoId === curr && !upVisited.has(edge.sourceRepoId)) {
-        upVisited.add(edge.sourceRepoId);
-        upstreamIds.add(edge.sourceRepoId);
-        highlightedNodeIds.add(edge.sourceRepoId);
-        highlightedEdgeIds.add(edge.id);
-        upQueue.push(edge.sourceRepoId);
-      } else if (
-        edge.relation === "co_changes_with" &&
-        edge.sourceRepoId === curr &&
-        !upVisited.has(edge.targetRepoId)
-      ) {
-        upVisited.add(edge.targetRepoId);
-        upstreamIds.add(edge.targetRepoId);
-        highlightedNodeIds.add(edge.targetRepoId);
-        highlightedEdgeIds.add(edge.id);
-        upQueue.push(edge.targetRepoId);
-      }
-    }
-  }
-
-  // Include direct edges between any pair of highlighted nodes so the trace reads cleanly
   for (const edge of edges) {
-    if (
-      (edge.sourceRepoId === focusRepoId || edge.targetRepoId === focusRepoId) &&
-      highlightedNodeIds.has(edge.sourceRepoId) &&
-      highlightedNodeIds.has(edge.targetRepoId)
-    ) {
+    if (edge.sourceRepoId === focusRepoId || edge.targetRepoId === focusRepoId) {
+      highlightedNodeIds.add(edge.sourceRepoId);
+      highlightedNodeIds.add(edge.targetRepoId);
       highlightedEdgeIds.add(edge.id);
     }
   }
-
-  return { highlightedNodeIds, highlightedEdgeIds, upstreamIds, downstreamIds };
+  return { highlightedNodeIds, highlightedEdgeIds };
 }

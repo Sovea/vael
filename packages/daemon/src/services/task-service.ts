@@ -18,7 +18,6 @@ import type {
   ProcessGroupRecord,
   PublishArtifactInput,
   ReadTaskFileInput,
-  RepoMountKind,
   RepoRefEntry,
   RepoRefsResult,
   RepoWithLocations,
@@ -504,16 +503,6 @@ export class TaskService extends ControlPlaneService {
         lease = this.ensurePortLeaseInTx(targetNodeId, taskId, now);
       });
 
-      const existingTaskMounts = this.ctx.db
-        .select()
-        .from(taskRepos)
-        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-        .all();
-      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos([
-        ...existingTaskMounts.map((m) => m.repoId),
-        repo.id,
-      ]);
-
       const settings = this.services.agents.getSettings();
       const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
 
@@ -523,7 +512,6 @@ export class TaskService extends ControlPlaneService {
         repoId: repo.id,
         repoSlug: repo.slug,
         mountSlug,
-        vcsKind: repo.vcsKind,
         sourceMode,
         localPath: nodeLoc?.localPath ?? null,
         barePath: nodeLoc?.barePath ?? null,
@@ -533,7 +521,6 @@ export class TaskService extends ControlPlaneService {
         baseStrategy: settings.defaultBaseStrategy,
         envCopyPatterns: repo.envCopyPatterns,
         fetchRemote: shouldFetchRemote,
-        crossRepoContracts,
         portSlot: {
           slotId: lease.slotId,
           portBase: lease.portBase,
@@ -586,25 +573,6 @@ export class TaskService extends ControlPlaneService {
           )
           .run();
 
-        const resolvedMountKind: RepoMountKind = mountResult.mountKind ?? "worktree";
-        if (resolvedMountKind === "worktree" && repo.vcsKind === "none") {
-          this.ctx.db
-            .update(repos)
-            .set({
-              vcsKind: "git",
-              defaultBranch: mountResult.baseRef || "main",
-              updatedAt: mountedAt,
-            })
-            .where(eq(repos.id, repo.id))
-            .run();
-        } else if (resolvedMountKind === "direct" && repo.vcsKind === "git") {
-          this.ctx.db
-            .update(repos)
-            .set({ vcsKind: "none", updatedAt: mountedAt })
-            .where(eq(repos.id, repo.id))
-            .run();
-        }
-
         this.ctx.db
           .insert(taskRepos)
           .values({
@@ -613,7 +581,6 @@ export class TaskService extends ControlPlaneService {
             nodeId: targetNodeId,
             repoId: repo.id,
             mountSlug,
-            mountKind: resolvedMountKind,
             worktreePath: mountResult.worktreePath,
             branchName: mountResult.branchName,
             baseRef: mountResult.baseRef,
@@ -636,14 +603,12 @@ export class TaskService extends ControlPlaneService {
             mountId,
             repoId: repo.id,
             mountSlug,
-            mountKind: resolvedMountKind,
             worktreePath: mountResult.worktreePath,
             branchName: mountResult.branchName,
             baseRef: mountResult.baseRef,
             sourceMode,
             discoveredInstructions: mountResult.discoveredInstructions,
             discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
-            injectedContracts: crossRepoContracts,
           },
           now: mountedAt,
         });
@@ -927,7 +892,6 @@ export class TaskService extends ControlPlaneService {
     const result = await executor.listRepoRefs({
       repoId: repo.id,
       repoSlug: repo.slug,
-      vcsKind: repo.vcsKind,
       sourceMode,
       localPath: nodeLoc?.localPath ?? null,
       barePath: nodeLoc?.barePath ?? null,
@@ -935,10 +899,6 @@ export class TaskService extends ControlPlaneService {
       defaultBranch: repo.defaultBranch,
       fetchRemote: Boolean(options.fetchRemote),
     });
-
-    if (result.vcsKind === "none") {
-      return result;
-    }
 
     // Enrich with active Vael task worktree branches for this repo so users and agents
     // can branch directly off another live task by readable title rather than raw branch IDs.
@@ -956,7 +916,6 @@ export class TaskService extends ControlPlaneService {
         (row) =>
           row.taskStatus !== "completed" &&
           row.taskStatus !== "killed" &&
-          row.mount.mountKind !== "direct" &&
           Boolean(row.mount.branchName) &&
           row.mount.taskId !== options.excludeTaskId,
       );
@@ -981,7 +940,6 @@ export class TaskService extends ControlPlaneService {
               mountId: row.mount.id,
               mountSlug: row.mount.mountSlug,
               nodeId: row.mount.nodeId,
-              mountKind: "worktree",
               worktreePath: row.mount.worktreePath,
               branchName: row.mount.branchName,
               baseRef: row.mount.baseRef,
@@ -1070,21 +1028,11 @@ export class TaskService extends ControlPlaneService {
         lease = this.ensurePortLeaseInTx(mount.nodeId, taskId, now);
       });
 
-      const activeMounts = this.ctx.db
-        .select()
-        .from(taskRepos)
-        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-        .all();
-      const crossRepoContracts = this.services.repos.collectCrossRepoContractsForRepos(
-        activeMounts.map((m) => m.repoId),
-      );
-
       const retargetResult = await executor.retargetMount({
         taskId,
         specMd: task.specMd,
         repoId: mount.repoId,
         mountSlug: mount.mountSlug,
-        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
         sourceGitDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -1092,7 +1040,6 @@ export class TaskService extends ControlPlaneService {
         targetBaseRef: input.baseRef.trim(),
         mode: input.mode,
         fetchRemote: shouldFetchRemote,
-        crossRepoContracts,
         portSlot: {
           slotId: lease.slotId,
           portBase: lease.portBase,
@@ -1163,7 +1110,6 @@ export class TaskService extends ControlPlaneService {
 
     return Promise.all(
       activeMounts.map(async (mount) => {
-        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
         const executor = this.ctx.executors.get(mount.nodeId);
         const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
         if (!executor || !nodeRow || nodeRow.status !== "online") {
@@ -1171,7 +1117,6 @@ export class TaskService extends ControlPlaneService {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
-            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             worktreePath: mount.worktreePath,
@@ -1187,7 +1132,6 @@ export class TaskService extends ControlPlaneService {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
-            mountKind,
             worktreePath: mount.worktreePath,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
@@ -1197,7 +1141,6 @@ export class TaskService extends ControlPlaneService {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
-            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             worktreePath: mount.worktreePath,
@@ -1226,7 +1169,6 @@ export class TaskService extends ControlPlaneService {
 
     return Promise.all(
       activeMounts.map(async (mount) => {
-        const mountKind = (mount.mountKind as RepoMountKind) || "worktree";
         const executor = this.ctx.executors.get(mount.nodeId);
         const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
         if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
@@ -1234,7 +1176,6 @@ export class TaskService extends ControlPlaneService {
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
-            mountKind,
             branchName: mount.branchName,
             baseRef: mount.baseRef,
             dirtyFilesCount: 0,
@@ -1250,7 +1191,6 @@ export class TaskService extends ControlPlaneService {
           mountId: mount.id,
           mountSlug: mount.mountSlug,
           nodeId: mount.nodeId,
-          mountKind,
           worktreePath: mount.worktreePath,
           branchName: mount.branchName,
           baseRef: mount.baseRef,
@@ -1284,7 +1224,6 @@ export class TaskService extends ControlPlaneService {
       await executor.unmountRepo({
         taskId,
         repoId: mount.repoId,
-        mountKind: (mount.mountKind as RepoMountKind) || "worktree",
         sourceGitDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -1507,7 +1446,6 @@ export class TaskService extends ControlPlaneService {
             .filter((m) => m.nodeId === nodeId)
             .map((m) => ({
               repoId: m.repoId,
-              mountKind: (m.mountKind as RepoMountKind) || "worktree",
               sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
               worktreePath: m.worktreePath,
               branchName: m.branchName,
@@ -1700,7 +1638,6 @@ export class TaskService extends ControlPlaneService {
       nodeId: row.nodeId,
       repoId: row.repoId,
       mountSlug: row.mountSlug,
-      mountKind: (row.mountKind as RepoMountKind) || "worktree",
       worktreePath: row.worktreePath,
       branchName: row.branchName,
       baseRef: row.baseRef,

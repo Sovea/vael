@@ -1,13 +1,11 @@
 import {
   Background,
   BackgroundVariant,
-  type Connection,
   type Edge,
   EdgeLabelRenderer,
   type EdgeProps,
   getBezierPath,
   Handle,
-  MarkerType,
   type Node,
   type NodeProps,
   Panel,
@@ -17,20 +15,12 @@ import {
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import type {
-  RepoEdgeRecord,
-  RepoRelationKind,
-  RepoWithLocations,
-  TaskDetail,
-  TaskRepoRecord,
-} from "@vael/shared";
+import type { RepoEdgeRecord, RepoWithLocations, TaskDetail, TaskRepoRecord } from "@vael/shared";
 import {
-  ArrowRight,
   Check,
   Columns2,
   FolderGit2,
   GitBranch,
-  Link2,
   Maximize2,
   Play,
   Plus,
@@ -40,9 +30,9 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { formatRelationLabel } from "../lib/repo-topology.js";
+import { formatCoChangeLabel } from "../lib/repo-topology.js";
 import {
-  computeImpactTrace,
+  computeNeighborHighlight,
   computeTopologyLayout,
   type TopologyDirection,
 } from "../lib/topology-layout.js";
@@ -64,17 +54,16 @@ interface RepoNodeData extends Record<string, unknown> {
   onQuickMount?: (slug: string) => void;
 }
 
-interface ContractEdgeData extends Record<string, unknown> {
+interface CoChangeEdgeData extends Record<string, unknown> {
   edgeRecord: RepoEdgeRecord;
   label: string;
   highlighted: boolean;
   dimmed: boolean;
-  hasNote: boolean;
   onSelectEdge: (edgeId: string) => void;
 }
 
 type VaelFlowNode = Node<RepoNodeData, "repoNode">;
-type VaelFlowEdge = Edge<ContractEdgeData, "contractEdge">;
+type VaelFlowEdge = Edge<CoChangeEdgeData, "coChangeEdge">;
 
 function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
   const targetPos = data.direction === "LR" ? Position.Left : Position.Top;
@@ -117,14 +106,8 @@ function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
 
       {data.kind === "mounted" && data.mount ? (
         <div className={styles.nodeSummary}>
-          {data.mount.mountKind === "direct" ? (
-            <span className="mono">direct (no Git)</span>
-          ) : (
-            <>
-              <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
-              <span className="mono">{data.mount.branchName}</span>
-            </>
-          )}
+          <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
+          <span className="mono">{data.mount.branchName}</span>
         </div>
       ) : data.kind === "ghost" && data.ghostRelationLabel ? (
         <div className={styles.nodeSummary}>{data.ghostRelationLabel}</div>
@@ -152,7 +135,7 @@ function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
   );
 }
 
-function ContractTopologyEdge({
+function CoChangeTopologyEdge({
   id,
   sourceX,
   sourceY,
@@ -161,7 +144,6 @@ function ContractTopologyEdge({
   sourcePosition,
   targetPosition,
   style,
-  markerEnd,
   data,
 }: EdgeProps<VaelFlowEdge>) {
   const [edgePath, labelX, labelY] = getBezierPath({
@@ -174,13 +156,8 @@ function ContractTopologyEdge({
     curvature: 0.24,
   });
 
-  const isCoChange = data?.edgeRecord.relation === "co_changes_with";
   const weight = data?.edgeRecord.weight ?? 1;
-  const strokeWidth = data?.highlighted
-    ? 2.2
-    : isCoChange
-      ? Math.min(2.4, 1.2 + weight * 0.25)
-      : 1.5;
+  const strokeWidth = data?.highlighted ? 2.2 : Math.min(2.4, 1.2 + weight * 0.25);
 
   return (
     <>
@@ -188,13 +165,12 @@ function ContractTopologyEdge({
         id={id}
         className="react-flow__edge-path"
         d={edgePath}
-        markerEnd={isCoChange ? undefined : markerEnd}
         style={{
           ...style,
           fill: "none",
           stroke: data?.highlighted ? "var(--brand-gold)" : "var(--border-strong)",
           strokeWidth,
-          strokeDasharray: isCoChange ? "5 4" : undefined,
+          strokeDasharray: "5 4",
           strokeOpacity: data?.dimmed ? 0.16 : data?.highlighted ? 0.96 : 0.72,
         }}
       />
@@ -208,17 +184,12 @@ function ContractTopologyEdge({
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}
-            title={
-              data.edgeRecord.note
-                ? `${data.label} — ${data.edgeRecord.note}`
-                : `${data.label} (${data.edgeRecord.origin})`
-            }
+            title={`Changed together in ${weight} completed task${weight === 1 ? "" : "s"}`}
             onClick={(e) => {
               e.stopPropagation();
               data.onSelectEdge(data.edgeRecord.id);
             }}
           >
-            {data.hasNote && <span className={styles.edgeNoteDot} aria-hidden="true" />}
             <span>{data.label}</span>
           </button>
         </EdgeLabelRenderer>
@@ -228,7 +199,7 @@ function ContractTopologyEdge({
 }
 
 const NODE_TYPES = { repoNode: RepoTopologyNode };
-const EDGE_TYPES = { contractEdge: ContractTopologyEdge };
+const EDGE_TYPES = { coChangeEdge: CoChangeTopologyEdge };
 
 const NODE_WIDTH = 226;
 const NODE_HEIGHT = 86;
@@ -249,7 +220,6 @@ function TopologyCanvasInner({
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const tasks = useVaelStore((s) => s.tasks);
-  const refreshRepos = useVaelStore((s) => s.refreshRepos);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const selectTask = useVaelStore((s) => s.selectTask);
 
@@ -258,13 +228,6 @@ function TopologyCanvasInner({
   const [direction, setDirection] = useState<TopologyDirection>(mode === "task" ? "TB" : "LR");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-  const [pendingConnect, setPendingConnect] = useState<{
-    sourceId: string;
-    targetId: string;
-  } | null>(null);
-  const [connectRelation, setConnectRelation] = useState<RepoRelationKind>("consumes_api");
-  const [connectNote, setConnectNote] = useState("");
-  const [edgeNoteDraft, setEdgeNoteDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [mountingSlug, setMountingSlug] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
@@ -312,7 +275,7 @@ function TopologyCanvasInner({
           if (!ghostReasons.has(edge.targetRepoId)) {
             ghostReasons.set(
               edge.targetRepoId,
-              `${formatRelationLabel(edge.relation, edge.weight)} ← ${edge.sourceSlug}`,
+              `${formatCoChangeLabel(edge.weight)} with ${edge.sourceSlug}`,
             );
           }
         } else if (tgtMounted && !srcMounted) {
@@ -320,7 +283,7 @@ function TopologyCanvasInner({
           if (!ghostReasons.has(edge.sourceRepoId)) {
             ghostReasons.set(
               edge.sourceRepoId,
-              `${formatRelationLabel(edge.relation, edge.weight)} → ${edge.targetSlug}`,
+              `${formatCoChangeLabel(edge.weight)} with ${edge.targetSlug}`,
             );
           }
         }
@@ -334,11 +297,11 @@ function TopologyCanvasInner({
     };
   }, [mode, repos, repoEdges, activeMounts]);
 
-  // Compute Node Impact Trace highlighting
+  // Highlight the selected repository and its direct co-change neighbors
 
   const highlightSet = useMemo(() => {
     if (selectedNodeId) {
-      const trace = computeImpactTrace(selectedNodeId, visibleEdges);
+      const trace = computeNeighborHighlight(selectedNodeId, visibleEdges);
       return {
         active: true,
         nodes: trace.highlightedNodeIds,
@@ -374,16 +337,10 @@ function TopologyCanvasInner({
     [task, isTaskClosed, mountingSlug, refreshTasks],
   );
 
-  const handleSelectEdge = useCallback(
-    (edgeId: string) => {
-      setPendingConnect(null);
-      setSelectedNodeId(null);
-      setSelectedEdgeId(edgeId);
-      const target = repoEdges.find((e) => e.id === edgeId);
-      setEdgeNoteDraft(target?.note ?? "");
-    },
-    [repoEdges],
-  );
+  const handleSelectEdge = useCallback((edgeId: string) => {
+    setSelectedNodeId(null);
+    setSelectedEdgeId(edgeId);
+  }, []);
 
   // Build React Flow nodes & edges with deterministic Dagre layout
   const { flowNodes, flowEdges } = useMemo(() => {
@@ -443,22 +400,12 @@ function TopologyCanvasInner({
         id: edge.id,
         source: edge.sourceRepoId,
         target: edge.targetRepoId,
-        type: "contractEdge",
-        markerEnd:
-          edge.relation === "co_changes_with"
-            ? undefined
-            : {
-                type: MarkerType.ArrowClosed,
-                width: 14,
-                height: 14,
-                color: isHighlighted ? "var(--brand-gold)" : "var(--border-strong)",
-              },
+        type: "coChangeEdge",
         data: {
           edgeRecord: edge,
-          label: formatRelationLabel(edge.relation, edge.weight),
+          label: formatCoChangeLabel(edge.weight),
           highlighted: isHighlighted,
           dimmed: isDimmed,
-          hasNote: Boolean(edge.note.trim()),
           onSelectEdge: handleSelectEdge,
         },
       };
@@ -491,70 +438,6 @@ function TopologyCanvasInner({
     return () => cancelAnimationFrame(raf);
   }, [direction, visibleRepos.length, visibleEdges.length, fitView]);
 
-  const handleConnect = useCallback((connection: Connection) => {
-    if (!connection.source || !connection.target || connection.source === connection.target) {
-      return;
-    }
-    setSelectedNodeId(null);
-    setSelectedEdgeId(null);
-    setPendingConnect({ sourceId: connection.source, targetId: connection.target });
-    setConnectRelation("consumes_api");
-    setConnectNote("");
-  }, []);
-
-  async function submitPendingConnection(e: React.FormEvent) {
-    e.preventDefault();
-    if (!pendingConnect) return;
-    setBusy(true);
-    try {
-      const { edge } = await vaelApi.upsertRepoEdge({
-        sourceRepoRef: pendingConnect.sourceId,
-        targetRepoRef: pendingConnect.targetId,
-        relation: connectRelation,
-        note: connectNote.trim(),
-      });
-      await refreshRepos();
-      setPendingConnect(null);
-      setConnectNote("");
-      setStatusFeedback(`Connected ${edge.sourceSlug} → ${edge.targetSlug}`);
-      setTimeout(() => setStatusFeedback(null), 2600);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveSelectedEdgeNote(e: React.FormEvent) {
-    e.preventDefault();
-    const edge = repoEdges.find((item) => item.id === selectedEdgeId);
-    if (!edge) return;
-    setBusy(true);
-    try {
-      await vaelApi.upsertRepoEdge({
-        sourceRepoRef: edge.sourceRepoId,
-        targetRepoRef: edge.targetRepoId,
-        relation: edge.relation,
-        note: edgeNoteDraft.trim(),
-      });
-      await refreshRepos();
-      setStatusFeedback("Saved contract note");
-      setTimeout(() => setStatusFeedback(null), 2200);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function removeSelectedEdge() {
-    if (!selectedEdgeId) return;
-    setBusy(true);
-    try {
-      await vaelApi.deleteRepoEdge(selectedEdgeId);
-      await refreshRepos();
-      setSelectedEdgeId(null);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleUnmountSelected(mountSlug: string) {
     if (!task || isTaskClosed) return;
     setBusy(true);
@@ -570,12 +453,6 @@ function TopologyCanvasInner({
   const selectedRepo = selectedNodeId ? (repos.find((r) => r.id === selectedNodeId) ?? null) : null;
   const selectedEdge = selectedEdgeId
     ? (repoEdges.find((e) => e.id === selectedEdgeId) ?? null)
-    : null;
-  const pendingSrcRepo = pendingConnect
-    ? (repos.find((r) => r.id === pendingConnect.sourceId) ?? null)
-    : null;
-  const pendingTgtRepo = pendingConnect
-    ? (repos.find((r) => r.id === pendingConnect.targetId) ?? null)
     : null;
 
   const relatedTasksForSelectedRepo = useMemo(() => {
@@ -593,8 +470,7 @@ function TopologyCanvasInner({
             No repositories in your pool yet
           </div>
           <span style={{ fontSize: 12.5, maxWidth: "42ch" }}>
-            Scan a local workspace folder or register remote repositories to visualize and connect
-            your architecture topology.
+            Register repositories, then complete multi-repo tasks to see which ones change together.
           </span>
         </div>
       </div>
@@ -610,8 +486,8 @@ function TopologyCanvasInner({
             Auto-mount workspace
           </div>
           <span style={{ fontSize: 12.5, maxWidth: "36ch" }}>
-            No repositories mounted yet. Mount one below to reveal connected neighbors and
-            cross-repo contracts.
+            No repositories mounted yet. Mount one below to reveal the repositories that usually
+            change with it.
           </span>
           {!isTaskClosed && repos.length > 0 && (
             <div
@@ -653,16 +529,14 @@ function TopologyCanvasInner({
           edges={flowEdges}
           nodeTypes={NODE_TYPES}
           edgeTypes={EDGE_TYPES}
-          onConnect={handleConnect}
+          nodesConnectable={false}
           onNodeClick={(_ev, node) => {
-            setPendingConnect(null);
             setSelectedEdgeId(null);
             setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
           }}
           onPaneClick={() => {
             setSelectedNodeId(null);
             setSelectedEdgeId(null);
-            setPendingConnect(null);
           }}
           fitView
           minZoom={0.35}
@@ -735,69 +609,15 @@ function TopologyCanvasInner({
       </div>
 
       {/* Subtle onboarding hint when global graph has no edges yet */}
-      {mode === "global" &&
-        visibleEdges.length === 0 &&
-        !selectedRepo &&
-        !selectedEdge &&
-        !pendingConnect && (
-          <div className={styles.hintBanner}>
-            Drag from a repo handle to connect a contract, or complete a multi-repo task to grow
-            topology automatically.
-          </div>
-        )}
-
-      {/* Drag-to-Connect Relation Creator Card */}
-      {pendingConnect && pendingSrcRepo && pendingTgtRepo && (
-        <form className={styles.inspectorBar} onSubmit={(e) => void submitPendingConnection(e)}>
-          <div className={styles.inspectorHeader}>
-            <span className={ui.row} style={{ gap: 6, fontSize: 12.5 }}>
-              <Link2 size={13} color="var(--brand-gold)" />
-              <strong className="mono">{pendingSrcRepo.slug}</strong>
-              <ArrowRight size={12} color="var(--text-muted)" />
-              <strong className="mono">{pendingTgtRepo.slug}</strong>
-            </span>
-            <button
-              type="button"
-              className={styles.inspectorCloseBtn}
-              aria-label="Cancel connection"
-              onClick={() => setPendingConnect(null)}
-            >
-              <X size={13} />
-            </button>
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "150px 1fr auto", gap: 8 }}>
-            <select
-              className={ui.select}
-              style={{ padding: "6px 8px", fontSize: 12 }}
-              value={connectRelation}
-              onChange={(e) => setConnectRelation(e.target.value as RepoRelationKind)}
-            >
-              <option value="consumes_api">consumes_api</option>
-              <option value="depends_on">depends_on</option>
-              <option value="shares_contract">shares_contract</option>
-              <option value="co_changes_with">co_changes_with</option>
-            </select>
-            <input
-              className={ui.input}
-              style={{ padding: "6px 9px", fontSize: 12 }}
-              placeholder="Contract note projected into workspaces when both repos mount..."
-              value={connectNote}
-              onChange={(e) => setConnectNote(e.target.value)}
-            />
-            <button
-              type="submit"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              style={{ padding: "6px 12px", fontSize: 12 }}
-              disabled={busy}
-            >
-              Save
-            </button>
-          </div>
-        </form>
+      {mode === "global" && visibleEdges.length === 0 && !selectedRepo && !selectedEdge && (
+        <div className={styles.hintBanner}>
+          Complete a multi-repo task to grow the map: repositories changed together are linked
+          automatically.
+        </div>
       )}
 
       {/* Selected Node Inspector Card */}
-      {selectedRepo && !pendingConnect && (
+      {selectedRepo && (
         <div className={styles.inspectorBar}>
           <div className={styles.inspectorHeader}>
             <div className={ui.row} style={{ gap: 8 }}>
@@ -814,9 +634,7 @@ function TopologyCanvasInner({
               <strong className="mono" style={{ fontSize: 13 }}>
                 {selectedRepo.slug}
               </strong>
-              <span className={ui.monoChip}>
-                {selectedRepo.vcsKind === "none" ? "no Git" : selectedRepo.defaultBranch}
-              </span>
+              <span className={ui.monoChip}>{selectedRepo.defaultBranch}</span>
             </div>
             <div className={ui.row} style={{ gap: 6 }}>
               {mode === "global" && onStartTaskWithRepo && (
@@ -901,20 +719,15 @@ function TopologyCanvasInner({
       )}
 
       {/* Selected Edge Inspector Card */}
-      {selectedEdge && !pendingConnect && (
-        <form className={styles.inspectorBar} onSubmit={(e) => void saveSelectedEdgeNote(e)}>
+      {selectedEdge && (
+        <div className={styles.inspectorBar}>
           <div className={styles.inspectorHeader}>
             <div className={ui.row} style={{ gap: 7, fontSize: 12.5 }}>
               <strong className="mono">{selectedEdge.sourceSlug}</strong>
-              <ArrowRight size={12} color="var(--text-muted)" />
               <span className={ui.monoChip} style={{ color: "var(--brand-gold)" }}>
-                {formatRelationLabel(selectedEdge.relation, selectedEdge.weight)}
+                {formatCoChangeLabel(selectedEdge.weight)}
               </span>
-              <ArrowRight size={12} color="var(--text-muted)" />
               <strong className="mono">{selectedEdge.targetSlug}</strong>
-              <span className={ui.monoChip} style={{ opacity: 0.75 }}>
-                {selectedEdge.origin}
-              </span>
             </div>
             <div className={ui.row} style={{ gap: 6 }}>
               {selectedEdge.lastSeenTaskId && (
@@ -929,15 +742,6 @@ function TopologyCanvasInner({
               )}
               <button
                 type="button"
-                className={`${ui.btn} ${ui.btnGhost}`}
-                style={{ padding: "3px 7px", fontSize: 11, color: "var(--status-failed)" }}
-                disabled={busy}
-                onClick={() => void removeSelectedEdge()}
-              >
-                <Trash2 size={11} /> Delete
-              </button>
-              <button
-                type="button"
                 className={styles.inspectorCloseBtn}
                 aria-label="Close edge inspector"
                 onClick={() => setSelectedEdgeId(null)}
@@ -946,25 +750,11 @@ function TopologyCanvasInner({
               </button>
             </div>
           </div>
-
-          <div className={ui.row} style={{ gap: 8 }}>
-            <input
-              className={ui.input}
-              style={{ flex: 1, padding: "6px 9px", fontSize: 12 }}
-              placeholder="Cross-repo contract note (auto-projected when both repos mount)..."
-              value={edgeNoteDraft}
-              onChange={(e) => setEdgeNoteDraft(e.target.value)}
-            />
-            <button
-              type="submit"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              style={{ padding: "6px 11px", fontSize: 12 }}
-              disabled={busy}
-            >
-              Save note
-            </button>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            Changed together in {selectedEdge.weight} completed task
+            {selectedEdge.weight === 1 ? "" : "s"}.
           </div>
-        </form>
+        </div>
       )}
     </div>
   );

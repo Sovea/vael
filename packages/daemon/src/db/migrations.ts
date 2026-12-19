@@ -526,6 +526,53 @@ ALTER TABLE tasks DROP COLUMN review_summary_md;
 DROP TABLE IF EXISTS repo_stacks;
 `,
   },
+  {
+    version: 24,
+    name: "024_co_change_only_repo_edges",
+    // Hand-recorded repo relations (manual and agent-recorded contracts) were removed. Only the
+    // automatically learned co-change edges remain, so the relation/origin/note columns go away.
+    // SQLite cannot drop a column that is part of a UNIQUE constraint, so the table is rebuilt.
+    sql: `
+CREATE TABLE repo_edges_new (
+  id                TEXT PRIMARY KEY,
+  source_repo_id    TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  target_repo_id    TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+  weight            INTEGER NOT NULL DEFAULT 1,
+  last_seen_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE(source_repo_id, target_repo_id)
+);
+
+INSERT INTO repo_edges_new (id, source_repo_id, target_repo_id, weight, last_seen_task_id, created_at, updated_at)
+SELECT id, source_repo_id, target_repo_id, weight, last_seen_task_id, created_at, updated_at
+FROM repo_edges
+WHERE relation = 'co_changes_with';
+
+DROP TABLE repo_edges;
+ALTER TABLE repo_edges_new RENAME TO repo_edges;
+
+CREATE INDEX IF NOT EXISTS idx_repo_edges_source ON repo_edges(source_repo_id);
+CREATE INDEX IF NOT EXISTS idx_repo_edges_target ON repo_edges(target_repo_id);
+`,
+  },
+  {
+    version: 25,
+    name: "025_remove_direct_mounts",
+    // Non-Git direct folder mounts were removed: every mount is an isolated Git worktree. Leftover
+    // direct mounts are marked unmounted, and former non-Git repos keep their row so they mount
+    // normally once the folder is initialized with `git init`.
+    sql: `
+UPDATE task_repos
+SET status = 'unmounted', unmounted_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+WHERE mount_kind = 'direct' AND status = 'mounted';
+
+UPDATE repos SET default_branch = 'main' WHERE vcs_kind = 'none' AND default_branch = '';
+
+ALTER TABLE task_repos DROP COLUMN mount_kind;
+ALTER TABLE repos DROP COLUMN vcs_kind;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

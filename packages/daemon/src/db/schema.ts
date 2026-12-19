@@ -20,7 +20,6 @@ export const repos = sqliteTable("repos", {
   id: text("id").primaryKey(),
   slug: text("slug").notNull().unique(),
   name: text("name").notNull(),
-  vcsKind: text("vcs_kind").notNull().default("git"),
   remoteUrl: text("remote_url"),
   defaultBranch: text("default_branch").notNull().default("main"),
   stackJson: text("stack_json").notNull().default("[]"),
@@ -58,23 +57,14 @@ export const repoEdges = sqliteTable(
     targetRepoId: text("target_repo_id")
       .notNull()
       .references(() => repos.id, { onDelete: "cascade" }),
-    relation: text("relation").notNull(),
-    origin: text("origin").notNull(),
     weight: integer("weight").notNull().default(1),
-    note: text("note").notNull().default(""),
     lastSeenTaskId: text("last_seen_task_id").references(() => tasks.id, {
       onDelete: "set null",
     }),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
-  (table) => [
-    uniqueIndex("repo_edges_src_tgt_rel_uidx").on(
-      table.sourceRepoId,
-      table.targetRepoId,
-      table.relation,
-    ),
-  ],
+  (table) => [uniqueIndex("repo_edges_src_tgt_uidx").on(table.sourceRepoId, table.targetRepoId)],
 );
 
 export const tasks = sqliteTable("tasks", {
@@ -104,7 +94,6 @@ export const taskRepos = sqliteTable(
       .notNull()
       .references(() => repos.id),
     mountSlug: text("mount_slug").notNull(),
-    mountKind: text("mount_kind").notNull().default("worktree"),
     worktreePath: text("worktree_path").notNull(),
     branchName: text("branch_name").notNull(),
     baseRef: text("base_ref").notNull(),

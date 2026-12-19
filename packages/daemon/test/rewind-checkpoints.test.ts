@@ -61,10 +61,6 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       "src/app.ts": "export const version = 1;\n",
     });
 
-    const plainDir = path.join(tmpRoot, "notes-dir");
-    await mkdir(plainDir, { recursive: true });
-    await writeFile(path.join(plainDir, "readme.txt"), "hello notes\n", "utf8");
-
     const observedForks: Array<{
       prompt: string;
       forkFromSessionId?: string | null;
@@ -177,10 +173,8 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
 
     try {
       const repoAlpha = await cp.registerRepo({ localPath: repoDir, slug: "repo-alpha" });
-      const repoNotes = await cp.registerRepo({ localPath: plainDir, slug: "notes-dir" });
       const task = await cp.createTask({ title: "Multi-repo time-travel test" });
       const mountAlpha = await cp.mountTaskRepo(task.id, { repoRef: repoAlpha.slug });
-      await cp.mountTaskRepo(task.id, { repoRef: repoNotes.slug });
 
       // Turn 1
       const run1 = await cp.startRun(task.id, {
@@ -219,9 +213,6 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       expect(alphaPreview?.hasChanges).toBe(true);
       expect(alphaPreview?.headChanged).toBe(true);
       expect(alphaPreview?.changedFilesCount).toBeGreaterThanOrEqual(2);
-      const notesPreview = preview.repos.find((r) => r.mountSlug === "notes-dir");
-      expect(notesPreview?.skippedReason).toBe("non_git");
-      expect(preview.warnings.some((w) => w.includes("not a Git repository"))).toBe(true);
 
       // Execute Rewind from Turn 2 with code rollback!
       const { rewind, run: replacementRun } = await cp.rewindFromRun(run2.id, {

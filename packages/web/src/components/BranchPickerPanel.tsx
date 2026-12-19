@@ -327,7 +327,7 @@ export function BranchPickerPanel({
         <button
           type="button"
           className={styles.fetchBtn}
-          disabled={fetching || loading || busy || data?.vcsKind === "none"}
+          disabled={fetching || loading || busy}
           title="Fetch latest branches from remote"
           onClick={() => void loadRefs(true)}
         >
@@ -367,10 +367,6 @@ export function BranchPickerPanel({
               <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
               <span>Retry</span>
             </button>
-          </div>
-        ) : data?.vcsKind === "none" ? (
-          <div className={styles.emptyState}>
-            Direct folder without Git — no branches available.
           </div>
         ) : flatRefs.length === 0 ? (
           <div className={styles.emptyState}>No matching branches found.</div>

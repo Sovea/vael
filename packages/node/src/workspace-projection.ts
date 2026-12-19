@@ -11,12 +11,7 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {
-  type CrossRepoContractHint,
-  type DiscoveredSkill,
-  type GlobalSkillRecord,
-  shortTaskId,
-} from "@vael/shared";
+import { type DiscoveredSkill, type GlobalSkillRecord, shortTaskId } from "@vael/shared";
 import { tryExecGit } from "./git.js";
 
 const INSTRUCTION_CANDIDATES = [
@@ -211,7 +206,6 @@ async function safeRemoveSymlinkOrPath(target: string): Promise<void> {
 }
 
 export interface ProjectedMountMeta {
-  mountKind?: "worktree" | "direct";
   branchName?: string;
   baseRef?: string;
 }
@@ -221,7 +215,6 @@ export async function projectWorkspaceContext(input: {
   workspaceDir: string;
   specMd: string;
   portSlot: { slotId: number; portBase: number; portEnd: number };
-  crossRepoContracts?: CrossRepoContractHint[];
   mountMetaBySlug?: Record<string, ProjectedMountMeta>;
 }): Promise<{
   repos: RepoContextDiscovery[];
@@ -290,25 +283,18 @@ export async function projectWorkspaceContext(input: {
     for (const d of discoveries) {
       const wtPath = path.join(reposDir, d.repoSlug);
       const meta = input.mountMetaBySlug?.[d.repoSlug];
-      let gitSummary = "";
-      if (meta?.mountKind === "direct") {
-        gitSummary = " _(direct folder, no Git)_";
-      } else {
-        const [branchRes, shaRes] = await Promise.all([
-          tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
-          tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
-        ]);
-        const branch = branchRes?.stdout || meta?.branchName || "";
-        const sha = shaRes?.stdout || "";
-        const baseRef = meta?.baseRef || "";
-        const parts: string[] = [];
-        if (branch) parts.push(`branch \`${branch}\``);
-        if (baseRef) parts.push(`based on \`${baseRef}\``);
-        if (sha) parts.push(`HEAD \`${sha}\``);
-        if (parts.length > 0) {
-          gitSummary = ` (${parts.join(", ")})`;
-        }
-      }
+      const [branchRes, shaRes] = await Promise.all([
+        tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
+        tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
+      ]);
+      const branch = branchRes?.stdout || meta?.branchName || "";
+      const sha = shaRes?.stdout || "";
+      const baseRef = meta?.baseRef || "";
+      const parts: string[] = [];
+      if (branch) parts.push(`branch \`${branch}\``);
+      if (baseRef) parts.push(`based on \`${baseRef}\``);
+      if (sha) parts.push(`HEAD \`${sha}\``);
+      const gitSummary = parts.length > 0 ? ` (${parts.join(", ")})` : "";
       repoLines.push(`- \`repos/${d.repoSlug}/\`${gitSummary}`);
       if (d.instructionsFiles.length > 0) {
         repoLines.push(
@@ -324,18 +310,6 @@ export async function projectWorkspaceContext(input: {
     }
   }
 
-  const contractLines: string[] = [];
-  if (input.crossRepoContracts && input.crossRepoContracts.length > 0) {
-    contractLines.push("", "## Cross-Repo Contracts & Topology", "");
-    for (const edge of input.crossRepoContracts) {
-      const weightTag = edge.weight > 1 ? ` (seen in ${edge.weight} tasks)` : "";
-      const noteText = edge.note.trim() ? `: ${edge.note.trim()}` : "";
-      contractLines.push(
-        `- \`${edge.sourceSlug}\` --${edge.relation}--> \`${edge.targetSlug}\`${weightTag}${noteText}`,
-      );
-    }
-  }
-
   const contextDoc = [
     `# Vael Task Workspace: ${input.taskId}`,
     "",
@@ -346,13 +320,11 @@ export async function projectWorkspaceContext(input: {
     "",
     "- Each mounted repository lives under `repos/<slug>/` on its own isolated `vael/*` git branch.",
     '- Call `vael_list_profiles` to inspect available specialist Agent Profiles (sidekicks, reviewers, researchers, device-specific runners). For deep repo-specific or isolated work, delegate via `vael_spawn_run({ profileId, cwdScope: "repos/<slug>", prompt })` and suspend cleanly with `vael_wait_runs({ runIds })` — Vael automatically resumes your session once children finish.',
-    "- When you discover a lasting cross-repo API contract or dependency between repositories, record it via `vael_record_repo_relation` so future tasks inherit it automatically.",
     "- When working directly from this workspace root, read the target repository's instruction files listed below before making changes.",
     "",
     "## Mounted Repositories & Discovered Context",
     "",
     ...repoLines,
-    ...contractLines,
     "",
     "## Task Specification",
     "",

@@ -188,7 +188,6 @@ describe("collectWorktreeDiff", () => {
       mountId: "m1",
       mountSlug: "diff",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: repoDir,
       branchName: "vael/t1/diff",
       baseRef: "main",
@@ -247,7 +246,6 @@ describe("collectWorktreeDiff", () => {
       mountId: "m_ren",
       mountSlug: "rename",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: repoDir,
       branchName: "vael/t1/rename",
       baseRef: "main",
@@ -261,12 +259,11 @@ describe("collectWorktreeDiff", () => {
     expect(diff.files[0]?.patch).toContain("rename from old-name.txt");
   });
 
-  it("handles missing worktrees, direct non-Git mounts, and falls back to HEAD when baseRef does not exist", async () => {
+  it("handles missing worktrees, non-Git directories, and falls back to HEAD when baseRef does not exist", async () => {
     const missing = await collectWorktreeDiff({
       mountId: "m1",
       mountSlug: "missing",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: path.join(tmpRoot, "nope"),
       branchName: "vael/x/missing",
       baseRef: "main",
@@ -276,18 +273,16 @@ describe("collectWorktreeDiff", () => {
 
     const plainDir = path.join(tmpRoot, "plain");
     await mkdir(plainDir, { recursive: true });
-    const direct = await collectWorktreeDiff({
+    const nonGit = await collectWorktreeDiff({
       mountId: "m2",
       mountSlug: "plain",
       nodeId: "node_local",
-      mountKind: "direct",
       worktreePath: plainDir,
       branchName: "",
       baseRef: "",
     });
-    expect(direct.mountKind).toBe("direct");
-    expect(direct.error).toBeNull();
-    expect(direct.files).toEqual([]);
+    expect(nonGit.error).toContain("Not a Git worktree");
+    expect(nonGit.files).toEqual([]);
 
     const repoDir = path.join(tmpRoot, "repo-fallback");
     await initTempGitRepo(repoDir, { "x.txt": "1\n" });
@@ -295,7 +290,6 @@ describe("collectWorktreeDiff", () => {
       mountId: "m3",
       mountSlug: "fallback",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: repoDir,
       branchName: "main",
       baseRef: "origin/nonexistent",

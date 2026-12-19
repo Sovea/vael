@@ -570,10 +570,9 @@ export class PromptComposer extends ControlPlaneService {
     if (activeMounts.length > 0) {
       lines.push(
         `Currently mounted repositories: ${activeMounts
-          .map((m) =>
-            m.mountKind === "direct"
-              ? `repos/${m.mountSlug} (direct folder)`
-              : `repos/${m.mountSlug} (${m.branchName}${m.baseRef ? ` based on ${m.baseRef}` : ""})`,
+          .map(
+            (m) =>
+              `repos/${m.mountSlug} (${m.branchName}${m.baseRef ? ` based on ${m.baseRef}` : ""})`,
           )
           .join(", ")}`,
       );

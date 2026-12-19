@@ -3,7 +3,6 @@ import type { NodeReadTaskFileResult, TaskDetail, TaskRepoDiff } from "@vael/sha
 import {
   Check,
   Copy,
-  ExternalLink,
   FileCode2,
   FileDiff,
   FileText,
@@ -13,7 +12,6 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { getDesktopBridge } from "../bridge/desktop.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
 import ui from "../styles/ui.module.css";
@@ -42,10 +40,7 @@ export function FilePreviewPane({
   onOpenFile?: (ref: { path: string; startLine?: number; endLine?: number }) => void;
 }) {
   const theme = useVaelStore((s) => s.theme);
-  const nodes = useVaelStore((s) => s.nodes);
-  const preferredEditor = useVaelStore((s) => s.uiPreferences.preferredEditor);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
-  const desktop = getDesktopBridge();
 
   const [fileData, setFileData] = useState<NodeReadTaskFileResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -243,13 +238,6 @@ export function FilePreviewPane({
         : `L${selectedLines.start}`
       : null;
 
-  const mountForIde = fileData?.mountSlug
-    ? task.mounts.find((m) => m.mountSlug === fileData.mountSlug && m.status === "mounted")
-    : undefined;
-  const sshHost = mountForIde
-    ? (nodes.find((n) => n.id === mountForIde.nodeId)?.sshHost ?? null)
-    : null;
-
   return (
     <div className={styles.pane}>
       <div className={styles.header}>
@@ -314,24 +302,6 @@ export function FilePreviewPane({
               onClick={() => void handleCopyText(fileData.content ?? "")}
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
-            </button>
-          )}
-
-          {desktop && fileData?.absolutePath && (
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "4px 6px", fontSize: 11.5 }}
-              title="Open in IDE"
-              onClick={() =>
-                void desktop.openIde({
-                  worktreePath: fileData.absolutePath,
-                  sshHost,
-                  editor: preferredEditor,
-                })
-              }
-            >
-              <ExternalLink size={12} />
             </button>
           )}
 

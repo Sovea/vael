@@ -33,7 +33,6 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getSavedAuthToken, setSavedAuthToken, vaelApi } from "../api/client.js";
-import { getDesktopBridge } from "../bridge/desktop.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
@@ -103,9 +102,6 @@ function ActiveAuthSessionBox({
     kind: "ok" | "error";
     text: string;
   } | null>(null);
-  const [desktopBridgeState, setDesktopBridgeState] = useState<"idle" | "active" | "failed">(
-    "idle",
-  );
 
   const elicitation = session.elicitation ?? null;
   const activeUrl = elicitation?.url ?? session.detectedUrl ?? null;
@@ -123,42 +119,6 @@ function ActiveAuthSessionBox({
   const sshForwardCmd = loopback
     ? `ssh -N -L ${loopback.port}:127.0.0.1:${loopback.port} ${sshHost}`
     : null;
-
-  // Desktop Electron zero-click loopback bridge when signing into a remote node
-  useEffect(() => {
-    if (!loopback || !isRemoteSignIn || !isAwaiting) {
-      setDesktopBridgeState("idle");
-      return;
-    }
-    const desktop = getDesktopBridge();
-    if (!desktop?.startAuthLoopbackBridge) {
-      setDesktopBridgeState("idle");
-      return;
-    }
-
-    let cancelled = false;
-    const relayEndpointUrl = `${window.location.origin}/api/agents/auth/${encodeURIComponent(session.sessionId)}/relay-callback`;
-    void desktop
-      .startAuthLoopbackBridge({
-        sessionId: session.sessionId,
-        port: loopback.port,
-        pathname: loopback.pathname,
-        relayEndpointUrl,
-        authToken: getSavedAuthToken() || null,
-      })
-      .then((res) => {
-        if (cancelled) return;
-        setDesktopBridgeState(res.ok ? "active" : "failed");
-      })
-      .catch(() => {
-        if (!cancelled) setDesktopBridgeState("failed");
-      });
-
-    return () => {
-      cancelled = true;
-      void desktop.stopAuthLoopbackBridge?.(session.sessionId);
-    };
-  }, [session.sessionId, loopback, isRemoteSignIn, isAwaiting]);
 
   async function handleRelaySubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -300,21 +260,10 @@ function ActiveAuthSessionBox({
             )}
           </div>
 
-          {/* Loopback OAuth Relay — automatic in Desktop app, 2-step paste on remote Web */}
+          {/* Loopback OAuth Relay — 2-step paste when signing in remotely */}
           {loopback && isAwaiting && (
             <div className={styles.relaySection}>
-              {desktopBridgeState === "active" && (
-                <div className={styles.relayBridgeBanner}>
-                  <Check size={13} color="var(--status-active)" />
-                  <span>
-                    Local callback bridge active on port{" "}
-                    <span className="mono">{loopback.port}</span> — sign-in will complete
-                    automatically after browser approval.
-                  </span>
-                </div>
-              )}
-
-              {isRemoteSignIn && desktopBridgeState !== "active" ? (
+              {isRemoteSignIn ? (
                 <>
                   <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
                     <strong style={{ color: "var(--text-primary)" }}>

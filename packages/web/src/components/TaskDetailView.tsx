@@ -662,15 +662,6 @@ function WorkspaceMountEventCard({
   const instructions = Array.isArray(event.payload.discoveredInstructions)
     ? (event.payload.discoveredInstructions as string[])
     : [];
-  const contracts = Array.isArray(event.payload.injectedContracts)
-    ? (event.payload.injectedContracts as Array<{
-        sourceSlug?: string;
-        targetSlug?: string;
-        relation?: string;
-        note?: string;
-      }>)
-    : [];
-
   return (
     <div className={ws.mountEventCard} data-kind={isUnmounted ? "unmounted" : "mounted"}>
       <div className={ws.mountEventTop}>
@@ -765,34 +756,6 @@ function WorkspaceMountEventCard({
               </span>
             );
           })}
-        </div>
-      )}
-      {contracts.length > 0 && (
-        <div className={ws.mountContractList}>
-          {contracts.map((ct) => (
-            <button
-              key={`${ct.sourceSlug}-${ct.targetSlug}-${ct.relation}`}
-              type="button"
-              className={ws.mountContractRow}
-              style={{
-                border: 0,
-                background: "transparent",
-                padding: 0,
-                textAlign: "left",
-                cursor: onOpenInspectorTool ? "pointer" : "default",
-                color: "inherit",
-              }}
-              title="Open repository topology"
-              onClick={() => onOpenInspectorTool?.("topology")}
-            >
-              <Link2 size={11} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-              <span className="mono" style={{ fontSize: 11 }}>
-                {ct.sourceSlug} → {ct.targetSlug}
-              </span>
-              <span style={{ color: "var(--text-muted)" }}>({ct.relation})</span>
-              {ct.note && <span>{ct.note}</span>}
-            </button>
-          ))}
         </div>
       )}
     </div>
@@ -3597,11 +3560,7 @@ export function TaskDetailView({
                     type="button"
                     className={ws.ghostRepoChip}
                     disabled={Boolean(mountingSlug)}
-                    title={
-                      sug.note
-                        ? `Mount ${sug.repo.slug} (${sug.badgeText}) — ${sug.note}`
-                        : `Mount related repository ${sug.repo.slug} (${sug.badgeText})`
-                    }
+                    title={`Mount related repository ${sug.repo.slug} (${sug.badgeText})`}
                     onClick={() => void handleQuickMountRepo(sug.repo.slug)}
                   >
                     <Plus size={11} />
@@ -3697,7 +3656,6 @@ export function TaskDetailView({
                               )
                               .map((r) => {
                                 const isMounted = activeMountSlugs.includes(r.slug);
-                                const isGitRepo = r.vcsKind !== "none";
                                 return (
                                   <div key={r.id} className={ws.repoPickerRowWrap}>
                                     <button
@@ -3725,7 +3683,7 @@ export function TaskDetailView({
                                         <Plus size={12} color="var(--text-muted)" />
                                       )}
                                     </button>
-                                    {!isMounted && isGitRepo && (
+                                    {!isMounted && (
                                       <button
                                         type="button"
                                         className={ws.repoPickerBranchBtn}
@@ -4350,7 +4308,6 @@ export function TaskDetailView({
                 const matchedRepo = repos.find(
                   (r) => r.slug === repoRef.trim() || r.id === repoRef.trim(),
                 );
-                const canBrowseBranches = Boolean(matchedRepo && matchedRepo.vcsKind !== "none");
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     <label className={ui.field}>
@@ -4362,7 +4319,7 @@ export function TaskDetailView({
                         }}
                       >
                         <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
-                        {canBrowseBranches && (
+                        {matchedRepo && (
                           <button
                             type="button"
                             className={ui.btn}
@@ -4386,7 +4343,7 @@ export function TaskDetailView({
                       />
                     </label>
 
-                    {canBrowseBranches && matchedRepo && mountDialogPickerOpen && (
+                    {matchedRepo && mountDialogPickerOpen && (
                       <BranchPickerPanel
                         embedded
                         repoRef={matchedRepo.id}
@@ -4462,9 +4419,8 @@ function MountedRepoChip({
   const [statusError, setStatusError] = useState<string | null>(null);
   const [statusInfo, setStatusInfo] = useState<string | null>(null);
 
-  const isDirect = mount.mountKind === "direct";
-  const shortBase = isDirect ? "" : formatShortBaseRef(mount.baseRef, defaultBranch);
-  const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
+  const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
+  const isCustomBase = isNonDefaultBaseRef(mount.baseRef, defaultBranch);
 
   async function handleRetarget(targetBaseRef: string, fetchRemote: boolean) {
     setBusy(true);
@@ -4507,15 +4463,11 @@ function MountedRepoChip({
       <Popover.Trigger
         className={ws.mountChip}
         data-custom-base={isCustomBase ? "true" : "false"}
-        title={
-          isDirect
-            ? "Direct folder mount (no Git)"
-            : `Branch ${mount.branchName} — based on ${mount.baseRef}`
-        }
+        title={`Branch ${mount.branchName} — based on ${mount.baseRef}`}
       >
         <span className={ws.mountLiveDot} aria-hidden="true" />
         <span className="mono">{mount.mountSlug}</span>
-        {!isDirect && shortBase && (
+        {shortBase && (
           <span
             className={`${ws.mountBaseTag} mono`}
             data-custom-base={isCustomBase ? "true" : "false"}
@@ -4570,25 +4522,19 @@ function MountedRepoChip({
                       </span>
                     )}
                   </div>
-                  {isDirect ? (
-                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      Direct folder (no Git)
+                  <div className={ws.mountMetaGrid}>
+                    <span className={ws.mountMetaKey}>Branch</span>
+                    <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
+                      {mount.branchName}
                     </span>
-                  ) : (
-                    <div className={ws.mountMetaGrid}>
-                      <span className={ws.mountMetaKey}>Branch</span>
-                      <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
-                        {mount.branchName}
-                      </span>
-                      <span className={ws.mountMetaKey}>Based on</span>
-                      <span
-                        className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
-                        title={mount.baseRef}
-                      >
-                        {mount.baseRef}
-                      </span>
-                    </div>
-                  )}
+                    <span className={ws.mountMetaKey}>Based on</span>
+                    <span
+                      className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
+                      title={mount.baseRef}
+                    >
+                      {mount.baseRef}
+                    </span>
+                  </div>
                 </div>
 
                 {statusError && (
@@ -4602,7 +4548,7 @@ function MountedRepoChip({
                   </div>
                 )}
 
-                {!isClosed && !isDirect && (
+                {!isClosed && (
                   <>
                     <button
                       type="button"

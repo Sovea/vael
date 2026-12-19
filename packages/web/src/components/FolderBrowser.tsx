@@ -19,8 +19,10 @@ interface FolderBrowserProps {
   initialPath?: string;
   compact?: boolean;
   quickSelectLabel?: string;
+  /** Offer the quick-select action only on Git repositories (used when adding a repo). */
+  quickSelectGitOnly?: boolean;
   onDirectoryLoaded?: (result: BrowseDirectoryResult) => void;
-  onQuickSelect?: (entryPath: string, isGitRepo: boolean) => void;
+  onQuickSelect?: (entryPath: string) => void;
 }
 
 export function FolderBrowser({
@@ -28,6 +30,7 @@ export function FolderBrowser({
   initialPath,
   compact = false,
   quickSelectLabel,
+  quickSelectGitOnly = false,
   onDirectoryLoaded,
   onQuickSelect,
 }: FolderBrowserProps) {
@@ -227,11 +230,11 @@ export function FolderBrowser({
 
               <div className={styles.entryActions}>
                 {entry.isGitRepo && <span className={styles.gitPill}>git</span>}
-                {onQuickSelect && (
+                {onQuickSelect && (entry.isGitRepo || !quickSelectGitOnly) && (
                   <button
                     type="button"
                     className={styles.quickSelectBtn}
-                    onClick={() => onQuickSelect(entry.path, entry.isGitRepo)}
+                    onClick={() => onQuickSelect(entry.path)}
                   >
                     {quickSelectLabel ?? "Add"}
                   </button>

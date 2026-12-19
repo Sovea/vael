@@ -60,7 +60,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
             mountSlug: "repo-main",
             nodeId: "node_local",
             worktreePath: repoDir,
-            mountKind: "worktree",
             branchName: "main",
           },
         ],
@@ -165,7 +164,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
             mountSlug: "repo-pushed",
             nodeId: "node_local",
             worktreePath: repoDir,
-            mountKind: "worktree",
             branchName: "main",
           },
         ],
@@ -189,7 +187,7 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
     expect(preview.repos[0]?.pushedAheadOfCheckpoint).toBe(true);
   });
 
-  it("skips direct mounts, non-Git directories, and missing worktrees gracefully across capture, inspect, and restore", async () => {
+  it("skips non-Git directories and missing worktrees gracefully across capture, inspect, and restore", async () => {
     const plainDir = path.join(tmpRoot, "plain-dir");
     await mkdir(plainDir, { recursive: true });
     await writeFile(path.join(plainDir, "note.txt"), "plain", "utf8");
@@ -202,19 +200,10 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
         checkpointId: "ckpt_skip",
         mounts: [
           {
-            mountId: "m1",
-            mountSlug: "direct-mount",
-            nodeId: "node_local",
-            worktreePath: plainDir,
-            mountKind: "direct",
-            branchName: "",
-          },
-          {
             mountId: "m2",
             mountSlug: "plain-non-git",
             nodeId: "node_local",
             worktreePath: plainDir,
-            mountKind: "worktree",
             branchName: "",
           },
           {
@@ -222,7 +211,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
             mountSlug: "missing-wt",
             nodeId: "node_local",
             worktreePath: missingDir,
-            mountKind: "worktree",
             branchName: "main",
           },
         ],
@@ -231,7 +219,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
     );
 
     expect(captured.repos.map((r) => [r.mountSlug, r.skippedReason])).toEqual([
-      ["direct-mount", "non_git"],
       ["plain-non-git", "non_git"],
       ["missing-wt", "missing_worktree"],
     ]);
@@ -248,7 +235,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
     );
     expect(restore.restoredSlugs).toEqual([]);
     expect(restore.skippedSlugs).toEqual([
-      { mountSlug: "direct-mount", reason: "non_git" },
       { mountSlug: "plain-non-git", reason: "non_git" },
       { mountSlug: "missing-wt", reason: "missing_worktree" },
     ]);
@@ -264,7 +250,6 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
       mountSlug: "repo-prune",
       nodeId: "node_local",
       worktreePath: repoDir,
-      mountKind: "worktree" as const,
       branchName: "main",
     };
 

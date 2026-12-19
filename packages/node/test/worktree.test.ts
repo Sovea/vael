@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { shortTaskId, VaelError } from "@vael/shared";
@@ -78,7 +78,6 @@ describe("WorktreeManager", () => {
       repoSlug: "api",
       mountSlug: "api",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -91,7 +90,6 @@ describe("WorktreeManager", () => {
     });
 
     const expectedBaseBranch = `vael/${shortTaskId(taskId)}/api`;
-    expect(first.mountKind).toBe("worktree");
     expect(first.branchName).toBe(expectedBaseBranch);
     expect(first.baseRef).toBe("main");
     expect(first.headSha).toBeTruthy();
@@ -112,7 +110,6 @@ describe("WorktreeManager", () => {
         repoSlug: "api",
         mountSlug: "api",
         sourceMode: "local",
-        vcsKind: "git",
         baseStrategy: "remote_default",
         localPath: repoDir,
         remoteUrl: null,
@@ -129,7 +126,6 @@ describe("WorktreeManager", () => {
     await manager.unmountRepo({
       taskId,
       repoId: "repo_1",
-      mountKind: "worktree",
       sourceGitDir: repoDir,
       worktreePath: first.worktreePath,
       branchName: first.branchName,
@@ -143,7 +139,6 @@ describe("WorktreeManager", () => {
       repoSlug: "api",
       mountSlug: "api",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -169,7 +164,6 @@ describe("WorktreeManager", () => {
         repoSlug: "empty",
         mountSlug: "empty",
         sourceMode: "local",
-        vcsKind: "git",
         baseStrategy: "remote_default",
         localPath: emptyRepo,
         remoteUrl: null,
@@ -193,7 +187,6 @@ describe("WorktreeManager", () => {
       repoSlug: "svc",
       mountSlug: "svc",
       sourceMode: "bare_pool",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: null,
       remoteUrl: originRepo,
@@ -205,7 +198,6 @@ describe("WorktreeManager", () => {
       portSlot: defaultPortSlot,
     });
 
-    expect(firstMount.mountKind).toBe("worktree");
     expect(firstMount.barePath).toBe(path.join(dataDir, "repo-pool", "svc.git"));
     expect(await readFile(path.join(firstMount.worktreePath, "v.txt"), "utf8")).toBe("v1\n");
 
@@ -220,7 +212,6 @@ describe("WorktreeManager", () => {
       repoSlug: "svc",
       mountSlug: "svc",
       sourceMode: "bare_pool",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: null,
       remoteUrl: originRepo,
@@ -243,7 +234,6 @@ describe("WorktreeManager", () => {
         repoSlug: "missing",
         mountSlug: "missing",
         sourceMode: "bare_pool",
-        vcsKind: "git",
         baseStrategy: "remote_default",
         localPath: null,
         remoteUrl: null,
@@ -257,7 +247,7 @@ describe("WorktreeManager", () => {
     ).rejects.toBeInstanceOf(VaelError);
   });
 
-  it("unmountRepo is idempotent for both worktrees and direct symlinks and never deletes original non-Git files", async () => {
+  it("unmountRepo is idempotent, and mountRepo rejects plain folders without touching them", async () => {
     const gitRepo = path.join(tmpRoot, "git-repo");
     await initTempGitRepo(gitRepo, { "a.txt": "hello\n" });
 
@@ -272,7 +262,6 @@ describe("WorktreeManager", () => {
       repoSlug: "git-repo",
       mountSlug: "git-repo",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: gitRepo,
       remoteUrl: null,
@@ -284,33 +273,32 @@ describe("WorktreeManager", () => {
       portSlot: defaultPortSlot,
     });
 
-    const directMount = await manager.mountRepo({
-      taskId,
-      repoId: "repo_plain",
-      repoSlug: "plain-docs",
-      mountSlug: "plain-docs",
-      sourceMode: "local",
-      vcsKind: "git",
-      baseStrategy: "remote_default",
-      localPath: plainDir,
-      remoteUrl: null,
-      barePath: null,
-      defaultBranch: "",
-      fetchRemote: false,
-      envCopyPatterns: [],
-      specMd: "Unmount test",
-      portSlot: defaultPortSlot,
-    });
-
-    expect(directMount.mountKind).toBe("direct");
-    expect(directMount.branchName).toBe("");
-    expect((await lstat(directMount.worktreePath)).isSymbolicLink()).toBe(true);
+    await expect(
+      manager.mountRepo({
+        taskId,
+        repoId: "repo_plain",
+        repoSlug: "plain-docs",
+        mountSlug: "plain-docs",
+        sourceMode: "local",
+        baseStrategy: "remote_default",
+        localPath: plainDir,
+        remoteUrl: null,
+        barePath: null,
+        defaultBranch: "main",
+        fetchRemote: false,
+        envCopyPatterns: [],
+        specMd: "Unmount test",
+        portSlot: defaultPortSlot,
+      }),
+    ).rejects.toThrow(/not a Git repository.*git init/i);
+    expect(
+      await pathExists(path.join(manager.getWorkspaceDir(taskId), "repos", "plain-docs")),
+    ).toBe(false);
 
     // First unmount removes worktree and deletes branch when deleteBranch: true
     await manager.unmountRepo({
       taskId,
       repoId: "repo_git",
-      mountKind: "worktree",
       sourceGitDir: gitRepo,
       worktreePath: wtMount.worktreePath,
       branchName: wtMount.branchName,
@@ -324,7 +312,6 @@ describe("WorktreeManager", () => {
       manager.unmountRepo({
         taskId,
         repoId: "repo_git",
-        mountKind: "worktree",
         sourceGitDir: gitRepo,
         worktreePath: wtMount.worktreePath,
         branchName: wtMount.branchName,
@@ -332,46 +319,19 @@ describe("WorktreeManager", () => {
       }),
     ).resolves.toBeUndefined();
 
-    // Unmount direct symlink mount twice -> symlink gone, original folder & file intact
-    await manager.unmountRepo({
-      taskId,
-      repoId: "repo_plain",
-      mountKind: "direct",
-      sourceGitDir: plainDir,
-      worktreePath: directMount.worktreePath,
-      branchName: "",
-      deleteBranch: true,
-    });
-    expect(await pathExists(directMount.worktreePath)).toBe(false);
-    expect(await readFile(path.join(plainDir, "important.txt"), "utf8")).toBe("do not delete me");
-
-    await expect(
-      manager.unmountRepo({
-        taskId,
-        repoId: "repo_plain",
-        mountKind: "direct",
-        sourceGitDir: plainDir,
-        worktreePath: directMount.worktreePath,
-        branchName: "",
-        deleteBranch: true,
-      }),
-    ).resolves.toBeUndefined();
     expect(await readFile(path.join(plainDir, "important.txt"), "utf8")).toBe("do not delete me");
   });
 
-  it("cleanupTask removes worktrees/workspace, respects mode & deleteBranches, preserves artifacts/spec and direct-mount originals", async () => {
+  it("cleanupTask removes worktrees/workspace, respects mode & deleteBranches, preserves artifacts/spec and symlink targets", async () => {
     const repoKilled = path.join(tmpRoot, "repo-killed");
     await initTempGitRepo(repoKilled, { "k.txt": "k\n" });
 
     const repoCompleted = path.join(tmpRoot, "repo-completed");
     await initTempGitRepo(repoCompleted, { "c.txt": "c\n" });
 
-    const directListed = path.join(tmpRoot, "direct-listed");
-    const directUnlisted = path.join(tmpRoot, "direct-unlisted");
-    await mkdir(directListed, { recursive: true });
-    await mkdir(directUnlisted, { recursive: true });
-    await writeFile(path.join(directListed, "keep.txt"), "listed-safe", "utf8");
-    await writeFile(path.join(directUnlisted, "keep.txt"), "unlisted-safe", "utf8");
+    const linkTarget = path.join(tmpRoot, "outside-dir");
+    await mkdir(linkTarget, { recursive: true });
+    await writeFile(path.join(linkTarget, "keep.txt"), "outside-safe", "utf8");
 
     // 1. Killed task with deleteBranches: true
     const killedTaskId = "task_kill01";
@@ -381,7 +341,6 @@ describe("WorktreeManager", () => {
       repoSlug: "killed",
       mountSlug: "killed",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoKilled,
       remoteUrl: null,
@@ -392,40 +351,12 @@ describe("WorktreeManager", () => {
       specMd: "Kill spec",
       portSlot: defaultPortSlot,
     });
-    const mDirectListed = await manager.mountRepo({
-      taskId: killedTaskId,
-      repoId: "r_dir1",
-      repoSlug: "dir1",
-      mountSlug: "dir1",
-      sourceMode: "local",
-      vcsKind: "git",
-      baseStrategy: "remote_default",
-      localPath: directListed,
-      remoteUrl: null,
-      barePath: null,
-      defaultBranch: "",
-      fetchRemote: false,
-      envCopyPatterns: [],
-      specMd: "Kill spec",
-      portSlot: defaultPortSlot,
-    });
-    await manager.mountRepo({
-      taskId: killedTaskId,
-      repoId: "r_dir2",
-      repoSlug: "dir2",
-      mountSlug: "dir2",
-      sourceMode: "local",
-      vcsKind: "git",
-      baseStrategy: "remote_default",
-      localPath: directUnlisted,
-      remoteUrl: null,
-      barePath: null,
-      defaultBranch: "",
-      fetchRemote: false,
-      envCopyPatterns: [],
-      specMd: "Kill spec",
-      portSlot: defaultPortSlot,
-    });
+    // A stray symlink inside workspace/repos must be unlinked without touching its target
+    await symlink(
+      linkTarget,
+      path.join(manager.getWorkspaceDir(killedTaskId), "repos", "stray-link"),
+      "dir",
+    );
 
     const artifactFile = path.join(manager.getTaskDir(killedTaskId), "artifacts", "report.txt");
     await writeFile(artifactFile, "keep artifact", "utf8");
@@ -442,19 +373,10 @@ describe("WorktreeManager", () => {
       mounts: [
         {
           repoId: "r_kill",
-          mountKind: "worktree",
           sourceGitDir: repoKilled,
           worktreePath: mKilled.worktreePath,
           branchName: mKilled.branchName,
         },
-        {
-          repoId: "r_dir1",
-          mountKind: "direct",
-          sourceGitDir: directListed,
-          worktreePath: mDirectListed.worktreePath,
-          branchName: "",
-        },
-        // Intentionally omit directUnlisted to verify unlinkDirectRepoSymlinks safety net
       ],
     });
 
@@ -465,13 +387,12 @@ describe("WorktreeManager", () => {
     expect(await hasGitRef(repoKilled, `refs/heads/${mKilled.branchName}`)).toBe(false);
     expect(await pathExists(manager.getWorkspaceDir(killedTaskId))).toBe(false);
     expect(await pathExists(path.join(manager.getTaskDir(killedTaskId), "tmp"))).toBe(false);
-    // Preserved files & original non-Git directories
+    // Preserved files & symlink targets outside the workspace
     expect(await readFile(artifactFile, "utf8")).toBe("keep artifact");
     expect(await readFile(path.join(manager.getTaskDir(killedTaskId), "spec.md"), "utf8")).toBe(
       "Kill spec",
     );
-    expect(await readFile(path.join(directListed, "keep.txt"), "utf8")).toBe("listed-safe");
-    expect(await readFile(path.join(directUnlisted, "keep.txt"), "utf8")).toBe("unlisted-safe");
+    expect(await readFile(path.join(linkTarget, "keep.txt"), "utf8")).toBe("outside-safe");
 
     // 2. Completed task must NOT delete branches even when deleteBranches: true
     const doneTaskId = "task_done01";
@@ -481,7 +402,6 @@ describe("WorktreeManager", () => {
       repoSlug: "done",
       mountSlug: "done",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoCompleted,
       remoteUrl: null,
@@ -501,7 +421,6 @@ describe("WorktreeManager", () => {
       mounts: [
         {
           repoId: "r_done",
-          mountKind: "worktree",
           sourceGitDir: repoCompleted,
           worktreePath: mDone.worktreePath,
           branchName: mDone.branchName,
@@ -513,7 +432,7 @@ describe("WorktreeManager", () => {
     expect(await hasGitRef(repoCompleted, `refs/heads/${mDone.branchName}`)).toBe(true);
   });
 
-  it("retargetMount resets clean mounts, rebases commits ahead, aborts on conflict, and guards dirty/direct mounts", async () => {
+  it("retargetMount resets clean mounts, rebases commits ahead, aborts on conflict, and guards dirty mounts", async () => {
     const repoDir = path.join(tmpRoot, "repo-retarget");
     await initTempGitRepo(repoDir, { "base.txt": "line1\n", "other.txt": "initial\n" });
 
@@ -538,7 +457,6 @@ describe("WorktreeManager", () => {
       repoSlug: "rt",
       mountSlug: "rt",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -550,31 +468,11 @@ describe("WorktreeManager", () => {
       portSlot: defaultPortSlot,
     });
 
-    // Direct mount rejection
-    await expect(
-      manager.retargetMount({
-        taskId,
-        repoId: "r_rt",
-        mountSlug: "rt",
-        mountKind: "direct",
-        sourceGitDir: repoDir,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        currentBaseRef: "main",
-        targetBaseRef: "release",
-        mode: "reset",
-        fetchRemote: false,
-        specMd: "Retarget test",
-        portSlot: defaultPortSlot,
-      }),
-    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-
     // Clean worktree with 0 commits ahead -> reset strategy
     const resetRes = await manager.retargetMount({
       taskId,
       repoId: "r_rt",
       mountSlug: "rt",
-      mountKind: "worktree",
       sourceGitDir: repoDir,
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
@@ -597,7 +495,6 @@ describe("WorktreeManager", () => {
         taskId,
         repoId: "r_rt",
         mountSlug: "rt",
-        mountKind: "worktree",
         sourceGitDir: repoDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -622,7 +519,6 @@ describe("WorktreeManager", () => {
         taskId,
         repoId: "r_rt",
         mountSlug: "rt",
-        mountKind: "worktree",
         sourceGitDir: repoDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -640,7 +536,6 @@ describe("WorktreeManager", () => {
       taskId,
       repoId: "r_rt",
       mountSlug: "rt",
-      mountKind: "worktree",
       sourceGitDir: repoDir,
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
@@ -663,7 +558,6 @@ describe("WorktreeManager", () => {
         taskId,
         repoId: "r_rt",
         mountSlug: "rt",
-        mountKind: "worktree",
         sourceGitDir: repoDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
@@ -697,7 +591,6 @@ describe("WorktreeManager", () => {
       repoSlug: "status",
       mountSlug: "status",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: bareRemote,
@@ -717,7 +610,6 @@ describe("WorktreeManager", () => {
       mountId: "mnt_1",
       mountSlug: "status",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
       baseRef: mount.baseRef,
@@ -733,7 +625,6 @@ describe("WorktreeManager", () => {
       mountId: "mnt_missing",
       mountSlug: "ghost",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: path.join(tmpRoot, "does-not-exist"),
       branchName: "vael/x/ghost",
       baseRef: "main",
@@ -750,7 +641,6 @@ describe("WorktreeManager", () => {
       mountId: "mnt_1",
       mountSlug: "status",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
       baseRef: mount.baseRef,
@@ -772,7 +662,6 @@ describe("WorktreeManager", () => {
       repoSlug: "unstaged",
       mountSlug: "unstaged",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -790,7 +679,6 @@ describe("WorktreeManager", () => {
       mountId: "mnt_u",
       mountSlug: "unstaged",
       nodeId: "node_local",
-      mountKind: "worktree",
       worktreePath: mount.worktreePath,
       branchName: mount.branchName,
       baseRef: mount.baseRef,
@@ -801,13 +689,13 @@ describe("WorktreeManager", () => {
     expect(status.untrackedCount).toBe(0);
   });
 
-  it("reconcile prunes orphan worktrees and stale task workspaces while preserving active tasks and direct targets", async () => {
+  it("reconcile prunes orphan worktrees and stale task workspaces while preserving active tasks and symlink targets", async () => {
     const repoDir = path.join(tmpRoot, "repo-rec");
     await initTempGitRepo(repoDir, { "a.txt": "1\n" });
 
-    const directDir = path.join(tmpRoot, "direct-rec");
-    await mkdir(directDir, { recursive: true });
-    await writeFile(path.join(directDir, "safe.txt"), "intact", "utf8");
+    const linkTarget = path.join(tmpRoot, "outside-rec");
+    await mkdir(linkTarget, { recursive: true });
+    await writeFile(path.join(linkTarget, "safe.txt"), "intact", "utf8");
 
     const activeMount = await manager.mountRepo({
       taskId: "task_active",
@@ -815,7 +703,6 @@ describe("WorktreeManager", () => {
       repoSlug: "rec",
       mountSlug: "rec",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -833,7 +720,6 @@ describe("WorktreeManager", () => {
       repoSlug: "rec",
       mountSlug: "rec",
       sourceMode: "local",
-      vcsKind: "git",
       baseStrategy: "remote_default",
       localPath: repoDir,
       remoteUrl: null,
@@ -845,23 +731,11 @@ describe("WorktreeManager", () => {
       portSlot: { slotId: 2, portBase: 4200, portEnd: 4299 },
     });
 
-    await manager.mountRepo({
-      taskId: "task_orphan",
-      repoId: "r_dir",
-      repoSlug: "dir",
-      mountSlug: "dir",
-      sourceMode: "local",
-      vcsKind: "git",
-      baseStrategy: "remote_default",
-      localPath: directDir,
-      remoteUrl: null,
-      barePath: null,
-      defaultBranch: "",
-      fetchRemote: false,
-      envCopyPatterns: [],
-      specMd: "Orphan",
-      portSlot: { slotId: 2, portBase: 4200, portEnd: 4299 },
-    });
+    await symlink(
+      linkTarget,
+      path.join(manager.getWorkspaceDir("task_orphan"), "repos", "stray-link"),
+      "dir",
+    );
 
     const res = await manager.reconcile({
       activeTaskIds: ["task_active"],
@@ -876,7 +750,7 @@ describe("WorktreeManager", () => {
     expect(await pathExists(orphanMount.worktreePath)).toBe(false);
     expect(await hasGitRef(repoDir, `refs/heads/${orphanMount.branchName}`)).toBe(false);
     expect(await hasGitRef(repoDir, `refs/heads/${activeMount.branchName}`)).toBe(true);
-    expect(await readFile(path.join(directDir, "safe.txt"), "utf8")).toBe("intact");
+    expect(await readFile(path.join(linkTarget, "safe.txt"), "utf8")).toBe("intact");
     const wts = await listWorktrees(repoDir);
     expect(wts.some((w) => path.resolve(w.path) === path.resolve(orphanMount.worktreePath))).toBe(
       false,

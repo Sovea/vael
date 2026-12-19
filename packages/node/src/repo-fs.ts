@@ -93,7 +93,8 @@ export function deriveFolderNameFromUrl(remoteUrl: string): string {
 }
 
 /**
- * Inspect a single local directory (Git repository or plain folder) using pure filesystem/Git metadata.
+ * Inspect a local Git repository using pure filesystem/Git metadata. Plain folders are rejected:
+ * every mount is an isolated Git worktree.
  */
 export async function inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo> {
   const resolved = expandHomePath(localPath);
@@ -108,18 +109,11 @@ export async function inspectLocalRepo(localPath: string): Promise<InspectedLoca
   }
 
   const name = path.basename(resolved) || "repo";
-  const git = await isGitDirectory(resolved);
-  if (!git) {
-    const summary = await extractReadmeSummary(resolved);
-    return {
-      slug: slugify(name),
-      name,
-      localPath: resolved,
-      vcsKind: "none",
-      remoteUrl: null,
-      defaultBranch: "",
-      summary,
-    };
+  if (!(await isGitDirectory(resolved))) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `'${resolved}' is not a Git repository. Run \`git init\` and create an initial commit, then add it again.`,
+    );
   }
 
   const [remoteUrl, defaultBranch, summary] = await Promise.all([
@@ -132,7 +126,6 @@ export async function inspectLocalRepo(localPath: string): Promise<InspectedLoca
     slug: slugify(name),
     name,
     localPath: resolved,
-    vcsKind: "git",
     remoteUrl,
     defaultBranch,
     summary,
@@ -240,7 +233,7 @@ export async function cloneLocalRepo(input: NodeCloneRepoRequest): Promise<Inspe
 }
 
 /**
- * Create a new local directory (optionally initialized as a Git repo with an initial commit so worktrees work immediately).
+ * Create a new local Git repository with an initial commit so worktrees work immediately.
  */
 export async function createLocalRepo(input: NodeCreateRepoRequest): Promise<InspectedLocalRepo> {
   const parentDir = expandHomePath(input.parentDir);
@@ -253,31 +246,29 @@ export async function createLocalRepo(input: NodeCreateRepoRequest): Promise<Ins
 
   await mkdir(targetDir, { recursive: true });
 
-  if (input.initGit !== false) {
-    try {
-      await execGit(["init", "-b", "main"], targetDir);
-    } catch {
-      await execGit(["init"], targetDir);
-      await tryExecGit(["symbolic-ref", "HEAD", "refs/heads/main"], targetDir);
-    }
+  try {
+    await execGit(["init", "-b", "main"], targetDir);
+  } catch {
+    await execGit(["init"], targetDir);
+    await tryExecGit(["symbolic-ref", "HEAD", "refs/heads/main"], targetDir);
+  }
 
-    try {
-      await execGit(["commit", "--allow-empty", "-m", "Initial commit"], targetDir);
-    } catch {
-      await execGit(
-        [
-          "-c",
-          "user.name=Vael",
-          "-c",
-          "user.email=vael@local",
-          "commit",
-          "--allow-empty",
-          "-m",
-          "Initial commit",
-        ],
-        targetDir,
-      );
-    }
+  try {
+    await execGit(["commit", "--allow-empty", "-m", "Initial commit"], targetDir);
+  } catch {
+    await execGit(
+      [
+        "-c",
+        "user.name=Vael",
+        "-c",
+        "user.email=vael@local",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Initial commit",
+      ],
+      targetDir,
+    );
   }
 
   return inspectLocalRepo(targetDir);

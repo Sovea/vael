@@ -59,13 +59,11 @@ function buildUntrackedUnifiedPatch(
 }
 
 export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff> {
-  const mountKind = input.mountKind ?? "worktree";
   if (!(await exists(input.worktreePath))) {
     return {
       mountId: input.mountId,
       mountSlug: input.mountSlug,
       nodeId: input.nodeId,
-      mountKind,
       branchName: input.branchName,
       baseRef: input.baseRef,
       worktreePath: input.worktreePath,
@@ -76,19 +74,18 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     };
   }
 
-  if (mountKind === "direct" || !(await isGitDirectory(input.worktreePath))) {
+  if (!(await isGitDirectory(input.worktreePath))) {
     return {
       mountId: input.mountId,
       mountSlug: input.mountSlug,
       nodeId: input.nodeId,
-      mountKind: "direct",
       branchName: input.branchName,
       baseRef: input.baseRef,
       worktreePath: input.worktreePath,
       totalAdditions: 0,
       totalDeletions: 0,
       files: [],
-      error: null,
+      error: `Not a Git worktree: ${input.worktreePath}`,
     };
   }
 
@@ -201,7 +198,6 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     mountId: input.mountId,
     mountSlug: input.mountSlug,
     nodeId: input.nodeId,
-    mountKind,
     branchName: input.branchName,
     baseRef: compareRef,
     worktreePath: input.worktreePath,

@@ -43,7 +43,6 @@ import type {
   UndoRewindPreview,
   UpdateRepoInput,
   UpsertAgentProfileInput,
-  UpsertRepoEdgeInput,
   VaelEvent,
 } from "@vael/shared";
 
@@ -365,13 +364,6 @@ export const vaelApi = {
       "GET",
       `/api/repo-edges${repo ? `?repo=${encodeURIComponent(repo)}` : ""}`,
     ),
-  upsertRepoEdge: (input: UpsertRepoEdgeInput) =>
-    apiFetch<{ edge: RepoEdgeRecord }>("POST", "/api/repo-edges", input),
-  deleteRepoEdge: (edgeId: string) =>
-    apiFetch<{ deleted: boolean; id: string }>(
-      "DELETE",
-      `/api/repo-edges/${encodeURIComponent(edgeId)}`,
-    ),
   browseDirectory: (input?: { nodeId?: string; path?: string; showHidden?: boolean }) =>
     apiFetch<BrowseDirectoryResult>("POST", "/api/fs/browse", input ?? {}),
   registerRepo: (input: {
@@ -389,13 +381,8 @@ export const vaelApi = {
     slug?: string;
     nodeId?: string;
   }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos/clone", input),
-  createRepo: (input: {
-    parentDir: string;
-    name: string;
-    initGit?: boolean;
-    slug?: string;
-    nodeId?: string;
-  }) => apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos/create", input),
+  createRepo: (input: { parentDir: string; name: string; slug?: string; nodeId?: string }) =>
+    apiFetch<{ repo: RepoWithLocations }>("POST", "/api/repos/create", input),
   updateRepo: (repoId: string, input: UpdateRepoInput) =>
     apiFetch<{ repo: RepoWithLocations }>(
       "PATCH",

@@ -9,12 +9,6 @@ export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 export const RepoSourceModeSchema = z.enum(["local", "bare_pool"]);
 export type RepoSourceMode = z.infer<typeof RepoSourceModeSchema>;
 
-export const RepoVcsKindSchema = z.enum(["git", "none"]);
-export type RepoVcsKind = z.infer<typeof RepoVcsKindSchema>;
-
-export const RepoMountKindSchema = z.enum(["worktree", "direct"]);
-export type RepoMountKind = z.infer<typeof RepoMountKindSchema>;
-
 export const TaskStatusSchema = z.enum([
   "active",
   "needs_decision",
@@ -123,7 +117,6 @@ export const RepoRecordSchema = z.object({
   id: z.string(),
   slug: z.string(),
   name: z.string(),
-  vcsKind: RepoVcsKindSchema.default("git"),
   remoteUrl: z.string().nullable(),
   defaultBranch: z.string(),
   stack: z.array(z.string()),
@@ -156,7 +149,6 @@ export const TaskRepoRecordSchema = z.object({
   nodeId: z.string(),
   repoId: z.string(),
   mountSlug: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -381,7 +373,6 @@ export const RunCheckpointRepoSnapshotSchema = z.object({
   mountSlug: z.string(),
   nodeId: z.string(),
   worktreePath: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
   branchName: z.string(),
   headSha: z.string().nullable(),
   treeSha: z.string().nullable(),
@@ -422,7 +413,6 @@ export type TaskRewindRecord = z.infer<typeof TaskRewindRecordSchema>;
 export const RewindRepoPreviewSchema = z.object({
   mountSlug: z.string(),
   nodeId: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
   hasChanges: z.boolean(),
   changedFilesCount: z.number().int().nonnegative(),
   headChanged: z.boolean(),
@@ -793,7 +783,6 @@ export const TaskRepoDiffSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
   branchName: z.string(),
   baseRef: z.string(),
   worktreePath: z.string(),
@@ -808,7 +797,6 @@ export const MountGitStatusSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
-  mountKind: RepoMountKindSchema.default("worktree"),
   branchName: z.string(),
   baseRef: z.string(),
   dirtyFilesCount: z.number().int().nonnegative(),
@@ -823,50 +811,29 @@ export type MountGitStatus = z.infer<typeof MountGitStatusSchema>;
 
 // --- M8: Multi-Repo Topology & Compounding Memory ---
 
-export const RepoRelationKindSchema = z.enum([
-  "depends_on",
-  "consumes_api",
-  "shares_contract",
-  "co_changes_with",
-]);
-export type RepoRelationKind = z.infer<typeof RepoRelationKindSchema>;
-
-export const RepoEdgeOriginSchema = z.enum(["static_scan", "co_change", "agent", "manual"]);
-export type RepoEdgeOrigin = z.infer<typeof RepoEdgeOriginSchema>;
-
+/**
+ * An undirected co-change edge, learned automatically when a task that touched both repositories
+ * completes. `sourceSlug` sorts before `targetSlug`; `weight` counts the completed tasks.
+ */
 export const RepoEdgeRecordSchema = z.object({
   id: z.string(),
   sourceRepoId: z.string(),
   targetRepoId: z.string(),
   sourceSlug: z.string(),
   targetSlug: z.string(),
-  relation: RepoRelationKindSchema,
-  origin: RepoEdgeOriginSchema,
   weight: z.number().int().positive().default(1),
-  note: z.string().default(""),
   lastSeenTaskId: z.string().nullable().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
 export type RepoEdgeRecord = z.infer<typeof RepoEdgeRecordSchema>;
 
-export const UpsertRepoEdgeInputSchema = z.object({
-  sourceRepoRef: z.string().min(1),
-  targetRepoRef: z.string().min(1),
-  relation: RepoRelationKindSchema.default("shares_contract"),
-  note: z.string().max(600).default(""),
-  origin: RepoEdgeOriginSchema.optional(),
-});
-export type UpsertRepoEdgeInput = z.infer<typeof UpsertRepoEdgeInputSchema>;
-
-export const CrossRepoContractHintSchema = z.object({
-  sourceSlug: z.string(),
-  targetSlug: z.string(),
-  relation: RepoRelationKindSchema,
-  weight: z.number().int().positive().default(1),
-  note: z.string().default(""),
-});
-export type CrossRepoContractHint = z.infer<typeof CrossRepoContractHintSchema>;
+/** A repository seen from one side of a co-change edge, as returned by `vael_search_repos`. */
+export interface RepoCoChangeNeighbor {
+  repoId: string;
+  slug: string;
+  taskCount: number;
+}
 
 export const RepoRefKindSchema = z.enum([
   "default",
@@ -898,7 +865,6 @@ export const RepoRefsResultSchema = z.object({
   repoId: z.string(),
   repoSlug: z.string(),
   nodeId: z.string(),
-  vcsKind: RepoVcsKindSchema.default("git"),
   defaultBranch: z.string(),
   primaryRemote: z.string().nullable().default(null),
   resolvedDefaultRef: z.string().nullable().default(null),

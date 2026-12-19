@@ -8,8 +8,8 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 - **Decision**: **Node.js 24 LTS + TypeScript (`strict: true`) + Pure ESM (`"type": "module"`) + pnpm Workspace + Biome + Vitest**.
 - **Rationale**:
-  - Vael relies heavily on OS process groups (`PGID`), native addons (`better-sqlite3`), Electron, `@modelcontextprotocol/sdk`, and `@agentclientprotocol/sdk`—all first-class citizens on Node.js LTS.
-  - `pnpm` enforces strict dependency isolation and hard-links packages cleanly across a 7-package monorepo.
+  - Vael relies heavily on OS process groups (`PGID`), native addons (`better-sqlite3`, `node-pty`), `@modelcontextprotocol/sdk`, and `@agentclientprotocol/sdk`—all first-class citizens on Node.js LTS.
+  - `pnpm` enforces strict dependency isolation and hard-links packages cleanly across a 6-package monorepo.
   - **Biome** replaces ESLint + Prettier with a single zero-conflict, sub-100ms check/format toolchain.
   - **Vitest** natively runs TypeScript ESM unit and real Git/SQLite/WebSocket integration tests.
 
@@ -56,15 +56,15 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 ---
 
-## ADR-006: Frontend UI, Rich Rendering & Thin Desktop Shell
+## ADR-006: Frontend UI, Rich Rendering & Browser-Native Client
 
 - **Decision**:
   - **Core Web UI (`packages/web`)**: **React 19 + Vite 8 + `@base-ui/react` + semantic `tokens.css` + CSS Modules**, styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette.
   - **Diff & Streaming Markdown (Zero Tailwind)**: **`@pierre/diffs`** for the collapsible multi-repo Git Diff Inspector (virtualized, Unified/Split, Shiki highlighting) and **`@pierre/words`** (WASM incremental parser with native CJK support, isolated behind `<MarkdownView>`), sharing `@pierre/highlights`.
   - **State Management**: **Zustand** store consuming `/ws/client` monotonic event streams with fine-grained subscriptions.
-  - **Desktop Client (`packages/desktop`)**: Ultra-thin **Electron** shell with zero business logic; preload bridges only tray badges, native click-to-focus notifications, global quick-delegate hotkey, and local/SSH-Remote IDE & external terminal launching.
-  - **Notifications & Extensibility**: Core notifications stay strictly client-native (desktop + browser). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
-  - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers, mobile devices over Tailscale, and the Electron shell share one exact UI codebase.
+  - **No Native Shell**: The UI ships as an installable PWA. OS integration uses standard Web platform APIs only: the Badging API for attention counts, browser notifications, and Service Worker Web Push. (An earlier thin Electron shell was removed: it was never packaged and duplicated what the PWA already provides.)
+  - **Notifications & Extensibility**: Core notifications stay strictly client-native (browser + Web Push). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
+  - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers and mobile devices over Tailscale share one exact UI codebase.
 
 ---
 
@@ -79,4 +79,4 @@ This document records the foundational technology decisions for **Vael v1**, ser
 | Fault Tolerance    | Keyed Lock + Transactional Outbox + Dispatch Fencing       | Eliminates Git lock races, split-brain crashes & stale writes  |
 | Agent Engine       | ACP v2/v1 + Official Registry + `vael-mcp` + `MockAdapter` | 46+ coding agents out of the box + zero-token regression suite |
 | Frontend UI        | React 19 + `@base-ui/react` + CSS Modules                  | Accessible headless primitives + bespoke visual identity       |
-| Desktop Shell      | Thin Electron wrapper                                      | Zero-coupling tray badges, native alerts & global hotkeys      |
+| Client Shell       | Installable PWA (no native wrapper)                        | One codebase for desktop and mobile, Web Push & app badges     |

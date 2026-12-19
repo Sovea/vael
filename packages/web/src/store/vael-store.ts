@@ -24,7 +24,6 @@ import type {
 } from "@vael/shared";
 import { create } from "zustand";
 import { buildWsAuthParams, vaelApi } from "../api/client.js";
-import { getDesktopBridge } from "../bridge/desktop.js";
 import {
   isWebPushSubscribedInSession,
   syncBrowserAppBadge,
@@ -56,7 +55,6 @@ export type TerminalDockMode = "right" | "bottom";
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
   diffDefaultStyle: DiffDefaultStyle;
-  preferredEditor: string;
   sidebarGroupBy: SidebarGroupBy;
   sidebarCollapsed: boolean;
   terminalDock: TerminalDockMode;
@@ -121,7 +119,6 @@ function loadUiPreferences(): UiPreferences {
   const defaults: UiPreferences = {
     diffDefaultExpand: "auto",
     diffDefaultStyle: "unified",
-    preferredEditor: "code",
     sidebarGroupBy: "status",
     sidebarCollapsed: false,
     terminalDock: "right",
@@ -148,10 +145,6 @@ function loadUiPreferences(): UiPreferences {
         parsed.diffDefaultStyle === "split" || parsed.diffDefaultStyle === "unified"
           ? parsed.diffDefaultStyle
           : defaults.diffDefaultStyle,
-      preferredEditor:
-        typeof parsed.preferredEditor === "string" && parsed.preferredEditor.trim().length > 0
-          ? parsed.preferredEditor.trim()
-          : defaults.preferredEditor,
       sidebarGroupBy:
         parsed.sidebarGroupBy === "repo" || parsed.sidebarGroupBy === "status"
           ? parsed.sidebarGroupBy
@@ -618,12 +611,6 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
   if (!title) return;
 
-  const desktop = getDesktopBridge();
-  if (desktop) {
-    desktop.notify({ title, body, taskId: ev.taskId ?? undefined });
-    return;
-  }
-
   if (typeof window === "undefined" || !("Notification" in window)) return;
   // Avoid duplicate OS notifications when Service Worker Web Push is already subscribed
   if (isWebPushSubscribedInSession()) return;
@@ -632,15 +619,9 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
 }
 
-function syncTrayBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
+function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
   const needsDecisionCount = tasks.filter((t) => t.status === "needs_decision").length;
   syncBrowserAppBadge(needsDecisionCount + pendingPermissionsCount);
-  const desktop = getDesktopBridge();
-  if (!desktop) return;
-  desktop.setTrayBadge({
-    needsDecisionCount,
-    activeCount: tasks.filter((t) => t.status === "active").length,
-  });
 }
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
@@ -1019,7 +1000,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
-      syncTrayBadge(mergedTasks, get().pendingPermissions.length);
+      syncAppBadge(mergedTasks, get().pendingPermissions.length);
 
       // Load active task detail if not already preloaded in critical batch, plus active task events
       if (nextSelected) {
@@ -1367,7 +1348,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
     });
     pruneLiveTranscripts(get().tasks, get().liveTranscripts);
-    syncTrayBadge(get().tasks, get().pendingPermissions.length);
+    syncAppBadge(get().tasks, get().pendingPermissions.length);
   },
 
   async refreshRepos() {
@@ -1698,14 +1679,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 perm,
               ],
             }));
-            const desktop = getDesktopBridge();
-            if (desktop) {
-              desktop.notify({
-                title: "Vael — Tool Approval Needed",
-                body: perm.toolTitle,
-                taskId: perm.taskId,
-              });
-            }
             return;
           }
           if (parsed.method === "vael.permissionResolved" && parsed.params) {
@@ -1744,7 +1717,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               }),
               ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
             }));
-            if (ev.snapshot?.task) syncTrayBadge(get().tasks, get().pendingPermissions.length);
+            if (ev.snapshot?.task) syncAppBadge(get().tasks, get().pendingPermissions.length);
 
             maybeNotifyUser(ev);
             if (ev.runId && RUN_SETTLED_EVENT_TYPES.has(ev.type)) {

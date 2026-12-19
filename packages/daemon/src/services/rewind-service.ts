@@ -1,7 +1,6 @@
 import type {
   NodeCheckpointMountSpec,
   PermissionMode,
-  RepoMountKind,
   RewindRepoPreview,
   RewindRunInput,
   RunCheckpointKind,
@@ -107,7 +106,6 @@ export class RewindService extends ControlPlaneService {
         mountSlug: m.mountSlug,
         nodeId: m.nodeId,
         worktreePath: m.worktreePath,
-        mountKind: (m.mountKind as RepoMountKind) || "worktree",
         branchName: m.branchName,
       });
       byNode.set(m.nodeId, list);
@@ -126,7 +124,6 @@ export class RewindService extends ControlPlaneService {
             mountSlug: m.mountSlug,
             nodeId: m.nodeId,
             worktreePath: m.worktreePath,
-            mountKind: m.mountKind,
             branchName: m.branchName,
             headSha: null,
             treeSha: null,
@@ -242,7 +239,6 @@ export class RewindService extends ControlPlaneService {
           repoPreviews.push({
             mountSlug: snap.mountSlug,
             nodeId: snap.nodeId,
-            mountKind: snap.mountKind,
             hasChanges: false,
             changedFilesCount: 0,
             headChanged: false,
@@ -260,7 +256,6 @@ export class RewindService extends ControlPlaneService {
         repoPreviews.push({
           mountSlug: m.mountSlug,
           nodeId: m.nodeId,
-          mountKind: (m.mountKind as RepoMountKind) || "worktree",
           hasChanges: false,
           changedFilesCount: 0,
           headChanged: false,

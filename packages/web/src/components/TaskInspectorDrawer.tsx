@@ -4,7 +4,6 @@ import {
   Activity,
   ArrowLeft,
   Check,
-  ExternalLink,
   FileCode2,
   FileDiff,
   FolderGit2,
@@ -20,7 +19,6 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { getDesktopBridge } from "../bridge/desktop.js";
 import {
   type InspectorPreviewPayload,
   type InspectorTabInstance,
@@ -98,10 +96,8 @@ export function TaskInspectorDrawer({
   onToggleTerminalDock: () => void;
   onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
-  const nodes = useVaelStore((s) => s.nodes);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
-  const preferredEditor = useVaelStore((s) => s.uiPreferences.preferredEditor);
   const terminalDock = useVaelStore((s) => s.uiPreferences.terminalDock);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
@@ -113,7 +109,6 @@ export function TaskInspectorDrawer({
   const runningTerminalCount = useVaelStore(
     (s) => (s.terminalsByTask[task.id] ?? []).filter((t) => t.status === "running").length,
   );
-  const desktop = getDesktopBridge();
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
@@ -505,16 +500,10 @@ export function TaskInspectorDrawer({
                       </span>
                       <strong className="mono">{m.mountSlug}</strong>
                     </div>
-                    {m.mountKind === "direct" ? (
-                      <span className={ui.badge} data-tone="closed">
-                        Direct · No Git
-                      </span>
-                    ) : (
-                      <span className={ui.monoChip}>
-                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                        {m.branchName}
-                      </span>
-                    )}
+                    <span className={ui.monoChip}>
+                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                      {m.branchName}
+                    </span>
                   </div>
                   <span
                     className="mono"
@@ -568,39 +557,8 @@ export function TaskInspectorDrawer({
                       )}
                     </div>
                   )}
-                  {m.status === "mounted" && (desktop || !isClosed) && (
+                  {m.status === "mounted" && !isClosed && (
                     <div className={ui.row}>
-                      {desktop && (
-                        <>
-                          <button
-                            type="button"
-                            className={ui.btn}
-                            onClick={() => {
-                              const node = nodes.find((n) => n.id === m.nodeId);
-                              void desktop.openIde({
-                                worktreePath: m.worktreePath,
-                                sshHost: node?.sshHost ?? null,
-                                editor: preferredEditor,
-                              });
-                            }}
-                          >
-                            <ExternalLink size={12} /> Open IDE
-                          </button>
-                          <button
-                            type="button"
-                            className={ui.btn}
-                            onClick={() => {
-                              const node = nodes.find((n) => n.id === m.nodeId);
-                              void desktop.openTerminal({
-                                worktreePath: m.worktreePath,
-                                sshHost: node?.sshHost ?? null,
-                              });
-                            }}
-                          >
-                            <Terminal size={12} /> Terminal
-                          </button>
-                        </>
-                      )}
                       <button
                         type="button"
                         className={ui.btn}
