@@ -573,6 +573,68 @@ ALTER TABLE task_repos DROP COLUMN mount_kind;
 ALTER TABLE repos DROP COLUMN vcs_kind;
 `,
   },
+  {
+    version: 26,
+    name: "026_run_routing_source",
+    // Records who chose each run's agent and model. Existing runs are backfilled from their
+    // trigger, preset, and parent; a delegated child on its parent's exact agent/model counts as
+    // inherited because explicit same-model requests were not recorded.
+    sql: `
+ALTER TABLE runs ADD COLUMN routing_source TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE runs ADD COLUMN routing_reason TEXT;
+
+UPDATE runs SET routing_source = CASE
+  WHEN trigger_kind IN ('child_wakeup', 'decision_resume') OR retried_from_run_id IS NOT NULL
+    THEN 'resume'
+  WHEN trigger_kind = 'delegation' AND profile_id IS NOT NULL THEN 'lead_preset'
+  WHEN trigger_kind = 'delegation' AND EXISTS (
+    SELECT 1 FROM runs AS parent
+    WHERE parent.id = runs.parent_run_id
+      AND parent.agent_id = runs.agent_id
+      AND parent.model = runs.model
+  ) THEN 'inherited'
+  WHEN trigger_kind = 'delegation' THEN 'lead_explicit'
+  WHEN profile_id IS NOT NULL THEN 'user_preset'
+  ELSE 'user_selected'
+END,
+routing_reason = 'Backfilled from run history';
+
+CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
+`,
+  },
+  {
+    version: 27,
+    name: "027_reviews",
+    // Automatic cross-family reviews of the commits a mounted repository gains. The review run
+    // holds the transcript; this row records the reviewed range, the verdict, and what the user
+    // did with the findings.
+    sql: `
+CREATE TABLE IF NOT EXISTS reviews (
+  id                        TEXT PRIMARY KEY,
+  task_id                   TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  mount_id                  TEXT NOT NULL REFERENCES task_repos(id) ON DELETE CASCADE,
+  run_id                    TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  trigger                   TEXT NOT NULL,
+  base_ref                  TEXT NOT NULL,
+  head_sha                  TEXT NOT NULL,
+  commit_count              INTEGER NOT NULL,
+  reviewer_family           TEXT NOT NULL,
+  implementer_families_json TEXT NOT NULL DEFAULT '[]',
+  cross_family              INTEGER NOT NULL,
+  verdict                   TEXT,
+  findings                  TEXT,
+  outcome                   TEXT NOT NULL DEFAULT 'pending',
+  outcome_at                INTEGER,
+  handed_run_id             TEXT,
+  created_at                INTEGER NOT NULL,
+  completed_at              INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_task_created ON reviews(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_reviews_mount_created ON reviews(mount_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_run ON reviews(run_id);
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

@@ -18,6 +18,7 @@ export interface HandoffRunInput {
   parentRunId: string | null;
   retriedFromRunId: string | null;
   supersededByRewindId: string | null;
+  triggerKind?: string;
   alias: string;
   agentId: string;
   model: string;
@@ -483,11 +484,16 @@ export function buildDeltaProviderHandoff(input: {
   // If terminal events belonged only to delegated child runs (not top-level turns), keep concise summaries
   const childRunEventLines: string[] = [];
   const topLevelMissedIds = new Set(missedTurns.map((t) => t.run.id));
+  // Reviews reach the Lead only when the user hands their findings over.
+  const reviewRunIds = new Set(
+    input.allRuns.filter((r) => r.triggerKind === "review").map((r) => r.id),
+  );
   for (const ev of relevantEvents) {
     if (
       (ev.type === "run.completed" || ev.type === "run.failed" || ev.type === "run.cancelled") &&
       ev.runId &&
-      !topLevelMissedIds.has(ev.runId)
+      !topLevelMissedIds.has(ev.runId) &&
+      !reviewRunIds.has(ev.runId)
     ) {
       const p = ev.payload;
       if (ev.type === "run.completed") {

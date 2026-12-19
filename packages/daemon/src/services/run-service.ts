@@ -13,6 +13,7 @@ import type {
   RunLiveSnapshot,
   RunRecord,
   RunRole,
+  RunRoutingSource,
   RunStatus,
   RunStreamMessage,
   RunStreamOp,
@@ -47,6 +48,7 @@ import {
   tasks,
 } from "../db/index.js";
 import type { ProviderHandoffMetadata } from "../handoff.js";
+import { deriveRunRouting } from "../routing.js";
 import type { CancelRunCommandPayload, StartRunCommandPayload } from "../run-dispatcher.js";
 import {
   canTransitionRun,
@@ -597,7 +599,11 @@ export class RunService extends ControlPlaneService {
         task.defaultModel ??
         "default";
 
-      if (parentRun && settings.delegationPolicy === "same_model") {
+      if (
+        parentRun &&
+        settings.delegationPolicy === "same_model" &&
+        effectiveTriggerKind !== "review"
+      ) {
         if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
           throw new VaelError(
             "CONFLICT",
@@ -617,6 +623,17 @@ export class RunService extends ControlPlaneService {
       const dispatchId = createPrefixedId("dsp");
       const alias = input.alias ?? profile?.id ?? effectiveRole;
       const now = Date.now();
+      const routing =
+        internalOptions?.routing ??
+        deriveRunRouting({
+          triggerKind: effectiveTriggerKind,
+          retriedFromRunId: input.retriedFromRunId ?? null,
+          profile: profile ? { id: profile.id, name: profile.name } : null,
+          requestedAgentId: input.agentId?.trim() || null,
+          requestedModel: input.model ?? null,
+          agentId: effectiveAgentId,
+          model: effectiveModel,
+        });
 
       const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
       const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
@@ -686,7 +703,9 @@ export class RunService extends ControlPlaneService {
             )
             .get();
 
-          if (existingSession) {
+          if (existingSession && internalOptions?.suppressHandoff) {
+            resumeProviderSessionId = existingSession.providerSessionId;
+          } else if (existingSession) {
             resumeProviderSessionId = existingSession.providerSessionId;
             const delta = this.services.prompts.buildDeltaHandoffForSession(
               taskId,
@@ -701,7 +720,11 @@ export class RunService extends ControlPlaneService {
             resumeFallbackContextMd =
               this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
               null;
-          } else if (!input.parentRunId && !internalOptions?.initialDeltaContextMd) {
+          } else if (
+            !input.parentRunId &&
+            !internalOptions?.initialDeltaContextMd &&
+            !internalOptions?.suppressHandoff
+          ) {
             // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
             const fullHandoff = this.services.prompts.buildFullHandoffForTask(
               taskId,
@@ -731,6 +754,8 @@ export class RunService extends ControlPlaneService {
             alias,
             role: effectiveRole,
             triggerKind: effectiveTriggerKind,
+            routingSource: routing.source,
+            routingReason: routing.reason,
             agentId: effectiveAgentId,
             model: effectiveModel,
             cwdScope: input.cwdScope ?? ".",
@@ -756,6 +781,7 @@ export class RunService extends ControlPlaneService {
             endedAt: null,
           })
           .run();
+        internalOptions?.afterRunInsertInTx?.(runId, now);
 
         // Bind attachments atomically inside the same transaction as the run creation
         for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
@@ -827,12 +853,15 @@ export class RunService extends ControlPlaneService {
           }
         }
 
-        this.ctx.transitionTaskInTx(taskId, "active", {
-          ...(effectiveRole === "lead"
-            ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
-            : {}),
-          updatedAt: now,
-        });
+        // A review runs beside the conversation: it must not pull a task out of needs_decision.
+        if (effectiveTriggerKind !== "review") {
+          this.ctx.transitionTaskInTx(taskId, "active", {
+            ...(effectiveRole === "lead"
+              ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
+              : {}),
+            updatedAt: now,
+          });
+        }
 
         this.ctx.insertEventInTx({
           taskId,
@@ -848,6 +877,8 @@ export class RunService extends ControlPlaneService {
             role: effectiveRole,
             agentId: effectiveAgentId,
             model: effectiveModel,
+            routingSource: routing.source,
+            routingReason: routing.reason,
             cwdScope: input.cwdScope ?? ".",
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
@@ -1332,6 +1363,7 @@ export class RunService extends ControlPlaneService {
   ): Promise<void> {
     let ackPayload: { ackedSeq: number; terminalAck: boolean } | null = null;
     let wakeTaskId: string | null = null;
+    let autoReviewRunId: string | null = null;
 
     await this.runIngestLock.withLock(runId, async () => {
       if (!this.ctx.sqlite.open) return;
@@ -1631,6 +1663,18 @@ export class RunService extends ControlPlaneService {
             now,
           });
 
+          if (nextStatus === "completed") {
+            if (fresh.triggerKind === "review") {
+              this.services.reviews.recordReviewResultInTx(
+                runId,
+                ctx.transcript.toTranscript(summary),
+                now,
+              );
+            } else if (!fresh.parentRunId && fresh.readOnly === 0) {
+              autoReviewRunId = runId;
+            }
+          }
+
           const finalSessionId = ev.providerSessionId ?? fresh.providerSessionId;
           if (finalSessionId) {
             this.upsertProviderSessionInTx({
@@ -1685,6 +1729,10 @@ export class RunService extends ControlPlaneService {
     const taskToWake: string | null = wakeTaskId;
     if (taskToWake) {
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(taskToWake));
+    }
+    const reviewTrigger: string | null = autoReviewRunId;
+    if (reviewTrigger) {
+      this.ctx.runDetached(() => this.services.reviews.maybeAutoReview(reviewTrigger));
     }
   }
 
@@ -2209,6 +2257,8 @@ export class RunService extends ControlPlaneService {
       alias: row.alias,
       role: row.role as RunRecord["role"],
       triggerKind: (row.triggerKind as RunTriggerKind) || "user",
+      routingSource: (row.routingSource as RunRoutingSource) || "legacy",
+      routingReason: row.routingReason ?? null,
       agentId: row.agentId,
       model: row.model,
       cwdScope: row.cwdScope,

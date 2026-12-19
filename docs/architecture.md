@@ -165,7 +165,9 @@ queued -> starting -> running -> waiting_decision   (Cleanly suspended, process 
 | `AgentCatalogService`                | Global settings, per-node agent configs, install/probe/setup/auth, profiles, orchestration capabilities                                                                                                      |
 | `RepoService`                        | Repo registry, browse/clone/create, co-change edges                                                                                                                                                          |
 | `TaskService`                        | Tasks, mounts, files, terminals, diff/git status, port leases, artifacts, close + burn-after-use GC, node reconciliation                                                                                     |
-| `RunService`                         | Run admission/dispatch, event ingestion, permissions, run tokens and dispatch fencing, reattach, cancel/retry/wait                                                                                           |
+| `RunService`                         | Run admission/dispatch and routing record, event ingestion, permissions, run tokens and dispatch fencing, reattach, cancel/retry/wait                                                                        |
+| `ReviewService`                      | Automatic cross-family review of new commits: trigger, reviewer selection, verdicts, hand-off to the Lead or dismissal                                                                                       |
+| `OrchestrationStatsService`          | Routing and review statistics over a time window                                                                                                                                                             |
 | `RewindService`                      | Turn checkpoints and rewind/undo                                                                                                                                                                             |
 | `DecisionService`                    | `wait_runs` suspension, parent wakeup, decisions                                                                                                                                                             |
 | `PromptComposer`                     | Session handoffs, referenced task/skill blocks, orchestrator guidance                                                                                                                                        |
@@ -186,6 +188,8 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 - **Migration 019**: Hot-path SQLite indexes across `runs`, `decisions`, `task_repos`, `process_groups`, `outbox_commands`, `tasks`, `artifacts`, and leased `port_slots` to eliminate full table scans on task loading, reconciliation, and per-node outbox delivery.
 - **Migration 020**: `run_journal` — append-only crash-recovery journal of live runs (coalesced deltas and tool calls per dispatch), deleted when the run settles.
 - **Migration 021**: One-time prune of `run.delta` events of settled runs whose transcript is persisted.
+- **Migration 026**: `runs.routing_source` / `routing_reason` — who chose each run's agent and model, backfilled for existing runs from their trigger, preset, and parent.
+- **Migration 027**: `reviews` — automatic cross-family reviews (reviewed commit range, reviewer family, verdict, findings, and whether the user handed them to the Lead or dismissed them).
 
 ---
 
@@ -271,6 +275,16 @@ The bridge exposes the following tools, registered in `packages/mcp/src/server.t
 | `vael_publish_artifact`  | Attach checks, PR links, diffs, logs, or screenshots to the evidence slot                                                                 |
 | `vael_list_tasks`        | Search or list tasks by keyword, repo slug, or status, with in-app links                                                                  |
 | `vael_read_task_history` | Read the turns of this or another task, or recover one run's prompt, reply, and tool calls                                                |
+
+### 5.3 Routing Record, Automatic Review & Lead Guidance
+
+- **Routing record**: every run stores who chose its agent and model (`routingSource`) and a one-line reason, decided once at admission: the user's composer pick or preset, a Lead's explicit model or preset, a delegated child inheriting its parent's model, a continuation (child wake-up, decision resume, retry), or a Vael policy. Delegated and review runs show it as a tag; top-level turns show it in the speaker tooltip. Settings → Orchestrator → _Routing activity_ aggregates the last 30 days: runs per routing source, the delegation rate of each top-level model, and review outcomes.
+- **Automatic cross-family review** (`autoReview`, on by default):
+  - **Trigger**: when a top-level, non-read-only turn completes and a mounted repository's `HEAD` moved past the last reviewed commit, Vael reviews the range from that commit (or the mount's base ref) to `HEAD`. The Diff Inspector's per-repository _Review_ button requests the same range manually.
+  - **Reviewer**: chosen from the ready agents on the repository's node without configuration. Vael prefers a model family that none of the runs since the previous review used, then another model of the same family, and skips the review when only the implementers' exact models are ready. Families come from the model name, then the agent id (`modelFamilyOf`).
+  - **Run shape**: a read-only child of the turn that produced the commits (`triggerKind: "review"`, `cwdScope: "repos/<slug>"`, alias `review:<slug>` so later reviews reuse the session). Its prompt is self-contained (task title, latest user request, commit list, budgeted diff) and carries no task history or orchestrator guidance, so the Lead's reasoning cannot anchor it. It never changes the task status and never blocks the composer.
+  - **Result**: the reviewer ends with `VERDICT: clean | issues | blocking`. The timeline shows a review card with the findings; _Hand to Lead_ starts a normal user turn quoting them (refused while the Lead is mid-turn) and _Dismiss_ records the decision. Until one of the two happens, the timeline scrubber marks the turn that produced the commits; clean and handled reviews collapse to their header. Findings never reach the Lead otherwise: review runs are excluded from context deltas.
+- **Lead guidance**: a fresh Lead session receives about eight lines naming only what one session cannot do (another model family, another repository's native context, another machine, a human decision), the automatic review when enabled, and the enabled preset ids. How to call each tool lives in the MCP tool descriptions; `vael_list_profiles` lists ready models on demand. The `manual` delegation policy injects nothing.
 
 ---
 

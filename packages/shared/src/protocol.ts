@@ -254,6 +254,11 @@ export const StartRunInputSchema = z
   );
 export type StartRunInput = z.infer<typeof StartRunInputSchema>;
 
+export const StartReviewInputSchema = z.object({
+  mountSlug: z.string().min(1),
+});
+export type StartReviewInput = z.infer<typeof StartReviewInputSchema>;
+
 export const WaitRunsInputSchema = z.object({
   runIds: z.array(z.string().min(1)).min(1),
   note: z.string().max(1000).optional(),
@@ -578,6 +583,11 @@ export const NodeGetRepoDiffRequestSchema = z.object({
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
+  /**
+   * When set, diff the committed range `baseRef...headRef` (from their merge base) and list its
+   * commits instead of diffing the working tree against `baseRef`.
+   */
+  headRef: z.string().optional(),
 });
 export type NodeGetRepoDiffRequest = z.infer<typeof NodeGetRepoDiffRequestSchema>;
 

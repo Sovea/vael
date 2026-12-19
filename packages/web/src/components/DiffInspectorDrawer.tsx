@@ -1,5 +1,11 @@
 import { PatchDiff } from "@pierre/diffs/react";
-import type { MountGitStatus, TaskDiffFile, TaskRepoDiff } from "@vael/shared";
+import type {
+  MountGitStatus,
+  ReviewRecord,
+  RunRecord,
+  TaskDiffFile,
+  TaskRepoDiff,
+} from "@vael/shared";
 import {
   ChevronDown,
   ChevronRight,
@@ -11,10 +17,12 @@ import {
   GitBranch,
   RefreshCw,
   Rows2,
+  Shield,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { mountReviewState } from "../lib/reviews.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
 import ui from "../styles/ui.module.css";
@@ -117,12 +125,17 @@ function FileDiffCard({
 export function DiffInspectorDrawer({
   taskId,
   refreshKey,
+  reviews,
+  runs,
   onClose,
   onOpenFile,
   embedded = false,
 }: {
   taskId: string;
   refreshKey: number;
+  /** The task's reviews and loaded runs, used to tell whether a repository can be reviewed now. */
+  reviews: readonly ReviewRecord[];
+  runs: readonly RunRecord[];
   onClose?: () => void;
   onOpenFile?: (filePath: string) => void;
   embedded?: boolean;
@@ -140,6 +153,27 @@ export function DiffInspectorDrawer({
     typeof window !== "undefined" ? window.matchMedia("(max-width: 768px)").matches : false,
   );
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
+  const runsById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
+  const [requestingReviewSlug, setRequestingReviewSlug] = useState<string | null>(null);
+  const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({});
+
+  async function requestReview(mountSlug: string) {
+    setRequestingReviewSlug(mountSlug);
+    setReviewErrors(({ [mountSlug]: _cleared, ...rest }) => rest);
+    try {
+      await vaelApi.startReview(taskId, mountSlug);
+      await refreshTasks();
+    } catch (err) {
+      setReviewErrors((prev) => ({
+        ...prev,
+        [mountSlug]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setRequestingReviewSlug(null);
+    }
+  }
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -318,6 +352,13 @@ export function DiffInspectorDrawer({
         ) : (
           diffs.map((repo) => {
             const gitStatus = statusesByMount[repo.mountId];
+            const reviewState = mountReviewState({
+              mountSlug: repo.mountSlug,
+              reviews,
+              runsById,
+              headSha: gitStatus?.headSha ?? null,
+              commitCount: repo.commits.length,
+            });
 
             return (
               <div key={repo.mountId} className={styles.repoGroup}>
@@ -344,11 +385,62 @@ export function DiffInspectorDrawer({
                       </span>
                     )}
                   </div>
-                  <span className={styles.stats}>
-                    <span className={styles.add}>+{repo.totalAdditions}</span>
-                    <span className={styles.del}>-{repo.totalDeletions}</span>
-                  </span>
+                  <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
+                    <span className={styles.stats}>
+                      <span className={styles.add}>+{repo.totalAdditions}</span>
+                      <span className={styles.del}>-{repo.totalDeletions}</span>
+                    </span>
+                    {!repo.error &&
+                      (reviewState.kind === "running" || reviewState.kind === "reviewed" ? (
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ fontSize: 11.5, padding: "3px 8px" }}
+                          title={
+                            reviewState.kind === "running"
+                              ? "Show the review in the timeline"
+                              : "No new commits since the last review. Show it in the timeline."
+                          }
+                          onClick={() => focusTimelineRun(taskId, reviewState.runId)}
+                        >
+                          <Shield size={12} />
+                          {reviewState.kind === "running" ? "Reviewing…" : "Reviewed"}
+                        </button>
+                      ) : reviewState.kind === "ready" ? (
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ fontSize: 11.5, padding: "3px 8px" }}
+                          title="A model from a different family reviews the commits since the last review"
+                          disabled={requestingReviewSlug === repo.mountSlug}
+                          onClick={() => void requestReview(repo.mountSlug)}
+                        >
+                          <Shield size={12} />
+                          {requestingReviewSlug === repo.mountSlug
+                            ? "Requesting…"
+                            : "Request review"}
+                        </button>
+                      ) : repo.files.length > 0 ? (
+                        <span
+                          style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+                          title="Reviews cover committed changes only"
+                        >
+                          Commit to review
+                        </span>
+                      ) : null)}
+                  </div>
                 </div>
+                {reviewErrors[repo.mountSlug] && (
+                  <div
+                    style={{
+                      padding: "0 8px 6px",
+                      fontSize: 11.5,
+                      color: "var(--status-decision)",
+                    }}
+                  >
+                    {reviewErrors[repo.mountSlug]}
+                  </div>
+                )}
 
                 {repo.error ? (
                   <div

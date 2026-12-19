@@ -150,6 +150,8 @@ export const runs = sqliteTable("runs", {
   alias: text("alias").notNull(),
   role: text("role").notNull(),
   triggerKind: text("trigger_kind").notNull().default("user"),
+  routingSource: text("routing_source").notNull().default("legacy"),
+  routingReason: text("routing_reason"),
   agentId: text("agent_id").notNull(),
   model: text("model").notNull(),
   cwdScope: text("cwd_scope").notNull(),
@@ -208,6 +210,33 @@ export const artifacts = sqliteTable("artifacts", {
   pathOrUrl: text("path_or_url"),
   metadataJson: text("metadata_json").notNull().default("{}"),
   createdAt: integer("created_at").notNull(),
+});
+
+export const reviews = sqliteTable("reviews", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  mountId: text("mount_id")
+    .notNull()
+    .references(() => taskRepos.id, { onDelete: "cascade" }),
+  runId: text("run_id")
+    .notNull()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  trigger: text("trigger").notNull(),
+  baseRef: text("base_ref").notNull(),
+  headSha: text("head_sha").notNull(),
+  commitCount: integer("commit_count").notNull(),
+  reviewerFamily: text("reviewer_family").notNull(),
+  implementerFamiliesJson: text("implementer_families_json").notNull().default("[]"),
+  crossFamily: integer("cross_family").notNull(),
+  verdict: text("verdict"),
+  findings: text("findings"),
+  outcome: text("outcome").notNull().default("pending"),
+  outcomeAt: integer("outcome_at"),
+  handedRunId: text("handed_run_id"),
+  createdAt: integer("created_at").notNull(),
+  completedAt: integer("completed_at"),
 });
 
 export const attachments = sqliteTable("attachments", {

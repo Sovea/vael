@@ -13,6 +13,7 @@ import type {
 } from "@vael/shared";
 import type { Logger } from "pino";
 import type { PushSender } from "../push.js";
+import type { RunRouting } from "../routing.js";
 
 export type EventListener = (event: VaelEvent) => void;
 
@@ -91,6 +92,12 @@ export interface StartRunInternalOptions {
   forkCursorId?: string | null;
   forkFallbackContextMd?: string | null;
   initialDeltaContextMd?: string | null;
+  /** Routing recorded for the run; derived from the start request when omitted. */
+  routing?: RunRouting;
+  /** Sends no task history: the prompt is self-contained (e.g. an independent review). */
+  suppressHandoff?: boolean;
+  /** Runs inside the admission transaction right after the run row is inserted. */
+  afterRunInsertInTx?: (runId: string, now: number) => void;
 }
 
 export interface MountTaskRepoDetailedResult {

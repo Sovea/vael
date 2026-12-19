@@ -38,8 +38,33 @@ export const RunTriggerKindSchema = z.enum([
   "decision_resume",
   "child_wakeup",
   "delegation",
+  "review",
 ]);
 export type RunTriggerKind = z.infer<typeof RunTriggerKindSchema>;
+
+/**
+ * Who decided which agent and model a run uses. Recorded once at admission so routing is
+ * visible per run and measurable across runs.
+ */
+export const RunRoutingSourceSchema = z.enum([
+  /** The user picked the agent/model (or the task default) for a top-level turn. */
+  "user_selected",
+  /** The user picked an execution preset for a top-level turn. */
+  "user_preset",
+  /** The Lead delegated and named an agent and/or model. */
+  "lead_explicit",
+  /** The Lead delegated and named an execution preset. */
+  "lead_preset",
+  /** The Lead delegated without naming a model, so the child inherited the parent's. */
+  "inherited",
+  /** Continues an earlier run's selection (child wake-up, decision resume, retry). */
+  "resume",
+  /** Started by a Vael policy such as the automatic cross-family review. */
+  "policy_review",
+  /** Recorded before routing was tracked. */
+  "legacy",
+]);
+export type RunRoutingSource = z.infer<typeof RunRoutingSourceSchema>;
 
 export const RunStatusSchema = z.enum([
   "queued",
@@ -236,6 +261,8 @@ export const RunRecordSchema = z.object({
   alias: z.string(),
   role: RunRoleSchema,
   triggerKind: RunTriggerKindSchema.default("user"),
+  routingSource: RunRoutingSourceSchema.default("legacy"),
+  routingReason: z.string().nullable().default(null),
   agentId: z.string(),
   model: z.string(),
   cwdScope: z.string(),
@@ -447,6 +474,46 @@ export const UndoRewindPreviewSchema = z.object({
 });
 export type UndoRewindPreview = z.infer<typeof UndoRewindPreviewSchema>;
 
+export const ReviewTriggerSchema = z.enum(["auto", "manual"]);
+export type ReviewTrigger = z.infer<typeof ReviewTriggerSchema>;
+
+/** Final line verdict of a review; `unknown` when the reviewer did not state one. */
+export const ReviewVerdictSchema = z.enum(["clean", "issues", "blocking", "unknown"]);
+export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>;
+
+/** What the user did with a finished review. */
+export const ReviewOutcomeSchema = z.enum(["pending", "handed", "dismissed"]);
+export type ReviewOutcome = z.infer<typeof ReviewOutcomeSchema>;
+
+/**
+ * A read-only review of the commits one mounted repository gained, run by a model from a
+ * different family than the agents that wrote them. The review run itself is the transcript.
+ */
+export const ReviewRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  mountId: z.string(),
+  mountSlug: z.string(),
+  runId: z.string(),
+  trigger: ReviewTriggerSchema,
+  /** Ref or commit the review started from (exclusive). */
+  baseRef: z.string(),
+  headSha: z.string(),
+  commitCount: z.number().int().nonnegative(),
+  reviewerFamily: z.string(),
+  implementerFamilies: z.array(z.string()).default([]),
+  crossFamily: z.boolean(),
+  /** Null until the review run completes. */
+  verdict: ReviewVerdictSchema.nullable(),
+  findings: z.string().nullable(),
+  outcome: ReviewOutcomeSchema,
+  outcomeAt: z.number().int().nullable(),
+  handedRunId: z.string().nullable(),
+  createdAt: z.number().int(),
+  completedAt: z.number().int().nullable(),
+});
+export type ReviewRecord = z.infer<typeof ReviewRecordSchema>;
+
 export const TaskDetailSchema = TaskRecordSchema.extend({
   mounts: z.array(TaskRepoRecordSchema),
   portLeases: z.array(PortLeaseSchema),
@@ -454,6 +521,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   decisions: z.array(DecisionRecordSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
+  reviews: z.array(ReviewRecordSchema).default([]),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),
@@ -686,6 +754,8 @@ export const GlobalSettingsSchema = z.object({
   delegationPolicy: DelegationPolicySchema.default("auto"),
   defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
   fetchRemoteOnMount: z.boolean().default(true),
+  /** Review new commits with a different model family when a top-level turn ends. */
+  autoReview: z.boolean().default(true),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 
@@ -729,6 +799,48 @@ export const OrchestratorPreviewSchema = z.object({
   promptPreview: z.string(),
 });
 export type OrchestratorPreview = z.infer<typeof OrchestratorPreviewSchema>;
+
+export const OrchestratorLeadStatsSchema = z.object({
+  agentId: z.string(),
+  model: z.string(),
+  /** Top-level runs on this agent/model in the window. */
+  runs: z.number().int().nonnegative(),
+  /** How many of those runs delegated at least one child run. */
+  delegatingRuns: z.number().int().nonnegative(),
+  /** Child runs those runs delegated. */
+  childRuns: z.number().int().nonnegative(),
+});
+export type OrchestratorLeadStats = z.infer<typeof OrchestratorLeadStatsSchema>;
+
+export const OrchestratorReviewStatsSchema = z.object({
+  total: z.number().int().nonnegative(),
+  crossFamily: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  byVerdict: z.object({
+    clean: z.number().int().nonnegative(),
+    issues: z.number().int().nonnegative(),
+    blocking: z.number().int().nonnegative(),
+    unknown: z.number().int().nonnegative(),
+  }),
+  /** Completed reviews with findings (any verdict except clean), by what the user did. */
+  withFindings: z.number().int().nonnegative(),
+  handed: z.number().int().nonnegative(),
+  dismissed: z.number().int().nonnegative(),
+});
+export type OrchestratorReviewStats = z.infer<typeof OrchestratorReviewStatsSchema>;
+
+export const OrchestratorStatsSchema = z.object({
+  windowDays: z.number().int().positive(),
+  since: z.number().int(),
+  totalRuns: z.number().int().nonnegative(),
+  bySource: z.array(
+    z.object({ source: RunRoutingSourceSchema, runs: z.number().int().nonnegative() }),
+  ),
+  leads: z.array(OrchestratorLeadStatsSchema),
+  reviews: OrchestratorReviewStatsSchema,
+});
+export type OrchestratorStats = z.infer<typeof OrchestratorStatsSchema>;
 
 export const UpsertAgentProfileInputSchema = z.object({
   id: z.string().min(1).max(64).optional(),
@@ -779,6 +891,12 @@ export const TaskDiffFileSchema = z.object({
 });
 export type TaskDiffFile = z.infer<typeof TaskDiffFileSchema>;
 
+export const TaskDiffCommitSchema = z.object({
+  sha: z.string(),
+  subject: z.string(),
+});
+export type TaskDiffCommit = z.infer<typeof TaskDiffCommitSchema>;
+
 export const TaskRepoDiffSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
@@ -789,6 +907,8 @@ export const TaskRepoDiffSchema = z.object({
   totalAdditions: z.number().int().nonnegative(),
   totalDeletions: z.number().int().nonnegative(),
   files: z.array(TaskDiffFileSchema),
+  /** Commits in `baseRef..headRef`, newest first; only filled for a commit-range diff. */
+  commits: z.array(TaskDiffCommitSchema).default([]),
   error: z.string().nullable().default(null),
 });
 export type TaskRepoDiff = z.infer<typeof TaskRepoDiffSchema>;

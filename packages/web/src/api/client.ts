@@ -18,6 +18,7 @@ import type {
   NodeRecord,
   NodeRetargetMountResult,
   OrchestratorPreview,
+  OrchestratorStats,
   PendingPermissionRequest,
   PushStatus,
   PushSubscribeInput,
@@ -30,6 +31,7 @@ import type {
   RespondAuthElicitationInput,
   RespondPermissionInput,
   RetargetMountMode,
+  ReviewRecord,
   RewindRunInput,
   RunLiveSnapshot,
   RunRecord,
@@ -258,6 +260,24 @@ export const vaelApi = {
   sendTestPush: () => apiFetch<{ result: PushTestResult }>("POST", "/api/push/test", {}),
   getOrchestratorPreview: () =>
     apiFetch<{ preview: OrchestratorPreview }>("GET", "/api/orchestrator/preview"),
+  startReview: (taskId: string, mountSlug: string) =>
+    apiFetch<{ review: ReviewRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/reviews`, {
+      mountSlug,
+    }),
+  handReviewToLead: (reviewId: string) =>
+    apiFetch<{ review: ReviewRecord }>(
+      "POST",
+      `/api/reviews/${encodeURIComponent(reviewId)}/hand-to-lead`,
+      {},
+    ),
+  dismissReview: (reviewId: string) =>
+    apiFetch<{ review: ReviewRecord }>(
+      "POST",
+      `/api/reviews/${encodeURIComponent(reviewId)}/dismiss`,
+      {},
+    ),
+  getOrchestratorStats: (days = 30) =>
+    apiFetch<{ stats: OrchestratorStats }>("GET", `/api/orchestrator/stats?days=${days}`),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
   drainNode: (nodeId: string, exitWhenIdle = false) =>

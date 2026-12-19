@@ -249,7 +249,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       );
 
       // Lead1 received the policy-driven orchestrator routing block with presets (without persona bloat)
-      expect(lead1?.prompt).toContain("[Vael Orchestrator — Policy: auto]");
+      expect(lead1?.prompt).toContain("[Vael Orchestrator]");
       expect(lead1?.prompt).toContain("`sidekick`");
       expect(lead1?.prompt).toContain("`oracle`");
 
@@ -270,6 +270,35 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       expect(lead2?.prompt).toContain("Synthesize sidekick patch and oracle audit");
       expect(lead2?.deltaContextMd).toContain("sidekick");
       expect(lead2?.deltaContextMd).toContain("oracle");
+
+      // Every run records who chose its model, and the routing statistics aggregate them
+      const routingByAlias = finalTask.runs.map((r) => [r.alias, r.triggerKind, r.routingSource]);
+      expect(routingByAlias).toEqual(
+        expect.arrayContaining([
+          ["lead", "user", "user_selected"],
+          ["sidekick", "delegation", "lead_preset"],
+          ["oracle", "delegation", "lead_preset"],
+          ["lead", "child_wakeup", "resume"],
+        ]),
+      );
+      expect(finalTask.runs.find((r) => r.alias === "oracle")?.routingReason).toBe(
+        'Lead chose preset "Oracle Reviewer"',
+      );
+      const stats = cp.getOrchestratorStats(30);
+      expect(stats.totalRuns).toBe(4);
+      expect(stats.bySource).toEqual([
+        { source: "user_selected", runs: 1 },
+        { source: "lead_preset", runs: 2 },
+        { source: "resume", runs: 1 },
+      ]);
+      expect(stats.leads).toEqual([
+        { agentId: "mock", model: "claude-opus-4-6", runs: 2, delegatingRuns: 1, childRuns: 2 },
+      ]);
+      const statsRes = await fetch(`${listening.url}/api/orchestrator/stats?days=7`);
+      expect(statsRes.status).toBe(200);
+      expect(((await statsRes.json()) as { stats: { windowDays: number } }).stats.windowDays).toBe(
+        7,
+      );
 
       // Delete profile via API
       const delRes = await fetch(`${listening.url}/api/profiles/sidekick`, { method: "DELETE" });
@@ -613,7 +642,13 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       };
       expect(previewAuto.preview.delegationPolicy).toBe("auto");
       expect(previewAuto.preview.presets).toHaveLength(0);
-      expect(previewAuto.preview.promptPreview).toContain("[Vael Orchestrator — Policy: auto]");
+      const autoGuidance = previewAuto.preview.promptPreview;
+      expect(autoGuidance).toContain("[Vael Orchestrator]");
+      expect(autoGuidance).toContain("A second opinion from another model family");
+      expect(autoGuidance).toContain("Vael has them reviewed by a different model family");
+      expect(autoGuidance).not.toContain("Routing rules");
+      expect(autoGuidance).not.toContain("Ready Providers");
+      expect(autoGuidance.split("\n").length).toBeLessThanOrEqual(10);
 
       // 2. Preset with providerOptions (reasoning effort) + readOnly propagates cleanly
       cp.upsertProfile({
@@ -674,6 +709,12 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
           reuseSession: false,
         }),
       ).rejects.toThrow(/same_model/);
+
+      const previewSameRes = await fetch(`${listening.url}/api/orchestrator/preview`);
+      const sameGuidance = ((await previewSameRes.json()) as { preview: { promptPreview: string } })
+        .preview.promptPreview;
+      expect(sameGuidance).toContain("Delegated runs must use your current model.");
+      expect(sameGuidance).not.toContain("second opinion");
 
       // 4. Switch to manual policy -> preview prompt is empty and new Lead receives zero orchestrator block
       cp.updateSettings({ delegationPolicy: "manual" });

@@ -3,9 +3,11 @@ import { AttachmentService } from "./attachment-service.js";
 import type { ControlPlaneContext } from "./context.js";
 import { DecisionService } from "./decision-service.js";
 import { NodeRegistry } from "./node-registry.js";
+import { OrchestrationStatsService } from "./orchestration-stats.js";
 import { OutboxDispatcher } from "./outbox-dispatcher.js";
 import { PromptComposer } from "./prompt-composer.js";
 import { RepoService } from "./repo-service.js";
+import { ReviewService } from "./review-service.js";
 import { RewindService } from "./rewind-service.js";
 import { RunService } from "./run-service.js";
 import { TaskService } from "./task-service.js";
@@ -22,6 +24,8 @@ export interface ServiceRegistry {
   readonly decisions: DecisionService;
   readonly tasks: TaskService;
   readonly runs: RunService;
+  readonly stats: OrchestrationStatsService;
+  readonly reviews: ReviewService;
 }
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
@@ -36,5 +40,7 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     decisions: new DecisionService(ctx),
     tasks: new TaskService(ctx),
     runs: new RunService(ctx),
+    stats: new OrchestrationStatsService(ctx),
+    reviews: new ReviewService(ctx),
   };
 }

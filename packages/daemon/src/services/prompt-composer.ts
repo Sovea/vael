@@ -19,120 +19,67 @@ import {
 } from "../handoff.js";
 import { ControlPlaneService } from "./base.js";
 
+const MAX_GUIDANCE_PRESETS = 8;
+
 export class PromptComposer extends ControlPlaneService {
+  /**
+   * Short routing guidance for a fresh Lead session. It names only what a single agent session
+   * cannot do on its own; how to call each tool lives in the MCP tool descriptions, and the full
+   * list of ready models is one `vael_list_profiles` call away.
+   */
   buildOrchestratorGuidanceFromCaps(
     caps: {
       delegationPolicy: DelegationPolicy;
       onlineNodeCount: number;
       profiles: AgentProfile[];
       readyAgents: OrchestratorReadyAgent[];
+      autoReview?: boolean;
     },
     currentLead?: { agentId: string; model: string },
   ): string {
     if (caps.delegationPolicy === "manual") {
       return "";
     }
-
-    const lines: string[] = [`[Vael Orchestrator — Policy: ${caps.delegationPolicy}]`];
-    const multiNode = caps.onlineNodeCount > 1;
-
-    if (caps.delegationPolicy === "same_model") {
+    const sameModel = caps.delegationPolicy === "same_model";
+    const lines = ["[Vael Orchestrator]", "Use Vael only for what your own session cannot do:"];
+    if (!sameModel) {
       lines.push(
-        "Delegation is restricted to your current provider and model (cross-model switching is disabled).",
+        "- A second opinion from another model family: `vael_spawn_run` with a preset (`profileId`) or `agentId`/`model`; `vael_list_profiles` lists what is ready.",
       );
-      const matchingPresets = currentLead
+    }
+    lines.push(
+      '- Another repository\'s own instructions and skills: `vael_mount_repo`, then `vael_spawn_run({ cwdScope: "repos/<slug>" })`.',
+    );
+    if (caps.onlineNodeCount > 1) {
+      lines.push(
+        "- Another machine: `vael_spawn_run` with `nodeId`, or a preset bound to that machine's tags.",
+      );
+    }
+    lines.push("- A decision only the user can make: `vael_request_decision`.");
+    lines.push(
+      "Searching, reading, and parallel work inside this workspace: use your own tools and subagents.",
+    );
+    if (sameModel) {
+      lines.push("Delegated runs must use your current model.");
+    }
+    if (caps.autoReview) {
+      lines.push(
+        "When your turn ends with new commits, Vael has them reviewed by a different model family; do not arrange that review yourself.",
+      );
+    }
+    lines.push("Follow explicit user requests for a specific model, preset, or machine.");
+
+    const presets =
+      sameModel && currentLead
         ? caps.profiles.filter(
             (p) => p.agentId === currentLead.agentId && p.model === currentLead.model,
           )
         : caps.profiles;
-      if (matchingPresets.length > 0) {
-        lines.push("Matching Execution Presets:");
-        for (const p of matchingPresets) {
-          const opts = Object.entries(p.providerOptions)
-            .map(([k, v]) => `${k}=${v}`)
-            .join(", ");
-          const specParts = [
-            `${p.agentId}/${p.model}`,
-            opts || null,
-            p.readOnly ? "read-only" : p.permissionMode,
-            multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
-          ].filter(Boolean);
-          const useFor = p.description.trim();
-          lines.push(
-            `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
-          );
-        }
-      }
-      lines.push(
-        "Routing rules:",
-        "- Handle simple linear edits yourself.",
-        '- Delegate via `vael_spawn_run` for context isolation, single-repo scope (`cwdScope: "repos/<slug>"`), or parallel read-only inspection; omit `profileId`/`agentId`/`model` to inherit your current model.',
-        "- Pass `readOnly: true` for exploration, search, and review subtasks (Vael enforces hard read-only permission denial).",
-        "- Call `vael_wait_runs({ runIds })` after spawning parallel children so Vael resumes your session automatically once they finish.",
-      );
-      return lines.join("\n");
+    if (presets.length > 0) {
+      const shown = presets.slice(0, MAX_GUIDANCE_PRESETS).map((p) => `\`${p.id}\` (${p.name})`);
+      const more = presets.length - shown.length;
+      lines.push(`Presets: ${shown.join(", ")}${more > 0 ? `, and ${more} more` : ""}.`);
     }
-
-    // Policy: auto
-    if (caps.profiles.length > 0) {
-      lines.push(
-        "Execution Presets (routing hints for delegation — omit profileId to inherit your current model):",
-      );
-      for (const p of caps.profiles) {
-        const opts = Object.entries(p.providerOptions)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(", ");
-        const specParts = [
-          `${p.agentId}/${p.model}`,
-          opts || null,
-          p.readOnly ? "read-only" : p.permissionMode,
-          multiNode && p.nodeTags.length > 0 ? `tags:${p.nodeTags.join(",")}` : null,
-        ].filter(Boolean);
-        const useFor = p.description.trim();
-        lines.push(
-          `- \`${p.id}\` (${p.name} | ${specParts.join(" | ")})${useFor ? ` — useFor: ${useFor}` : ""}`,
-        );
-      }
-    }
-
-    if (caps.readyAgents.length > 0) {
-      lines.push("Ready Providers & Models:");
-      for (const a of caps.readyAgents) {
-        const modelList =
-          a.models.length > 0
-            ? a.models.slice(0, 6).join(", ") + (a.models.length > 6 ? ", …" : "")
-            : (a.defaultModel ?? "default");
-        const optSummary = a.configOptions
-          .slice(0, 3)
-          .map((opt) => {
-            const vals = opt.options
-              .map((o) => o.value)
-              .slice(0, 5)
-              .join("|");
-            return vals ? `${opt.id}(${vals})` : opt.id;
-          })
-          .join(", ");
-        const details = [
-          `models: ${modelList}`,
-          optSummary ? `options: ${optSummary}` : null,
-          multiNode
-            ? `node: ${a.nodeName}${a.nodeTags.length > 0 ? ` [${a.nodeTags.join(",")}]` : ""}`
-            : null,
-        ].filter(Boolean);
-        lines.push(`- \`${a.agentId}\` (${a.name}; ${details.join("; ")})`);
-      }
-    }
-
-    lines.push(
-      "Routing rules:",
-      '- Default: handle simple linear edits yourself. When delegating purely for context isolation or single-repo parallelism (`cwdScope: "repos/<slug>"`), omit `profileId`/`agentId`/`model` to inherit your current model.',
-      "- Honor explicit user requests for a specific model, preset, or node first.",
-      "- Pass `readOnly: true` (or choose a read-only preset) for exploration, search, and review subtasks — Vael hard-blocks mutating tool permissions on read-only runs.",
-      "- Match effort/speed to task complexity (use a fast/low-effort preset or lower `providerOptions` effort for parallel read-only scans; use high effort for hard debugging or architecture).",
-      "- For independent second-opinion reviews of substantial changes, prefer a read-only preset or ready model from a different provider family (`agentId` different from yours), or match a preset's `useFor` hint / `nodeTags` when applicable.",
-      "- After spawning parallel children via `vael_spawn_run`, call `vael_wait_runs({ runIds })` and end your turn cleanly — Vael resumes your session automatically once all children finish.",
-    );
-
     return lines.join("\n");
   }
 

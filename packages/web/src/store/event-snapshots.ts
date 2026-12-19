@@ -69,6 +69,7 @@ function mergeTaskSnapshot(
       decisions: _decisions,
       artifacts: _artifacts,
       rewinds: _rewinds,
+      reviews: _reviews,
       runIndex: _runIndex,
       hasMoreRuns: _hasMoreRuns,
       totalRuns,

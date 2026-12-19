@@ -16,6 +16,7 @@ Instead of wrapping a single IDE or a single Git repository, Vael decouples **th
   - **Dual-Layer Session Delta Sync** (`provider_sessions`) preserves prompt caches when switching models back and forth inside the same task;
   - **Transactional Outbox + Dispatch ID Fencing** guarantees crash-safe delivery, offline-node delayed GC, and stale-worker isolation;
   - **Async Suspend & Resume Decisions** release the agent process while waiting for human input and automatically resume once answered.
+- **Cross-Family Review & Visible Routing**: When a turn ends with new commits, a read-only model from a different family reviews them, and you decide whether the Lead acts on the findings. Every run records who chose its model, and Settings shows routing and review activity over the last 30 days.
 - **Multi-Device Outbound Nodes (`vael node join`)**: Connect laptops, macOS build hosts, GPU boxes, or secondary servers outbound over WebSocket (`/ws/node`) with zero inbound ports required.
 - **Attention-First Mission Control UI**: Custom React 19 + `@base-ui/react` + CSS Modules interface styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette, served same-origin by `vaeld` to desktop and mobile browsers, with app badges, browser notifications, and Web Push for decisions and failures.
 

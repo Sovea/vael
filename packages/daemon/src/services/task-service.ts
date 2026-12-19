@@ -375,6 +375,7 @@ export class TaskService extends ControlPlaneService {
         decisions: taskDecisions.filter((d) => d.status === "pending"),
         artifacts: [],
         rewinds: [],
+        reviews: [],
         totalRuns,
         hasMoreRuns: totalRuns > summaryRuns.length,
       };
@@ -406,6 +407,7 @@ export class TaskService extends ControlPlaneService {
       decisions: taskDecisions,
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
+      reviews: this.services.reviews.listReviews(taskId),
       totalRuns,
       hasMoreRuns,
       ...(runIndex ? { runIndex } : {}),
@@ -1123,6 +1125,7 @@ export class TaskService extends ControlPlaneService {
             totalAdditions: 0,
             totalDeletions: 0,
             files: [],
+            commits: [],
             error: `Execution node '${mount.nodeId}' is offline`,
           };
         }
@@ -1147,6 +1150,7 @@ export class TaskService extends ControlPlaneService {
             totalAdditions: 0,
             totalDeletions: 0,
             files: [],
+            commits: [],
             error: err instanceof Error ? err.message : String(err),
           };
         }

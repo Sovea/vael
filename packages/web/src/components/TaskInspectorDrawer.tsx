@@ -444,6 +444,8 @@ export function TaskInspectorDrawer({
             key={task.id}
             taskId={task.id}
             refreshKey={task.updatedAt}
+            reviews={task.reviews ?? []}
+            runs={task.runs}
             onOpenFile={(filePath) => openFileInPreview({ path: filePath })}
             embedded={true}
           />

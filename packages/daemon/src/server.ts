@@ -45,6 +45,7 @@ import {
   RetargetTaskMountInputSchema,
   RewindRunInputSchema,
   StartAgentAuthInputSchema,
+  StartReviewInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
   UpdateRepoInputSchema,
@@ -246,6 +247,14 @@ export class VaelServer {
     app.get("/api/orchestrator/preview", async (c) => {
       const preview = await this.controlPlane.getOrchestratorPreview();
       return c.json({ preview });
+    });
+
+    app.get("/api/orchestrator/stats", (c) => {
+      const days = Number(c.req.query("days"));
+      const stats = this.controlPlane.getOrchestratorStats(
+        Number.isFinite(days) && days > 0 ? days : undefined,
+      );
+      return c.json({ stats });
     });
 
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
@@ -564,6 +573,22 @@ export class VaelServer {
       const body = StartRunInputSchema.parse(await c.req.json());
       const run = await this.controlPlane.startRun(c.req.param("id"), body);
       return c.json({ run }, 201);
+    });
+
+    app.post("/api/tasks/:id/reviews", async (c) => {
+      const body = StartReviewInputSchema.parse(await c.req.json());
+      const review = await this.controlPlane.startReview(c.req.param("id"), body);
+      return c.json({ review }, 201);
+    });
+
+    app.post("/api/reviews/:reviewId/hand-to-lead", async (c) => {
+      const review = await this.controlPlane.handReviewToLead(c.req.param("reviewId"));
+      return c.json({ review });
+    });
+
+    app.post("/api/reviews/:reviewId/dismiss", (c) => {
+      const review = this.controlPlane.dismissReview(c.req.param("reviewId"));
+      return c.json({ review });
     });
 
     app.get("/api/runs/:runId", (c) => {

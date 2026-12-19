@@ -96,6 +96,13 @@ export interface DiffFocusTarget {
   seq: number;
 }
 
+/** A run the task timeline should scroll to, requested from outside the timeline. */
+export interface TimelineFocusTarget {
+  taskId: string;
+  runId: string;
+  seq: number;
+}
+
 const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
@@ -493,6 +500,7 @@ interface VaelStoreState {
   inspectorTabs: InspectorTabInstance[];
   activeInspectorTabId: string | null;
   diffFocusTarget: DiffFocusTarget | null;
+  timelineFocusTarget: TimelineFocusTarget | null;
 
   settings: GlobalSettings;
   nodes: NodeRecord[];
@@ -526,6 +534,8 @@ interface VaelStoreState {
   pinInspectorTab: (tabId: string) => void;
   openDiffForFile: (taskId: string, filePath: string, mountSlug?: string | null) => void;
   clearDiffFocusTarget: () => void;
+  focusTimelineRun: (taskId: string, runId: string) => void;
+  clearTimelineFocusTarget: () => void;
   closeInspectorTab: (tabId: string) => void;
   setActiveInspectorTab: (tabId: string | null) => void;
   resetInspectorTabs: () => void;
@@ -640,6 +650,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   inspectorTabs: initialInspectorState.tabs,
   activeInspectorTabId: initialInspectorState.activeTabId,
   diffFocusTarget: null,
+  timelineFocusTarget: null,
 
   settings: {
     defaultLeadAgentId: "",
@@ -648,6 +659,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     delegationPolicy: "auto",
     defaultBaseStrategy: "remote_default",
     fetchRemoteOnMount: true,
+    autoReview: true,
   },
   nodes: [],
   agents: [],
@@ -764,6 +776,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   clearDiffFocusTarget() {
     set({ diffFocusTarget: null });
+  },
+
+  focusTimelineRun(taskId, runId) {
+    set((s) => ({
+      timelineFocusTarget: { taskId, runId, seq: (s.timelineFocusTarget?.seq ?? 0) + 1 },
+    }));
+  },
+
+  clearTimelineFocusTarget() {
+    set({ timelineFocusTarget: null });
   },
 
   closeInspectorTab(tabId) {

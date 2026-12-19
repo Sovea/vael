@@ -152,6 +152,7 @@ export function App() {
   const bootstrap = useVaelStore((s) => s.bootstrap);
   const connectWebSocket = useVaelStore((s) => s.connectWebSocket);
 
+  const timelineFocusSeq = useVaelStore((s) => s.timelineFocusTarget?.seq ?? null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [bottomTerminalOpen, setBottomTerminalOpen] = useState(false);
   const toggleTerminalRef = useRef<() => void>(() => {});
@@ -233,6 +234,11 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileDrawerOpen]);
+
+  // On narrow screens the side panel covers the timeline, so a jump into the timeline closes it.
+  useEffect(() => {
+    if (timelineFocusSeq !== null && isNarrowViewport) setInspectorOpen(false);
+  }, [timelineFocusSeq, isNarrowViewport]);
 
   const toggleSidebar = useCallback(() => {
     if (isNarrowViewport) {

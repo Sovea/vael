@@ -232,6 +232,63 @@ describe("collectWorktreeDiff", () => {
     expect(diff.files.map((f) => f.path)).toEqual([...diff.files.map((f) => f.path)].sort());
   });
 
+  it("diffs a committed range from its merge base and lists its commits", async () => {
+    const repoDir = path.join(tmpRoot, "repo-range");
+    await initTempGitRepo(repoDir, { "a.txt": "v1\n" });
+    await execGit(["checkout", "-b", "vael/t1/range"], repoDir);
+    await writeFile(path.join(repoDir, "a.txt"), "v2\n", "utf8");
+    await execGit(["commit", "-am", "Bump a"], repoDir);
+    const firstSha = (await execGit(["rev-parse", "HEAD"], repoDir)).stdout.trim();
+    await writeFile(path.join(repoDir, "b.txt"), "new\n", "utf8");
+    await execGit(["add", "b.txt"], repoDir);
+    await execGit(["commit", "-m", "Add b"], repoDir);
+    const headSha = (await execGit(["rev-parse", "HEAD"], repoDir)).stdout.trim();
+    // Uncommitted work and a moved base must not leak into a range diff
+    await writeFile(path.join(repoDir, "dirty.txt"), "wip\n", "utf8");
+    await execGit(["checkout", "-q", "main"], repoDir);
+    await writeFile(path.join(repoDir, "main-only.txt"), "main\n", "utf8");
+    await execGit(["add", "main-only.txt"], repoDir);
+    await execGit(["commit", "-m", "Advance main"], repoDir);
+    await execGit(["checkout", "-q", "vael/t1/range"], repoDir);
+
+    const request = {
+      mountId: "m1",
+      mountSlug: "range",
+      nodeId: "node_local",
+      worktreePath: repoDir,
+      branchName: "vael/t1/range",
+    };
+    const full = await collectWorktreeDiff({ ...request, baseRef: "main", headRef: headSha });
+    expect(full.error).toBeNull();
+    expect(full.files.map((f) => [f.path, f.status])).toEqual([
+      ["a.txt", "modified"],
+      ["b.txt", "added"],
+    ]);
+    expect(full.commits.map((c) => c.subject)).toEqual(["Add b", "Bump a"]);
+    expect(full.commits[0]?.sha).toBe(headSha);
+
+    const incremental = await collectWorktreeDiff({
+      ...request,
+      baseRef: firstSha,
+      headRef: headSha,
+    });
+    expect(incremental.files.map((f) => f.path)).toEqual(["b.txt"]);
+    expect(incremental.commits.map((c) => c.subject)).toEqual(["Add b"]);
+
+    // The working-tree diff also lists the branch commits, so the UI can tell whether a review has
+    // anything to look at.
+    const workingTree = await collectWorktreeDiff({ ...request, baseRef: "main" });
+    expect(workingTree.files.map((f) => f.path)).toContain("dirty.txt");
+    expect(workingTree.commits.map((c) => c.subject)).toEqual(["Add b", "Bump a"]);
+
+    const unknown = await collectWorktreeDiff({
+      ...request,
+      baseRef: "main",
+      headRef: "f".repeat(40),
+    });
+    expect(unknown.error).toContain("Unknown commit");
+  });
+
   // Regression: renames must be keyed by the destination path (`-z` numstat/name-status).
   it("reports renamed tracked files with status 'renamed' and a non-empty patch", async () => {
     const repoDir = path.join(tmpRoot, "repo-rename");

@@ -2,6 +2,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
   NodeGetRepoDiffRequest,
+  TaskDiffCommit,
   TaskDiffFile,
   TaskDiffFileStatus,
   TaskRepoDiff,
@@ -10,6 +11,7 @@ import { hasGitRef, tryExecGit } from "./git.js";
 import { isGitDirectory } from "./repo-fs.js";
 
 const MAX_FILE_PATCH_BYTES = 200_000;
+const MAX_RANGE_COMMITS = 200;
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -70,6 +72,7 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
       totalAdditions: 0,
       totalDeletions: 0,
       files: [],
+      commits: [],
       error: `Worktree path does not exist: ${input.worktreePath}`,
     };
   }
@@ -85,18 +88,55 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
       totalAdditions: 0,
       totalDeletions: 0,
       files: [],
+      commits: [],
       error: `Not a Git worktree: ${input.worktreePath}`,
     };
   }
 
   const compareRef = (await hasGitRef(input.worktreePath, input.baseRef)) ? input.baseRef : "HEAD";
+  const headRef = input.headRef;
+  if (headRef && !(await hasGitRef(input.worktreePath, `${headRef}^{commit}`))) {
+    return {
+      mountId: input.mountId,
+      mountSlug: input.mountSlug,
+      nodeId: input.nodeId,
+      branchName: input.branchName,
+      baseRef: input.baseRef,
+      worktreePath: input.worktreePath,
+      totalAdditions: 0,
+      totalDeletions: 0,
+      files: [],
+      commits: [],
+      error: `Unknown commit: ${headRef}`,
+    };
+  }
+  // A commit range diffs from the merge base so a moved base ref does not show up as reverts.
+  const diffTarget = headRef ? [`${compareRef}...${headRef}`] : [compareRef];
 
-  // 1. Tracked changes (committed on task branch + staged + unstaged relative to baseRef)
-  const [nameStatusRes, numstatRes, untrackedRes] = await Promise.all([
-    tryExecGit(["diff", "-z", "--name-status", compareRef], input.worktreePath),
-    tryExecGit(["diff", "-z", "--numstat", compareRef], input.worktreePath),
-    tryExecGit(["ls-files", "--others", "--exclude-standard"], input.worktreePath),
+  // 1. Tracked changes (committed on task branch + staged + unstaged relative to baseRef, or
+  // only the committed range when a head ref is given)
+  const [nameStatusRes, numstatRes, untrackedRes, logRes] = await Promise.all([
+    tryExecGit(["diff", "-z", "--name-status", ...diffTarget], input.worktreePath),
+    tryExecGit(["diff", "-z", "--numstat", ...diffTarget], input.worktreePath),
+    headRef
+      ? Promise.resolve(null)
+      : tryExecGit(["ls-files", "--others", "--exclude-standard"], input.worktreePath),
+    // Commits on the task branch: the reviewed range, or everything since the base ref.
+    tryExecGit(
+      [
+        "log",
+        `--max-count=${MAX_RANGE_COMMITS}`,
+        "--format=%H%x1f%s",
+        `${compareRef}..${headRef ?? "HEAD"}`,
+      ],
+      input.worktreePath,
+    ),
   ]);
+  const commits: TaskDiffCommit[] = [];
+  for (const line of (logRes?.stdout ?? "").split("\n")) {
+    const [sha, subject] = line.split("\u001f");
+    if (sha?.trim()) commits.push({ sha: sha.trim(), subject: subject?.trim() ?? "" });
+  }
 
   const statusMap = new Map<string, TaskDiffFileStatus>();
   for (const entry of parseNameStatusZ(nameStatusRes?.stdout ?? "")) {
@@ -119,7 +159,7 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     let truncated = false;
     if (!isBinary) {
       const patchRes = await tryExecGit(
-        ["diff", "--no-color", compareRef, "--", ...(oldPath ? [oldPath] : []), filePath],
+        ["diff", "--no-color", ...diffTarget, "--", ...(oldPath ? [oldPath] : []), filePath],
         input.worktreePath,
       );
       const rawPatch = patchRes?.stdout ? `${patchRes.stdout}\n` : "";
@@ -204,6 +244,7 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     totalAdditions,
     totalDeletions,
     files,
+    commits,
     error: null,
   };
 }

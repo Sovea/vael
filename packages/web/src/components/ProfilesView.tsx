@@ -1,16 +1,19 @@
 import { Switch } from "@base-ui/react/switch";
-import type {
-  AgentProfile,
-  DelegationPolicy,
-  OrchestratorPreview,
-  PermissionMode,
+import {
+  type AgentProfile,
+  type DelegationPolicy,
+  modelFamilyLabel,
+  modelFamilyOf,
+  type OrchestratorPreview,
+  type PermissionMode,
 } from "@vael/shared";
 import { Check, ChevronDown, ChevronRight, Eye, Layers, Lock, Plus, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
+import { OrchestrationStatsPanel } from "./OrchestrationStatsPanel.js";
 import { VaelSelect } from "./Primitives.js";
 
 type PresetPermissionChoice = "read_only" | PermissionMode;
@@ -32,7 +35,7 @@ const POLICY_OPTIONS: Array<{ value: DelegationPolicy; label: string; hint: stri
   {
     value: "auto",
     label: "Auto",
-    hint: "Lead routes subtasks across ready models, effort tiers, and presets on demand.",
+    hint: "Lead may delegate to any ready model or preset when its own session is not enough.",
   },
   {
     value: "same_model",
@@ -117,6 +120,19 @@ export function ProfilesView() {
 
   const enabledProviders = useMemo(() => agents.filter((a) => a.configured && a.enabled), [agents]);
   const providerNameById = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
+  const autoReviewEnabled = settings?.autoReview ?? true;
+  const autoReviewLabelId = useId();
+  const autoReviewHintId = useId();
+  // Model families a reviewer could come from; with only one, reviews cannot be cross-family.
+  const readyModelFamilies = useMemo(() => {
+    const families = new Set<string>();
+    for (const a of enabledProviders) {
+      if (a.lastProbeStatus && a.lastProbeStatus !== "ready") continue;
+      families.add(modelFamilyOf(a.id, a.defaultModel?.trim() || "default"));
+      for (const m of [...a.models, ...a.customModels]) families.add(modelFamilyOf(a.id, m));
+    }
+    return [...families];
+  }, [enabledProviders]);
   const onlineNodes = useMemo(() => nodes.filter((n) => n.status === "online"), [nodes]);
   const availableNodeTags = useMemo(() => {
     const tags = new Set<string>();
@@ -267,6 +283,18 @@ export function ProfilesView() {
     }
   }
 
+  async function handleAutoReviewChange(enabled: boolean) {
+    setPolicyBusy(true);
+    setError(null);
+    try {
+      await updateSettings({ autoReview: enabled });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  }
+
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     if (!draft) return;
@@ -364,6 +392,37 @@ export function ProfilesView() {
           </div>
           {activePolicyMeta && (
             <span className={styles.orchPolicyHint}>{activePolicyMeta.hint}</span>
+          )}
+        </div>
+        <div className={styles.orchPolicyControls}>
+          <span id={autoReviewLabelId} className={styles.orchPolicyLabel}>
+            Auto review
+          </span>
+          <Switch.Root
+            className={ui.switchRoot}
+            checked={autoReviewEnabled}
+            disabled={policyBusy}
+            aria-labelledby={autoReviewLabelId}
+            aria-describedby={autoReviewHintId}
+            onCheckedChange={(checked) => void handleAutoReviewChange(checked)}
+          >
+            <Switch.Thumb className={ui.switchThumb} />
+          </Switch.Root>
+          {autoReviewEnabled && readyModelFamilies.length === 1 ? (
+            <span
+              id={autoReviewHintId}
+              className={styles.orchPolicyHint}
+              style={{ color: "var(--status-decision)" }}
+            >
+              Only {modelFamilyLabel(readyModelFamilies[0] ?? "")} models are ready, so reviews
+              can't be cross-family.
+            </span>
+          ) : (
+            <span id={autoReviewHintId} className={styles.orchPolicyHint}>
+              {autoReviewEnabled
+                ? "New commits get a read-only second opinion from another model family."
+                : "Request a review from the diff panel when you want one."}
+            </span>
           )}
         </div>
         <div className={styles.orchPolicyMeta}>
@@ -538,7 +597,8 @@ export function ProfilesView() {
 
                 <div className={ui.field}>
                   <span className={ui.fieldLabel}>
-                    Use for (routing hint shown to the lead agent — never injected as a persona)
+                    Use for (routing hint the lead agent reads through vael_list_profiles — never
+                    injected as a persona)
                   </span>
                   <input
                     className={ui.input}
@@ -698,6 +758,8 @@ export function ProfilesView() {
           )}
         </section>
       </div>
+
+      <OrchestrationStatsPanel />
 
       {/* Live Lead Routing Matrix Preview */}
       <div className={styles.orchPreviewBar}>

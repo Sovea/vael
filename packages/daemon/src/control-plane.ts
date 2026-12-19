@@ -37,6 +37,7 @@ import type {
   NormalizedRunEvent,
   OrchestratorPreview,
   OrchestratorReadyAgent,
+  OrchestratorStats,
   OutboxCommandRecord,
   PendingPermissionRequest,
   ProcessGroupRecord,
@@ -59,12 +60,14 @@ import type {
   RespondDecisionInput,
   RespondPermissionInput,
   RetargetTaskMountInput,
+  ReviewRecord,
   RewindRunInput,
   RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
   RunStatus,
   StartAgentAuthInput,
+  StartReviewInput,
   StartRunInput,
   TaskDetail,
   TaskRepoDiff,
@@ -612,6 +615,7 @@ export class VaelControlPlane {
 
   listOrchestrationCapabilities(): Promise<{
     delegationPolicy: DelegationPolicy;
+    autoReview: boolean;
     onlineNodeCount: number;
     profiles: AgentProfile[];
     readyAgents: OrchestratorReadyAgent[];
@@ -621,6 +625,22 @@ export class VaelControlPlane {
 
   getOrchestratorPreview(): Promise<OrchestratorPreview> {
     return this.services.agents.getOrchestratorPreview();
+  }
+
+  getOrchestratorStats(windowDays?: number): OrchestratorStats {
+    return this.services.stats.getStats(windowDays);
+  }
+
+  startReview(taskId: string, input: StartReviewInput): Promise<ReviewRecord> {
+    return this.services.reviews.startManualReview(taskId, input.mountSlug);
+  }
+
+  handReviewToLead(reviewId: string): Promise<ReviewRecord> {
+    return this.services.reviews.handToLead(reviewId);
+  }
+
+  dismissReview(reviewId: string): ReviewRecord {
+    return this.services.reviews.dismiss(reviewId);
   }
 
   createAttachment(input: {

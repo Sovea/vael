@@ -6,7 +6,10 @@ import {
   buildTranscriptFromEvents,
   type DecisionRecord,
   getTranscriptBlocks,
+  modelFamilyLabel,
   type PendingPermissionRequest,
+  type ReviewRecord,
+  type ReviewVerdict,
   type RunRecord,
   type RunRewindPreview,
   type RunToolCallRecord,
@@ -62,6 +65,8 @@ import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-devic
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
+import { reviewNeedsDecision } from "../lib/reviews.js";
+import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -817,6 +822,226 @@ function parseRunErrorMessage(
   return { title, summary: trimmed, details: null, rawText: trimmed };
 }
 
+const REVIEW_VERDICT_META: Record<
+  ReviewVerdict,
+  { label: string; tone: "review" | "decision" | "failed" }
+> = {
+  clean: { label: "Clean", tone: "review" },
+  issues: { label: "Issues", tone: "decision" },
+  blocking: { label: "Blocking", tone: "failed" },
+  unknown: { label: "No verdict", tone: "decision" },
+};
+
+function shortReviewRef(ref: string): string {
+  return /^[0-9a-f]{12,}$/i.test(ref) ? ref.slice(0, 8) : ref;
+}
+
+/**
+ * A read-only review run, shown as a card under the turn that produced the commits. Findings that
+ * still need a decision stay open; clean and handled reviews collapse to their header.
+ */
+function ReviewTurn({
+  run,
+  review,
+  reviewerLabel,
+  routingTooltip,
+  durationLabel,
+  tokenLabel,
+  isStreaming,
+  canAct,
+  leadBusy,
+  onHand,
+  onDismiss,
+  onOpenFile,
+  knownFileRefs,
+  mountedSlugs,
+  children,
+}: {
+  run: RunRecord;
+  review: ReviewRecord | null;
+  reviewerLabel: string;
+  routingTooltip: string;
+  durationLabel: string | null;
+  tokenLabel: string | null;
+  isStreaming: boolean;
+  canAct: boolean;
+  /** The Lead is mid-turn, so its session cannot take the findings yet. */
+  leadBusy: boolean;
+  onHand: (reviewId: string) => Promise<void>;
+  onDismiss: (reviewId: string) => Promise<void>;
+  onOpenFile: (ref: ParsedFileReference) => void;
+  knownFileRefs: ReadonlySet<string>;
+  mountedSlugs: readonly string[];
+  /** Activity timeline of the review run. */
+  children: React.ReactNode;
+}) {
+  const [busy, setBusy] = useState<"hand" | "dismiss" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const cancelled = run.status === "cancelled";
+  const failed = run.status === "failed";
+  const verdict = review?.verdict ?? null;
+  const verdictMeta = verdict ? REVIEW_VERDICT_META[verdict] : null;
+  const mountSlug = review?.mountSlug ?? run.cwdScope.replace(/^repos\//, "");
+  const needsDecision = review !== null && reviewNeedsDecision(review);
+  const canDecide = canAct && needsDecision;
+  const stateKey = verdict ?? (failed ? "failed" : cancelled ? "cancelled" : "running");
+  const defaultOpen = isStreaming || failed || needsDecision || (verdict === null && !cancelled);
+  const reviewerTag = review
+    ? review.crossFamily
+      ? `${reviewerLabel} · ${modelFamilyLabel(review.reviewerFamily)}`
+      : `${reviewerLabel} · same family as the Lead`
+    : reviewerLabel;
+
+  async function act(kind: "hand" | "dismiss") {
+    if (!review) return;
+    setBusy(kind);
+    setError(null);
+    try {
+      await (kind === "hand" ? onHand(review.id) : onDismiss(review.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const findings = review?.findings?.trim() ? (
+    <MarkdownView
+      content={review.findings}
+      className={styles.traceMarkdown}
+      onOpenFile={onOpenFile}
+      knownFileRefs={knownFileRefs}
+      mountedSlugs={mountedSlugs}
+    />
+  ) : null;
+
+  return (
+    <details className={styles.reviewCard} data-verdict={stateKey} open={defaultOpen}>
+      <summary className={styles.reviewHeader}>
+        <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
+          <Shield size={13} color="var(--brand-gold)" />
+          <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
+            Review · {mountSlug}
+          </strong>
+          {review && (
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              {review.commitCount} commit{review.commitCount === 1 ? "" : "s"} ·{" "}
+              {shortReviewRef(review.baseRef)}..{shortReviewRef(review.headSha)}
+            </span>
+          )}
+          <span className={styles.routingTag} title={routingTooltip}>
+            {reviewerTag}
+          </span>
+        </div>
+        <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
+          {review?.outcome === "handed" && (
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Handed to Lead</span>
+          )}
+          {review?.outcome === "dismissed" && (
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Dismissed</span>
+          )}
+          {tokenLabel && (
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {tokenLabel}
+            </span>
+          )}
+          {durationLabel && (
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {durationLabel}
+            </span>
+          )}
+          <span
+            className={ui.badge}
+            data-tone={failed ? "failed" : cancelled ? "closed" : (verdictMeta?.tone ?? "active")}
+          >
+            {isStreaming
+              ? "Reviewing"
+              : failed
+                ? "Failed"
+                : cancelled
+                  ? "Cancelled"
+                  : (verdictMeta?.label ?? run.status.replace(/_/g, " "))}
+          </span>
+        </div>
+      </summary>
+
+      {verdict === "clean" ? (
+        <div className={styles.reviewBody} style={{ color: "var(--text-secondary)" }}>
+          {findings ?? "No issues found."}
+        </div>
+      ) : verdict !== null && findings ? (
+        <div className={styles.reviewBody}>{findings}</div>
+      ) : (failed || cancelled) && run.errorMessage ? (
+        <div
+          className={styles.reviewBody}
+          style={{ color: failed ? "var(--status-failed)" : "var(--text-secondary)" }}
+        >
+          {run.errorMessage}
+        </div>
+      ) : null}
+
+      <details className={styles.reviewActivity} open={isStreaming && !verdict}>
+        <summary>Review activity</summary>
+        {children}
+      </details>
+
+      {(canDecide || error) && (
+        <div className={styles.reviewFooter}>
+          {canDecide && (
+            <>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ fontSize: 12, padding: "4px 10px" }}
+                disabled={busy !== null || leadBusy}
+                onClick={() => void act("hand")}
+              >
+                {busy === "hand" ? "Handing…" : "Hand to Lead"}
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ fontSize: 12, padding: "4px 10px" }}
+                disabled={busy !== null}
+                onClick={() => void act("dismiss")}
+              >
+                Dismiss
+              </button>
+              {leadBusy && <span>You can hand these over when the Lead finishes its turn.</span>}
+            </>
+          )}
+          {error && <span style={{ color: "var(--status-failed)" }}>{error}</span>}
+        </div>
+      )}
+    </details>
+  );
+}
+
+/** Compact user turn for a Lead turn that received review findings; the findings live on the card. */
+function HandedReviewPrompt({
+  review,
+  onShowReview,
+}: {
+  review: ReviewRecord;
+  onShowReview: (runId: string) => void;
+}) {
+  return (
+    <div className={styles.handedReviewPrompt}>
+      <Shield size={13} color="var(--brand-gold)" />
+      <span>
+        Handed the review of <span className="mono">{review.mountSlug}</span> to the Lead
+      </span>
+      <button
+        type="button"
+        className={styles.handedReviewLink}
+        onClick={() => onShowReview(review.runId)}
+      >
+        Show findings
+      </button>
+    </div>
+  );
+}
+
 function RunErrorCard({
   run,
   canRetry,
@@ -1260,6 +1485,13 @@ function RunTranscriptTimeline({
 
 const RunTurn = memo(function RunTurn({
   attempts,
+  review,
+  handedReview,
+  canActOnReview,
+  leadBusy,
+  onHandReview,
+  onDismissReview,
+  onShowReview,
   prevRun,
   rewindRecord,
   canUndoRewind,
@@ -1285,6 +1517,15 @@ const RunTurn = memo(function RunTurn({
   onOpenInspectorTool,
 }: {
   attempts: [RunRecord, ...RunRecord[]];
+  review: ReviewRecord | null;
+  /** The review whose findings this turn received through "Hand to Lead". */
+  handedReview: ReviewRecord | null;
+  canActOnReview: boolean;
+  leadBusy: boolean;
+  onHandReview: (reviewId: string) => Promise<void>;
+  onDismissReview: (reviewId: string) => Promise<void>;
+  onShowReview: (runId: string) => void;
+  /** The previous top-level turn, used to detect a change of agent or model. */
   prevRun: RunRecord | null;
   rewindRecord: TaskRewindRecord | null;
   canUndoRewind: boolean;
@@ -1426,6 +1667,9 @@ const RunTurn = memo(function RunTurn({
   ]
     .filter(Boolean)
     .join(" · ");
+  const routingTooltip = run.routingReason
+    ? `${ROUTING_SOURCE_TAGS[run.routingSource]}: ${run.routingReason}`
+    : ROUTING_SOURCE_TAGS[run.routingSource];
   const brainChanged =
     !isDelegatedChild &&
     prevRun !== null &&
@@ -1434,6 +1678,40 @@ const RunTurn = memo(function RunTurn({
       (prevRun.profileId ?? null) !== (run.profileId ?? null));
   const showHandoffDivider = !isDelegatedChild && brainChanged;
   const hideSyntheticUserTurn = isSyntheticSystemResumeRun(run);
+
+  if (run.triggerKind === "review") {
+    return (
+      <ReviewTurn
+        run={run}
+        review={review}
+        reviewerLabel={modelDisplayName ?? agentDisplayName}
+        routingTooltip={routingTooltip}
+        durationLabel={durationLabel}
+        tokenLabel={tokenLabel}
+        isStreaming={isStreaming}
+        canAct={canActOnReview}
+        leadBusy={leadBusy}
+        onHand={onHandReview}
+        onDismiss={onDismissReview}
+        onOpenFile={handleOpenRunFile}
+        knownFileRefs={knownFileRefs}
+        mountedSlugs={mountedSlugs}
+      >
+        <RunTranscriptTimeline
+          blocks={blocks}
+          runMountEvents={runMountEvents}
+          isStreaming={isStreaming}
+          idlePlaceholder="Reading the changes..."
+          onOpenFile={handleOpenRunFile}
+          onOpenToolOutput={onOpenToolOutput}
+          onOpenInspectorTool={onOpenInspectorTool}
+          knownFileRefs={knownFileRefs}
+          mountedSlugs={mountedSlugs}
+          skillPathByNamespacedName={skillPathByNamespacedName}
+        />
+      </ReviewTurn>
+    );
+  }
 
   if (isDelegatedChild) {
     return (
@@ -1462,6 +1740,11 @@ const RunTurn = memo(function RunTurn({
               {run.cwdScope !== "." && (
                 <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
                   {run.cwdScope}
+                </span>
+              )}
+              {run.routingSource !== "legacy" && (
+                <span className={styles.routingTag} title={routingTooltip}>
+                  {ROUTING_SOURCE_TAGS[run.routingSource]}
                 </span>
               )}
             </div>
@@ -1494,6 +1777,9 @@ const RunTurn = memo(function RunTurn({
           </summary>
 
           <div className={styles.delegationBody}>
+            {run.routingSource !== "legacy" && run.routingReason && (
+              <div className={styles.routingReason}>{run.routingReason}</div>
+            )}
             <div className={styles.delegationBrief}>
               {run.prompt.trim().length > 0 && (
                 <PromptRichText
@@ -1661,15 +1947,19 @@ const RunTurn = memo(function RunTurn({
       {!hideSyntheticUserTurn && (
         <div className={styles.userTurnBlock}>
           <div className={styles.userTurn}>
-            {run.prompt.trim().length > 0 && (
-              <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
-                <PromptRichText
-                  text={run.prompt}
-                  catalog={promptCatalog}
-                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                  onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                />
-              </div>
+            {handedReview ? (
+              <HandedReviewPrompt review={handedReview} onShowReview={onShowReview} />
+            ) : (
+              run.prompt.trim().length > 0 && (
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+                  <PromptRichText
+                    text={run.prompt}
+                    catalog={promptCatalog}
+                    onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                    onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                  />
+                </div>
+              )
             )}
             {(run.attachments?.length ?? 0) > 0 && (
               <RunAttachmentGallery
@@ -1744,7 +2034,14 @@ const RunTurn = memo(function RunTurn({
       <div className={styles.agentTurn}>
         <div className={styles.agentTurnHeader}>
           <div className={ui.row} style={{ gap: 8 }}>
-            <strong style={{ color: "var(--text-primary)", fontSize: 13 }} title={runConfigTooltip}>
+            <strong
+              style={{ color: "var(--text-primary)", fontSize: 13 }}
+              title={
+                run.routingSource === "legacy"
+                  ? runConfigTooltip
+                  : `${runConfigTooltip}\n${routingTooltip}`
+              }
+            >
               {primarySpeakerLabel}
             </strong>
             {run.status !== "completed" && (
@@ -1899,6 +2196,8 @@ export function TaskDetailView({
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const timelineFocusTarget = useVaelStore((s) => s.timelineFocusTarget);
+  const clearTimelineFocusTarget = useVaelStore((s) => s.clearTimelineFocusTarget);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
@@ -2145,9 +2444,43 @@ export function TaskDetailView({
     [events, task.id],
   );
   const isClosed = task.status === "completed" || task.status === "killed";
+  // Reviews run beside the conversation and never block the composer.
   const activeRun =
-    task.runs.find((r) => r.status === "running" || r.status === "starting") ?? null;
-  const lastRun = task.runs[task.runs.length - 1] ?? null;
+    task.runs.find(
+      (r) => (r.status === "running" || r.status === "starting") && r.triggerKind !== "review",
+    ) ?? null;
+  // Mirrors the daemon's single-active rule for the Lead lane: findings wait until its turn ends.
+  const leadBusy = task.runs.some(
+    (r) =>
+      !r.parentRunId &&
+      r.triggerKind !== "review" &&
+      (r.status === "queued" || r.status === "starting" || r.status === "running"),
+  );
+  const { reviewsByRunId, reviewsByHandedRunId } = useMemo(() => {
+    const byRun = new Map<string, ReviewRecord>();
+    const byHandedRun = new Map<string, ReviewRecord>();
+    for (const r of task.reviews ?? []) {
+      byRun.set(r.runId, r);
+      if (r.handedRunId) byHandedRun.set(r.handedRunId, r);
+    }
+    return { reviewsByRunId: byRun, reviewsByHandedRunId: byHandedRun };
+  }, [task.reviews]);
+  const handleHandReview = useCallback(
+    async (reviewId: string) => {
+      await vaelApi.handReviewToLead(reviewId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  const handleDismissReview = useCallback(
+    async (reviewId: string) => {
+      await vaelApi.dismissReview(reviewId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  // The composer continues the conversation, so a review that finished last must not pick its model.
+  const lastRun = task.runs.findLast((r) => r.triggerKind !== "review") ?? null;
   const primaryPendingDecisionId = task.decisions.find((d) => d.status === "pending")?.id ?? null;
 
   const agentById = useMemo(() => {
@@ -2270,9 +2603,19 @@ export function TaskDetailView({
       earlierCount = remainingOlderCount;
     }
 
+    // Review findings that wait for "Hand to Lead" or "Dismiss" mark the turn whose commits they
+    // cover, so they stay findable after the conversation moves on.
+    const turnsWithPendingReview = new Set<string>();
+    for (const review of task.reviews ?? []) {
+      if (!reviewNeedsDecision(review)) continue;
+      const parentRunId = loadedRunsById.get(review.runId)?.parentRunId;
+      if (parentRunId) turnsWithPendingReview.add(parentRunId);
+    }
+
     const items: TimelineScrubberItem[] = topLevelRuns.map((run, idx) => {
       const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
+      const hasPendingReview = turnsWithPendingReview.has(run.id);
       const isFailed = run.status === "failed" || run.status === "cancelled";
       const isActive = run.status === "running" || run.status === "starting";
       const agentName = agentNameById.get(run.agentId) ?? run.agentId;
@@ -2295,16 +2638,24 @@ export function TaskDetailView({
           liveTranscripts[run.id],
         ),
         metaLabel,
-        tone: isFailed ? "failed" : hasDecision ? "decision" : isActive ? "active" : "default",
+        tone: isFailed
+          ? "failed"
+          : hasDecision || hasPendingReview
+            ? "decision"
+            : isActive
+              ? "active"
+              : "default",
         badgeLabel: isFailed
           ? run.status === "cancelled"
             ? "Cancelled"
             : "Failed"
           : hasDecision
             ? "Decision"
-            : isActive
-              ? "Working"
-              : undefined,
+            : hasPendingReview
+              ? "Review"
+              : isActive
+                ? "Working"
+                : undefined,
       };
     });
 
@@ -2317,6 +2668,7 @@ export function TaskDetailView({
     hasMoreRuns,
     remainingOlderCount,
     decisionsByRun,
+    task.reviews,
     agentNameById,
     profileNameById,
     eventsByRun,
@@ -2358,10 +2710,9 @@ export function TaskDetailView({
   const latestTopLevelRunId = useMemo(() => {
     const index = task.runIndex ?? [];
     if (index.length > 0) {
-      return index[index.length - 1]?.id ?? null;
+      return index.findLast((entry) => !entry.parentRunId)?.id ?? null;
     }
-    const topLevel = task.runs.filter((r) => !r.parentRunId);
-    return topLevel.at(-1)?.id ?? null;
+    return task.runs.findLast((r) => !r.parentRunId)?.id ?? null;
   }, [task.runIndex, task.runs]);
 
   const latestActiveRewindId = useMemo(() => {
@@ -2633,20 +2984,20 @@ export function TaskDetailView({
         }
       | { kind: "mount_event"; ts: number; event: VaelEvent }
     > = [];
-    for (let i = 0; i < groupedChains.length; i++) {
-      const chain = groupedChains[i];
-      if (!chain) continue;
+    // Delegated and review runs sit between top-level turns; a change of agent or model is only
+    // meaningful between top-level turns, so children never count as the previous turn.
+    let prevTopLevelRun: RunRecord | null = null;
+    for (const chain of groupedChains) {
       const latest = chain[chain.length - 1] ?? chain[0];
-      const prevChain = i > 0 ? groupedChains[i - 1] : undefined;
-      const prevRun = prevChain ? (prevChain[prevChain.length - 1] ?? prevChain[0]) : null;
       items.push({
         kind: "run",
         ts: chain[0].createdAt,
         rootRunId: chain[0].id,
         run: latest,
         attempts: chain,
-        prevRun,
+        prevRun: prevTopLevelRun,
       });
+      if (!latest.parentRunId) prevTopLevelRun = latest;
     }
     if (selectedSquadKey === "all") {
       for (const ev of standaloneMounts) {
@@ -3076,6 +3427,13 @@ export function TaskDetailView({
     [scrollToTimelineRun, detachFromBottom, handleLoadOlder],
   );
 
+  // Jump requests from outside the timeline, such as "Reviewing…" in the diff panel.
+  useEffect(() => {
+    if (!timelineFocusTarget || timelineFocusTarget.taskId !== task.id) return;
+    clearTimelineFocusTarget();
+    handleJumpToRun(timelineFocusTarget.runId);
+  }, [timelineFocusTarget, task.id, clearTimelineFocusTarget, handleJumpToRun]);
+
   // Fulfill pending scrubber jump after older runs finish loading
   useEffect(() => {
     const pendingId = pendingJumpRunIdRef.current;
@@ -3186,6 +3544,13 @@ export function TaskDetailView({
         >
           <RunTurn
             attempts={item.attempts}
+            review={reviewsByRunId.get(run.id) ?? null}
+            handedReview={reviewsByHandedRunId.get(run.id) ?? null}
+            canActOnReview={!isClosed}
+            leadBusy={leadBusy}
+            onHandReview={handleHandReview}
+            onDismissReview={handleDismissReview}
+            onShowReview={handleJumpToRun}
             prevRun={item.prevRun}
             rewindRecord={rewindRecord}
             canUndoRewind={canUndoRewind}
@@ -3217,6 +3582,12 @@ export function TaskDetailView({
     },
     [
       highlightedRunId,
+      reviewsByRunId,
+      reviewsByHandedRunId,
+      leadBusy,
+      handleHandReview,
+      handleDismissReview,
+      handleJumpToRun,
       rewindByReplacementRunId,
       latestActiveRewindId,
       latestTopLevelRunId,

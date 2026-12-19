@@ -22,7 +22,6 @@ export function createPrefixedId(
     | "repo"
     | "nrepo"
     | "redge"
-    | "stk"
     | "mnt"
     | "run"
     | "dsp"
@@ -38,7 +37,8 @@ export function createPrefixedId(
     | "ckpt"
     | "rw"
     | "push"
-    | "att",
+    | "att"
+    | "rev",
 ): string {
   return `${prefix}_${longNano()}`;
 }
