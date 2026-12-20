@@ -79,6 +79,56 @@ describe("Automatic cross-family review", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
+  it("recovers a pending automatic review once when the daemon stops before review admission", async () => {
+    function createHub() {
+      const localNode = new LocalInProcessNode({
+        dataDir,
+        mockAdapter: new MockProviderAdapter(),
+        registryUrl: "http://127.0.0.1:1/unreachable",
+      });
+      const hub = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
+      mockReadyAgents(hub, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
+      return { hub, localNode };
+    }
+    const { hub, localNode } = createHub();
+    await hub.start();
+    let taskId: string;
+    try {
+      const repo = hub.registerRepo({ localPath: repoDir, slug: "api" });
+      const task = await hub.createTask({
+        title: "Restart",
+        defaultAgentId: "mock",
+        defaultModel: "gpt-6",
+      });
+      taskId = task.id;
+      const mount = await hub.mountTaskRepo(taskId, { repoRef: repo.id, fetchRemote: false });
+      await writeFile(path.join(mount.worktreePath, "app.ts"), "export const version = 2;\n");
+      await execGit(["commit", "-am", "Change version"], mount.worktreePath);
+      let attempted = false;
+      localNode.getMountGitStatus = async () => {
+        attempted = true;
+        throw new Error("Node unavailable");
+      };
+      const lead = await hub.startRun(taskId, { prompt: "Update version" });
+      await hub.waitForRun(lead.id);
+      await waitUntil(() => attempted);
+      expect(hub.getTask(taskId).reviews).toHaveLength(0);
+    } finally {
+      hub.stop();
+    }
+    const { hub: restarted } = createHub();
+    try {
+      await restarted.start();
+      const review = restarted.getTask(taskId).reviews[0];
+      if (!review) throw new Error("Expected a recovered review");
+      await restarted.waitForRun(review.runId);
+      await restarted.reconcileNode();
+      expect(restarted.getTask(taskId).reviews).toHaveLength(1);
+    } finally {
+      restarted.stop();
+    }
+  });
+
   it("reviews a turn's new commits on another family and lets the user hand findings to the Lead", async () => {
     let worktreePath = "";
     let leadTurns = 0;

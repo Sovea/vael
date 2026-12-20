@@ -683,6 +683,7 @@ export class RewindService extends ControlPlaneService {
           prompt: input.prompt,
           attachmentIds: input.attachmentIds,
           permissionMode: effectivePermissionMode,
+          readOnly: target.readOnly === 1,
           providerOptions: effectiveProviderOptions,
           reuseSession: false,
         },

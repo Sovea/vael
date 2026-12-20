@@ -17,6 +17,29 @@ import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-li
 import { ControlPlaneService } from "./base.js";
 import { parseJsonArray, parseStringRecord } from "./support.js";
 
+function continuationInput(
+  source: typeof runs.$inferSelect,
+  triggerKind: "decision_resume" | "child_wakeup",
+  prompt: string,
+): StartRunInput {
+  return {
+    parentRunId: source.parentRunId ?? undefined,
+    profileId: source.profileId ?? undefined,
+    nodeId: source.nodeId,
+    alias: source.alias,
+    role: source.role as RunRole,
+    triggerKind,
+    agentId: source.agentId,
+    model: source.model,
+    cwdScope: source.cwdScope,
+    prompt,
+    permissionMode: (source.permissionMode as PermissionMode) || "auto_edits",
+    readOnly: source.readOnly === 1,
+    providerOptions: parseStringRecord(source.providerOptionsJson),
+    reuseSession: true,
+  };
+}
+
 export class DecisionService extends ControlPlaneService {
   // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
 
@@ -127,7 +150,13 @@ export class DecisionService extends ControlPlaneService {
       const waitingParents = this.ctx.db
         .select()
         .from(runs)
-        .where(and(eq(runs.taskId, taskId), eq(runs.status, "waiting_children")))
+        .where(
+          and(
+            eq(runs.taskId, taskId),
+            eq(runs.status, "waiting_children"),
+            isNull(runs.supersededByRewindId),
+          ),
+        )
         .all();
 
       const terminal = new Set<string>(["completed", "failed", "cancelled"]);
@@ -146,39 +175,6 @@ export class DecisionService extends ControlPlaneService {
           .all();
         if (children.length < waitIds.length) continue;
         if (!children.every((c) => terminal.has(c.status))) continue;
-
-        const now = Date.now();
-        let claimed = false;
-
-        this.ctx.uow.run(() => {
-          const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, parent.id)).get();
-          if (
-            fresh?.status !== "waiting_children" ||
-            parseJsonArray(fresh.waitingForRunIdsJson).length === 0
-          ) {
-            return;
-          }
-          claimed = true;
-          this.ctx.transitionRunInTx(
-            fresh,
-            "completed",
-            terminalRunPatch("completed", fresh.endedAt ?? now),
-          );
-
-          this.ctx.insertEventInTx({
-            taskId,
-            runId: parent.id,
-            nodeId: parent.nodeId,
-            type: "run.children_settled",
-            payload: {
-              parentRunId: parent.id,
-              settledRunIds: waitIds,
-            },
-            now,
-          });
-        });
-
-        if (!claimed) continue;
 
         const resultLines = children.map((c) => {
           const label = c.profileId ? `${c.alias} [profile:${c.profileId}]` : c.alias;
@@ -199,22 +195,24 @@ export class DecisionService extends ControlPlaneService {
         ].join("\n");
 
         try {
-          await this.services.runs.startRun(taskId, {
-            parentRunId: parent.parentRunId ?? undefined,
-            profileId: parent.profileId ?? undefined,
-            nodeId: parent.nodeId,
-            alias: parent.alias,
-            role: parent.role as RunRole,
-            triggerKind: "child_wakeup",
-            agentId: parent.agentId,
-            model: parent.model,
-            cwdScope: parent.cwdScope,
-            prompt: resumePrompt,
-            permissionMode: (parent.permissionMode as PermissionMode) || "auto_edits",
-            readOnly: parent.readOnly === 1,
-            providerOptions: parseStringRecord(parent.providerOptionsJson),
-            reuseSession: true,
-          });
+          await this.services.runs.startRun(
+            taskId,
+            continuationInput(parent, "child_wakeup", resumePrompt),
+            {
+              // Claim the wait in the same commit as the new run and start command.
+              afterRunInsertInTx: (resumedRunId, now) => {
+                this.ctx.transitionRunInTx(parent, "completed", terminalRunPatch("completed", now));
+                this.ctx.insertEventInTx({
+                  taskId,
+                  runId: parent.id,
+                  nodeId: parent.nodeId,
+                  type: "run.children_settled",
+                  payload: { parentRunId: parent.id, settledRunIds: waitIds, resumedRunId },
+                  now,
+                });
+              },
+            },
+          );
         } catch (err) {
           this.ctx.logger.warn(
             { err, taskId, parentRunId: parent.id },
@@ -355,6 +353,18 @@ export class DecisionService extends ControlPlaneService {
           .from(runs)
           .where(eq(runs.id, existing.runId))
           .get();
+        const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, existing.taskId)).get();
+        if (
+          !task ||
+          isClosedTaskStatus(task.status) ||
+          !originalRun ||
+          originalRun.supersededByRewindId
+        ) {
+          throw new VaelError(
+            "CONFLICT",
+            "Cannot answer a decision from a closed or superseded turn",
+          );
+        }
         const now = Date.now();
 
         this.ctx.uow.run(() => {
@@ -362,6 +372,7 @@ export class DecisionService extends ControlPlaneService {
             .update(decisions)
             .set({
               status: "answered",
+              resumePending: 1,
               selectedOption: input.selectedOption ?? null,
               answerText: input.answerText ?? null,
               answeredAt: now,
@@ -375,31 +386,14 @@ export class DecisionService extends ControlPlaneService {
             .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
             .all();
 
-          const taskStatusRow = this.ctx.db
-            .select({ status: tasks.status })
-            .from(tasks)
-            .where(eq(tasks.id, existing.taskId))
-            .get();
-          if (
-            remainingPending.length === 0 &&
-            taskStatusRow &&
-            !isClosedTaskStatus(taskStatusRow.status)
-          ) {
+          if (remainingPending.length === 0) {
             this.ctx.transitionTaskInTx(existing.taskId, "active", { updatedAt: now });
-          }
-
-          if (originalRun && originalRun.status === "waiting_decision") {
-            this.ctx.transitionRunInTx(
-              originalRun,
-              "completed",
-              terminalRunPatch("completed", now),
-            );
           }
 
           this.ctx.insertEventInTx({
             taskId: existing.taskId,
             runId: existing.runId,
-            nodeId: originalRun?.nodeId ?? null,
+            nodeId: originalRun.nodeId,
             type: "decision.answered",
             payload: {
               decisionId,
@@ -417,7 +411,7 @@ export class DecisionService extends ControlPlaneService {
 
     // If the original turn is still winding down (in-process or remote WS node), wait briefly
     // for graceful exit and cancel it if it stayed open so the resumed run never races it.
-    if (originalRun && isLiveRunStatus(originalRun.status)) {
+    if (isLiveRunStatus(originalRun.status)) {
       await Promise.race([
         this.services.runs.waitForRun(existing.runId).catch(() => undefined),
         new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
@@ -428,7 +422,7 @@ export class DecisionService extends ControlPlaneService {
         .where(eq(runs.id, existing.runId))
         .get();
       if (latestOriginal && isLiveRunStatus(latestOriginal.status)) {
-        await this.services.runs.cancelRun(existing.runId);
+        await this.services.runs.cancelRun(existing.runId, { preserveDecisionResume: true });
       }
     } else {
       const pendingPromise = this.services.runs.activeRunPromises.get(existing.runId);
@@ -437,36 +431,105 @@ export class DecisionService extends ControlPlaneService {
       }
     }
 
-    let resumedRun: RunRecord | null = null;
-    if (originalRun) {
-      const answerLines = [
-        `Human decision for "${existing.title}" (${decisionId}):`,
-        input.selectedOption ? `- Selected option: ${input.selectedOption}` : null,
-        input.answerText ? `- Additional guidance: ${input.answerText}` : null,
+    const resumedRun = await this.resumeAnsweredRun(existing.taskId, existing.runId);
+    return { decision: this.getDecision(decisionId), resumedRun };
+  }
+
+  private async resumeAnsweredRun(taskId: string, runId: string): Promise<RunRecord | null> {
+    return this.ctx.withTaskLock(taskId, async () => {
+      if (!this.ctx.sqlite.open) return null;
+      const originalRun = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (
+        !originalRun ||
+        originalRun.supersededByRewindId ||
+        isLiveRunStatus(originalRun.status) ||
+        !this.ctx.executors.has(originalRun.nodeId)
+      )
+        return null;
+      const rows = this.ctx.db
+        .select()
+        .from(decisions)
+        .where(eq(decisions.runId, runId))
+        .orderBy(asc(decisions.createdAt))
+        .all();
+      const answers = rows.filter((row) => row.resumePending === 1);
+      if (answers.length === 0 || rows.some((row) => row.status === "pending")) return null;
+      const answerLines = answers.flatMap((answer) => [
+        `Human decision for "${answer.title}" (${answer.id}):`,
+        ...(answer.selectedOption ? [`- Selected option: ${answer.selectedOption}`] : []),
+        ...(answer.answerText ? [`- Additional guidance: ${answer.answerText}`] : []),
         "",
-        "Please continue the task based on this decision.",
-      ].filter((line): line is string => line !== null);
+      ]);
+      answerLines.push("Please continue the task based on this decision.");
 
-      resumedRun = await this.services.runs.startRun(existing.taskId, {
-        parentRunId: originalRun.parentRunId ?? undefined,
-        nodeId: originalRun.nodeId,
-        alias: originalRun.alias,
-        role: originalRun.role as StartRunInput["role"],
-        triggerKind: "decision_resume",
-        agentId: originalRun.agentId,
-        model: originalRun.model,
-        cwdScope: originalRun.cwdScope,
-        prompt: answerLines.join("\n"),
-        permissionMode: (originalRun.permissionMode as PermissionMode) || "auto_edits",
-        providerOptions: parseStringRecord(originalRun.providerOptionsJson),
-        reuseSession: true,
-      });
+      return this.services.runs.startRun(
+        taskId,
+        continuationInput(originalRun, "decision_resume", answerLines.join("\n")),
+        {
+          afterRunInsertInTx: (_resumeId, now) => {
+            if (originalRun.status === "waiting_decision") {
+              this.ctx.transitionRunInTx(
+                originalRun,
+                "completed",
+                terminalRunPatch("completed", now),
+              );
+            }
+            this.ctx.db
+              .update(decisions)
+              .set({ resumePending: 0 })
+              .where(eq(decisions.runId, runId))
+              .run();
+          },
+        },
+      );
+    });
+  }
+
+  /** Revisit durable wait sets and answered decisions when their node is available again. */
+  async recoverContinuations(nodeId: string): Promise<void> {
+    const waiting = this.ctx.db
+      .selectDistinct({ taskId: runs.taskId })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.nodeId, nodeId),
+          eq(runs.status, "waiting_children"),
+          isNull(runs.supersededByRewindId),
+        ),
+      )
+      .all();
+    for (const row of waiting) await this.maybeWakeWaitingParents(row.taskId);
+    if (!this.ctx.sqlite.open) return;
+    const answered = this.ctx.db
+      .selectDistinct({ taskId: runs.taskId, runId: runs.id, status: runs.status })
+      .from(decisions)
+      .innerJoin(runs, eq(runs.id, decisions.runId))
+      .innerJoin(tasks, eq(tasks.id, runs.taskId))
+      .where(
+        and(
+          eq(decisions.resumePending, 1),
+          eq(runs.nodeId, nodeId),
+          isNull(runs.supersededByRewindId),
+          isNull(tasks.closedAt),
+        ),
+      )
+      .all();
+    for (const { taskId, runId, status } of answered) {
+      // A reattached agent may still be winding down after the answer was
+      // committed. Do not block reconnect and outbox delivery on that turn.
+      if (isLiveRunStatus(status)) {
+        this.ctx.runDetached(async () => {
+          await this.services.runs.waitForRun(runId);
+          await this.resumeAnsweredRun(taskId, runId);
+        });
+        continue;
+      }
+      try {
+        await this.resumeAnsweredRun(taskId, runId);
+      } catch (err) {
+        this.ctx.logger.warn({ err, taskId, runId }, "Could not resume answered decision");
+      }
     }
-
-    return {
-      decision: this.getDecision(decisionId),
-      resumedRun,
-    };
   }
 
   private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {

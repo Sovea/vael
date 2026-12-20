@@ -32,7 +32,7 @@ import type {
   UpdateTaskInput,
 } from "@vael/shared";
 import { createPrefixedId, createTaskId, portRangeForSlot, slugify, VaelError } from "@vael/shared";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
   artifacts,
   attachments,
@@ -228,19 +228,12 @@ export class TaskService extends ControlPlaneService {
       },
     });
 
-    // Mount any optional initial repositories chosen in the draft composer
+    // The task's preferred node is a fallback, not an explicit location for every repo.
     for (const repoSpec of input.initialRepos ?? []) {
-      if (typeof repoSpec === "string") {
-        await this.mountTaskRepo(taskId, { repoRef: repoSpec, nodeId });
-      } else {
-        await this.mountTaskRepo(taskId, {
-          repoRef: repoSpec.repoRef,
-          nodeId,
-          baseRef: repoSpec.baseRef,
-          mountSlug: repoSpec.mountSlug,
-          fetchRemote: repoSpec.fetchRemote,
-        });
-      }
+      await this.mountTaskRepo(
+        taskId,
+        typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
+      );
     }
 
     if (input.autoStart) {
@@ -249,13 +242,14 @@ export class TaskService extends ControlPlaneService {
         profileId: initialProfile?.id,
         role: "lead",
         alias: initialProfile?.id ?? "lead",
-        nodeId,
+        nodeId: !input.cwdScope || input.cwdScope === "." ? nodeId : undefined,
         agentId: input.defaultAgentId ?? initialProfile?.agentId ?? settings.defaultLeadAgentId,
         model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
         cwdScope: input.cwdScope ?? ".",
         prompt: launchPrompt,
         attachmentIds: input.attachmentIds,
         permissionMode: input.permissionMode,
+        readOnly: input.readOnly,
         providerOptions: input.providerOptions ?? {},
         reuseSession: true,
       });
@@ -487,9 +481,11 @@ export class TaskService extends ControlPlaneService {
         throw new VaelError("NOT_FOUND", `Repo '${input.repoRef}' not found in registry`);
       }
 
-      const localLoc = repo.locations.find(
+      const localLocations = repo.locations.filter(
         (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
       );
+      const localLoc =
+        localLocations.find((l) => l.nodeId === task.preferredNodeId) ?? localLocations[0];
       const targetNodeId = this.services.nodes.resolveTargetNodeId(
         input.nodeId ?? localLoc?.nodeId ?? task.preferredNodeId,
       );
@@ -1334,6 +1330,15 @@ export class TaskService extends ControlPlaneService {
       // Guard against silently discarding uncommitted worktree edits when completing a task
       if (input.mode === "completed" && !input.force) {
         const statuses = await this.getTaskGitStatus(taskId);
+        const unknownMounts = statuses.filter((s) => s.error != null);
+        if (unknownMounts.length > 0) {
+          const summary = unknownMounts.map((m) => `${m.mountSlug} (${m.error})`).join(", ");
+          throw new VaelError(
+            "CONFLICT",
+            `Cannot verify worktree status for ${summary}. Verify the worktrees before completing the task.`,
+            { unknownMounts },
+          );
+        }
         const dirtyMounts = statuses.filter((s) => s.dirtyFilesCount > 0);
         if (dirtyMounts.length > 0) {
           const summary = dirtyMounts
@@ -1456,6 +1461,7 @@ export class TaskService extends ControlPlaneService {
           const payload: NodeCleanupTaskRequest = {
             taskId,
             mode: input.mode,
+            force: input.force,
             deleteBranches: input.deleteBranches,
             mounts: nodeMounts,
             pgids: nodePgids,
@@ -1675,7 +1681,23 @@ export class TaskService extends ControlPlaneService {
       .from(tasks)
       .where(inArray(tasks.status, ACTIVE_TASK_STATUSES))
       .all();
-    const activeTaskIds = activeTasks.map((t) => t.id);
+    // Cleanup owns the branch retention policy. A reconnect must never collect these
+    // workspaces as orphans, even while a command is retrying or awaiting intervention.
+    const protectedIds = new Set(activeTasks.map((t) => t.id));
+    const cleanups = this.ctx.db
+      .select({ taskId: outboxCommands.taskId })
+      .from(outboxCommands)
+      .where(
+        and(
+          eq(outboxCommands.nodeId, nodeId),
+          eq(outboxCommands.commandType, "cleanup_task"),
+          ne(outboxCommands.status, "acked"),
+        ),
+      )
+      .all();
+    for (const cleanup of cleanups) {
+      if (cleanup.taskId) protectedIds.add(cleanup.taskId);
+    }
 
     const alivePgs = this.ctx.db
       .select()
@@ -1723,8 +1745,13 @@ export class TaskService extends ControlPlaneService {
       }))
       .filter((r) => r.sourceGitDir.length > 0);
 
+    const leasedBeforeReconcile = this.ctx.db
+      .select()
+      .from(portSlots)
+      .where(eq(portSlots.nodeId, nodeId))
+      .all();
     const result = await executor.reconcile({
-      activeTaskIds,
+      activeTaskIds: [...protectedIds],
       trackedPgids: alivePgs.map((p) => ({
         id: p.id,
         taskId: p.taskId,
@@ -1744,19 +1771,18 @@ export class TaskService extends ControlPlaneService {
           .run();
       }
 
-      const allLeased = this.ctx.db
-        .select()
-        .from(portSlots)
-        .where(eq(portSlots.nodeId, nodeId))
-        .all()
-        .filter((s) => s.taskId !== null);
-      const activeSet = new Set(activeTaskIds);
-      for (const slot of allLeased) {
-        if (slot.taskId && !activeSet.has(slot.taskId)) {
+      for (const slot of leasedBeforeReconcile) {
+        if (slot.taskId && !protectedIds.has(slot.taskId)) {
           this.ctx.db
             .update(portSlots)
             .set({ taskId: null, leasedAt: null })
-            .where(and(eq(portSlots.nodeId, nodeId), eq(portSlots.slotId, slot.slotId)))
+            .where(
+              and(
+                eq(portSlots.nodeId, nodeId),
+                eq(portSlots.slotId, slot.slotId),
+                eq(portSlots.taskId, slot.taskId),
+              ),
+            )
             .run();
         }
       }
@@ -1769,6 +1795,8 @@ export class TaskService extends ControlPlaneService {
       });
     });
 
+    await this.services.decisions.recoverContinuations(nodeId);
+    await this.services.reviews.recoverPendingReviews(nodeId);
     return result;
   }
 }

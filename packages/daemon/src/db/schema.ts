@@ -102,6 +102,7 @@ export const taskRepos = sqliteTable(
     discoveredSkillsJson: text("discovered_skills_json").notNull().default("[]"),
     mountedAt: integer("mounted_at").notNull(),
     unmountedAt: integer("unmounted_at"),
+    pendingReviewRunId: text("pending_review_run_id"),
   },
   (table) => [
     uniqueIndex("task_repos_task_node_slug_uidx").on(table.taskId, table.nodeId, table.mountSlug),
@@ -195,6 +196,7 @@ export const decisions = sqliteTable("decisions", {
   answerText: text("answer_text"),
   createdAt: integer("created_at").notNull(),
   answeredAt: integer("answered_at"),
+  resumePending: integer("resume_pending").notNull().default(0),
 });
 
 export const artifacts = sqliteTable("artifacts", {

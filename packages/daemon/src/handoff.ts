@@ -235,6 +235,8 @@ function formatWorkspaceEventLine(ev: VaelEvent): string | null {
       return `- [seq=${ev.seq}] Retargeted repo \`${String(p.mountSlug)}\` from \`${String(p.previousBaseRef)}\` to \`${String(p.baseRef)}\` (${String(p.strategyUsed ?? "reset")}${p.headSha ? `, HEAD ${String(p.headSha)}` : ""})`;
     case "task.repo.unmounted":
       return `- [seq=${ev.seq}] Unmounted repo \`${String(p.mountSlug ?? "repo")}\``;
+    case "decision.requested":
+      return `- [seq=${ev.seq}] Decision requested: ${String(p.title ?? p.decisionId)}`;
     case "decision.answered":
       return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")}${p.answerText ? ` text=${String(p.answerText)}` : ""}`;
     case "artifact.published":

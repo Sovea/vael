@@ -13,7 +13,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, desc, eq, gte, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, isNull } from "drizzle-orm";
 import { events, reviews, runs, taskRepos, tasks } from "../db/index.js";
 import {
   buildHandToLeadPrompt,
@@ -67,6 +67,41 @@ export class ReviewService extends ControlPlaneService {
     return this.mapReviewRow(row.review, row.mountSlug);
   }
 
+  /** Keep the latest trigger per mount until review admission or a definitive skip. */
+  queueAutoReviewInTx(taskId: string, runId: string): void {
+    if (!this.services.agents.getSettings().autoReview) return;
+    this.ctx.db
+      .update(taskRepos)
+      .set({ pendingReviewRunId: runId })
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .run();
+  }
+
+  private clearPendingReview(mountId: string, runId: string): void {
+    this.ctx.db
+      .update(taskRepos)
+      .set({ pendingReviewRunId: null })
+      .where(and(eq(taskRepos.id, mountId), eq(taskRepos.pendingReviewRunId, runId)))
+      .run();
+  }
+
+  async recoverPendingReviews(nodeId: string): Promise<void> {
+    const pending = this.ctx.db
+      .select({ id: taskRepos.id, runId: taskRepos.pendingReviewRunId })
+      .from(taskRepos)
+      .where(
+        and(
+          eq(taskRepos.nodeId, nodeId),
+          eq(taskRepos.status, "mounted"),
+          isNotNull(taskRepos.pendingReviewRunId),
+        ),
+      )
+      .all();
+    for (const mount of pending) {
+      if (mount.runId) await this.maybeAutoReview(mount.runId, mount.id);
+    }
+  }
+
   /** Called after a run completes; reviews new commits when it was an editing top-level turn. */
   async maybeAutoReview(runId: string, onlyMountId?: string): Promise<void> {
     if (!this.ctx.sqlite.open) return;
@@ -81,13 +116,13 @@ export class ReviewService extends ControlPlaneService {
     ) {
       return;
     }
-    if (!this.services.agents.getSettings().autoReview) return;
     const mounts = this.ctx.db
       .select()
       .from(taskRepos)
       .where(
         and(
           eq(taskRepos.taskId, run.taskId),
+          eq(taskRepos.pendingReviewRunId, runId),
           eq(taskRepos.status, "mounted"),
           onlyMountId ? eq(taskRepos.id, onlyMountId) : undefined,
         ),
@@ -95,9 +130,12 @@ export class ReviewService extends ControlPlaneService {
       .all();
     for (const mount of mounts) {
       try {
+        if (!this.services.agents.getSettings().autoReview)
+          throw new ReviewSkipped("Automatic review disabled.");
         await this.startReviewInternal(run.taskId, mount.mountSlug, "auto", run, mount.id);
       } catch (err) {
         if (err instanceof ReviewSkipped) {
+          this.ctx.uow.run(() => this.clearPendingReview(mount.id, runId));
           this.ctx.logger.debug(
             { taskId: run.taskId, mount: mount.mountSlug, reason: err.message },
             "Automatic review skipped",
@@ -156,14 +194,15 @@ export class ReviewService extends ControlPlaneService {
           and(
             eq(taskRepos.taskId, taskId),
             eq(taskRepos.mountSlug, mountSlug),
+            expectedMountId ? eq(taskRepos.id, expectedMountId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )
         .get();
       if (!mount) throw new VaelError("NOT_FOUND", `Repository '${mountSlug}' is not mounted`);
 
-      if (expectedMountId && mount.id !== expectedMountId) {
-        throw new ReviewSkipped("The repository was remounted.");
+      if (triggerRun && mount.pendingReviewRunId !== triggerRun.id) {
+        throw new ReviewSkipped("The automatic review was superseded.");
       }
 
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
@@ -301,6 +340,7 @@ export class ReviewService extends ControlPlaneService {
           },
           suppressHandoff: true,
           afterRunInsertInTx: (runId, now) => {
+            if (triggerRun) this.clearPendingReview(mount.id, triggerRun.id);
             this.ctx.db
               .insert(reviews)
               .values({

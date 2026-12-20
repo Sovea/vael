@@ -25,6 +25,95 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
+  async function setupSubmodule() {
+    const child = path.join(tmpRoot, "child");
+    const parent = path.join(tmpRoot, "parent");
+    const link = "modules/shared app";
+    await initTempGitRepo(child, { "core.txt": "original", ".gitignore": ".private\n" });
+    await initTempGitRepo(parent, { "app.txt": "parent" });
+    await execGit(["-c", "protocol.file.allow=always", "submodule", "add", child, link], parent);
+    await execGit(["commit", "-m", "Pin child"], parent);
+    const worktreePath = path.join(tmpRoot, "worktree");
+    await execGit(["worktree", "add", "-b", "task", worktreePath], parent);
+    const mount = {
+      mountId: "m",
+      mountSlug: "app",
+      nodeId: "local",
+      worktreePath,
+      branchName: "task",
+    };
+    const input = { taskId: "t", checkpointId: "c", mounts: [mount] };
+    return { input, worktreePath, link, childPath: path.join(worktreePath, link) };
+  }
+
+  it("keeps an uninitialized submodule gitlink in a linked worktree without fetching it", async () => {
+    const { input, worktreePath, link, childPath } = await setupSubmodule();
+    const { repos } = await captureWorkspaceCheckpoint(input, repoLock);
+    const snap = repos[0];
+    if (!snap?.treeSha) throw new Error("Expected a parent snapshot");
+    const pinned = (await execGit(["ls-tree", "HEAD", "--", link], worktreePath)).stdout;
+    expect(pinned).toMatch(/^160000 commit /);
+    expect((await execGit(["ls-tree", snap.treeSha, "--", link], worktreePath)).stdout).toBe(
+      pinned,
+    );
+    expect(await pathExists(path.join(childPath, ".git"))).toBe(false);
+    expect((await execGit(["status", "--porcelain"], worktreePath)).stdout).toBe("");
+  });
+
+  it("captures, compares, restores and prunes submodule edits independently of the parent pin", async () => {
+    const { input, worktreePath, link, childPath } = await setupSubmodule();
+    await execGit(
+      ["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+      worktreePath,
+    );
+    const file = path.join(childPath, "core.txt");
+    const added = path.join(childPath, "new.txt");
+    const head = (await execGit(["rev-parse", "HEAD"], childPath)).stdout;
+    await writeFile(file, "before");
+    await writeFile(added, "also before");
+    const { repos: snapshots } = await captureWorkspaceCheckpoint(input, repoLock);
+    const request = { taskId: input.taskId, snapshots };
+    const inspect = async () => (await inspectCheckpointDiff(request, repoLock)).repos[0];
+    await writeFile(path.join(childPath, ".private"), "ignored");
+    expect(await inspect()).toMatchObject({ hasChanges: false });
+    await writeFile(file, "after");
+    await rm(added);
+    expect(await inspect()).toMatchObject({ hasChanges: true, headChanged: false });
+    expect((await execGit(["rev-parse", "HEAD"], childPath)).stdout).toBe(head);
+    expect(
+      (await execGit(["rev-parse", `${snapshots[0]?.treeSha}:${link}`], worktreePath)).stdout,
+    ).toBe(head);
+    expect((await restoreWorkspaceCheckpoint(request, repoLock)).restoredSlugs).toEqual(["app"]);
+    expect(await readFile(file, "utf8")).toBe("before");
+    expect(await readFile(added, "utf8")).toBe("also before");
+    expect(await readFile(path.join(childPath, ".private"), "utf8")).toBe("ignored");
+    expect(await inspect()).toMatchObject({ hasChanges: false });
+    const refs = async () =>
+      (await execGit(["for-each-ref", "refs/vael/checkpoints"], childPath)).stdout;
+    expect(await refs()).toContain("refs/vael/checkpoints/t/");
+    await pruneTaskCheckpoints({ taskId: input.taskId, worktreePaths: [worktreePath] }, repoLock);
+    expect(await refs()).toBe("");
+  });
+
+  it("protects edits made in a submodule initialized after the checkpoint", async () => {
+    const { input, worktreePath, childPath } = await setupSubmodule();
+    const { repos: snapshots } = await captureWorkspaceCheckpoint(input, repoLock);
+    await execGit(
+      ["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+      worktreePath,
+    );
+    const file = path.join(childPath, "core.txt");
+    await writeFile(file, "new work");
+    await writeFile(path.join(worktreePath, "app.txt"), "parent change");
+    const request = { taskId: input.taskId, snapshots };
+    expect((await inspectCheckpointDiff(request, repoLock)).repos[0]?.changedFilesCount).toBe(2);
+    await expect(restoreWorkspaceCheckpoint(request, repoLock)).rejects.toThrow(
+      /modified submodule/,
+    );
+    expect(await readFile(file, "utf8")).toBe("new work");
+    expect(await readFile(path.join(worktreePath, "app.txt"), "utf8")).toBe("parent change");
+  });
+
   it("captures a pre-run checkpoint without polluting working branch, HEAD, index, or stash, and restores exact state", async () => {
     const repoDir = path.join(tmpRoot, "repo-main");
     await initTempGitRepo(repoDir, {

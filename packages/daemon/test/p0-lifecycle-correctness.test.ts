@@ -107,6 +107,100 @@ describe("P0 lifecycle correctness (locks, outbox recovery, dispatch gaps, termi
     expect(resumed).toHaveLength(1);
   });
 
+  it("recovers an answered decision once after interrupted admission and keeps descendants read-only", async () => {
+    mockAdapter.setHandler(async (ctx) => {
+      cp.requestDecision(ctx.request.taskId, ctx.request.runId, {
+        title: "Choose",
+        contextMd: "",
+        options: [],
+        allowFreeform: true,
+      });
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const task = await cp.createTask({
+      title: "Read only",
+      defaultAgentId: "mock",
+      autoStart: true,
+      readOnly: true,
+      permissionMode: "full_auto",
+    });
+    const original = await cp.waitForRun(task.runs[0]?.id ?? "");
+    expect(original).toMatchObject({
+      status: "waiting_decision",
+      readOnly: true,
+      permissionMode: "ask",
+    });
+    const decision = cp.listDecisions(task.id)[0];
+    if (!decision) throw new Error("Expected a decision");
+    cp.sqlite.exec(`CREATE TEMP TRIGGER fail_resume BEFORE INSERT ON outbox_commands
+      WHEN NEW.command_type = 'start_run' BEGIN SELECT RAISE(ABORT, 'interrupted admission'); END`);
+    await expect(
+      cp.respondDecision(decision.id, { answerText: "Use the stable build" }),
+    ).rejects.toThrow(/interrupted admission/);
+    expect(cp.listDecisions(task.id)[0]?.status).toBe("answered");
+    expect(cp.getRun(original.id).status).toBe("waiting_decision");
+    cp.stop();
+    cp = buildControlPlane();
+    await cp.start();
+    await cp.reconcileNode();
+    const resumes = cp.listRuns(task.id).filter((r) => r.triggerKind === "decision_resume");
+    expect(resumes).toHaveLength(1);
+    const resumed = await cp.waitForRun(resumes[0]?.id ?? "");
+    expect(resumed).toMatchObject({ readOnly: true, permissionMode: "ask", status: "completed" });
+    expect(resumed.prompt).toContain("Use the stable build");
+    const child = await cp.startRun(task.id, {
+      parentRunId: resumed.id,
+      prompt: "Check",
+      readOnly: false,
+      permissionMode: "full_auto",
+    });
+    expect(await cp.waitForRun(child.id)).toMatchObject({ readOnly: true, permissionMode: "ask" });
+  });
+
+  it("retries a settled wait set on restart if wakeup admission rolled back", async () => {
+    const task = await cp.createTask({ title: "Wakeup", defaultAgentId: "mock" });
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockAdapter.setHandler(async (ctx) => {
+      if (ctx.request.alias === "child") await gate;
+      else
+        cp.waitForRuns(task.id, ctx.request.runId, {
+          runIds: [child.id],
+          note: "Verify the change",
+        });
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn", summary: "child result" });
+    });
+    const child = await cp.startRun(task.id, { alias: "child", role: "worker", prompt: "Test" });
+    const parent = await cp.startRun(task.id, { alias: "lead", prompt: "Wait" });
+    expect((await cp.waitForRun(parent.id)).status).toBe("waiting_children");
+    let failed = false;
+    cp.sqlite.function("record_failure", () => {
+      failed = true;
+      return 0;
+    });
+    cp.sqlite.exec(`CREATE TEMP TRIGGER fail_resume BEFORE INSERT ON outbox_commands
+      WHEN NEW.command_type = 'start_run' BEGIN SELECT record_failure(); SELECT RAISE(ABORT, 'restart'); END`);
+    release();
+    await cp.waitForRun(child.id);
+    await waitUntil(() => failed);
+    expect(cp.getRun(parent.id).status).toBe("waiting_children");
+    expect(cp.listEvents({ taskId: task.id }).some((e) => e.type === "run.children_settled")).toBe(
+      false,
+    );
+    cp.stop();
+    cp = buildControlPlane();
+    await cp.start();
+    await cp.reconcileNode();
+    const wakeups = cp.listRuns(task.id).filter((r) => r.triggerKind === "child_wakeup");
+    expect(wakeups).toHaveLength(1);
+    const wakeup = await cp.waitForRun(wakeups[0]?.id ?? "");
+    expect(wakeup.prompt).toContain("Verify the change");
+    expect(wakeup.prompt).toContain("child result");
+    expect(cp.getRun(parent.id).status).toBe("completed");
+  });
+
   it("fails and broadcasts a run whose dispatch throws after admission (no stuck 'starting')", async () => {
     const task = await cp.createTask({ title: "Dispatch gap", defaultAgentId: "mock" });
     const seen: VaelEvent[] = [];

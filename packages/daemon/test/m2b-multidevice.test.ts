@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter, VaelNodeWsClient } from "@vael/node";
@@ -80,6 +80,224 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
   afterEach(async () => {
     await server.stop();
     await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function connectRepo(mockAdapter = new MockProviderAdapter()) {
+    const repoDir = path.join(remoteReposRoot, "sample");
+    await initTempGitRepo(repoDir, { "src/app.txt": "original" });
+    const client = new VaelNodeWsClient({
+      nodeId: "node_remote",
+      name: "remote",
+      tags: ["xcode"],
+      dataDir: remoteDataDir,
+      hubWsUrl: hubWsNodeUrl,
+      authToken,
+      autoReconnect: false,
+      mockAdapter,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    await client.connect();
+    await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_remote" });
+    return { client, repoDir };
+  }
+
+  it("keeps offline edits intact on normal completion and honors branch retention on delayed cleanup", async () => {
+    const { client, repoDir } = await connectRepo();
+    try {
+      const task = await cp.createTask({ title: "Keep remote work" });
+      const mount = await cp.mountTaskRepo(task.id, { repoRef: "sample", fetchRemote: false });
+      const file = path.join(mount.worktreePath, "src/app.txt");
+      await writeFile(file, "committed");
+      await execGit(["commit", "-am", "Local work"], mount.worktreePath);
+      const head = (await execGit(["rev-parse", "HEAD"], mount.worktreePath)).stdout;
+      await writeFile(file, "not committed");
+      await client.disconnect();
+      await waitUntil(() => cp.getNode("node_remote").status === "offline");
+
+      const close = { mode: "completed" as const, deleteBranches: false, force: false };
+      await expect(cp.closeTask(task.id, close)).rejects.toThrow(/sample.*offline/i);
+      expect(cp.getTask(task.id).status).toBe("active");
+      expect(cp.listOutboxCommands().some((c) => c.commandType === "cleanup_task")).toBe(false);
+      await client.connect();
+      await cp.reconcileNode("node_remote");
+      expect(await readFile(file, "utf8")).toBe("not committed");
+      await expect(cp.closeTask(task.id, close)).rejects.toThrow(/uncommitted/);
+
+      await client.disconnect();
+      await waitUntil(() => cp.getNode("node_remote").status === "offline");
+      await cp.closeTask(task.id, { ...close, force: true });
+      await client.connect();
+      await waitUntil(() =>
+        cp
+          .listOutboxCommands("acked")
+          .some((c) => c.nodeId === "node_remote" && c.commandType === "cleanup_task"),
+      );
+      expect(await exists(mount.worktreePath)).toBe(false);
+      expect((await execGit(["rev-parse", mount.branchName], repoDir)).stdout).toBe(head);
+    } finally {
+      await client.disconnect();
+    }
+  });
+
+  it("resolves both kinds of initial mounts and a scoped auto-start on their owning nodes", async () => {
+    const mock = new MockProviderAdapter();
+    let cwd = "";
+    mock.setHandler(async (ctx) => {
+      cwd = ctx.resolvedCwd;
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const { client } = await connectRepo(mock);
+    try {
+      const local = path.join(tmpRoot, "local");
+      await initTempGitRepo(local, { "app.txt": "local" });
+      cp.registerRepo({ localPath: local, slug: "local" });
+      const task = await cp.createTask({
+        title: "Cross-device work",
+        initialRepos: ["local", { repoRef: "sample", mountSlug: "app", fetchRemote: false }],
+        autoStart: true,
+        defaultAgentId: "mock",
+        cwdScope: "repos/app/src",
+      });
+      expect(task.mounts.map((m) => [m.mountSlug, m.nodeId])).toEqual([
+        ["local", "node_local"],
+        ["app", "node_remote"],
+      ]);
+      const lead = task.runs[0];
+      if (!lead) throw new Error("Expected a lead run");
+      await cp.waitForRun(lead.id);
+      expect(lead.nodeId).toBe("node_remote");
+      expect(cwd).toBe(path.join(task.mounts[1]?.worktreePath ?? "", "src"));
+    } finally {
+      await client.disconnect();
+    }
+  });
+
+  it("routes scoped workers by mount and rejects unavailable or conflicting destinations before dispatch", async () => {
+    const { client } = await connectRepo();
+    try {
+      const task = await cp.createTask({ title: "Remote worker" });
+      await cp.mountTaskRepo(task.id, { repoRef: "sample", fetchRemote: false });
+      const input = {
+        agentId: "mock",
+        role: "worker" as const,
+        prompt: "Check",
+        cwdScope: "./repos/sample/src",
+      };
+      const run = await cp.startRun(task.id, input);
+      await cp.waitForRun(run.id);
+      expect(run.nodeId).toBe("node_remote");
+      await expect(cp.startRun(task.id, { ...input, nodeId: "node_local" })).rejects.toThrow(
+        /sample/,
+      );
+      await expect(cp.startRun(task.id, { ...input, cwdScope: "repos/missing" })).rejects.toThrow(
+        /missing/,
+      );
+      await client.disconnect();
+      await waitUntil(() => cp.getNode("node_remote").status === "offline");
+      await expect(cp.startRun(task.id, input)).rejects.toMatchObject({ code: "NODE_OFFLINE" });
+      expect(cp.getTask(task.id).runs).toHaveLength(1);
+    } finally {
+      await client.disconnect();
+    }
+  });
+
+  it.each([false, true])(
+    "recovers offline answers once, respecting read-only mode and cancellation (cancel = %s)",
+    async (cancel) => {
+      const mock = new MockProviderAdapter();
+      mock.setHandler(async (ctx) => {
+        if (mock.traces.length === 1) {
+          cp.requestDecision(ctx.request.taskId, ctx.request.runId, {
+            title: "Choose",
+            contextMd: "",
+            options: [],
+            allowFreeform: true,
+          });
+        }
+        await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+      });
+      const { client } = await connectRepo(mock);
+      try {
+        const task = await cp.createTask({ title: "Remote decision", initialRepos: ["sample"] });
+        const first = await cp.startRun(task.id, {
+          prompt: "Ask",
+          agentId: "mock",
+          cwdScope: "repos/sample",
+          readOnly: true,
+        });
+        await cp.waitForRun(first.id);
+        const decision = cp.listDecisions(task.id)[0];
+        if (!decision) throw new Error("Expected a decision");
+        await client.disconnect();
+        await waitUntil(() => cp.getNode("node_remote").status === "offline");
+        const result = await cp.respondDecision(decision.id, { answerText: "Inspect only" });
+        expect(result.decision.status).toBe("answered");
+        expect(result.resumedRun).toBeNull();
+        if (cancel) await cp.cancelRun(first.id);
+        await client.connect();
+        if (cancel) {
+          await cp.reconcileNode("node_remote");
+          expect(cp.getRun(first.id).status).toBe("cancelled");
+          expect(cp.listRuns(task.id)).toHaveLength(1);
+          return;
+        }
+        await waitUntil(() =>
+          cp
+            .listRuns(task.id)
+            .some((r) => r.triggerKind === "decision_resume" && r.status === "completed"),
+        );
+        await cp.reconcileNode("node_remote");
+        expect(mock.traces).toHaveLength(2);
+        expect(mock.traces[1]?.prompt).toContain("Inspect only");
+        expect(cp.listRuns(task.id).find((r) => r.triggerKind === "decision_resume")).toMatchObject(
+          {
+            nodeId: "node_remote",
+            readOnly: true,
+            permissionMode: "ask",
+          },
+        );
+      } finally {
+        await client.disconnect();
+      }
+    },
+  );
+
+  it("requires a node or matching profile when two mounts share a slug", async () => {
+    const { client } = await connectRepo();
+    try {
+      const task = await cp.createTask({ title: "Two checkouts", initialRepos: ["sample"] });
+      const local = path.join(tmpRoot, "other");
+      await initTempGitRepo(local, { "app.txt": "other" });
+      const repo = cp.registerRepo({ localPath: local, slug: "other" });
+      await cp.mountTaskRepo(task.id, {
+        repoRef: repo.id,
+        mountSlug: "sample",
+        fetchRemote: false,
+      });
+      const input = { agentId: "mock", cwdScope: "repos/sample", prompt: "Check" };
+      await expect(cp.startRun(task.id, input)).rejects.toThrow(/multiple nodes/);
+      cp.upsertProfile({
+        id: "builder",
+        name: "Build",
+        description: "",
+        role: "worker",
+        agentId: "mock",
+        model: "default",
+        providerOptions: {},
+        permissionMode: "ask",
+        readOnly: false,
+        nodeTags: ["Xcode"],
+        instructions: "",
+        enabled: true,
+      });
+      const run = await cp.startRun(task.id, { ...input, profileId: "builder" });
+      expect((await cp.waitForRun(run.id)).nodeId).toBe("node_remote");
+      await expect(
+        cp.startRun(task.id, { ...input, profileId: "builder", nodeId: "node_local" }),
+      ).rejects.toThrow(/profile tags/);
+    } finally {
+      await client.disconnect();
+    }
   });
 
   it("rejects unauthorized remote node connections", async () => {

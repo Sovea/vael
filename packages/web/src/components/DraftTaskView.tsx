@@ -20,6 +20,7 @@ export function DraftTaskView() {
       defaultAgentId: payload.agentId,
       defaultModel: payload.model,
       permissionMode: payload.permissionMode,
+      readOnly: payload.readOnly,
       providerOptions: payload.providerOptions,
       initialRepos: payload.initialRepos,
       autoStart: true,

@@ -635,6 +635,16 @@ CREATE INDEX IF NOT EXISTS idx_reviews_mount_created ON reviews(mount_id, create
 CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_run ON reviews(run_id);
 `,
   },
+  {
+    version: 28,
+    name: "028_pending_continuations",
+    // Only new work is eligible for recovery. Old answers and reviews are historical.
+    sql: `
+ALTER TABLE decisions ADD COLUMN resume_pending INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_repos ADD COLUMN pending_review_run_id TEXT;
+CREATE INDEX idx_decisions_resume_pending ON decisions(run_id) WHERE resume_pending = 1;
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

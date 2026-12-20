@@ -61,6 +61,13 @@ async function lstatOrNull(p: string): Promise<import("node:fs").Stats | null> {
   }
 }
 
+function readWorktreeStatus(worktreePath: string) {
+  return execGitRaw(
+    ["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"],
+    worktreePath,
+  );
+}
+
 export class WorktreeManager {
   private readonly repoLock = new KeyedAsyncLock();
   readonly dataDir: string;
@@ -468,6 +475,21 @@ export class WorktreeManager {
 
     for (const mount of input.mounts) {
       await this.repoLock.withLock(mount.repoId, async () => {
+        // A command may arrive long after the daemon's initial check. Refuse to
+        // discard late edits, including changes hidden by local Git preferences.
+        if (input.mode === "completed" && !input.force) {
+          const entry = await lstat(mount.worktreePath).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === "ENOENT") return null;
+            throw err;
+          });
+          if (!entry) return; // Already removed by a prior delivery.
+          if (!entry.isDirectory() || (await readWorktreeStatus(mount.worktreePath)).stdout) {
+            throw new VaelError(
+              "CONFLICT",
+              `Cannot safely remove worktree '${mount.worktreePath}'`,
+            );
+          }
+        }
         if (await pathExists(mount.sourceGitDir)) {
           await tryExecGit(
             ["worktree", "remove", "--force", mount.worktreePath],
@@ -527,7 +549,7 @@ export class WorktreeManager {
     }
 
     try {
-      const statusRes = await execGitRaw(["status", "--porcelain=v1"], input.worktreePath);
+      const statusRes = await readWorktreeStatus(input.worktreePath);
       const lines = statusRes.stdout.split("\n").filter((l) => l.trim().length > 0);
       let stagedCount = 0;
       let untrackedCount = 0;

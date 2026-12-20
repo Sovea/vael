@@ -60,7 +60,7 @@ import {
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
-import { vaelApi } from "../api/client.js";
+import { ApiError, vaelApi } from "../api/client.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
@@ -2240,7 +2240,9 @@ export function TaskDetailView({
   const [quickMountFetchRemote, setQuickMountFetchRemote] = useState(settings.fetchRemoteOnMount);
   const [preferredCwdScope, setPreferredCwdScope] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
-  const [closeWarning, setCloseWarning] = useState<string | null>(null);
+  const [closeWarning, setCloseWarning] = useState<{ message: string; dirty: boolean } | null>(
+    null,
+  );
   const [menuOpen, setMenuOpen] = useState(false);
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [turnsHistoryOpen, setTurnsHistoryOpen] = useState(false);
@@ -3625,7 +3627,10 @@ export function TaskDetailView({
       onTaskClosed?.();
       await refreshTasks();
     } catch (err) {
-      setCloseWarning(err instanceof Error ? err.message : String(err));
+      setCloseWarning({
+        message: err instanceof Error ? err.message : String(err),
+        dirty: err instanceof ApiError && Array.isArray(err.details?.dirtyMounts),
+      });
     } finally {
       setClosing(false);
     }
@@ -4215,7 +4220,9 @@ export function TaskDetailView({
               {closeWarning && (
                 <div className={ui.decisionCard}>
                   <div className={ui.rowBetween}>
-                    <strong style={{ fontSize: 13.5 }}>Uncommitted changes detected</strong>
+                    <strong style={{ fontSize: 13.5 }}>
+                      {closeWarning.dirty ? "Uncommitted changes detected" : "Could not close task"}
+                    </strong>
                     <button
                       type="button"
                       className={`${ui.btn} ${ui.btnGhost}`}
@@ -4226,28 +4233,30 @@ export function TaskDetailView({
                     </button>
                   </div>
                   <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {closeWarning}
+                    {closeWarning.message}
                   </span>
-                  <div className={ui.row}>
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnPrimary}`}
-                      onClick={() => {
-                        setCloseWarning(null);
-                        onOpenInspectorTool("diff");
-                      }}
-                    >
-                      Review diff
-                    </button>
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnDanger}`}
-                      disabled={closing}
-                      onClick={() => void handleClose("completed", true)}
-                    >
-                      Discard uncommitted & clean up
-                    </button>
-                  </div>
+                  {closeWarning.dirty && (
+                    <div className={ui.row}>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        onClick={() => {
+                          setCloseWarning(null);
+                          onOpenInspectorTool("diff");
+                        }}
+                      >
+                        Review diff
+                      </button>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnDanger}`}
+                        disabled={closing}
+                        onClick={() => void handleClose("completed", true)}
+                      >
+                        Discard uncommitted & clean up
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 

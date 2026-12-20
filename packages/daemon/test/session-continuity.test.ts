@@ -35,6 +35,29 @@ describe("Provider session continuity", () => {
     return JSON.parse(row.payload_json) as Record<string, unknown>;
   }
 
+  it("includes concurrent updates and events beyond the first page exactly once on resume", async () => {
+    const task = await cp.createTask({ title: "Concurrent updates", defaultAgentId: "mock" });
+    mockAdapter.setHandler(async (ctx) => {
+      if (ctx.request.prompt.includes("first turn")) {
+        cp.publishArtifact(task.id, { kind: "brief", title: "Arrived during execution" });
+      }
+      await ctx.onEvent({ kind: "finished", stopReason: "end_turn", summary: "ok" });
+    });
+    const start = async (prompt: string) => {
+      const run = await cp.startRun(task.id, { prompt, reuseSession: true });
+      await cp.waitForRun(run.id);
+      return startPayload(run.id).deltaContextMd;
+    };
+    await start("first turn");
+    for (let i = 0; i < 205; i++) cp.updateTask(task.id, { title: `Change ${i}` });
+    cp.publishArtifact(task.id, { kind: "brief", title: "After noisy events" });
+    const delta = await start("second turn");
+    expect(delta).toContain("Arrived during execution");
+    expect(delta).toContain("After noisy events");
+    expect(delta).not.toContain("first turn");
+    expect(await start("third turn")).toBeNull();
+  });
+
   it("sends a full handoff with resumed runs and records a fresh-session fallback", async () => {
     const task = await cp.createTask({ title: "Continuity", defaultAgentId: "mock" });
     const runInput = {

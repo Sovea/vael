@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import os from "node:os";
 import {
   type AgentCatalogEntry,
@@ -321,6 +322,15 @@ export class LocalInProcessNode implements NodeExecutor {
     }
     const workspaceDir = this.worktreeManager.getWorkspaceDir(input.taskId);
     const resolvedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
+    if (
+      resolvedCwd !== workspaceDir &&
+      !(await stat(resolvedCwd).catch(() => null))?.isDirectory()
+    ) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `Run working directory '${input.cwdScope}' is unavailable on this node`,
+      );
+    }
     const materializedAttachments = await materializeRunAttachments(
       workspaceDir,
       resolvedCwd,

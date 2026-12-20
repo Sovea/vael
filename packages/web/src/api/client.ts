@@ -70,6 +70,15 @@ export function setSavedAuthToken(token: string): void {
   }
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
 async function apiFetch<T>(method: string, path: string, body?: unknown): Promise<T> {
   const token = getSavedAuthToken();
   const headers: Record<string, string> = {
@@ -88,9 +97,11 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
-  const payload = (await res.json()) as T & { error?: { code?: string; message?: string } };
+  const payload = (await res.json()) as T & {
+    error?: { code?: string; message?: string; details?: Record<string, unknown> };
+  };
   if (!res.ok) {
-    throw new Error(payload.error?.message ?? `HTTP ${res.status}`);
+    throw new ApiError(payload.error?.message ?? `HTTP ${res.status}`, payload.error?.details);
   }
   return payload;
 }
@@ -519,6 +530,7 @@ export const vaelApi = {
     defaultAgentId?: string;
     defaultModel?: string;
     permissionMode?: "ask" | "auto_edits" | "full_auto";
+    readOnly?: boolean;
     providerOptions?: Record<string, string>;
     initialRepos?: InitialRepoMountSpec[];
     attachmentIds?: string[];

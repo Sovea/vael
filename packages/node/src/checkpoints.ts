@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, copyFile, lstat, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -12,8 +12,9 @@ import type {
   RewindRepoPreview,
   RunCheckpointRepoSnapshot,
 } from "@vael/shared";
+import { VaelError } from "@vael/shared";
 import type { KeyedAsyncLock } from "@vael/shared/locks";
-import { detectPrimaryRemote, execGit, tryExecGit } from "./git.js";
+import { detectPrimaryRemote, execGit, execGitRaw, tryExecGit } from "./git.js";
 import { isGitDirectory } from "./repo-fs.js";
 
 const CHECKPOINT_GIT_IDENTITY_ENV: Record<string, string> = {
@@ -44,6 +45,14 @@ async function writeWorkingTreeSha(worktreePath: string): Promise<string> {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-ckpt-idx-"));
   const tempIndex = path.join(tmpDir, "index");
   try {
+    // Seed from this worktree's own index. An empty index drops uninitialized
+    // gitlinks and ignores tracked files that now match an ignore rule.
+    const index = await execGit(["rev-parse", "--git-path", "index"], worktreePath);
+    await copyFile(path.resolve(worktreePath, index.stdout), tempIndex).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") throw err;
+      },
+    );
     const env = { GIT_INDEX_FILE: tempIndex };
     await execGit(["add", "-A"], worktreePath, 30_000, env);
     const { stdout } = await execGit(["write-tree"], worktreePath, 30_000, env);
@@ -51,6 +60,52 @@ async function writeWorkingTreeSha(worktreePath: string): Promise<string> {
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+}
+
+// Gitlinks record commits only. Follow initialized, indexed submodules without
+// fetching anything or descending into arbitrary untracked nested checkouts.
+async function initializedSubmodules(root: string): Promise<Map<string, string>> {
+  const paths = new Map<string, string>();
+  async function visit(dir: string, prefix: string) {
+    const { stdout } = await execGitRaw(["ls-files", "--stage", "-z"], dir);
+    for (const entry of stdout.split("\0")) {
+      const link = /^160000 [0-9a-f]+ 0\t([\s\S]+)$/.exec(entry)?.[1];
+      if (!link) continue;
+      const relative = prefix + link;
+      let child = dir;
+      for (const part of link.split("/")) {
+        const next = path.join(child, part);
+        if (
+          path.dirname(next) !== child ||
+          (await lstat(next).catch(() => null))?.isSymbolicLink()
+        ) {
+          throw new VaelError("CONFLICT", `Unsafe submodule path '${relative}'`);
+        }
+        child = next;
+      }
+      if (!(await isGitDirectory(child))) continue;
+      paths.set(relative, child);
+      await visit(child, `${relative}/`);
+    }
+  }
+  await visit(root, "");
+  return paths;
+}
+
+async function captureGitState(dir: string, checkpointId: string, refName: string) {
+  const headSha = (await tryExecGit(["rev-parse", "--verify", "HEAD"], dir))?.stdout ?? null;
+  const treeSha = await writeWorkingTreeSha(dir);
+  const commitArgs = ["commit-tree", treeSha];
+  if (headSha) commitArgs.push("-p", headSha);
+  commitArgs.push("-m", `vael checkpoint ${checkpointId}`);
+  const { stdout: snapshotCommitSha } = await execGit(
+    commitArgs,
+    dir,
+    30_000,
+    CHECKPOINT_GIT_IDENTITY_ENV,
+  );
+  await execGit(["update-ref", refName, snapshotCommitSha], dir, 15_000);
+  return { headSha, treeSha, snapshotCommitSha, refName };
 }
 
 export async function captureWorkspaceCheckpoint(
@@ -96,36 +151,18 @@ export async function captureWorkspaceCheckpoint(
     }
 
     const snapshot = await repoLock.withLock(mount.worktreePath, async () => {
-      const headRes = await tryExecGit(["rev-parse", "--verify", "HEAD"], mount.worktreePath);
-      const headSha = headRes?.stdout ? headRes.stdout.trim() : null;
-      const treeSha = await writeWorkingTreeSha(mount.worktreePath);
-
-      const commitArgs = ["commit-tree", treeSha];
-      if (headSha) {
-        commitArgs.push("-p", headSha);
-      }
-      commitArgs.push("-m", `vael checkpoint ${input.checkpointId}`);
-
-      const commitRes = await execGit(
-        commitArgs,
-        mount.worktreePath,
-        30_000,
-        CHECKPOINT_GIT_IDENTITY_ENV,
-      );
-      const snapshotCommitSha = commitRes.stdout.trim();
       const refName = `refs/vael/checkpoints/${safeTask}/${safeCkpt}`;
-      await execGit(["update-ref", refName, snapshotCommitSha], mount.worktreePath, 15_000);
-
+      const state = await captureGitState(mount.worktreePath, input.checkpointId, refName);
+      const submodules: NonNullable<RunCheckpointRepoSnapshot["submodules"]> = [];
+      for (const [relative, dir] of await initializedSubmodules(mount.worktreePath)) {
+        const child = await captureGitState(dir, input.checkpointId, refName);
+        if (!child.headSha) throw new VaelError("CONFLICT", `Submodule '${relative}' has no HEAD`);
+        submodules.push({ path: relative, ...child, headSha: child.headSha });
+      }
       return {
-        mountId: mount.mountId,
-        mountSlug: mount.mountSlug,
-        nodeId: mount.nodeId,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        headSha,
-        treeSha,
-        snapshotCommitSha,
-        refName,
+        ...mount,
+        ...state,
+        submodules,
         skippedReason: null,
       } satisfies RunCheckpointRepoSnapshot;
     });
@@ -134,6 +171,16 @@ export async function captureWorkspaceCheckpoint(
   }
 
   return { repos };
+}
+
+async function countTreeChanges(dir: string, baseline: string): Promise<number> {
+  const current = await writeWorkingTreeSha(dir);
+  if (baseline === current) return 0;
+  const diff = await execGitRaw(
+    ["diff-tree", "-r", "-z", "--name-only", "--ignore-submodules=none", baseline, current],
+    dir,
+  );
+  return diff.stdout.split("\0").filter(Boolean).length;
 }
 
 export async function inspectCheckpointDiff(
@@ -209,19 +256,17 @@ export async function inspectCheckpointDiff(
         }
       }
 
-      const currentTreeSha = await writeWorkingTreeSha(snap.worktreePath);
-      let changedFilesCount = 0;
-      if (currentTreeSha !== snap.treeSha) {
-        const diffRes = await tryExecGit(
-          ["diff-tree", "-r", "--name-only", snap.treeSha ?? "", currentTreeSha],
-          snap.worktreePath,
-        );
-        changedFilesCount = diffRes?.stdout
-          ? diffRes.stdout
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean).length
-          : 1;
+      let changedFilesCount = await countTreeChanges(snap.worktreePath, snap.treeSha ?? "");
+      const children = await initializedSubmodules(snap.worktreePath);
+      for (const child of snap.submodules ?? []) {
+        const dir = children.get(child.path);
+        changedFilesCount += dir ? await countTreeChanges(dir, child.treeSha) : 1;
+        children.delete(child.path);
+      }
+      // A submodule initialized after capture (or from a legacy checkpoint)
+      // has no saved files. Report edits, even if the gitlink has not moved.
+      for (const dir of children.values()) {
+        changedFilesCount += await countTreeChanges(dir, "HEAD");
       }
 
       return {
@@ -240,6 +285,29 @@ export async function inspectCheckpointDiff(
   }
 
   return { repos };
+}
+
+async function restoreGitState(
+  dir: string,
+  headSha: string | null,
+  treeSha: string,
+  submodule: boolean,
+) {
+  const current = await tryExecGit(["rev-parse", "--verify", "HEAD"], dir);
+  if (headSha && current?.stdout !== headSha) {
+    // A submodule may be on a user's own branch. Never rewind that branch.
+    const args = submodule
+      ? ["checkout", "--detach", "--force", "--no-recurse-submodules", headSha]
+      : ["reset", "--hard", "--no-recurse-submodules", headSha];
+    await execGit(args, dir, 30_000);
+  }
+  await execGit(["clean", "-fd"], dir, 30_000);
+  await execGit(["read-tree", "--reset", "-u", "--no-recurse-submodules", treeSha], dir, 30_000);
+  if (headSha) {
+    await execGit(["reset", "--mixed", "--no-recurse-submodules", headSha], dir, 30_000);
+  } else {
+    await tryExecGit(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "."], dir);
+  }
 }
 
 export async function restoreWorkspaceCheckpoint(
@@ -264,27 +332,26 @@ export async function restoreWorkspaceCheckpoint(
     }
 
     await repoLock.withLock(snap.worktreePath, async () => {
-      // 1. Restore HEAD commit if commits were added after the checkpoint
-      const currentHeadRes = await tryExecGit(["rev-parse", "--verify", "HEAD"], snap.worktreePath);
-      const currentHeadSha = currentHeadRes?.stdout ? currentHeadRes.stdout.trim() : null;
-      if (snap.headSha && currentHeadSha !== snap.headSha) {
-        await execGit(["reset", "--hard", snap.headSha], snap.worktreePath, 30_000);
+      const children = await initializedSubmodules(snap.worktreePath);
+      const saved = new Map((snap.submodules ?? []).map((child) => [child.path, child]));
+      for (const [relative, child] of saved) {
+        const dir = children.get(relative);
+        if (!dir || !(await tryExecGit(["cat-file", "-e", child.treeSha], dir))) {
+          throw new VaelError(
+            "CONFLICT",
+            `Cannot restore missing submodule snapshot '${relative}'`,
+          );
+        }
       }
-
-      // 2. Remove post-checkpoint untracked non-ignored files (preserves .gitignore files like node_modules)
-      await execGit(["clean", "-fd"], snap.worktreePath, 30_000);
-
-      // 3. Materialize the exact checkpoint working tree byte-for-byte
-      await execGit(["read-tree", "--reset", "-u", snap.treeSha ?? ""], snap.worktreePath, 30_000);
-
-      // 4. Reset the real index back to HEAD without modifying working-tree files so unstaged/untracked state matches
-      if (snap.headSha) {
-        await execGit(["reset", "--mixed", snap.headSha], snap.worktreePath, 30_000);
-      } else {
-        await tryExecGit(
-          ["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "."],
-          snap.worktreePath,
-        );
+      for (const [relative, dir] of children) {
+        if (!saved.has(relative) && (await countTreeChanges(dir, "HEAD"))) {
+          throw new VaelError("CONFLICT", `No checkpoint for modified submodule '${relative}'`);
+        }
+      }
+      await restoreGitState(snap.worktreePath, snap.headSha, snap.treeSha ?? "", false);
+      for (const [relative, dir] of children) {
+        const child = saved.get(relative);
+        if (child) await restoreGitState(dir, child.headSha, child.treeSha, true);
       }
     });
 
@@ -304,18 +371,12 @@ export async function pruneTaskCheckpoints(
   for (const worktreePath of input.worktreePaths) {
     if (!(await pathExists(worktreePath))) continue;
     await repoLock.withLock(worktreePath, async () => {
-      const refsRes = await tryExecGit(
-        ["for-each-ref", "--format=%(refname)", prefix],
-        worktreePath,
-      );
-      const refs = refsRes?.stdout
-        ? refsRes.stdout
-            .split(/\r?\n/)
-            .map((r) => r.trim())
-            .filter(Boolean)
-        : [];
-      for (const ref of refs) {
-        await tryExecGit(["update-ref", "-d", ref], worktreePath);
+      const children = await initializedSubmodules(worktreePath);
+      for (const dir of [worktreePath, ...children.values()]) {
+        const refs = await tryExecGit(["for-each-ref", "--format=%(refname)", prefix], dir);
+        for (const ref of refs?.stdout.split(/\r?\n/) ?? []) {
+          if (ref) await tryExecGit(["update-ref", "-d", ref], dir);
+        }
       }
     });
   }

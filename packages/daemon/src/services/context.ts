@@ -288,13 +288,6 @@ export class ControlPlaneContext {
     return row?.maxSeq ?? 0;
   }
 
-  getLatestTaskEventSeq(taskId: string): number {
-    const row = this.sqlite
-      .prepare("SELECT MAX(seq) as maxSeq FROM events WHERE task_id = ?")
-      .get(taskId) as { maxSeq: number | null } | undefined;
-    return row?.maxSeq ?? 0;
-  }
-
   // --- Event Log Query ---
 
   listEvents(

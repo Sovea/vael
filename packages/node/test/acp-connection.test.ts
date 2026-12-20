@@ -224,6 +224,10 @@ rl.on("line", async (line) => {
   }
 
   if (method === "session/set_config_option") {
+    if (mode === "legacy-config" || mode === "reject-config") {
+      send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id,
@@ -233,7 +237,7 @@ rl.on("line", async (line) => {
             id: params?.configId ?? "model",
             name: "Model",
             category: "model",
-            currentValue: params?.value ?? "fake-pro",
+            currentValue: mode === "ignore-config" ? "fake-fast" : params?.value ?? "fake-pro",
             options: [
               { value: "fake-fast", name: "Fake Fast" },
               { value: "fake-pro", name: "Fake Pro" },
@@ -242,6 +246,11 @@ rl.on("line", async (line) => {
         ],
       },
     });
+    return;
+  }
+
+  if (mode === "legacy-config" && method === "session/set_model") {
+    send({ jsonrpc: "2.0", id, result: {} });
     return;
   }
 
@@ -875,6 +884,27 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       });
       return events;
     }
+
+    it.each(["reject-config", "ignore-config"])(
+      "stops before prompting when the model is not applied (%s)",
+      async (mode) => {
+        await expect(
+          execute({ model: "fake-pro", hostEnv: { FAKE_AGENT_MODE: mode } }),
+        ).rejects.toThrow(/model/i);
+      },
+    );
+
+    it("keeps the legacy model setter and reports the accepted model", async () => {
+      const events = await execute({
+        model: "fake-pro",
+        hostEnv: { FAKE_AGENT_MODE: "legacy-config" },
+      });
+      expect(events[0]).toMatchObject({
+        kind: "started",
+        configOptions: [{ currentValue: "fake-pro" }],
+      });
+      expect(events.at(-1)?.kind).toBe("finished");
+    });
 
     it("normalizes v2 and extension session updates the v1 schema would drop", async () => {
       const events = await execute({ hostEnv: { FAKE_AGENT_MODE: "v2-shapes" } });

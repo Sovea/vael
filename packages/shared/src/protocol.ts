@@ -168,6 +168,7 @@ export const CreateTaskInputSchema = z
     defaultAgentId: z.string().optional(),
     defaultModel: z.string().optional(),
     permissionMode: PermissionModeSchema.optional(),
+    readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
     attachmentIds: z.array(z.string().min(1)).max(20).optional(),
@@ -478,6 +479,7 @@ export type NodeUnmountRepoRequest = z.infer<typeof NodeUnmountRepoRequestSchema
 export const NodeCleanupTaskRequestSchema = z.object({
   taskId: z.string(),
   mode: z.enum(["completed", "killed"]),
+  force: z.boolean().optional(),
   deleteBranches: z.boolean().default(true),
   mounts: z.array(
     z.object({

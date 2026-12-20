@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   AttachmentRecord,
   NodeExecutor,
@@ -31,7 +32,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "../attachments.js";
 import type { outboxCommands } from "../db/index.js";
 import {
@@ -45,6 +46,7 @@ import {
   providerSessions,
   runJournal,
   runs,
+  taskRepos,
   tasks,
 } from "../db/index.js";
 import type { ProviderHandoffMetadata } from "../handoff.js";
@@ -553,6 +555,64 @@ export class RunService extends ControlPlaneService {
       }));
   }
 
+  private resolveRunNode(
+    taskId: string,
+    input: StartRunInput,
+    nodeTags: string[],
+    fallback: string | null,
+  ): string {
+    const scope = path.posix.normalize((input.cwdScope ?? ".").trim().replaceAll("\\", "/"));
+    const slug = /^repos\/([^/]+)/.exec(scope)?.[1];
+    if (!slug) {
+      if (!input.nodeId && nodeTags.length > 0) {
+        return this.services.agents.resolveNodeForProfile(undefined, nodeTags);
+      }
+      return this.services.nodes.resolveTargetNodeId(input.nodeId ?? fallback);
+    }
+
+    const mounts = this.ctx.db
+      .select({ nodeId: taskRepos.nodeId })
+      .from(taskRepos)
+      .where(
+        and(
+          eq(taskRepos.taskId, taskId),
+          eq(taskRepos.status, "mounted"),
+          eq(taskRepos.mountSlug, slug),
+          input.nodeId ? eq(taskRepos.nodeId, input.nodeId) : undefined,
+        ),
+      )
+      .all();
+    if (!mounts.length) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `Repository '${slug}' is not mounted ${input.nodeId ? `on node '${input.nodeId}'` : "in this task"}`,
+      );
+    }
+    const candidates =
+      nodeTags.length === 0
+        ? mounts
+        : mounts.filter(({ nodeId }) => {
+            const tags = this.ctx.executors
+              .get(nodeId)
+              ?.descriptor.tags.map((tag) => tag.toLowerCase());
+            return nodeTags.every((tag) => tags?.includes(tag.toLowerCase()));
+          });
+    const target = candidates[0];
+    if (!target) {
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `No online mount of '${slug}' matches required profile tags: ${nodeTags.join(", ")}`,
+      );
+    }
+    if (candidates.length > 1) {
+      throw new VaelError(
+        "CONFLICT",
+        `Repository '${slug}' is mounted on multiple nodes. Specify nodeId.`,
+      );
+    }
+    return this.services.nodes.resolveTargetNodeId(target.nodeId);
+  }
+
   async startRun(
     taskId: string,
     input: StartRunInput,
@@ -612,13 +672,12 @@ export class RunService extends ControlPlaneService {
         }
       }
 
-      const nodeId = input.nodeId
-        ? this.services.nodes.resolveTargetNodeId(input.nodeId)
-        : profile && profile.nodeTags.length > 0
-          ? this.services.agents.resolveNodeForProfile(undefined, profile.nodeTags)
-          : this.services.nodes.resolveTargetNodeId(parentRun?.nodeId ?? task.preferredNodeId);
-      // Fail fast when the target node is offline at admission time.
-      this.services.nodes.getOnlineExecutor(nodeId);
+      const nodeId = this.resolveRunNode(
+        taskId,
+        input,
+        profile?.nodeTags ?? [],
+        parentRun?.nodeId ?? task.preferredNodeId,
+      );
       const runId = createPrefixedId("run");
       const dispatchId = createPrefixedId("dsp");
       const alias = input.alias ?? profile?.id ?? effectiveRole;
@@ -636,12 +695,14 @@ export class RunService extends ControlPlaneService {
         });
 
       const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
-      const effectiveReadOnly = Boolean(input.readOnly ?? profile?.readOnly ?? false);
+      const effectiveReadOnly = Boolean(parentRun?.readOnly || profile?.readOnly || input.readOnly);
       const effectivePermissionMode: PermissionMode =
-        input.permissionMode ??
-        (effectiveReadOnly ? "ask" : profile?.permissionMode) ??
-        (agentCfg?.permissionMode as PermissionMode) ??
-        "auto_edits";
+        effectiveReadOnly || parentRun?.permissionMode === "ask"
+          ? "ask"
+          : (input.permissionMode ??
+            profile?.permissionMode ??
+            (agentCfg?.permissionMode as PermissionMode) ??
+            "auto_edits");
       const effectiveProviderOptions: Record<string, string> = {
         ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
         ...(profile?.providerOptions ?? {}),
@@ -855,7 +916,19 @@ export class RunService extends ControlPlaneService {
 
         // A review runs beside the conversation: it must not pull a task out of needs_decision.
         if (effectiveTriggerKind !== "review") {
-          this.ctx.transitionTaskInTx(taskId, "active", {
+          const pending = this.ctx.db
+            .select({ id: decisions.id })
+            .from(decisions)
+            .innerJoin(runs, eq(decisions.runId, runs.id))
+            .where(
+              and(
+                eq(decisions.taskId, taskId),
+                eq(decisions.status, "pending"),
+                isNull(runs.supersededByRewindId),
+              ),
+            )
+            .get();
+          this.ctx.transitionTaskInTx(taskId, pending ? "needs_decision" : "active", {
             ...(effectiveRole === "lead"
               ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
               : {}),
@@ -1501,7 +1574,7 @@ export class RunService extends ControlPlaneService {
             agentId: current.agentId,
             model: current.model,
             providerSessionId: ev.providerSessionId,
-            syncedUntilSeq: this.ctx.getLatestTaskEventSeq(current.taskId),
+            syncedUntilSeq: this.admissionSeq(runId),
             now,
           });
 
@@ -1619,7 +1692,12 @@ export class RunService extends ControlPlaneService {
             this.ctx.db
               .select({ id: decisions.id })
               .from(decisions)
-              .where(and(eq(decisions.runId, runId), eq(decisions.status, "pending")))
+              .where(
+                and(
+                  eq(decisions.runId, runId),
+                  or(eq(decisions.status, "pending"), eq(decisions.resumePending, 1)),
+                ),
+              )
               .get(),
           );
           const hasPendingChildWait = parseJsonArray(fresh.waitingForRunIdsJson).length > 0;
@@ -1679,6 +1757,7 @@ export class RunService extends ControlPlaneService {
                 now,
               );
             } else if (!fresh.parentRunId && fresh.readOnly === 0) {
+              this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
               autoReviewRunId = runId;
             }
           }
@@ -1692,7 +1771,7 @@ export class RunService extends ControlPlaneService {
               agentId: current.agentId,
               model: current.model,
               providerSessionId: finalSessionId,
-              syncedUntilSeq: this.ctx.getLatestTaskEventSeq(current.taskId),
+              syncedUntilSeq: this.admissionSeq(runId),
               now,
             });
           }
@@ -1956,6 +2035,18 @@ export class RunService extends ControlPlaneService {
     }
   }
 
+  // The prompt and run.started are committed together. Never advance a session
+  // over events that arrived during dispatch, execution or reattachment.
+  private admissionSeq(runId: string): number {
+    return (
+      this.ctx.db
+        .select({ seq: events.seq })
+        .from(events)
+        .where(and(eq(events.runId, runId), eq(events.type, "run.started")))
+        .get()?.seq ?? 0
+    );
+  }
+
   private upsertProviderSessionInTx(input: {
     taskId: string;
     nodeId: string;
@@ -2105,7 +2196,10 @@ export class RunService extends ControlPlaneService {
     };
   }
 
-  async cancelRun(runId: string): Promise<RunRecord> {
+  async cancelRun(
+    runId: string,
+    options?: { preserveDecisionResume?: boolean },
+  ): Promise<RunRecord> {
     const initial = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!initial) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
@@ -2123,6 +2217,13 @@ export class RunService extends ControlPlaneService {
           ...terminalRunPatch("cancelled", now),
           transcriptJson,
         });
+        if (!options?.preserveDecisionResume) {
+          this.ctx.db
+            .update(decisions)
+            .set({ resumePending: 0 })
+            .where(and(eq(decisions.runId, runId), eq(decisions.resumePending, 1)))
+            .run();
+        }
         this.ctx.insertEventInTx({
           taskId: run.taskId,
           runId,

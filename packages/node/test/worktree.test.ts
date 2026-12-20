@@ -441,6 +441,44 @@ describe("WorktreeManager", () => {
     expect(await hasGitRef(repoCompleted, `refs/heads/${mDone.branchName}`)).toBe(true);
   });
 
+  it("protects edits made between the hub check and node cleanup even when Git hides untracked files", async () => {
+    const sourceGitDir = path.join(tmpRoot, "late");
+    await initTempGitRepo(sourceGitDir, { "a.txt": "clean" });
+    await execGit(["config", "status.showUntrackedFiles", "no"], sourceGitDir);
+    const taskId = "task_late";
+    const { worktreePath, branchName } = await manager.mountRepo({
+      taskId,
+      repoId: "r",
+      repoSlug: "late",
+      mountSlug: "late",
+      sourceMode: "local",
+      baseStrategy: "remote_default",
+      localPath: sourceGitDir,
+      remoteUrl: null,
+      barePath: null,
+      defaultBranch: "main",
+      fetchRemote: false,
+      envCopyPatterns: [],
+      specMd: "",
+      portSlot: defaultPortSlot,
+    });
+    const file = path.join(worktreePath, "late.txt");
+    await writeFile(file, "still here");
+    const command = {
+      taskId,
+      mode: "completed" as const,
+      deleteBranches: false,
+      pgids: [],
+      mounts: [{ repoId: "r", sourceGitDir, worktreePath, branchName }],
+    };
+    await expect(manager.cleanupTask(command)).rejects.toThrow(/safely remove/);
+    expect(await readFile(file, "utf8")).toBe("still here");
+    await manager.cleanupTask({ ...command, force: true });
+    await manager.cleanupTask(command);
+    expect(await pathExists(worktreePath)).toBe(false);
+    expect(await hasGitRef(sourceGitDir, `refs/heads/${branchName}`)).toBe(true);
+  });
+
   it("retargetMount resets clean mounts, rebases commits ahead, aborts on conflict, and guards dirty mounts", async () => {
     const repoDir = path.join(tmpRoot, "repo-retarget");
     await initTempGitRepo(repoDir, { "base.txt": "line1\n", "other.txt": "initial\n" });

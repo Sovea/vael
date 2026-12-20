@@ -405,6 +405,17 @@ export const RunCheckpointRepoSnapshotSchema = z.object({
   treeSha: z.string().nullable(),
   snapshotCommitSha: z.string().nullable(),
   refName: z.string().nullable(),
+  submodules: z
+    .array(
+      z.object({
+        path: z.string(),
+        headSha: z.string(),
+        treeSha: z.string(),
+        snapshotCommitSha: z.string(),
+        refName: z.string(),
+      }),
+    )
+    .optional(),
   skippedReason: z.string().nullable().default(null),
 });
 export type RunCheckpointRepoSnapshot = z.infer<typeof RunCheckpointRepoSnapshotSchema>;

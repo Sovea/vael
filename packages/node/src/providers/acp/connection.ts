@@ -314,7 +314,10 @@ function normalizeConfigChoices(rawOptions: unknown): AgentConfigOptionChoice[] 
   return out;
 }
 
-export function extractSessionCapabilities(raw: unknown): {
+export function extractSessionCapabilities(
+  raw: unknown,
+  { inferDefaults = true } = {},
+): {
   models: string[];
   configOptions: AgentConfigOption[];
 } {
@@ -331,7 +334,11 @@ export function extractSessionCapabilities(raw: unknown): {
       const choices = normalizeConfigChoices(item.options);
       const category = typeof item.category === "string" ? item.category : null;
       const currentValue =
-        typeof item.currentValue === "string" ? item.currentValue : (choices[0]?.value ?? "");
+        typeof item.currentValue === "string"
+          ? item.currentValue
+          : inferDefaults
+            ? (choices[0]?.value ?? "")
+            : "";
       configOptions.push({
         id: item.id,
         name: typeof item.name === "string" ? item.name : item.id,
@@ -372,7 +379,7 @@ export function extractSessionCapabilities(raw: unknown): {
         name: "Model",
         category: "model",
         description: null,
-        currentValue: currentModelId ?? modelChoices[0]?.value ?? "",
+        currentValue: currentModelId ?? (inferDefaults ? modelChoices[0]?.value : undefined) ?? "",
         options: modelChoices,
       });
     }
@@ -400,7 +407,7 @@ export function extractSessionCapabilities(raw: unknown): {
         name: "Mode",
         category: "mode",
         description: null,
-        currentValue: currentModeId ?? modeChoices[0]?.value ?? "",
+        currentValue: currentModeId ?? (inferDefaults ? modeChoices[0]?.value : undefined) ?? "",
         options: modeChoices,
       });
     }

@@ -7,17 +7,19 @@ import type {
   RunTranscript,
 } from "@vael/shared";
 import { VaelError } from "@vael/shared";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
-import { artifacts, decisions, runs, taskRepos, tasks } from "../db/index.js";
+import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
 import {
   buildDeltaProviderHandoff,
   buildFullProviderHandoff,
   formatTurnHistoryForRead,
+  HANDOFF_DELTA_EVENT_TYPES,
   indexActiveTopLevelTurns,
   paginateHistoryText,
 } from "../handoff.js";
 import { ControlPlaneService } from "./base.js";
+import { parseJsonRecord } from "./support.js";
 
 const MAX_GUIDANCE_PRESETS = 8;
 
@@ -136,7 +138,27 @@ export class PromptComposer extends ControlPlaneService {
     syncedUntilSeq: number,
     excludeRunId: string,
   ): BuiltProviderHandoff | null {
-    const missedEvents = this.ctx.listEvents({ sinceSeq: syncedUntilSeq, taskId, limit: 200 });
+    // The cursor names the previous admission. The native session already knows
+    // its own turn, but other work may have finished while that turn was running.
+    const prior = this.ctx.db
+      .select({ runId: events.runId })
+      .from(events)
+      .where(and(eq(events.seq, syncedUntilSeq), eq(events.type, "run.started")))
+      .get();
+    const missedEvents = this.ctx.db
+      .select()
+      .from(events)
+      .where(
+        and(
+          eq(events.taskId, taskId),
+          gt(events.seq, syncedUntilSeq),
+          inArray(events.type, [...HANDOFF_DELTA_EVENT_TYPES]),
+        ),
+      )
+      .orderBy(asc(events.seq))
+      .all()
+      .filter((e) => !(prior?.runId && e.runId === prior.runId && e.type.startsWith("run.")))
+      .map(({ payloadJson, ...event }) => ({ ...event, payload: parseJsonRecord(payloadJson) }));
     if (missedEvents.length === 0) return null;
     const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
     const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);

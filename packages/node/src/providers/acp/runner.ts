@@ -361,7 +361,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const opened = await this.openOrResumeSession(acp.connection, ctx, mcpServers, updates);
       const { sessionId, sessionRes } = opened;
 
-      const initialCaps = extractSessionCapabilities(sessionRes);
+      // A display default inferred from the first choice is not a session acknowledgement.
+      const initialCaps = extractSessionCapabilities(sessionRes, { inferDefaults: false });
       const configOptions = await this.applySessionConfigOptions(
         acp.connection,
         sessionId,
@@ -634,41 +635,55 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     if (ctx.request.model && ctx.request.model !== "default") {
       const modelOpt = configOptions.find((o) => o.category === "model" || o.id === "model");
       const modelConfigId = modelOpt?.id ?? "model";
-      if (!desiredOptions[modelConfigId]) {
-        desiredOptions[modelConfigId] = ctx.request.model;
-      }
+      // Provider defaults must not silently override the model recorded for the run.
+      if (modelConfigId !== "model") delete desiredOptions.model;
+      desiredOptions[modelConfigId] = ctx.request.model;
     }
 
     for (const [configId, value] of Object.entries(desiredOptions)) {
       if (!value) continue;
       const currentOpt = configOptions.find((o) => o.id === configId);
-      if (currentOpt && currentOpt.currentValue === value) continue;
+      if (currentOpt?.currentValue === value) continue;
+      const category = currentOpt?.category ?? configId;
+      let updated: unknown;
       try {
-        const updated = await conn.agent.request("session/set_config_option", {
+        updated = await conn.agent.request("session/set_config_option", {
           sessionId,
           configId,
           value,
         });
-        const nextCaps = extractSessionCapabilities(updated);
-        if (nextCaps.configOptions.length > 0) {
-          configOptions = nextCaps.configOptions;
-        }
-      } catch {
-        // Graceful fallback to ACP v1 session/set_mode or session/set_model if supported
-        if (configId === "mode") {
-          try {
+      } catch (err) {
+        if (!isAgentRejection(err)) throw err;
+        // Older agents may only implement the dedicated setter.
+        try {
+          if (category === "mode") {
             await conn.agent.request("session/set_mode", { sessionId, modeId: value });
-          } catch {
-            // Ignore unsupported legacy option
+          } else if (category === "model") {
+            await conn.agent.request("session/set_model", { sessionId, modelId: value });
+          } else {
+            throw err;
           }
-        } else if (configId === "model") {
-          try {
-            await conn.agent.request<unknown>("session/set_model", { sessionId, modelId: value });
-          } catch {
-            // Ignore unsupported legacy option
-          }
+        } catch (legacyError) {
+          if (!isAgentRejection(legacyError)) throw legacyError;
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            `The agent rejected the requested ACP option '${configId}'.`,
+          );
         }
+        configOptions = configOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt,
+        );
+        continue;
       }
+      const next = extractSessionCapabilities(updated, { inferDefaults: false }).configOptions;
+      const applied = next.find((opt) => opt.id === configId);
+      if (applied?.currentValue !== value) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `The agent did not confirm the requested ACP option '${configId}'.`,
+        );
+      }
+      configOptions = next;
     }
 
     return configOptions;
