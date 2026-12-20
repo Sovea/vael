@@ -23,6 +23,9 @@ export function isDetailEventType(type: string): boolean {
   return DETAIL_EVENT_TYPES.has(type);
 }
 
+/** Stale details can still render while a refresh is pending, but cannot skip a fetch. */
+export type TaskDetailCache = Record<string, true | "stale">;
+
 export interface SnapshotApplyResult {
   tasks: TaskDetail[];
   /** True when the snapshots fully account for the event, so no refetch is needed. */
@@ -35,7 +38,7 @@ export interface SnapshotApplyResult {
  */
 export function applyEventSnapshot(
   tasks: TaskDetail[],
-  loadedTaskDetails: Readonly<Record<string, boolean>>,
+  loadedTaskDetails: Readonly<TaskDetailCache>,
   event: VaelEvent,
 ): SnapshotApplyResult {
   const snapshot = event.snapshot;
@@ -93,7 +96,7 @@ function mergeTaskSnapshot(
 function mergeRunSnapshot(
   tasks: TaskDetail[],
   run: RunRecord,
-  loadedTaskDetails: Readonly<Record<string, boolean>>,
+  loadedTaskDetails: Readonly<TaskDetailCache>,
 ): { tasks: TaskDetail[]; known: boolean } {
   const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
   const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;

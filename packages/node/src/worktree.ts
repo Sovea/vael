@@ -1,6 +1,17 @@
-import { access, copyFile, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  readlink,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import {
+  type LegacyDirectMount,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
@@ -572,6 +583,35 @@ export class WorktreeManager {
     }
   }
 
+  private async unlinkLegacyDirectMount(
+    mount: LegacyDirectMount,
+    sourceDir: string,
+  ): Promise<void> {
+    const taskDir = this.getTaskDir(mount.taskId);
+    const workspace = this.getWorkspaceDir(mount.taskId);
+    const reposDir = path.join(workspace, "repos");
+    const link = path.join(reposDir, mount.mountSlug);
+    if (
+      path.dirname(taskDir) !== this.tasksDir ||
+      path.dirname(link) !== reposDir ||
+      link !== mount.worktreePath ||
+      !path.isAbsolute(sourceDir)
+    )
+      return;
+
+    // Never follow a replaced parent or remove a directory or a retargeted link.
+    for (const dir of [taskDir, workspace, reposDir]) {
+      if (!(await lstatOrNull(dir))?.isDirectory()) return;
+    }
+    if (!(await lstatOrNull(link))?.isSymbolicLink()) return;
+    try {
+      const target = path.resolve(reposDir, await readlink(link));
+      if (path.relative(sourceDir, target) === "") await unlink(link);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+
   async reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
     const activeSet = new Set(input.activeTaskIds);
     const deadProcessGroupIds: string[] = [];
@@ -594,9 +634,13 @@ export class WorktreeManager {
     // 2. Reconcile orphan worktrees inside our tasksDir for known repos
     const tasksPrefix = `${this.tasksDir}${path.sep}`;
     for (const repo of input.knownRepos) {
-      if (!(await pathExists(repo.sourceGitDir))) continue;
-      if (!(await isGitDirectory(repo.sourceGitDir))) continue;
       await this.repoLock.withLock(repo.repoId, async () => {
+        for (const mount of repo.legacyDirectMounts ?? []) {
+          if (activeSet.has(mount.taskId)) {
+            await this.unlinkLegacyDirectMount(mount, repo.sourceGitDir);
+          }
+        }
+        if (!(await isGitDirectory(repo.sourceGitDir))) return;
         await tryExecGit(["worktree", "prune"], repo.sourceGitDir);
         const entries = await listWorktrees(repo.sourceGitDir);
         for (const entry of entries) {

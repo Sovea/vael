@@ -2,8 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
-import type { NodeAckRunEventsRequest, RunStreamMessage } from "@vael/shared";
-import { TranscriptAccumulator } from "@vael/shared";
+import type { NodeAckRunEventsRequest, NodeExecutor, RunStreamMessage } from "@vael/shared";
+import { CreateTaskInputSchema, TranscriptAccumulator } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -435,4 +435,96 @@ describe("Live run stream + run journal", () => {
       await server.stop();
     }
   });
+
+  async function startDetachedRun() {
+    // Use the node RPC interface without starting an agent process.
+    const executor: NodeExecutor = localNode;
+    executor.startRun = async () => ({ accepted: true });
+    const task = await cp.createTask(
+      CreateTaskInputSchema.parse({ title: "Detached run", defaultAgentId: "mock" }),
+    );
+    const run = await cp.startRun(task.id, {
+      agentId: "mock",
+      prompt: "go",
+      cwdScope: ".",
+      providerOptions: {},
+      reuseSession: true,
+    });
+    const dispatchId = run.currentDispatchId;
+    if (!dispatchId) throw new Error("Missing dispatch id");
+    await cp.handleNodeRunEvent(
+      run.nodeId,
+      run.id,
+      dispatchId,
+      {
+        kind: "started",
+        providerSessionId: "session_1",
+      },
+      1,
+    );
+    return { executor, task, run, dispatchId };
+  }
+
+  it("does not acknowledge replayed text before it is durable", async () => {
+    const { executor, task, run, dispatchId } = await startDetachedRun();
+    const acknowledgements: Array<{ acked: number; durable: number }> = [];
+    executor.ackRunEvents = async ({ ackedSeq }) => {
+      acknowledgements.push({ acked: ackedSeq, durable: lastNodeEventSeq(cp, run.id) });
+    };
+    executor.reattachRun = async () => ({
+      found: true,
+      status: "running",
+      latestEventSeq: 2,
+      pendingPermissions: [],
+      events: [
+        {
+          seq: 2,
+          ts: Date.now(),
+          event: { kind: "delta", channel: "assistant", text: "Offline work" },
+        },
+      ],
+    });
+    await cp.reattachRunsForNode(run.nodeId, [
+      {
+        taskId: task.id,
+        runId: run.id,
+        dispatchId,
+        status: "running",
+        latestEventSeq: 2,
+        ackedEventSeq: 0,
+        pendingPermissions: [],
+      },
+    ]);
+    expect(acknowledgements).toEqual([{ acked: 1, durable: 1 }]);
+    await waitUntil(() => acknowledgements.some((a) => a.acked === 2));
+    expect(acknowledgements.filter((a) => a.acked > a.durable)).toEqual([]);
+    expect(journalOps(cp, run.id)).toMatchObject([{ kind: "delta", text: "Offline work" }]);
+  });
+
+  it.each(["completed", "killed"] as const)(
+    "keeps the journaled transcript when closing as %s before a node reconnects",
+    async (mode) => {
+      const { task, run, dispatchId } = await startDetachedRun();
+      await cp.handleNodeRunEvent(
+        run.nodeId,
+        run.id,
+        dispatchId,
+        {
+          kind: "delta",
+          channel: "assistant",
+          text: "Already durable",
+        },
+        2,
+      );
+      cp.stop();
+      cp = new VaelControlPlane({ dataDir, disableLocalNode: true, reattachGraceMs: 60_000 });
+      await cp.start();
+      expect(journalOps(cp, run.id)).toHaveLength(1);
+      expect(cp.getRun(run.id).status).toBe("running");
+      await cp.closeTask(task.id, { mode, deleteBranches: false, force: false });
+      expect(cp.getRun(run.id).status).toBe("cancelled");
+      expect(cp.getRun(run.id).transcript?.assistantText).toBe("Already durable");
+      expect(journalOps(cp, run.id)).toEqual([]);
+    },
+  );
 });

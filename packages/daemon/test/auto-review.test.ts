@@ -2,7 +2,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
-import type { OrchestratorReadyAgent } from "@vael/shared";
+import {
+  CreateTaskInputSchema,
+  type OrchestratorReadyAgent,
+  StartRunInputSchema,
+} from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -43,6 +47,20 @@ function readyAgent(
     status: "ready",
     configOptions: [],
   };
+}
+
+function mockReadyAgents(cp: VaelControlPlane, readyAgents: OrchestratorReadyAgent[]): void {
+  const { agents } = (
+    cp as unknown as {
+      services: { agents: { listOrchestrationCapabilities: () => Promise<unknown> } };
+    }
+  ).services;
+  agents.listOrchestrationCapabilities = async () => ({
+    delegationPolicy: "auto",
+    onlineNodeCount: 1,
+    profiles: [],
+    readyAgents,
+  });
 }
 
 describe("Automatic cross-family review", () => {
@@ -115,16 +133,7 @@ describe("Automatic cross-family review", () => {
     const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
     const listening = await server.start();
     // The mock agent stands in for two providers: an OpenAI-family Lead and an Anthropic reviewer.
-    (
-      cp as unknown as {
-        services: { agents: { listOrchestrationCapabilities: () => Promise<unknown> } };
-      }
-    ).services.agents.listOrchestrationCapabilities = async () => ({
-      delegationPolicy: "auto",
-      onlineNodeCount: 1,
-      profiles: [],
-      readyAgents: [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])],
-    });
+    mockReadyAgents(cp, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
 
     try {
       await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
@@ -257,16 +266,7 @@ describe("Automatic cross-family review", () => {
     });
     const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
     await cp.start();
-    (
-      cp as unknown as {
-        services: { agents: { listOrchestrationCapabilities: () => Promise<unknown> } };
-      }
-    ).services.agents.listOrchestrationCapabilities = async () => ({
-      delegationPolicy: "auto",
-      onlineNodeCount: 1,
-      profiles: [],
-      readyAgents: [readyAgent("mock", "claude-opus-5", ["claude-opus-5"])],
-    });
+    mockReadyAgents(cp, [readyAgent("mock", "claude-opus-5", ["claude-opus-5"])]);
 
     try {
       cp.updateSettings({ autoReview: false });
@@ -295,4 +295,111 @@ describe("Automatic cross-family review", () => {
       cp.stop();
     }
   });
+
+  it.each(["completed", "failed"] as const)(
+    "coalesces overlapping edits after the first review has %s",
+    async (outcome) => {
+      const mockAdapter = new MockProviderAdapter();
+      const localNode = new LocalInProcessNode({
+        dataDir,
+        mockAdapter,
+        registryUrl: "http://127.0.0.1:1/unreachable",
+      });
+      const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
+      await cp.start();
+      let release = () => {};
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let turns = 0;
+      let reviews = 0;
+      mockReadyAgents(cp, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
+      try {
+        await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
+        const task = await cp.createTask(
+          CreateTaskInputSchema.parse({
+            title: "Test overlap",
+            defaultAgentId: "mock",
+            defaultModel: "gpt-6",
+          }),
+        );
+        const { worktreePath } = await cp.mountTaskRepo(task.id, {
+          repoRef: "api",
+          fetchRemote: false,
+        });
+        mockAdapter.setHandler(async (ctx) => {
+          if (ctx.request.alias === "review:api") {
+            reviews++;
+            if (reviews === 1) {
+              await hold;
+              if (outcome === "failed") {
+                await ctx.onEvent({ kind: "error", message: "Reviewer interrupted" });
+                return;
+              }
+            }
+            await ctx.onEvent({ kind: "delta", channel: "assistant", text: "VERDICT: clean" });
+          } else {
+            turns++;
+            await writeFile(path.join(worktreePath, "new.txt"), String(turns));
+            await execGit(["add", "."], worktreePath);
+            await execGit(["commit", "-m", `Change ${turns}`], worktreePath);
+          }
+          await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
+        });
+        await cp.startRun(
+          task.id,
+          StartRunInputSchema.parse({ prompt: "First", agentId: "mock", model: "gpt-6" }),
+        );
+        await waitUntil(() => reviews === 1);
+        const first = cp.getTask(task.id).reviews[0];
+        if (!first) throw new Error("Expected a running review");
+        const edit = async (prompt: string) => {
+          const run = await cp.startRun(
+            task.id,
+            StartRunInputSchema.parse({ prompt, agentId: "mock", model: "gpt-6" }),
+          );
+          await waitUntil(() =>
+            cp
+              .listEvents({ runId: first.runId })
+              .some(
+                (event) =>
+                  event.type === "review.deferred" && event.payload.triggerRunId === run.id,
+              ),
+          );
+          return run;
+        };
+        await edit("Second");
+        const last = await edit("Third");
+        expect(cp.getTask(task.id).reviews).toHaveLength(1);
+        await expect(cp.startReview(task.id, { mountSlug: "api" })).rejects.toThrow(
+          /already running/,
+        );
+        const headBeforeRelease = (await execGit(["rev-parse", "--short", "HEAD"], worktreePath))
+          .stdout;
+        release();
+        await waitUntil(
+          () =>
+            cp
+              .getTask(task.id)
+              .reviews.some((r) => r.headSha === headBeforeRelease && r.completedAt !== null),
+          3000,
+        );
+
+        const detail = cp.getTask(task.id);
+        expect(detail.reviews).toHaveLength(2);
+        expect(cp.getRun(first.runId).status).toBe(outcome);
+        const followUp = detail.reviews[1];
+        expect(followUp).toMatchObject({
+          trigger: "auto",
+          baseRef: outcome === "completed" ? first.headSha : first.baseRef,
+          headSha: headBeforeRelease,
+          commitCount: outcome === "completed" ? 2 : 3,
+        });
+        expect(detail.runs.find((run) => run.id === followUp?.runId)?.parentRunId).toBe(last.id);
+      } finally {
+        release();
+        cp.stop();
+      }
+    },
+  );
 });

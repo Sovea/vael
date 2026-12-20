@@ -1,6 +1,8 @@
 import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { vaelApi } from "../api/client.js";
 import { appendEventBounded, applyEventSnapshot, replaceRun } from "./event-snapshots.js";
+import { useVaelStore } from "./vael-store.js";
 
 function run(id: string, patch: Partial<RunRecord> = {}): RunRecord {
   return { id, taskId: "tsk_1", status: "running", transcript: null, ...patch } as RunRecord;
@@ -136,3 +138,68 @@ describe("replaceRun / appendEventBounded", () => {
     expect(events.map((e) => e.seq)).toEqual([4, 5, 6, 7, 8]);
   });
 });
+
+it.each([0, 250])(
+  "reloads a cached background task when selected %i ms after a new run",
+  async (delay) => {
+    const original = useVaelStore.getState();
+    const first = task({ status: "active", reviews: [] });
+    const second = task({ id: "tsk_2", status: "active", reviews: [] });
+    const added = run("new");
+    const summary = { ...first, updatedAt: 2, totalRuns: 1, runs: [added] };
+    const getTask = vi.spyOn(vaelApi, "getTask").mockImplementation(async (id) => ({
+      task: id === first.id ? summary : second,
+    }));
+    vi.spyOn(vaelApi, "listTasks").mockResolvedValue({ tasks: [summary, second] });
+    vi.spyOn(vaelApi, "getRunLiveSnapshot").mockResolvedValue({
+      snapshot: { runId: added.id, live: true, streamSeq: 0, transcript: null },
+    });
+    useVaelStore.setState({
+      tasks: [first, second],
+      selectedTaskId: second.id,
+      loadedTaskDetails: { tsk_1: true, tsk_2: true },
+      loadedTaskEvents: { tsk_1: true, tsk_2: true },
+    });
+    const events = new EventTarget();
+    class MockSocket {
+      static OPEN = 1;
+      readyState = 1;
+      addEventListener = events.addEventListener.bind(events);
+      send() {}
+      close() {}
+    }
+    vi.stubGlobal("window", { location: new URL("http://localhost/"), navigator: {} });
+    vi.stubGlobal("WebSocket", MockSocket);
+    vi.useFakeTimers();
+    const close = useVaelStore.getState().connectWebSocket();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      events.dispatchEvent(new Event("open"));
+      const queued = { ...added, status: "queued" as const };
+      const params = event("run.started", { task: { ...summary, runs: [queued] }, run: queued });
+      events.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ jsonrpc: "2.0", method: "vael.event", params }),
+        }),
+      );
+      // Switch before or after the debounced list refresh.
+      await vi.advanceTimersByTimeAsync(delay);
+      expect(getTask).not.toHaveBeenCalledWith(first.id, expect.anything());
+      useVaelStore.getState().selectTask(first.id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getTask).toHaveBeenCalledWith(
+        first.id,
+        expect.objectContaining({ includeRunIndex: true }),
+      );
+      const reloaded = useVaelStore.getState().tasks.find((t) => t.id === first.id);
+      expect(reloaded?.runs.map((r) => r.id)).toContain(added.id);
+      expect(useVaelStore.getState().loadedTaskDetails[first.id]).toBe(true);
+    } finally {
+      close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      useVaelStore.setState(original, true);
+    }
+  },
+);

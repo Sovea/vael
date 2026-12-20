@@ -1,4 +1,13 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { shortTaskId, VaelError } from "@vael/shared";
@@ -687,6 +696,48 @@ describe("WorktreeManager", () => {
     expect(status.dirtyFilesCount).toBe(1);
     expect(status.stagedCount).toBe(0);
     expect(status.untrackedCount).toBe(0);
+  });
+
+  it("only unlinks matching legacy mounts and never projects instructions through leftover links", async () => {
+    const taskId = "task_legacy";
+    const source = path.join(tmpRoot, "original");
+    const other = path.join(tmpRoot, "other");
+    const workspace = manager.getWorkspaceDir(taskId);
+    const repos = path.join(workspace, "repos");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(source);
+    await mkdir(other);
+    await mkdir(path.join(repos, "directory"), { recursive: true });
+    await writeFile(path.join(source, "AGENTS.md"), "Private instructions");
+    await symlink(source, path.join(repos, "legacy"), linkType);
+    await symlink(other, path.join(repos, "retargeted"), linkType);
+    await symlink(source, path.join(repos, "untracked"), linkType);
+    await symlink(source, path.join(workspace, "outside"), linkType);
+    const legacyDirectMounts = ["legacy", "retargeted", "directory", "../outside"].map(
+      (mountSlug) => ({
+        taskId,
+        mountSlug,
+        worktreePath: path.join(repos, mountSlug),
+      }),
+    );
+    const request = {
+      activeTaskIds: [taskId],
+      knownRepos: [{ repoId: "r_legacy", sourceGitDir: source, legacyDirectMounts }],
+      trackedPgids: [],
+    };
+    await manager.reconcile(request);
+    await manager.reconcile(request);
+    await expect(lstat(path.join(repos, "legacy"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readlink(path.join(repos, "retargeted"))).toBe(other);
+    expect(await readlink(path.join(repos, "untracked"))).toBe(source);
+    expect(await readlink(path.join(workspace, "outside"))).toBe(source);
+    expect((await lstat(path.join(repos, "directory"))).isDirectory()).toBe(true);
+    expect(await readFile(path.join(source, "AGENTS.md"), "utf8")).toBe("Private instructions");
+    await manager.ensureTaskWorkspace({ taskId, specMd: "", portSlot: defaultPortSlot });
+    const index = await readFile(path.join(workspace, "AGENTS.md"), "utf8");
+    expect(index).toContain("repos/directory/");
+    expect(index).not.toContain("repos/untracked/");
+    expect(index).not.toContain("repos/retargeted/");
   });
 
   it("reconcile prunes orphan worktrees and stale task workspaces while preserving active tasks and symlink targets", async () => {

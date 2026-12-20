@@ -5,6 +5,7 @@ import type {
   CreateTaskInput,
   CreateTerminalInput,
   DiscoveredSkill,
+  LegacyDirectMount,
   ListTaskFilesInput,
   MountGitStatus,
   MountTaskRepoInput,
@@ -1396,7 +1397,7 @@ export class TaskService extends ControlPlaneService {
       const cleanupNodeIds = this.ctx.uow.run((tx) => {
         tx.afterCommit(() => {
           for (const liveRun of liveRuns) {
-            this.services.runs.releaseRunResources(liveRun.id);
+            this.services.runs.releaseRunResources(liveRun);
           }
         });
         this.ctx.transitionTaskInTx(taskId, input.mode, { closedAt: now, updatedAt: now });
@@ -1405,13 +1406,9 @@ export class TaskService extends ControlPlaneService {
         for (const liveRun of liveRuns) {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, liveRun.id)).get();
           if (!fresh || isTerminalRunStatus(fresh.status)) continue;
-          const existingCtx = this.services.runs.runContexts.get(fresh.id);
-          const transcriptJson = existingCtx
-            ? this.services.runs.buildTranscriptJson(existingCtx)
-            : fresh.transcriptJson;
           this.ctx.transitionRunInTx(fresh, "cancelled", {
             ...terminalRunPatch("cancelled", now),
-            transcriptJson,
+            transcriptJson: this.services.runs.transcriptForSettlement(fresh),
           });
         }
 
@@ -1686,6 +1683,33 @@ export class TaskService extends ControlPlaneService {
       .where(and(eq(processGroups.nodeId, nodeId), eq(processGroups.alive, 1)))
       .all();
 
+    // Migration 025 unmounted direct folders in SQLite. Only those mounts had both
+    // an empty branch and an empty base. Their links live on the owning node.
+    const legacyMounts = this.ctx.db
+      .select({
+        repoId: taskRepos.repoId,
+        taskId: taskRepos.taskId,
+        mountSlug: taskRepos.mountSlug,
+        worktreePath: taskRepos.worktreePath,
+      })
+      .from(taskRepos)
+      .innerJoin(tasks, eq(tasks.id, taskRepos.taskId))
+      .where(
+        and(
+          eq(taskRepos.nodeId, nodeId),
+          eq(taskRepos.status, "unmounted"),
+          eq(taskRepos.branchName, ""),
+          eq(taskRepos.baseRef, ""),
+          inArray(tasks.status, ACTIVE_TASK_STATUSES),
+        ),
+      )
+      .all();
+    const legacyByRepo = new Map<string, LegacyDirectMount[]>();
+    for (const { repoId, ...mount } of legacyMounts) {
+      const mounts = legacyByRepo.get(repoId) ?? [];
+      mounts.push(mount);
+      legacyByRepo.set(repoId, mounts);
+    }
     const knownNodeRepos = this.ctx.db
       .select()
       .from(nodeRepos)
@@ -1694,6 +1718,8 @@ export class TaskService extends ControlPlaneService {
       .map((nr) => ({
         repoId: nr.repoId,
         sourceGitDir: nr.localPath ?? nr.barePath ?? "",
+        legacyDirectMounts:
+          nr.sourceMode === "local" && nr.localPath ? legacyByRepo.get(nr.repoId) : undefined,
       }))
       .filter((r) => r.sourceGitDir.length > 0);
 

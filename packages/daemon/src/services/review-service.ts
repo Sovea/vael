@@ -14,7 +14,7 @@ import {
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, gte, isNull } from "drizzle-orm";
-import { reviews, runs, taskRepos, tasks } from "../db/index.js";
+import { events, reviews, runs, taskRepos, tasks } from "../db/index.js";
 import {
   buildHandToLeadPrompt,
   buildReviewPrompt,
@@ -24,7 +24,7 @@ import {
 } from "../review-policy.js";
 import { isClosedTaskStatus, isLiveRunStatus } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
-import { parseJsonArray, parseStringRecord } from "./support.js";
+import { parseJsonArray, parseJsonRecord, parseStringRecord } from "./support.js";
 
 type ReviewRow = typeof reviews.$inferSelect;
 type RunRow = typeof runs.$inferSelect;
@@ -68,7 +68,7 @@ export class ReviewService extends ControlPlaneService {
   }
 
   /** Called after a run completes; reviews new commits when it was an editing top-level turn. */
-  async maybeAutoReview(runId: string): Promise<void> {
+  async maybeAutoReview(runId: string, onlyMountId?: string): Promise<void> {
     if (!this.ctx.sqlite.open) return;
     const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (
@@ -85,11 +85,17 @@ export class ReviewService extends ControlPlaneService {
     const mounts = this.ctx.db
       .select()
       .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, run.taskId), eq(taskRepos.status, "mounted")))
+      .where(
+        and(
+          eq(taskRepos.taskId, run.taskId),
+          eq(taskRepos.status, "mounted"),
+          onlyMountId ? eq(taskRepos.id, onlyMountId) : undefined,
+        ),
+      )
       .all();
     for (const mount of mounts) {
       try {
-        await this.startReviewInternal(run.taskId, mount.mountSlug, "auto", run);
+        await this.startReviewInternal(run.taskId, mount.mountSlug, "auto", run, mount.id);
       } catch (err) {
         if (err instanceof ReviewSkipped) {
           this.ctx.logger.debug(
@@ -103,6 +109,22 @@ export class ReviewService extends ControlPlaneService {
           );
         }
       }
+    }
+  }
+
+  /** Coalesce overlapping turns per mount, including across a reviewer reattach. */
+  async resumeDeferredReview(reviewRunId: string): Promise<void> {
+    if (!this.ctx.sqlite.open) return;
+    const deferred = this.ctx.db
+      .select({ payloadJson: events.payloadJson })
+      .from(events)
+      .where(and(eq(events.runId, reviewRunId), eq(events.type, "review.deferred")))
+      .orderBy(desc(events.seq))
+      .get();
+    if (!deferred) return;
+    const { triggerRunId, mountId } = parseJsonRecord(deferred.payloadJson);
+    if (typeof triggerRunId === "string" && typeof mountId === "string") {
+      await this.maybeAutoReview(triggerRunId, mountId);
     }
   }
 
@@ -121,6 +143,7 @@ export class ReviewService extends ControlPlaneService {
     mountSlug: string,
     trigger: "auto" | "manual",
     triggerRun: RunRow | null,
+    expectedMountId?: string,
   ): Promise<ReviewRecord> {
     return this.startLock.withLock(`${taskId}:${mountSlug}`, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -139,9 +162,8 @@ export class ReviewService extends ControlPlaneService {
         .get();
       if (!mount) throw new VaelError("NOT_FOUND", `Repository '${mountSlug}' is not mounted`);
 
-      const previous = this.latestEffectiveReview(mount.id);
-      if (previous && isLiveRunStatus(previous.runStatus)) {
-        throw new ReviewSkipped(`A review of '${mountSlug}' is already running.`);
+      if (expectedMountId && mount.id !== expectedMountId) {
+        throw new ReviewSkipped("The repository was remounted.");
       }
 
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
@@ -155,6 +177,22 @@ export class ReviewService extends ControlPlaneService {
       };
       const status = await executor.getMountGitStatus?.(mountRef);
       const headSha = status?.headSha ?? null;
+      // The reviewer can settle during the node call. Check and record the pending
+      // turn synchronously so its completion cannot miss the request.
+      const previous = this.latestEffectiveReview(mount.id);
+      if (previous && isLiveRunStatus(previous.runStatus)) {
+        if (triggerRun && headSha && previous.review.headSha !== headSha) {
+          this.ctx.insertEventInTx({
+            taskId,
+            runId: previous.review.runId,
+            type: "review.deferred",
+            payload: { triggerRunId: triggerRun.id, mountId: mount.id, headSha },
+            now: Date.now(),
+          });
+          return this.getReview(previous.review.id);
+        }
+        throw new ReviewSkipped(`A review of '${mountSlug}' is already running.`);
+      }
       if (!headSha) throw new ReviewSkipped(`Could not read HEAD of '${mountSlug}'.`);
       if (previous?.review.headSha === headSha) {
         throw new ReviewSkipped(`No new commits in '${mountSlug}' since the last review.`);

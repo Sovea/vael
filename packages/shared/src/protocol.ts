@@ -499,6 +499,13 @@ export const NodeCleanupTaskResultSchema = z.object({
 });
 export type NodeCleanupTaskResult = z.infer<typeof NodeCleanupTaskResultSchema>;
 
+const LegacyDirectMountSchema = z.object({
+  taskId: z.string(),
+  mountSlug: z.string(),
+  worktreePath: z.string(),
+});
+export type LegacyDirectMount = z.infer<typeof LegacyDirectMountSchema>;
+
 export const NodeReconcileRequestSchema = z.object({
   activeTaskIds: z.array(z.string()),
   trackedPgids: z.array(
@@ -512,6 +519,7 @@ export const NodeReconcileRequestSchema = z.object({
     z.object({
       repoId: z.string(),
       sourceGitDir: z.string(),
+      legacyDirectMounts: z.array(LegacyDirectMountSchema).optional(),
     }),
   ),
 });

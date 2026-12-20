@@ -34,6 +34,7 @@ import {
   applyEventSnapshot,
   isDetailEventType,
   replaceRun,
+  type TaskDetailCache,
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
@@ -519,7 +520,7 @@ interface VaelStoreState {
   loadedRunEvents: Record<string, boolean>;
   /** Transcripts of live runs (snapshot + stream), keyed by run id. */
   liveTranscripts: Record<string, RunTranscript>;
-  loadedTaskDetails: Record<string, boolean>;
+  loadedTaskDetails: TaskDetailCache;
   loadingOlderRuns: Record<string, boolean>;
   targetRunId: string | null;
   targetRunNonce: number;
@@ -985,7 +986,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const nextDraftMode = requestedNav === "tasks" && nextSelected === null;
 
       const preloadedTask = preloadedDetailRes?.task ?? null;
-      const loadedTaskDetails: Record<string, boolean> = {};
+      const loadedTaskDetails: TaskDetailCache = {};
       const mergedTasks = summaryTasks.map((t) => {
         if (preloadedTask && t.id === preloadedTask.id) {
           loadedTaskDetails[preloadedTask.id] = true;
@@ -1059,7 +1060,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async loadTaskDetail(taskId, options) {
-    if (!options?.force && get().loadedTaskDetails[taskId]) return;
+    if (!options?.force && get().loadedTaskDetails[taskId] === true) return;
     try {
       const existing = get().tasks.find((t) => t.id === taskId);
       const runLimit = Math.max(
@@ -1356,6 +1357,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const prev = prevById.get(summaryTask.id);
         if (prev && s.loadedTaskDetails[summaryTask.id]) {
           if (
+            s.loadedTaskDetails[summaryTask.id] === true &&
             prev.updatedAt === summaryTask.updatedAt &&
             prev.totalRuns === summaryTask.totalRuns
           ) {
@@ -1731,8 +1733,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
             // Live events carry the records they touched: apply them instead of refetching.
             const applied = applyEventSnapshot(get().tasks, get().loadedTaskDetails, ev);
+            // A summary can advance updatedAt and totalRuns without supplying the new
+            // run index, decisions or reviews. The next refresh must not reuse that detail.
+            const needsRefresh = !isDetailEventType(ev.type) && !applied.complete;
             set((s) => ({
               lastSeq: ev.seq,
+              ...(needsRefresh && ev.taskId && s.loadedTaskDetails[ev.taskId] === true
+                ? { loadedTaskDetails: { ...s.loadedTaskDetails, [ev.taskId]: "stale" as const } }
+                : {}),
               events: appendEventBounded(s.events, ev, {
                 maxEvents: MAX_STORED_EVENTS,
                 maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
@@ -1763,7 +1771,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {
               void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
-            } else if (!isDetailEventType(ev.type) && !applied.complete) {
+            } else if (needsRefresh) {
               // Fallback for events whose effects the snapshots do not cover.
               scheduleRefresh();
             }

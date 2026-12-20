@@ -89,7 +89,7 @@ export class RunService extends ControlPlaneService {
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
   readonly runTokens = new Map<string, RunTokenClaims>();
   readonly activeRunPromises = new Map<string, Promise<void>>();
-  readonly runContexts = new Map<string, RunIngestionContext>();
+  private readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
 
   private readonly autoResumedRunIds = new Set<string>();
@@ -166,11 +166,7 @@ export class RunService extends ControlPlaneService {
     if (!row || !isLiveRunStatus(row.status)) return;
 
     const now = Date.now();
-    // After a hub crash the partial transcript only survives in the run journal: rehydrate it.
-    const ctx =
-      this.runContexts.get(runId) ??
-      (row.currentDispatchId ? this.getOrRehydrateRunContext(row) : undefined);
-    const transcriptJson = ctx ? this.buildTranscriptJson(ctx) : row.transcriptJson;
+    const transcriptJson = this.transcriptForSettlement(row);
 
     this.ctx.uow.run((tx) => {
       this.settleFailedRunInTx(row, {
@@ -180,7 +176,7 @@ export class RunService extends ControlPlaneService {
         payloadExtra: { recoveredOnStartup: true },
         now,
       });
-      tx.afterCommit(() => this.releaseRunResources(runId));
+      tx.afterCommit(() => this.releaseRunResources(row));
     });
     this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(row.taskId));
   }
@@ -238,11 +234,15 @@ export class RunService extends ControlPlaneService {
   }
 
   /** Drops every in-memory handle of a settled run (permissions, tokens, context, waiters). */
-  releaseRunResources(runId: string): void {
+  releaseRunResources(run: Pick<typeof runs.$inferSelect, "id" | "triggerKind">): void {
+    const runId = run.id;
     this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
     this.dropRunContext(runId);
     this.resolveRunWaiters(runId);
+    if (run.triggerKind === "review") {
+      this.ctx.runDetached(() => this.services.reviews.resumeDeferredReview(runId));
+    }
   }
 
   private dropRunContext(runId: string): void {
@@ -1254,7 +1254,15 @@ export class RunService extends ControlPlaneService {
     await executor.cancelRun(payload.runId);
   }
 
-  buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
+  /** Recover live output before a cancellation or interruption deletes the run journal. */
+  transcriptForSettlement(row: typeof runs.$inferSelect): string | null {
+    if (row.status !== "running" && row.status !== "starting") return row.transcriptJson;
+    if (row.transcriptJson && !this.runContexts.has(row.id)) return row.transcriptJson;
+    // Older runs without a dispatch id can still be rebuilt from their event history.
+    return this.buildTranscriptJson(this.getOrRehydrateRunContext(row));
+  }
+
+  private buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
     return JSON.stringify(ctx.transcript.toTranscript(fallbackSummary));
   }
 
@@ -1348,7 +1356,7 @@ export class RunService extends ControlPlaneService {
       const transcriptJson = this.buildTranscriptJson(ctx);
       this.ctx.uow.run((tx) => {
         this.settleFailedRunInTx(current, { message: msg, transcriptJson, now });
-        tx.afterCommit(() => this.releaseRunResources(runId));
+        tx.afterCommit(() => this.releaseRunResources(current));
       });
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(current.taskId));
     });
@@ -1605,7 +1613,7 @@ export class RunService extends ControlPlaneService {
           ) {
             return;
           }
-          tx.afterCommit(() => this.releaseRunResources(runId));
+          tx.afterCommit(() => this.releaseRunResources(fresh));
 
           const hasPendingDecision = Boolean(
             this.ctx.db
@@ -1704,7 +1712,7 @@ export class RunService extends ControlPlaneService {
           ) {
             return;
           }
-          tx.afterCommit(() => this.releaseRunResources(runId));
+          tx.afterCommit(() => this.releaseRunResources(fresh));
           this.settleFailedRunInTx(fresh, {
             message: ev.message,
             transcriptJson,
@@ -1824,17 +1832,21 @@ export class RunService extends ControlPlaneService {
             this.handleNodePermissionRequest(nodeId, dbRun.id, dbRun.currentDispatchId, perm);
           }
 
-          // Ensure final ACK for finished runs or latest seq
+          // Re-send any lost ACK, capped at the committed cursor. Trailing text may still
+          // be buffered in memory and will be acknowledged by the journal flush.
           if (executor.ackRunEvents && res.latestEventSeq > 0) {
             const refreshed = this.ctx.db.select().from(runs).where(eq(runs.id, dbRun.id)).get();
-            const isTerminal =
-              res.status === "finished" || (refreshed && !isLiveRunStatus(refreshed.status));
+            if (!refreshed) continue;
+            const terminalAck = !isLiveRunStatus(refreshed.status);
+            if (!terminalAck && refreshed.currentDispatchId !== dbRun.currentDispatchId) continue;
+            const ackedSeq = Math.min(res.latestEventSeq, refreshed.lastNodeEventSeq);
+            if (!terminalAck && ackedSeq <= reported.ackedEventSeq) continue;
             await executor
               .ackRunEvents({
                 runId: dbRun.id,
                 dispatchId: dbRun.currentDispatchId,
-                ackedSeq: res.latestEventSeq,
-                terminalAck: Boolean(isTerminal),
+                ackedSeq,
+                terminalAck,
               })
               .catch(() => {});
           }
@@ -2105,14 +2117,7 @@ export class RunService extends ControlPlaneService {
       if (!run || isTerminalRunStatus(run.status)) return null;
 
       const now = Date.now();
-      const existingCtx =
-        this.runContexts.get(runId) ??
-        (!run.transcriptJson && (run.status === "running" || run.status === "starting")
-          ? this.getOrRehydrateRunContext(run)
-          : null);
-      const transcriptJson = existingCtx
-        ? this.buildTranscriptJson(existingCtx)
-        : run.transcriptJson;
+      const transcriptJson = this.transcriptForSettlement(run);
       this.ctx.uow.run((tx) => {
         this.ctx.transitionRunInTx(run, "cancelled", {
           ...terminalRunPatch("cancelled", now),
@@ -2137,7 +2142,7 @@ export class RunService extends ControlPlaneService {
           payload: cancelPayload,
           now,
         });
-        tx.afterCommit(() => this.releaseRunResources(runId));
+        tx.afterCommit(() => this.releaseRunResources(run));
       });
       return run;
     });

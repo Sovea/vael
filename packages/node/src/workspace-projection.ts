@@ -223,8 +223,9 @@ export async function projectWorkspaceContext(input: {
   let mountedSlugs: string[] = [];
   try {
     const entries = await readdir(reposDir, { withFileTypes: true });
+    // Only worktree directories are mounts. Never import context through a legacy link.
     mountedSlugs = entries
-      .filter((e) => e.isDirectory() || e.isSymbolicLink())
+      .filter((e) => e.isDirectory())
       .map((e) => e.name)
       .sort();
   } catch {
