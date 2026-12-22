@@ -62,14 +62,31 @@ pnpm test
 ### Start the Control Plane (`vaeld`)
 
 ```bash
+# Local-only loopback (no bearer token required)
 pnpm vael daemon start --host 127.0.0.1 --port 7420
+
+# Or bind for remote LAN / Tailscale / VPS access (auto-generates ~/.vael/auth.token)
+pnpm vael daemon start --host 0.0.0.0 --port 7420
+pnpm vael daemon token
 ```
 
-Open `http://127.0.0.1:7420` in your browser to access the Mission Control UI, or use the CLI:
+`vael daemon start` runs persistently in the background by default (using `systemd --user` on Linux, `launchd` on macOS, or a detached background process on Windows/containers). Pass `--foreground` to stay attached in the current shell, or `--no-autostart` to skip login/boot auto-start.
 
 ```bash
-# Index local repositories for repo-less planning
-pnpm vael repo scan ~/dev
+# Check status, inspect logs, restart, or stop the daemon
+pnpm vael daemon status
+pnpm vael daemon logs -f
+pnpm vael daemon restart
+pnpm vael daemon stop
+```
+
+Open `http://127.0.0.1:7420` (or your remote hub URL) in your browser to access the Mission Control UI. On remote hosts, the browser prompts for the bearer token printed by `pnpm vael daemon token` (or `cat ~/.vael/auth.token`).
+
+You can also drive tasks from the CLI:
+
+```bash
+# Register a local Git repository (or clone/create one)
+pnpm vael repo add --path ~/dev/my-app
 
 # Inspect available ACP Registry coding agents
 pnpm vael agent list
@@ -90,6 +107,16 @@ pnpm vael node join https://<your-hub-host>:7420 \
   --tags darwin,macos-gui,xcode \
   --ssh-host macbook.tailnet \
   --token <your-auth-token>
+```
+
+`vael node join` verifies hub authentication, saves pairing credentials to `~/.vael-node/node.json` (`0600`), and starts the execution node persistently in the background using the same OS supervisor / detached fallback as `vael daemon`:
+
+```bash
+pnpm vael node status
+pnpm vael node logs -f
+pnpm vael node restart
+pnpm vael node stop        # pass --drain to finish active runs before exiting
+pnpm vael node leave       # stop node, remove OS service, and clear pairing config
 ```
 
 ---

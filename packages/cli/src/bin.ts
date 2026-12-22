@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -54,8 +55,19 @@ const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), ".vael");
 const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), ".vael-node");
 
 function resolvePackageBinScript(pkgName: "@vael/daemon" | "@vael/node"): string {
-  const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
-  return path.join(path.dirname(pkgJsonPath), "dist", "bin.js");
+  let binPath: string;
+  try {
+    binPath = require.resolve(`${pkgName}/bin`);
+  } catch {
+    const mainEntry = require.resolve(pkgName);
+    binPath = path.join(path.dirname(mainEntry), "bin.js");
+  }
+  if (!existsSync(binPath)) {
+    throw new Error(
+      `Missing built entry script for ${pkgName} at ${binPath}. Run 'pnpm build' first.`,
+    );
+  }
+  return binPath;
 }
 
 function buildDaemonServiceSpec(dataDir: string): ManagedServiceSpec {

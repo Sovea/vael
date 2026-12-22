@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -109,5 +111,15 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(await detectRuntimeBackend(makeSpec({ platform: "darwin", dataDir: customDir }))).toBe(
       "detached",
     );
+  });
+
+  it("resolves exported @vael/daemon/bin and @vael/node/bin entrypoints cleanly", () => {
+    const req = createRequire(import.meta.url);
+    const daemonBin = req.resolve("@vael/daemon/bin");
+    const nodeBin = req.resolve("@vael/node/bin");
+    expect(daemonBin).toMatch(/dist[\\/]bin\.js$/);
+    expect(nodeBin).toMatch(/dist[\\/]bin\.js$/);
+    expect(existsSync(daemonBin)).toBe(true);
+    expect(existsSync(nodeBin)).toBe(true);
   });
 });
