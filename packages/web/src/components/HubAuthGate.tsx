@@ -1,0 +1,225 @@
+import { Check, Copy, Eye, EyeOff, Moon, Sun } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useVaelStore } from "../store/vael-store.js";
+import styles from "../styles/auth-gate.module.css";
+import ui from "../styles/ui.module.css";
+
+export function HubAuthGate() {
+  const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
+  const theme = useVaelStore((s) => s.theme);
+  const setTheme = useVaelStore((s) => s.setTheme);
+  const verifyAndSaveHubToken = useVaelStore((s) => s.verifyAndSaveHubToken);
+  const clearSavedHubToken = useVaelStore((s) => s.clearSavedHubToken);
+
+  const [token, setToken] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [verified, setVerified] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState<"cat" | "cli" | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const isMismatch = hubAuthStatus === "mismatch";
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
+  const catCmd = "cat ~/.vael/auth.token";
+  const cliCmd = "vael daemon token";
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    const res = await verifyAndSaveHubToken(token);
+    if (res.ok) {
+      setVerified(true);
+    } else {
+      setError(res.error ?? "Token rejected by hub.");
+    }
+    setSubmitting(false);
+  }
+
+  async function copyCommand(which: "cat" | "cli", value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedCmd(which);
+      window.setTimeout(() => setCopiedCmd(null), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  const tone = verified ? "verified" : isMismatch ? "mismatch" : "required";
+
+  return (
+    <div className={styles.page}>
+      <header className={styles.topBar}>
+        <div className={styles.brand}>
+          <img
+            src="/icons/icon.svg?v=3"
+            alt=""
+            className={styles.brandMark}
+            width={22}
+            height={22}
+          />
+          <span>Vael</span>
+        </div>
+        <button
+          type="button"
+          className={styles.themeBtn}
+          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+        >
+          {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+          <span>{theme === "dark" ? "Light" : "Dark"}</span>
+        </button>
+      </header>
+
+      <main className={styles.stage}>
+        <div className={styles.column}>
+          <section className={styles.panel} data-tone={tone}>
+            <div className={styles.header}>
+              <div className={styles.originRow}>
+                <span className={styles.statusDot} aria-hidden="true" />
+                <span>{origin}</span>
+              </div>
+              <h1 className={styles.title}>
+                {isMismatch ? "Saved token rejected" : "Connect to remote hub"}
+              </h1>
+              <p className={styles.lead}>
+                {isMismatch
+                  ? "The token stored in this browser does not match this Vael hub. Paste the current bearer token from the server to reconnect."
+                  : "This hub is bound to a non-loopback address and requires a bearer token. The token stays in this browser only and is never placed in URLs."}
+              </p>
+            </div>
+
+            <form className={styles.form} onSubmit={handleSubmit}>
+              <label htmlFor="vael-hub-token-input" className={styles.fieldLabel}>
+                Bearer token
+              </label>
+              <div className={styles.inputWrap}>
+                <input
+                  ref={inputRef}
+                  id="vael-hub-token-input"
+                  className={styles.tokenInput}
+                  type={revealed ? "text" : "password"}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="vael_tok_..."
+                  value={token}
+                  onChange={(e) => {
+                    setToken(e.target.value);
+                    if (error) setError(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className={styles.revealBtn}
+                  aria-label={revealed ? "Hide token" : "Show token"}
+                  onClick={() => setRevealed((v) => !v)}
+                >
+                  {revealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+
+              {error && (
+                <p className={styles.errorText} role="alert">
+                  {error}
+                </p>
+              )}
+
+              <div className={styles.actions}>
+                <button
+                  type="submit"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={submitting || !token.trim()}
+                >
+                  {verified ? (
+                    <>
+                      <Check size={14} /> Connected
+                    </>
+                  ) : submitting ? (
+                    "Verifying..."
+                  ) : (
+                    "Verify and connect"
+                  )}
+                </button>
+
+                {isMismatch && (
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    onClick={() => {
+                      clearSavedHubToken();
+                      setError(null);
+                    }}
+                  >
+                    Clear saved token
+                  </button>
+                )}
+              </div>
+            </form>
+          </section>
+
+          <section className={styles.guide}>
+            <h2 className={styles.guideTitle}>Where to find the token</h2>
+            <p className={styles.guideText}>
+              On the machine running <span className={styles.inlineCode}>vaeld</span>, read the
+              generated token file or run the CLI helper:
+            </p>
+            <div className={styles.cmdRow}>
+              <pre className={styles.cmdCode}>{catCmd}</pre>
+              <button
+                type="button"
+                className={ui.btn}
+                onClick={() => void copyCommand("cat", catCmd)}
+              >
+                {copiedCmd === "cat" ? <Check size={13} /> : <Copy size={13} />}
+                {copiedCmd === "cat" ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <div className={styles.cmdRow}>
+              <pre className={styles.cmdCode}>{cliCmd}</pre>
+              <button
+                type="button"
+                className={ui.btn}
+                onClick={() => void copyCommand("cli", cliCmd)}
+              >
+                {copiedCmd === "cli" ? <Check size={13} /> : <Copy size={13} />}
+                {copiedCmd === "cli" ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <p className={styles.guideText}>
+              You can also check the <span className={styles.inlineCode}>vaeld</span> startup log
+              for <span className={styles.inlineCode}>[vaeld security]</span>.
+            </p>
+
+            <details className={styles.disclosure}>
+              <summary>Started with VAEL_AUTH_TOKEN, --token, or a custom data directory?</summary>
+              <div className={styles.disclosureBody}>
+                <span>
+                  When <span className={styles.inlineCode}>VAEL_AUTH_TOKEN</span> or{" "}
+                  <span className={styles.inlineCode}>--token</span> was passed on startup, paste
+                  that exact value above.
+                </span>
+                <span>
+                  If you used <span className={styles.inlineCode}>--data-dir &lt;path&gt;</span>,
+                  the generated file is stored at{" "}
+                  <span className={styles.inlineCode}>&lt;path&gt;/auth.token</span>.
+                </span>
+                <span>
+                  To pair a remote execution machine with this hub, run:{" "}
+                  <span className={styles.inlineCode}>
+                    vael node join {origin} --token &lt;token&gt;
+                  </span>
+                </span>
+              </div>
+            </details>
+          </section>
+        </div>
+      </main>
+    </div>
+  );
+}

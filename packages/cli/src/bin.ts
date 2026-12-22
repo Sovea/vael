@@ -1,16 +1,32 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import {
-  isPidAlive,
+  daemonConfigFilePath,
+  daemonLogFilePath,
+  readDaemonConfig,
   readDaemonPidFile,
+  readPersistedDaemonAuthToken,
   removeDaemonPidFile,
   resolveDaemonAuthToken,
   VaelControlPlane,
   VaelServer,
+  writeDaemonConfig,
   writeDaemonPidFile,
+  writePersistedDaemonAuthToken,
 } from "@vael/daemon";
-import { VaelNodeWsClient } from "@vael/node";
+import {
+  nodeConfigFilePath,
+  nodeLogFilePath,
+  readNodeConfig,
+  readNodePidFile,
+  removeNodeConfig,
+  removeNodePidFile,
+  VaelNodeWsClient,
+  writeNodeConfig,
+  writeNodePidFile,
+} from "@vael/node";
 import type {
   AgentCatalogEntry,
   DecisionRecord,
@@ -23,6 +39,170 @@ import type {
 import { slugify } from "@vael/shared";
 import { Command } from "commander";
 import { VaelHttpClient } from "./client.js";
+import {
+  cleanupManagedService,
+  getManagedStatus,
+  type ManagedServiceSpec,
+  restartManagedProcess,
+  startManagedProcess,
+  stopManagedProcess,
+  viewManagedLogs,
+} from "./runtime-manager.js";
+
+const require = createRequire(import.meta.url);
+const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), ".vael");
+const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), ".vael-node");
+
+function resolvePackageBinScript(pkgName: "@vael/daemon" | "@vael/node"): string {
+  const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
+  return path.join(path.dirname(pkgJsonPath), "dist", "bin.js");
+}
+
+function buildDaemonServiceSpec(dataDir: string): ManagedServiceSpec {
+  const resolved = path.resolve(dataDir);
+  return {
+    kind: "daemon",
+    description: "Vael Control Plane Daemon",
+    systemdUnit: "vaeld.service",
+    launchdLabel: "io.vael.daemon",
+    defaultDataDir: DEFAULT_DAEMON_DATA_DIR,
+    dataDir: resolved,
+    entryScript: resolvePackageBinScript("@vael/daemon"),
+    logPath: daemonLogFilePath(resolved),
+    readPid: async () => (await readDaemonPidFile(resolved))?.pid ?? null,
+    clearPid: () => removeDaemonPidFile(resolved),
+  };
+}
+
+function buildNodeServiceSpec(dataDir: string): ManagedServiceSpec {
+  const resolved = path.resolve(dataDir);
+  return {
+    kind: "node",
+    description: "Vael Remote Execution Node",
+    systemdUnit: "vael-node.service",
+    launchdLabel: "io.vael.node",
+    defaultDataDir: DEFAULT_NODE_DATA_DIR,
+    dataDir: resolved,
+    entryScript: resolvePackageBinScript("@vael/node"),
+    logPath: nodeLogFilePath(resolved),
+    readPid: async () => (await readNodePidFile(resolved))?.pid ?? null,
+    clearPid: () => removeNodePidFile(resolved),
+  };
+}
+
+function normalizeHubWsUrl(hubUrl: string): string {
+  const wsBase = hubUrl
+    .replace(/^http:\/\//i, "ws://")
+    .replace(/^https:\/\//i, "wss://")
+    .replace(/\/+$/, "");
+  return wsBase.endsWith("/ws/node") ? wsBase : `${wsBase}/ws/node`;
+}
+
+function wsUrlToHttpBase(wsUrl: string): string {
+  return wsUrl
+    .replace(/^ws:\/\//i, "http://")
+    .replace(/^wss:\/\//i, "https://")
+    .replace(/\/ws\/node\/?$/i, "")
+    .replace(/\/+$/, "");
+}
+
+function daemonProbeUrl(host: string, port: number): string {
+  const probeHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
+  return `http://${probeHost}:${port}`;
+}
+
+async function fetchDaemonHealth(baseUrl: string): Promise<{
+  ok: boolean;
+  mode?: string;
+  onlineNodes?: number;
+  activeRuns?: number;
+} | null> {
+  try {
+    const res = await fetch(`${baseUrl}/health`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      ok: boolean;
+      mode?: string;
+      onlineNodes?: number;
+      activeRuns?: number;
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDaemonAuthStatus(
+  baseUrl: string,
+): Promise<{ authRequired: boolean; authenticated: boolean } | null> {
+  try {
+    const res = await fetch(`${baseUrl}/api/auth/status`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as { authRequired: boolean; authenticated: boolean };
+  } catch {
+    return null;
+  }
+}
+
+async function preflightHubAuth(hubHttpBase: string, token?: string): Promise<void> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${hubHttpBase}/api/auth/status`, {
+      headers,
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Cannot reach Vael hub at ${hubHttpBase} (${detail}). Confirm vaeld is running and reachable from this machine.`,
+    );
+  }
+  if (!res.ok) {
+    // Older hub without /api/auth/status — fall back cleanly and let WS handshake validate
+    return;
+  }
+  const status = (await res.json()) as { authRequired?: boolean; authenticated?: boolean };
+  if (status.authRequired && !status.authenticated) {
+    if (!token) {
+      throw new Error(
+        [
+          `Hub ${hubHttpBase} requires a bearer token (HTTP 401).`,
+          "Pass --token <token> (or set VAEL_AUTH_TOKEN).",
+          "On the hub machine, retrieve it with: vael daemon token  (or: cat ~/.vael/auth.token)",
+        ].join("\n"),
+      );
+    }
+    throw new Error(
+      [
+        `Authentication failed (HTTP 401): the provided bearer token does not match ${hubHttpBase}.`,
+        "Verify the current token on the hub machine with: vael daemon token  (or: cat ~/.vael/auth.token)",
+      ].join("\n"),
+    );
+  }
+}
+
+async function isNodeOnlineOnHub(
+  hubHttpBase: string,
+  nodeId: string,
+  token?: string,
+): Promise<boolean> {
+  try {
+    const client = new VaelHttpClient({ baseUrl: hubHttpBase, authToken: token });
+    const { nodes } = await client.request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
+    return nodes.some((n) => n.id === nodeId && n.status === "online");
+  } catch {
+    return false;
+  }
+}
 
 function createProgram(): Command {
   const program = new Command();
@@ -52,103 +232,339 @@ function createProgram(): Command {
   const daemonCmd = program.command("daemon").description("Manage the local vaeld control plane");
   daemonCmd
     .command("start")
-    .description("Start vaeld in the foreground")
-    .option("--host <host>", "Bind host", process.env.VAEL_HOST ?? "127.0.0.1")
-    .option("--port <port>", "Bind port", process.env.VAEL_PORT ?? "7420")
+    .description(
+      "Start vaeld persistently in the background (uses systemd --user / launchd when available, or detached daemon)",
+    )
+    .option("--host <host>", "Bind host", process.env.VAEL_HOST)
+    .option("--port <port>", "Bind port", process.env.VAEL_PORT)
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .option("--token <token>", "Explicit bearer token (persisted to auth.token 0600)")
+    .option("--no-local-node", "Run hub-only without an embedded local execution node")
+    .option(
+      "--reattach-grace-ms <ms>",
+      "Grace window for remote node reattach after hub restart",
+      process.env.VAEL_REATTACH_GRACE_MS,
     )
     .option(
       "--allow-insecure-no-auth",
       "Allow unauthenticated binding on non-loopback hosts",
       false,
     )
+    .option(
+      "--foreground",
+      "Stay attached in the foreground instead of running in background",
+      false,
+    )
+    .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
     .action(
-      async (opts: {
-        host: string;
-        port: string;
-        dataDir: string;
-        allowInsecureNoAuth: boolean;
-      }) => {
+      async (
+        opts: {
+          host?: string;
+          port?: string;
+          dataDir: string;
+          token?: string;
+          localNode: boolean;
+          reattachGraceMs?: string;
+          allowInsecureNoAuth: boolean;
+          foreground: boolean;
+          autostart: boolean;
+        },
+        cmd: Command,
+      ) => {
         const globalOpts = program.opts<{ token?: string }>();
-        const auth = await resolveDaemonAuthToken({
-          host: opts.host,
-          dataDir: opts.dataDir,
-          explicitToken: globalOpts.token,
-          allowInsecureNoAuth: opts.allowInsecureNoAuth,
-        });
-        const cp = new VaelControlPlane({ dataDir: opts.dataDir });
-        const server = new VaelServer(cp, {
-          host: opts.host,
-          port: Number(opts.port),
-          authToken: auth.token,
-        });
-        const bound = await server.start();
-        await writeDaemonPidFile(opts.dataDir, {
-          pid: process.pid,
-          host: bound.host,
-          port: bound.port,
-          url: bound.url,
-          startedAt: Date.now(),
-        });
-        console.log(`vaeld listening on ${bound.url} (ws: ${bound.wsUrl})`);
-        console.log(`dataDir: ${opts.dataDir}`);
-        if (auth.source === "generated" || auth.source === "persisted") {
-          console.log(`Auth token (${auth.source}, required for non-loopback bind): ${auth.token}`);
-          if (auth.tokenFilePath) {
-            console.log(`Token file: ${auth.tokenFilePath}`);
-          }
+        const prev = await readDaemonConfig(opts.dataDir);
+        const host = opts.host ?? prev?.host ?? "127.0.0.1";
+        const port = opts.port ? Number(opts.port) : (prev?.port ?? 7420);
+        const localNodeFromCli = cmd.getOptionValueSource("localNode") === "cli";
+        const noLocalNode = localNodeFromCli
+          ? !opts.localNode
+          : (prev?.noLocalNode ?? process.env.VAEL_NO_LOCAL_NODE === "1");
+        const allowInsecureFromCli = cmd.getOptionValueSource("allowInsecureNoAuth") === "cli";
+        const allowInsecureNoAuth = allowInsecureFromCli
+          ? opts.allowInsecureNoAuth
+          : (prev?.allowInsecureNoAuth ?? false);
+        const explicitToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
+        const requireAuth =
+          (Boolean(explicitToken) || Boolean(prev?.requireAuth)) && !allowInsecureNoAuth;
+        const reattachGraceMs = opts.reattachGraceMs
+          ? Number(opts.reattachGraceMs)
+          : prev?.reattachGraceMs;
+
+        if (explicitToken && !allowInsecureNoAuth) {
+          await writePersistedDaemonAuthToken(opts.dataDir, explicitToken);
         }
 
-        const shutdown = async () => {
-          await removeDaemonPidFile(opts.dataDir, process.pid);
-          await server.stop();
-          process.exit(0);
-        };
-        process.on("SIGINT", () => void shutdown());
-        process.on("SIGTERM", () => void shutdown());
+        const auth = await resolveDaemonAuthToken({
+          host,
+          dataDir: opts.dataDir,
+          explicitToken,
+          allowInsecureNoAuth,
+          requireAuth,
+        });
+
+        const configPath = await writeDaemonConfig(opts.dataDir, {
+          host,
+          port,
+          noLocalNode,
+          allowInsecureNoAuth,
+          requireAuth,
+          reattachGraceMs:
+            reattachGraceMs && Number.isFinite(reattachGraceMs) ? reattachGraceMs : undefined,
+          updatedAt: Date.now(),
+        });
+
+        if (opts.foreground) {
+          const spec = buildDaemonServiceSpec(opts.dataDir);
+          await stopManagedProcess(spec);
+
+          const cp = new VaelControlPlane({
+            dataDir: opts.dataDir,
+            disableLocalNode: noLocalNode,
+            reattachGraceMs:
+              reattachGraceMs && Number.isFinite(reattachGraceMs) ? reattachGraceMs : undefined,
+          });
+          const server = new VaelServer(cp, {
+            host,
+            port,
+            authToken: auth.token,
+          });
+          const bound = await server.start();
+          await writeDaemonPidFile(opts.dataDir, {
+            pid: process.pid,
+            host: bound.host,
+            port: bound.port,
+            url: bound.url,
+            startedAt: Date.now(),
+          });
+          console.log(`vaeld listening on ${bound.url} (ws: ${bound.wsUrl}) [foreground]`);
+          console.log(`dataDir: ${opts.dataDir}`);
+          if (auth.token) {
+            console.log(`Auth token (${auth.source}): ${auth.token}`);
+            if (auth.tokenFilePath) {
+              console.log(`Token file: ${auth.tokenFilePath}`);
+            }
+          }
+
+          const shutdown = async () => {
+            await removeDaemonPidFile(opts.dataDir, process.pid);
+            await server.stop();
+            process.exit(0);
+          };
+          process.on("SIGINT", () => void shutdown());
+          process.on("SIGTERM", () => void shutdown());
+          return;
+        }
+
+        const spec = buildDaemonServiceSpec(opts.dataDir);
+        const probeBase = daemonProbeUrl(host, port);
+        const started = await startManagedProcess(spec, {
+          autostart: opts.autostart,
+          waitReady: async () => Boolean((await fetchDaemonHealth(probeBase))?.ok),
+        });
+
+        const pidInfo = await readDaemonPidFile(opts.dataDir);
+        const displayUrl = pidInfo?.url ?? `http://${host}:${port}`;
+        printOutput(
+          {
+            started: true,
+            ready: started.ready,
+            backend: started.backend,
+            pid: started.pid,
+            autostart: started.autostart,
+            url: displayUrl,
+            authRequired: Boolean(auth.token),
+            authSource: auth.source,
+            configPath,
+            logPath: started.logPath,
+            serviceFilePath: started.serviceFilePath,
+            lingerWarning: started.lingerWarning,
+          },
+          () => {
+            console.log(
+              `vaeld started on ${displayUrl} (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — healthy" : " — starting..."}`,
+            );
+            if (auth.token) {
+              console.log(
+                `Auth protected (${auth.source}): run 'vael daemon token' or read ${auth.tokenFilePath ?? path.join(opts.dataDir, "auth.token")}`,
+              );
+            }
+            console.log(`Logs: ${started.logPath}`);
+            if (started.lingerWarning) {
+              console.log(`Note: ${started.lingerWarning}`);
+            }
+          },
+        );
       },
     );
 
   daemonCmd
     .command("status")
-    .description("Check local vaeld daemon status")
+    .description("Check local vaeld daemon status, supervisor backend, and health")
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
-      const info = await readDaemonPidFile(opts.dataDir);
-      const running = info ? isPidAlive(info.pid) : false;
-      printOutput({ running, info }, () => {
-        if (running && info) {
-          console.log(`vaeld is running (pid=${info.pid}, url=${info.url})`);
-        } else {
-          console.log("vaeld is not running.");
-        }
-      });
+      const spec = buildDaemonServiceSpec(opts.dataDir);
+      const [status, pidInfo, cfg] = await Promise.all([
+        getManagedStatus(spec),
+        readDaemonPidFile(opts.dataDir),
+        readDaemonConfig(opts.dataDir),
+      ]);
+      const probeBase = pidInfo
+        ? daemonProbeUrl(pidInfo.host, pidInfo.port)
+        : cfg
+          ? daemonProbeUrl(cfg.host, cfg.port)
+          : "http://127.0.0.1:7420";
+      const [health, authStatus] = status.running
+        ? await Promise.all([fetchDaemonHealth(probeBase), fetchDaemonAuthStatus(probeBase)])
+        : [null, null];
+
+      const url = pidInfo?.url ?? (cfg ? `http://${cfg.host}:${cfg.port}` : null);
+      printOutput(
+        {
+          running: status.running,
+          backend: status.backend,
+          pid: status.pid,
+          autostart: status.autostart,
+          url,
+          health,
+          authRequired: authStatus?.authRequired ?? null,
+          configPath: daemonConfigFilePath(opts.dataDir),
+          logPath: status.logPath,
+          serviceFilePath: status.serviceFilePath,
+          lingerWarning: status.lingerWarning,
+        },
+        () => {
+          if (status.running) {
+            const authLabel =
+              authStatus?.authRequired === true
+                ? "token protected"
+                : authStatus?.authRequired === false
+                  ? "local open"
+                  : "unknown";
+            const healthLabel = health?.ok
+              ? `healthy (${health.onlineNodes ?? 0} online node(s), ${health.activeRuns ?? 0} active run(s))`
+              : "not responding to /health";
+            console.log(
+              `vaeld is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+            );
+            if (url) console.log(`URL:    ${url} (${authLabel})`);
+            console.log(`Health: ${healthLabel}`);
+            console.log(`Logs:   ${status.logPath}`);
+            if (status.lingerWarning) {
+              console.log(`Note:   ${status.lingerWarning}`);
+            }
+          } else {
+            console.log(
+              `vaeld is stopped${status.serviceInstalled ? ` (${status.backend} service installed)` : ""}. Run 'vael daemon start' to launch.`,
+            );
+          }
+        },
+      );
     });
 
   daemonCmd
     .command("stop")
-    .description("Stop the local vaeld daemon tracked in vaeld.pid")
+    .description("Stop the local vaeld daemon cleanly (handles OS service or background process)")
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael"),
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
-      const info = await readDaemonPidFile(opts.dataDir);
-      if (!info || !isPidAlive(info.pid)) {
-        await removeDaemonPidFile(opts.dataDir);
-        console.log("vaeld is not running.");
+      const spec = buildDaemonServiceSpec(opts.dataDir);
+      const res = await stopManagedProcess(spec);
+      printOutput(res, () => {
+        console.log(res.stopped ? `Stopped vaeld (${res.backend}).` : "vaeld is not running.");
+      });
+    });
+
+  daemonCmd
+    .command("restart")
+    .description("Restart the local vaeld daemon using its saved configuration")
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const spec = buildDaemonServiceSpec(opts.dataDir);
+      const cfg = await readDaemonConfig(opts.dataDir);
+      const probeBase = cfg ? daemonProbeUrl(cfg.host, cfg.port) : "http://127.0.0.1:7420";
+      const res = await restartManagedProcess(spec, {
+        waitReady: async () => Boolean((await fetchDaemonHealth(probeBase))?.ok),
+      });
+      printOutput({ restarted: true, ...res }, () => {
+        console.log(
+          `Restarted vaeld (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
+        );
+      });
+    });
+
+  daemonCmd
+    .command("logs")
+    .description("Show or follow local vaeld daemon logs")
+    .option("-n, --lines <n>", "Number of trailing lines to print", "80")
+    .option("-f, --follow", "Stream log output continuously", false)
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
+      const spec = buildDaemonServiceSpec(opts.dataDir);
+      await viewManagedLogs(spec, { lines: Number(opts.lines) || 80, follow: opts.follow });
+    });
+
+  daemonCmd
+    .command("token")
+    .description("Print the bearer token used by this vaeld hub for remote browser & node access")
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const envToken = process.env.VAEL_AUTH_TOKEN?.trim();
+      const persisted = await readPersistedDaemonAuthToken(opts.dataDir);
+      if (envToken) {
+        printOutput({ token: envToken, source: "env", tokenFilePath: null }, () => {
+          console.log(envToken);
+        });
         return;
       }
-      process.kill(info.pid, "SIGTERM");
-      console.log(`Sent SIGTERM to vaeld (pid=${info.pid}).`);
+      if (persisted) {
+        printOutput(
+          { token: persisted.token, source: "persisted", tokenFilePath: persisted.tokenFilePath },
+          () => {
+            console.log(persisted.token);
+          },
+        );
+        return;
+      }
+      const info = await readDaemonPidFile(opts.dataDir);
+      printOutput(
+        {
+          token: null,
+          source: "none",
+          tokenFilePath: path.join(opts.dataDir, "auth.token"),
+          runningHost: info?.host ?? null,
+        },
+        () => {
+          console.log(
+            `No auth token file found at ${path.join(opts.dataDir, "auth.token")}.` +
+              (info
+                ? ` vaeld is currently bound to ${info.host}:${info.port}.`
+                : " A token is generated automatically when vaeld binds to a non-loopback host (e.g. --host 0.0.0.0)."),
+          );
+        },
+      );
     });
 
   // --- health ---
@@ -287,56 +703,380 @@ function createProgram(): Command {
 
   nodeCmd
     .command("join <hubUrl>")
-    .description("Join this machine as an outbound WebSocket execution node (NAT-friendly)")
+    .description(
+      "Pair this machine with a Vael hub and run it persistently (uses systemd --user / launchd when available, or detached daemon)",
+    )
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
     .option("--ssh-host <host>", "Optional SSH host alias for remote IDE open")
+    .option("--token <token>", "Hub bearer token (overrides VAEL_AUTH_TOKEN)")
+    .option(
+      "--foreground",
+      "Stay attached in the foreground instead of running in background",
+      false,
+    )
+    .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? path.join(os.homedir(), ".vael-node"),
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
       async (
         hubUrl: string,
-        opts: { id?: string; name: string; tags: string; sshHost?: string; dataDir: string },
+        opts: {
+          id?: string;
+          name: string;
+          tags: string;
+          sshHost?: string;
+          token?: string;
+          foreground: boolean;
+          autostart: boolean;
+          dataDir: string;
+        },
       ) => {
         const globalOpts = program.opts<{ token?: string }>();
-        const wsBase = hubUrl
-          .replace(/^http:\/\//i, "ws://")
-          .replace(/^https:\/\//i, "wss://")
-          .replace(/\/+$/, "");
-        const hubWsUrl = wsBase.endsWith("/ws/node") ? wsBase : `${wsBase}/ws/node`;
+        const effectiveToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
+        const hubWsUrl = normalizeHubWsUrl(hubUrl);
+        const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
         const nodeId = opts.id ?? `node_${slugify(opts.name)}`;
         const tags = opts.tags
           .split(",")
           .map((t) => t.trim())
           .filter(Boolean);
 
-        const client = new VaelNodeWsClient({
+        await preflightHubAuth(hubHttpBase, effectiveToken);
+
+        const configPath = await writeNodeConfig(opts.dataDir, {
+          hubWsUrl,
           nodeId,
           name: opts.name,
-          dataDir: opts.dataDir,
-          sshHost: opts.sshHost ?? null,
           tags,
-          hubWsUrl,
-          authToken: globalOpts.token,
+          sshHost: opts.sshHost ?? null,
+          authToken: effectiveToken,
+          updatedAt: Date.now(),
         });
 
-        await client.connect();
-        console.log(
-          `Joined vaeld hub at ${hubWsUrl} as ${nodeId} (${opts.name}) [tags: ${tags.join(",")}]`,
-        );
+        const spec = buildNodeServiceSpec(opts.dataDir);
 
+        if (opts.foreground) {
+          await stopManagedProcess(spec);
+          await writeNodePidFile(opts.dataDir, {
+            pid: process.pid,
+            nodeId,
+            name: opts.name,
+            hubWsUrl,
+            dataDir: path.resolve(opts.dataDir),
+            startedAt: Date.now(),
+          });
+
+          const client = new VaelNodeWsClient({
+            nodeId,
+            name: opts.name,
+            dataDir: opts.dataDir,
+            sshHost: opts.sshHost ?? null,
+            tags,
+            hubWsUrl,
+            authToken: effectiveToken,
+            autoReconnect: true,
+            keepProcessAlive: true,
+          });
+
+          await client.connect();
+          console.log(
+            `Joined vaeld hub at ${hubWsUrl} as ${nodeId} (${opts.name}) [tags: ${tags.join(",")}] (foreground)`,
+          );
+          console.log(`Config saved: ${configPath} (0600)`);
+
+          const shutdown = async () => {
+            await client.disconnect();
+            await removeNodePidFile(opts.dataDir, process.pid);
+            process.exit(0);
+          };
+          process.on("SIGINT", () => void shutdown());
+          process.on("SIGTERM", () => void shutdown());
+          return;
+        }
+
+        const started = await startManagedProcess(spec, {
+          autostart: opts.autostart,
+          waitReady: () => isNodeOnlineOnHub(hubHttpBase, nodeId, effectiveToken),
+        });
+        printOutput(
+          {
+            joined: true,
+            backend: started.backend,
+            autostart: started.autostart,
+            confirmedOnline: started.ready,
+            pid: started.pid,
+            nodeId,
+            name: opts.name,
+            hubWsUrl,
+            configPath,
+            logPath: started.logPath,
+            serviceFilePath: started.serviceFilePath,
+            lingerWarning: started.lingerWarning,
+          },
+          () => {
+            console.log(
+              `Joined ${hubWsUrl} as ${nodeId} (${opts.name}) (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — online" : " — connecting..."}`,
+            );
+            console.log(`Config: ${configPath} (0600)`);
+            console.log(`Logs:   ${started.logPath}`);
+            if (started.lingerWarning) {
+              console.log(`Note:   ${started.lingerWarning}`);
+            }
+            console.log(
+              "Manage with: vael node status | vael node logs | vael node stop | vael node leave",
+            );
+          },
+        );
+      },
+    );
+
+  nodeCmd
+    .command("start")
+    .description("Start the local execution node from saved ~/.vael-node/node.json")
+    .option("--foreground", "Run in foreground instead of background", false)
+    .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { foreground: boolean; autostart: boolean; dataDir: string }) => {
+      const cfg = await readNodeConfig(opts.dataDir);
+      if (!cfg) {
+        throw new Error(
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node join <hubUrl> --name <name>' first.`,
+        );
+      }
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      const hubHttpBase = wsUrlToHttpBase(cfg.hubWsUrl);
+
+      if (opts.foreground) {
+        await stopManagedProcess(spec);
+        await writeNodePidFile(opts.dataDir, {
+          pid: process.pid,
+          nodeId: cfg.nodeId,
+          name: cfg.name,
+          hubWsUrl: cfg.hubWsUrl,
+          dataDir: path.resolve(opts.dataDir),
+          startedAt: Date.now(),
+        });
+        const client = new VaelNodeWsClient({
+          nodeId: cfg.nodeId,
+          name: cfg.name,
+          dataDir: opts.dataDir,
+          sshHost: cfg.sshHost,
+          tags: cfg.tags,
+          hubWsUrl: cfg.hubWsUrl,
+          authToken: cfg.authToken,
+          autoReconnect: true,
+          keepProcessAlive: true,
+        });
+        await client.connect();
+        console.log(`vael-node running in foreground (${cfg.nodeId} -> ${cfg.hubWsUrl})`);
         const shutdown = async () => {
           await client.disconnect();
+          await removeNodePidFile(opts.dataDir, process.pid);
           process.exit(0);
         };
         process.on("SIGINT", () => void shutdown());
         process.on("SIGTERM", () => void shutdown());
-      },
-    );
+        return;
+      }
+
+      const started = await startManagedProcess(spec, {
+        autostart: opts.autostart,
+        waitReady: () => isNodeOnlineOnHub(hubHttpBase, cfg.nodeId, cfg.authToken),
+      });
+      printOutput(
+        {
+          started: true,
+          backend: started.backend,
+          autostart: started.autostart,
+          pid: started.pid,
+          nodeId: cfg.nodeId,
+          hubWsUrl: cfg.hubWsUrl,
+          logPath: started.logPath,
+          confirmedOnline: started.ready,
+          serviceFilePath: started.serviceFilePath,
+          lingerWarning: started.lingerWarning,
+        },
+        () => {
+          console.log(
+            `Started vael-node (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, hub=${cfg.hubWsUrl})${started.ready ? " — online" : " — connecting..."}`,
+          );
+          console.log(`Logs: ${started.logPath}`);
+          if (started.lingerWarning) {
+            console.log(`Note: ${started.lingerWarning}`);
+          }
+        },
+      );
+    });
+
+  nodeCmd
+    .command("status")
+    .description("Show local vael-node status, supervisor backend, and saved hub pairing")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      const [status, cfg, pidInfo] = await Promise.all([
+        getManagedStatus(spec),
+        readNodeConfig(opts.dataDir),
+        readNodePidFile(opts.dataDir),
+      ]);
+      const configPath = nodeConfigFilePath(opts.dataDir);
+      const hubWsUrl = cfg?.hubWsUrl ?? pidInfo?.hubWsUrl ?? null;
+      const nodeId = cfg?.nodeId ?? pidInfo?.nodeId ?? null;
+      const hubOnline =
+        status.running && hubWsUrl && nodeId
+          ? await isNodeOnlineOnHub(wsUrlToHttpBase(hubWsUrl), nodeId, cfg?.authToken)
+          : null;
+
+      printOutput(
+        {
+          running: status.running,
+          backend: status.backend,
+          pid: status.pid,
+          autostart: status.autostart,
+          configured: Boolean(cfg),
+          nodeId,
+          name: cfg?.name ?? pidInfo?.name ?? null,
+          hubWsUrl,
+          hubOnline,
+          hasAuthToken: Boolean(cfg?.authToken),
+          configPath,
+          logPath: status.logPath,
+          serviceFilePath: status.serviceFilePath,
+          lingerWarning: status.lingerWarning,
+        },
+        () => {
+          if (status.running) {
+            console.log(
+              `vael-node is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+            );
+            if (nodeId && hubWsUrl) {
+              console.log(
+                `Node:   ${nodeId} -> ${hubWsUrl}${hubOnline === true ? " (online on hub)" : hubOnline === false ? " (connecting)" : ""}`,
+              );
+            }
+            console.log(`Logs:   ${status.logPath}`);
+            if (status.lingerWarning) {
+              console.log(`Note:   ${status.lingerWarning}`);
+            }
+          } else if (cfg) {
+            console.log(
+              `vael-node is stopped (configured for ${cfg.nodeId} -> ${cfg.hubWsUrl}). Run 'vael node start' to reconnect.`,
+            );
+          } else {
+            console.log("vael-node is not configured. Run 'vael node join <hubUrl>' to connect.");
+          }
+        },
+      );
+    });
+
+  nodeCmd
+    .command("stop")
+    .description("Stop the local execution node cleanly (handles OS service or background process)")
+    .option("--drain", "Drain active runs gracefully (SIGUSR1) before exiting", false)
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { drain: boolean; dataDir: string }) => {
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      const res = await stopManagedProcess(spec, { drain: opts.drain });
+      printOutput(res, () => {
+        if (res.drained) {
+          console.log(
+            `Sent drain signal (SIGUSR1) to vael-node (${res.backend}); it will exit once active runs finish.`,
+          );
+        } else {
+          console.log(
+            res.stopped ? `Stopped vael-node (${res.backend}).` : "vael-node is not running.",
+          );
+        }
+      });
+    });
+
+  nodeCmd
+    .command("restart")
+    .description("Restart the local execution node")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const cfg = await readNodeConfig(opts.dataDir);
+      if (!cfg) {
+        throw new Error(
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node join <hubUrl> --name <name>' first.`,
+        );
+      }
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      const hubHttpBase = wsUrlToHttpBase(cfg.hubWsUrl);
+      const res = await restartManagedProcess(spec, {
+        waitReady: () => isNodeOnlineOnHub(hubHttpBase, cfg.nodeId, cfg.authToken),
+      });
+      printOutput({ restarted: true, ...res }, () => {
+        console.log(
+          `Restarted vael-node (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — online" : " — connecting..."}`,
+        );
+      });
+    });
+
+  nodeCmd
+    .command("logs")
+    .description("Show or follow local vael-node logs")
+    .option("-n, --lines <n>", "Number of trailing lines to print", "80")
+    .option("-f, --follow", "Stream log output continuously", false)
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      await viewManagedLogs(spec, { lines: Number(opts.lines) || 80, follow: opts.follow });
+    });
+
+  nodeCmd
+    .command("leave")
+    .description("Stop local vael-node, remove any managed OS service, and delete saved pairing")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(async (opts: { dataDir: string }) => {
+      const spec = buildNodeServiceSpec(opts.dataDir);
+      const cleaned = await cleanupManagedService(spec);
+      await removeNodeConfig(opts.dataDir);
+      printOutput(
+        {
+          left: true,
+          stopped: cleaned.stopped,
+          removedServiceFile: cleaned.removedServiceFile,
+        },
+        () => {
+          console.log(
+            `Removed local node pairing (${nodeConfigFilePath(opts.dataDir)})${cleaned.stopped ? " and stopped vael-node" : ""}.`,
+          );
+          if (cleaned.removedServiceFile) {
+            console.log(`Removed OS service unit: ${cleaned.removedServiceFile}`);
+          }
+        },
+      );
+    });
 
   // --- repo ---
   const repoCmd = program.command("repo").description("Manage local & remote repository registry");

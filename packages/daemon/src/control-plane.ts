@@ -370,6 +370,14 @@ export class VaelControlPlane {
     return this.services.agents.setupAgent(agentId, nodeId);
   }
 
+  cancelAgentSetup(agentId: string, nodeId?: string): Promise<{ cancelled: boolean }> {
+    return this.services.agents.cancelAgentSetup(agentId, nodeId);
+  }
+
+  listActiveAgentSetupProgress(nodeId?: string) {
+    return this.services.agents.listActiveSetupProgress(nodeId);
+  }
+
   startAgentAuth(agentId: string, input: StartAgentAuthInput): Promise<AuthSessionState> {
     return this.services.agents.startAgentAuth(agentId, input);
   }

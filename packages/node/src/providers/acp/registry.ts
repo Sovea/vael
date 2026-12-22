@@ -146,6 +146,25 @@ export function currentAcpPlatformKey(): string {
   return `${osPart}-${archPart}`;
 }
 
+export interface AcpDownloadTimeouts {
+  /** Max time to wait for initial HTTP response headers (default: 30_000ms). */
+  connectTimeoutMs?: number;
+  /** Idle duration before marking a download as stalled and showing countdown (default: 5_000ms). */
+  stallGraceMs?: number;
+  /** Max time with zero forward byte progress before aborting download (default: 45_000ms). */
+  stallTimeoutMs?: number;
+  /** Timeout for archive extraction commands (default: 120_000ms). */
+  extractTimeoutMs?: number;
+  /** Watchdog polling interval during streaming download (default: 1_000ms). */
+  stallCheckIntervalMs?: number;
+}
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_STALL_GRACE_MS = 5_000;
+const DEFAULT_STALL_TIMEOUT_MS = 45_000;
+const DEFAULT_EXTRACT_TIMEOUT_MS = 120_000;
+const DEFAULT_STALL_CHECK_INTERVAL_MS = 1_000;
+
 export class AcpRegistryManager {
   private readonly agentsDir: string;
   private readonly binDir: string;
@@ -154,11 +173,21 @@ export class AcpRegistryManager {
   private readonly registryUrl: string;
   private readonly cacheTtlMs: number;
   private readonly enableMockAgent: boolean;
+  private readonly connectTimeoutMs: number;
+  private readonly stallGraceMs: number;
+  private readonly stallTimeoutMs: number;
+  private readonly extractTimeoutMs: number;
+  private readonly stallCheckIntervalMs: number;
   private memoryCache: { fetchedAt: number; doc: AcpRegistryDocument } | null = null;
 
   constructor(
     dataDir: string,
-    options: { registryUrl?: string; cacheTtlMs?: number; enableMockAgent?: boolean } = {},
+    options: {
+      registryUrl?: string;
+      cacheTtlMs?: number;
+      enableMockAgent?: boolean;
+      downloadTimeouts?: AcpDownloadTimeouts;
+    } = {},
   ) {
     this.agentsDir = path.join(path.resolve(dataDir), "agents");
     this.binDir = path.join(this.agentsDir, "bin");
@@ -167,6 +196,14 @@ export class AcpRegistryManager {
     this.registryUrl = options.registryUrl ?? OFFICIAL_ACP_REGISTRY_URL;
     this.cacheTtlMs = options.cacheTtlMs ?? 6 * 60 * 60 * 1000;
     this.enableMockAgent = Boolean(options.enableMockAgent);
+    this.connectTimeoutMs =
+      options.downloadTimeouts?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.stallGraceMs = options.downloadTimeouts?.stallGraceMs ?? DEFAULT_STALL_GRACE_MS;
+    this.stallTimeoutMs = options.downloadTimeouts?.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+    this.extractTimeoutMs =
+      options.downloadTimeouts?.extractTimeoutMs ?? DEFAULT_EXTRACT_TIMEOUT_MS;
+    this.stallCheckIntervalMs =
+      options.downloadTimeouts?.stallCheckIntervalMs ?? DEFAULT_STALL_CHECK_INTERVAL_MS;
   }
 
   private async loadCustomAgents(): Promise<AcpRegistryAgentRecord[]> {
@@ -380,11 +417,25 @@ export class AcpRegistryManager {
   async installBinaryAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentInstallResult> {
+    const externalSignal = options?.signal;
+    const assertNotCancelled = () => {
+      if (externalSignal?.aborted) {
+        throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
+          reason: "cancelled",
+          agentId,
+        });
+      }
+    };
+    assertNotCancelled();
+
     const [reg, custom] = await Promise.all([
       this.getRegistry({ refresh: true }),
       this.loadCustomAgents(),
     ]);
+    assertNotCancelled();
+
     const record = custom.find((a) => a.id === agentId) ?? reg.agents.find((a) => a.id === agentId);
     if (!record) {
       throw new VaelError("NOT_FOUND", `ACP agent '${agentId}' not found in registry`);
@@ -401,6 +452,7 @@ export class AcpRegistryManager {
           downloadedBytes: 0,
           totalBytes: null,
           percent: null,
+          cancellable: true,
         });
         await purgeNpxCacheForPackage(record.distribution.npx.package);
         onProgress?.({
@@ -410,6 +462,7 @@ export class AcpRegistryManager {
           downloadedBytes: 0,
           totalBytes: null,
           percent: 100,
+          cancellable: false,
         });
         return {
           agentId,
@@ -437,71 +490,250 @@ export class AcpRegistryManager {
     onProgress?.({
       agentId,
       stage: "downloading",
-      message: `Downloading ${record.name} v${record.version}...`,
+      message: `Downloading ${record.name} v${record.version}`,
+      detail: "Connecting to download server...",
       downloadedBytes: 0,
       totalBytes: null,
       percent: 0,
+      bytesPerSec: null,
+      stalled: false,
+      stallDeadlineAt: null,
+      cancellable: true,
     });
 
-    const res = await fetch(binEntry.archive, { signal: AbortSignal.timeout(180_000) });
-    if (!res.ok) {
-      throw new VaelError(
-        "INTERNAL_ERROR",
-        `Failed to download archive for '${agentId}': HTTP ${res.status}`,
-      );
+    const controller = new AbortController();
+    let abortReason: "connect_timeout" | "stall_timeout" | "cancelled" | null = null;
+    const onExternalAbort = () => {
+      abortReason = "cancelled";
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
     }
 
-    const contentLengthHeader = res.headers.get("content-length");
-    const totalBytes =
-      contentLengthHeader && Number.isFinite(Number(contentLengthHeader))
-        ? Number(contentLengthHeader)
-        : null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      abortReason = "connect_timeout";
+      controller.abort();
+    }, this.connectTimeoutMs);
+    connectTimer.unref();
+
+    let stallInterval: ReturnType<typeof setInterval> | null = null;
+    let downloadedBytes = 0;
+    let totalBytes: number | null = null;
+
+    const cleanupDownloadWatchers = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (stallInterval) {
+        clearInterval(stallInterval);
+        stallInterval = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    };
+
+    const raceWithAbort = <T>(promise: Promise<T>): Promise<T> => {
+      if (controller.signal.aborted) {
+        return Promise.reject(new Error("Download aborted"));
+      }
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new Error("Download aborted"));
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (val) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    };
 
     let archiveBytes: Buffer;
-    if (res.body) {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let downloadedBytes = 0;
-      let lastReportAt = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          downloadedBytes += value.byteLength;
-          const now = Date.now();
-          if (now - lastReportAt >= 150) {
-            lastReportAt = now;
-            const percent =
-              totalBytes && totalBytes > 0
-                ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
-                : null;
-            onProgress?.({
-              agentId,
-              stage: "downloading",
-              message: totalBytes
-                ? `Downloading ${record.name} (${fmtMb(downloadedBytes)} / ${fmtMb(totalBytes)})`
-                : `Downloading ${record.name} (${fmtMb(downloadedBytes)})`,
-              downloadedBytes,
-              totalBytes,
-              percent,
-            });
-          }
-        }
+    try {
+      const res = await fetch(binEntry.archive, { signal: controller.signal });
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
       }
-      archiveBytes = Buffer.concat(chunks);
-    } else {
-      archiveBytes = Buffer.from(await res.arrayBuffer());
+      if (!res.ok) {
+        throw new VaelError(
+          "INTERNAL_ERROR",
+          `Failed to download archive for '${agentId}': HTTP ${res.status}`,
+        );
+      }
+
+      const contentLengthHeader = res.headers.get("content-length");
+      totalBytes =
+        contentLengthHeader &&
+        Number.isFinite(Number(contentLengthHeader)) &&
+        Number(contentLengthHeader) > 0
+          ? Number(contentLengthHeader)
+          : null;
+
+      let lastProgressAt = Date.now();
+      let wasStalled = false;
+      const speedSamples: Array<{ at: number; bytes: number }> = [];
+
+      const computeBytesPerSec = (now: number): number | null => {
+        const cutoff = now - 3_000;
+        while (speedSamples.length > 0 && (speedSamples[0]?.at ?? 0) < cutoff) {
+          speedSamples.shift();
+        }
+        if (speedSamples.length === 0) return null;
+        let sum = 0;
+        for (const s of speedSamples) sum += s.bytes;
+        const spanMs = Math.max(250, now - (speedSamples[0]?.at ?? now));
+        return Math.round((sum / spanMs) * 1_000);
+      };
+
+      const computePercent = (): number | null =>
+        totalBytes && totalBytes > 0
+          ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+          : null;
+
+      // Stall watchdog: only counts down when zero forward bytes arrive.
+      stallInterval = setInterval(() => {
+        if (controller.signal.aborted) return;
+        const now = Date.now();
+        const idleMs = now - lastProgressAt;
+        if (idleMs >= this.stallTimeoutMs) {
+          abortReason = "stall_timeout";
+          controller.abort();
+          return;
+        }
+        if (idleMs >= this.stallGraceMs) {
+          wasStalled = true;
+          const remainingSec = Math.max(1, Math.ceil((this.stallTimeoutMs - idleMs) / 1_000));
+          onProgress?.({
+            agentId,
+            stage: "downloading",
+            message: `Transfer stalled — ${record.name} v${record.version}`,
+            detail: `No data received for ${Math.floor(idleMs / 1_000)}s · timing out in ${remainingSec}s unless transfer resumes`,
+            downloadedBytes,
+            totalBytes,
+            percent: computePercent(),
+            bytesPerSec: 0,
+            stalled: true,
+            stalledForMs: idleMs,
+            stallDeadlineAt: lastProgressAt + this.stallTimeoutMs,
+            cancellable: true,
+          });
+        }
+      }, this.stallCheckIntervalMs);
+      stallInterval.unref();
+
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let lastReportAt = 0;
+
+        try {
+          while (true) {
+            const { done, value } = await raceWithAbort(reader.read());
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              const now = Date.now();
+              chunks.push(value);
+              downloadedBytes += value.byteLength;
+              lastProgressAt = now;
+              speedSamples.push({ at: now, bytes: value.byteLength });
+              const recoveredFromStall = wasStalled;
+              wasStalled = false;
+
+              if (recoveredFromStall || now - lastReportAt >= 150) {
+                lastReportAt = now;
+                onProgress?.({
+                  agentId,
+                  stage: "downloading",
+                  message: `Downloading ${record.name} v${record.version}`,
+                  detail: null,
+                  downloadedBytes,
+                  totalBytes,
+                  percent: computePercent(),
+                  bytesPerSec: computeBytesPerSec(now),
+                  stalled: false,
+                  stalledForMs: 0,
+                  stallDeadlineAt: null,
+                  cancellable: true,
+                });
+              }
+            }
+          }
+        } finally {
+          void reader.cancel().catch(() => {});
+        }
+        archiveBytes = Buffer.concat(chunks);
+      } else {
+        archiveBytes = Buffer.from(await raceWithAbort(res.arrayBuffer()));
+        downloadedBytes = archiveBytes.byteLength;
+      }
+    } catch (err) {
+      cleanupDownloadWatchers();
+      if (abortReason === "cancelled" || externalSignal?.aborted) {
+        throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
+          reason: "cancelled",
+          agentId,
+        });
+      }
+      if (abortReason === "connect_timeout") {
+        throw new VaelError(
+          "INTERNAL_ERROR",
+          `Download timed out waiting for server response (${Math.round(this.connectTimeoutMs / 1_000)}s)`,
+          { reason: "connect_timeout", agentId },
+        );
+      }
+      if (abortReason === "stall_timeout") {
+        const atPos =
+          downloadedBytes > 0
+            ? ` at ${fmtMb(downloadedBytes)}${totalBytes ? ` / ${fmtMb(totalBytes)}` : ""}`
+            : "";
+        throw new VaelError(
+          "INTERNAL_ERROR",
+          `Download stalled — no data received for ${Math.round(this.stallTimeoutMs / 1_000)}s${atPos}`,
+          {
+            reason: "stall_timeout",
+            agentId,
+            downloadedBytes,
+            totalBytes,
+            stallTimeoutMs: this.stallTimeoutMs,
+          },
+        );
+      }
+      if (err instanceof VaelError) throw err;
+      throw new VaelError(
+        "INTERNAL_ERROR",
+        `Download failed for '${agentId}': ${err instanceof Error ? err.message : String(err)}`,
+        { agentId },
+      );
+    } finally {
+      cleanupDownloadWatchers();
     }
+
+    assertNotCancelled();
 
     onProgress?.({
       agentId,
       stage: "verifying",
-      message: `Verifying SHA-256 checksum (${fmtMb(archiveBytes.byteLength)})...`,
+      message: `Verifying SHA-256 checksum (${fmtMb(archiveBytes.byteLength)})`,
+      detail: null,
       downloadedBytes: archiveBytes.byteLength,
       totalBytes: totalBytes ?? archiveBytes.byteLength,
       percent: 100,
+      bytesPerSec: null,
+      stalled: false,
+      stallDeadlineAt: null,
+      cancellable: false,
     });
 
     // Verify SHA-256 checksum when provided by registry
@@ -518,13 +750,20 @@ export class AcpRegistryManager {
       sha256Verified = true;
     }
 
+    assertNotCancelled();
+
     onProgress?.({
       agentId,
       stage: "extracting",
-      message: `Extracting ${record.name} v${record.version}...`,
+      message: `Extracting ${record.name} v${record.version}`,
+      detail: null,
       downloadedBytes: archiveBytes.byteLength,
       totalBytes: totalBytes ?? archiveBytes.byteLength,
       percent: 100,
+      bytesPerSec: null,
+      stalled: false,
+      stallDeadlineAt: null,
+      cancellable: true,
     });
 
     await rm(installDir, { recursive: true, force: true });
@@ -537,21 +776,52 @@ export class AcpRegistryManager {
     );
     await writeFile(tmpArchivePath, archiveBytes);
 
+    // Emit gentle heartbeats during large archive extraction so remote-node RPC idle timers stay alive.
+    const extractHeartbeat = setInterval(() => {
+      onProgress?.({
+        agentId,
+        stage: "extracting",
+        message: `Extracting ${record.name} v${record.version}`,
+        detail: "Unpacking archive files...",
+        downloadedBytes: archiveBytes.byteLength,
+        totalBytes: totalBytes ?? archiveBytes.byteLength,
+        percent: 100,
+        bytesPerSec: null,
+        stalled: false,
+        stallDeadlineAt: null,
+        cancellable: true,
+      });
+    }, 3_000);
+    extractHeartbeat.unref();
+
     try {
       if (archiveLower.endsWith(".zip")) {
         await execFileAsync("unzip", ["-o", tmpArchivePath, "-d", installDir], {
-          timeout: 60_000,
+          timeout: this.extractTimeoutMs,
+          signal: externalSignal,
         });
       } else {
         await execFileAsync("tar", ["-xzf", tmpArchivePath, "-C", installDir], {
-          timeout: 60_000,
+          timeout: this.extractTimeoutMs,
+          signal: externalSignal,
         });
       }
+    } catch (err) {
+      await rm(installDir, { recursive: true, force: true }).catch(() => {});
+      if (externalSignal?.aborted) {
+        throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
+          reason: "cancelled",
+          agentId,
+        });
+      }
+      throw err;
     } finally {
+      clearInterval(extractHeartbeat);
       await rm(tmpArchivePath, { force: true });
     }
 
     if (!(await fileExists(binaryPath))) {
+      await rm(installDir, { recursive: true, force: true }).catch(() => {});
       throw new VaelError(
         "INTERNAL_ERROR",
         `Extracted archive for '${agentId}' did not contain expected binary '${binEntry.cmd}'`,

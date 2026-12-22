@@ -483,8 +483,15 @@ export interface CreateAcpConnectionOptions {
   onConnected?: (handle: AcpProcessHandle) => void;
   /** Optional timeout in milliseconds for the `initialize` handshake. */
   initializeTimeoutMs?: number;
+  /**
+   * When true, resets the `initializeTimeoutMs` deadline whenever stderr emits output
+   * (e.g. cold `npx` / `uvx` package download activity).
+   */
+  initializeResetOnStderr?: boolean;
   /** Optional error message when `initializeTimeoutMs` elapses. */
   initializeTimeoutMessage?: string;
+  /** Optional AbortSignal to cancel connection establishment immediately. */
+  signal?: AbortSignal;
   /** Optional custom VaelError message when the child process fails to spawn. */
   spawnErrorMessage?: string;
   /** Maximum stderr bytes retained in memory (defaults to ACP_STDERR_MAX_BYTES). */
@@ -590,8 +597,12 @@ export async function createAcpConnection(
   }
 
   const stderrBuffer = new BoundedStderrBuffer(options.maxStderrBytes ?? ACP_STDERR_MAX_BYTES);
+  let onInitActivity: (() => void) | null = null;
   const onStderrData = (chunk: Buffer) => {
     stderrBuffer.append(chunk);
+    if (chunk.byteLength > 0 && options.initializeResetOnStderr) {
+      onInitActivity?.();
+    }
     if (options.onStderr) {
       options.onStderr(chunk.toString("utf8"), stderrBuffer.toString());
     }
@@ -659,30 +670,55 @@ export async function createAcpConnection(
 
   const clientCapabilities = options.clientCapabilities ?? {};
   let initTimer: ReturnType<typeof setTimeout> | null = null;
+  let onAbortSignal: (() => void) | null = null;
   try {
+    if (options.signal?.aborted) {
+      throw new VaelError("INTERNAL_ERROR", "ACP connection cancelled", { reason: "cancelled" });
+    }
     const initPromise = initializeAcpWithFallback(connection, {
       clientInfo: options.clientInfo,
       clientCapabilities,
     });
 
-    const initResponse =
-      options.initializeTimeoutMs !== undefined
-        ? await Promise.race([
-            initPromise,
-            new Promise<never>((_, reject) => {
-              initTimer = setTimeout(
-                () =>
-                  reject(
-                    new Error(
-                      options.initializeTimeoutMessage ??
-                        `ACP initialize timed out after ${options.initializeTimeoutMs}ms`,
-                    ),
+    const racers: Array<Promise<AcpInitializeResponse>> = [initPromise];
+
+    if (options.initializeTimeoutMs !== undefined) {
+      const timeoutMs = options.initializeTimeoutMs;
+      racers.push(
+        new Promise<never>((_, reject) => {
+          const armTimer = () => {
+            if (initTimer) clearTimeout(initTimer);
+            initTimer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    options.initializeTimeoutMessage ??
+                      `ACP initialize timed out after ${timeoutMs}ms`,
                   ),
-                options.initializeTimeoutMs,
-              );
-            }),
-          ])
-        : await initPromise;
+                ),
+              timeoutMs,
+            );
+          };
+          onInitActivity = armTimer;
+          armTimer();
+        }),
+      );
+    }
+
+    if (options.signal) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          onAbortSignal = () => {
+            reject(
+              new VaelError("INTERNAL_ERROR", "ACP connection cancelled", { reason: "cancelled" }),
+            );
+          };
+          options.signal?.addEventListener("abort", onAbortSignal, { once: true });
+        }),
+      );
+    }
+
+    const initResponse = racers.length > 1 ? await Promise.race(racers) : await initPromise;
 
     const safeInitResponse: AcpInitializeResponse = isRecord(initResponse) ? initResponse : {};
     return {
@@ -694,8 +730,12 @@ export async function createAcpConnection(
     await dispose();
     throw err;
   } finally {
+    onInitActivity = null;
     if (initTimer) {
       clearTimeout(initTimer);
+    }
+    if (onAbortSignal && options.signal) {
+      options.signal.removeEventListener("abort", onAbortSignal);
     }
   }
 }

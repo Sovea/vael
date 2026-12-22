@@ -23,7 +23,13 @@ import type {
   VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
-import { buildWsAuthParams, vaelApi } from "../api/client.js";
+import {
+  buildWsAuthParams,
+  getSavedAuthToken,
+  isUnauthorizedError,
+  setSavedAuthToken,
+  vaelApi,
+} from "../api/client.js";
 import {
   isWebPushSubscribedInSession,
   syncBrowserAppBadge,
@@ -484,9 +490,12 @@ function mergeTaskRunsAscending(
 }
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
+export type HubAuthStatusState = "checking" | "authenticated" | "required" | "mismatch";
 
 interface VaelStoreState {
   connection: ConnectionState;
+  hubAuthStatus: HubAuthStatusState;
+  hubAuthRequired: boolean;
   bootstrapped: boolean;
   lastSeq: number;
   theme: "dark" | "light";
@@ -556,6 +565,9 @@ interface VaelStoreState {
   clearError: () => void;
 
   bootstrap: () => Promise<void>;
+  verifyAndSaveHubToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
+  clearSavedHubToken: () => void;
+  signOutHub: () => void;
   loadTaskDetail: (taskId: string, options?: { force?: boolean }) => Promise<void>;
   loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
@@ -592,7 +604,11 @@ interface VaelStoreState {
   deleteProfile: (profileId: string) => Promise<void>;
   probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   setupAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
+  startAgentSetup: (agentId: string, nodeId?: string) => Promise<void>;
   installAgent: (agentId: string, nodeId?: string) => Promise<void>;
+  startAgentInstall: (agentId: string, nodeId?: string) => Promise<void>;
+  cancelAgentSetup: (agentId: string, nodeId?: string) => Promise<void>;
+  clearAgentProgress: (agentId: string) => void;
   unconfigureAgent: (agentId: string, nodeId?: string) => Promise<void>;
   startAgentAuth: (agentId: string, input: StartAgentAuthInput) => Promise<AuthSessionState>;
   respondAgentAuth: (
@@ -637,6 +653,8 @@ function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
+  hubAuthStatus: "checking",
+  hubAuthRequired: false,
   bootstrapped: false,
   lastSeq: 0,
   theme: "dark",
@@ -946,8 +964,77 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ errorBanner: null });
   },
 
+  async verifyAndSaveHubToken(token) {
+    const trimmed = token.trim();
+    if (!trimmed) {
+      return { ok: false, error: "Enter a bearer token from the vaeld host." };
+    }
+    try {
+      const status = await vaelApi.getAuthStatus(trimmed);
+      if (status.authRequired && !status.authenticated) {
+        return {
+          ok: false,
+          error:
+            "Token rejected by hub (HTTP 401). Check for trailing spaces or verify ~/.vael/auth.token on the host.",
+        };
+      }
+      setSavedAuthToken(trimmed);
+      set({
+        hubAuthRequired: status.authRequired,
+        hubAuthStatus: "authenticated",
+        errorBanner: null,
+      });
+      await get().bootstrap();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Cannot reach hub: ${err.message}`
+            : "Cannot reach hub — confirm vaeld is running.",
+      };
+    }
+  },
+
+  clearSavedHubToken() {
+    setSavedAuthToken("");
+    set((s) => ({
+      hubAuthStatus: s.hubAuthRequired ? "required" : s.hubAuthStatus,
+      errorBanner: null,
+    }));
+  },
+
+  signOutHub() {
+    setSavedAuthToken("");
+    set((s) => ({
+      hubAuthStatus: s.hubAuthRequired ? "required" : "authenticated",
+      connection: s.hubAuthRequired ? "offline" : s.connection,
+      errorBanner: null,
+    }));
+  },
+
   async bootstrap() {
     try {
+      // Probe auth state first so remote deployments show the Auth Gate cleanly without 401 noise.
+      const authStatus = await vaelApi.getAuthStatus().catch(() => null);
+      if (authStatus) {
+        if (authStatus.authRequired && !authStatus.authenticated) {
+          set({
+            hubAuthRequired: true,
+            hubAuthStatus: getSavedAuthToken() ? "mismatch" : "required",
+            connection: "offline",
+            bootstrapped: true,
+            errorBanner: null,
+          });
+          return;
+        }
+        set({
+          hubAuthRequired: authStatus.authRequired,
+          hubAuthStatus: "authenticated",
+        });
+      }
+
       const requestedTaskId = get().selectedTaskId;
       const requestedDraft = get().draftMode;
       const requestedNav = get().nav;
@@ -1041,17 +1128,37 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.listSkills().catch(() => ({ skills: [] })),
         vaelApi.listProfiles(false).catch(() => null),
         vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
-      ]).then(([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, permsRes]) => {
-        set((s) => ({
-          settings: settingsRes?.settings ?? s.settings,
-          repos: reposRes?.repos ?? s.repos,
-          repoEdges: edgesRes.edges,
-          globalSkills: skillsRes.skills,
-          profiles: profilesRes?.profiles ?? s.profiles,
-          pendingPermissions: permsRes.permissions,
-        }));
-      });
+        vaelApi.getAgentSetupProgress().catch(() => ({ progress: [] })),
+      ]).then(
+        ([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, permsRes, progressRes]) => {
+          set((s) => {
+            const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
+            for (const prog of progressRes.progress) {
+              hydratedProgress[prog.agentId] = prog;
+            }
+            return {
+              settings: settingsRes?.settings ?? s.settings,
+              repos: reposRes?.repos ?? s.repos,
+              repoEdges: edgesRes.edges,
+              globalSkills: skillsRes.skills,
+              profiles: profilesRes?.profiles ?? s.profiles,
+              pendingPermissions: permsRes.permissions,
+              agentProgress: hydratedProgress,
+            };
+          });
+        },
+      );
     } catch (err) {
+      if (isUnauthorizedError(err)) {
+        set({
+          hubAuthRequired: true,
+          hubAuthStatus: getSavedAuthToken() ? "mismatch" : "required",
+          connection: "offline",
+          bootstrapped: true,
+          errorBanner: null,
+        });
+        return;
+      }
       set({
         bootstrapped: true,
         errorBanner: err instanceof Error ? err.message : String(err),
@@ -1439,10 +1546,92 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     return result.probe;
   },
 
+  async startAgentSetup(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    set((s) => ({
+      agentProgress: {
+        ...s.agentProgress,
+        [agentId]: {
+          agentId,
+          nodeId: targetNode,
+          stage: "downloading",
+          message: `Starting setup for ${agentId}`,
+          detail: "Preparing download and ACP probe...",
+          cancellable: true,
+        },
+      },
+    }));
+    try {
+      await vaelApi.startAgentSetupAsync(agentId, targetNode);
+    } catch (err) {
+      set((s) => ({
+        agentProgress: {
+          ...s.agentProgress,
+          [agentId]: {
+            agentId,
+            nodeId: targetNode,
+            stage: "error",
+            message: err instanceof Error ? err.message : String(err),
+            cancellable: false,
+          },
+        },
+      }));
+      throw err;
+    }
+  },
+
   async installAgent(agentId, nodeId) {
     const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
     await vaelApi.installAgent(agentId, targetNode);
     await get().refreshAgents(false, targetNode);
+  },
+
+  async startAgentInstall(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    set((s) => ({
+      agentProgress: {
+        ...s.agentProgress,
+        [agentId]: {
+          agentId,
+          nodeId: targetNode,
+          stage: "downloading",
+          message: `Starting update for ${agentId}`,
+          detail: "Connecting to download server...",
+          cancellable: true,
+        },
+      },
+    }));
+    try {
+      await vaelApi.startAgentInstallAsync(agentId, targetNode);
+    } catch (err) {
+      set((s) => ({
+        agentProgress: {
+          ...s.agentProgress,
+          [agentId]: {
+            agentId,
+            nodeId: targetNode,
+            stage: "error",
+            message: err instanceof Error ? err.message : String(err),
+            cancellable: false,
+          },
+        },
+      }));
+      throw err;
+    }
+  },
+
+  async cancelAgentSetup(agentId, nodeId) {
+    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    await vaelApi.cancelAgentSetup(agentId, targetNode);
+  },
+
+  clearAgentProgress(agentId) {
+    set((s) => {
+      if (!(agentId in s.agentProgress)) return s;
+      const next = { ...s.agentProgress };
+      delete next[agentId];
+      return { agentProgress: next };
+    });
   },
 
   async unconfigureAgent(agentId, nodeId) {
@@ -1566,22 +1755,46 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }, 120);
     };
 
+    const isAuthBlocked = () => {
+      const s = get().hubAuthStatus;
+      return s === "required" || s === "mismatch";
+    };
+
     const scheduleReconnect = (delayMs: number) => {
+      if (closedByCleanup || isAuthBlocked()) return;
+      if (retryTimer) clearTimeout(retryTimer);
       set({ connection: "reconnecting" });
-      retryTimer = setTimeout(() => void connect(), delayMs);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect();
+      }, delayMs);
     };
 
     const connect = async () => {
-      if (closedByCleanup) return;
+      if (closedByCleanup || isAuthBlocked()) return;
+      if (
+        socket &&
+        (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
       set({ connection: get().lastSeq > 0 ? "reconnecting" : "connecting" });
       let authParams: Record<string, string>;
       try {
         authParams = await buildWsAuthParams();
-      } catch {
+      } catch (err) {
+        if (isUnauthorizedError(err)) {
+          set({
+            hubAuthRequired: true,
+            hubAuthStatus: getSavedAuthToken() ? "mismatch" : "required",
+            connection: "offline",
+          });
+          return;
+        }
         if (!closedByCleanup) scheduleReconnect(2_000);
         return;
       }
-      if (closedByCleanup) return;
+      if (closedByCleanup || isAuthBlocked()) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const qs = new URLSearchParams(authParams).toString();
       const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
@@ -1673,6 +1886,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               agentProgress: { ...s.agentProgress, [prog.agentId]: prog },
             }));
             if (prog.stage === "completed") {
+              void get().refreshAgents(false, get().selectedProviderNodeId ?? undefined);
               setTimeout(() => {
                 set((s) => {
                   const cur = s.agentProgress[prog.agentId];
@@ -1682,6 +1896,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   return { agentProgress: next };
                 });
               }, 2_200);
+            } else if (prog.stage === "cancelled") {
+              setTimeout(() => {
+                set((s) => {
+                  const cur = s.agentProgress[prog.agentId];
+                  if (cur?.stage !== "cancelled") return s;
+                  const next = { ...s.agentProgress };
+                  delete next[prog.agentId];
+                  return { agentProgress: next };
+                });
+              }, 2_000);
             }
             return;
           }
@@ -1783,6 +2007,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       socket.addEventListener("close", (ev) => {
         if (closedByCleanup) return;
+        if (isAuthBlocked()) {
+          set({ connection: "offline" });
+          return;
+        }
         scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
       });
 
@@ -1791,11 +2019,28 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
     };
 
-    void connect();
+    const unsubscribeAuth = useVaelStore.subscribe((state, prev) => {
+      if (state.hubAuthStatus === prev.hubAuthStatus) return;
+      if (state.hubAuthStatus === "authenticated") {
+        void connect();
+      } else if (state.hubAuthStatus === "required" || state.hubAuthStatus === "mismatch") {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        socket?.close();
+        socket = null;
+      }
+    });
+
+    if (!isAuthBlocked()) {
+      void connect();
+    }
 
     return () => {
       closedByCleanup = true;
       unsubscribeSelection();
+      unsubscribeAuth();
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
       socket?.close();

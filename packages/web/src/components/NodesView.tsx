@@ -1,4 +1,4 @@
-import { Copy, Cpu, PauseCircle, Server } from "lucide-react";
+import { Check, Copy, Cpu, KeyRound, PauseCircle, Server } from "lucide-react";
 import { useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
@@ -7,8 +7,9 @@ import ui from "../styles/ui.module.css";
 
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
+  const hubAuthRequired = useVaelStore((s) => s.hubAuthRequired);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"join" | "token" | null>(null);
   const [drainingId, setDrainingId] = useState<string | null>(null);
 
   async function handleDrainNode(nodeId: string) {
@@ -23,13 +24,15 @@ export function NodesView() {
 
   const hubOrigin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
-  const joinCmd = `vael node join ${hubOrigin} --name my-machine`;
+  const tokenFlag = hubAuthRequired ? " --token <hub-token>" : "";
+  const joinCmd = `vael node join ${hubOrigin} --name my-machine${tokenFlag}`;
+  const tokenLookupCmd = "vael daemon token";
 
-  async function copyCommand() {
+  async function copyText(kind: "join" | "token", text: string) {
     try {
-      await navigator.clipboard.writeText(joinCmd);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      await navigator.clipboard.writeText(text);
+      setCopied(kind);
+      setTimeout(() => setCopied(null), 1800);
     } catch {
       // Ignore clipboard failure
     }
@@ -133,19 +136,74 @@ export function NodesView() {
           ))}
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <span style={{ fontSize: 13, fontWeight: 600 }}>Connect another machine</span>
-          <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-            Run this command on a laptop, build server, or GPU box to join it outbound to this hub:
-          </span>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 6 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>Connect another machine</span>
+            <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Saves credentials to <span className="mono">~/.vael-node/node.json</span> (0600) and
+              starts persistently in the background via <span className="mono">systemd --user</span>{" "}
+              on Linux, <span className="mono">launchd</span> on macOS, or a detached daemon
+              elsewhere.
+            </span>
+          </div>
+
           <div className={ui.row} style={{ flexWrap: "nowrap" }}>
             <pre className={ui.preBox} style={{ flex: 1, padding: "9px 12px", fontSize: 12 }}>
               {joinCmd}
             </pre>
-            <button type="button" className={ui.btn} onClick={() => void copyCommand()}>
-              <Copy size={13} /> {copied ? "Copied" : "Copy"}
+            <button type="button" className={ui.btn} onClick={() => void copyText("join", joinCmd)}>
+              {copied === "join" ? <Check size={13} /> : <Copy size={13} />}
+              {copied === "join" ? "Copied" : "Copy"}
             </button>
           </div>
+
+          <span style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+            Manage with <span className="mono">vael node status</span>,{" "}
+            <span className="mono">vael node logs</span>,{" "}
+            <span className="mono">vael node stop</span>, or{" "}
+            <span className="mono">vael node leave</span>. Pass{" "}
+            <span className="mono">--foreground</span> inside containers or{" "}
+            <span className="mono">--no-autostart</span> to skip boot autostart.
+          </span>
+
+          {hubAuthRequired && (
+            <div
+              style={{
+                padding: "11px 13px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-subtle)",
+                borderLeft: "2.5px solid var(--brand-gold)",
+                background: "var(--bg-surface)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <span
+                className={ui.row}
+                style={{ gap: 7, fontSize: 12.5, color: "var(--text-secondary)" }}
+              >
+                <KeyRound size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                <span>
+                  This hub requires authentication. On the hub machine, read{" "}
+                  <span className="mono">&lt;hub-token&gt;</span> via{" "}
+                  <span className="mono">vael daemon token</span> or{" "}
+                  <span className="mono">cat ~/.vael/auth.token</span>.
+                </span>
+              </span>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ fontSize: 11.5, padding: "4px 8px" }}
+                onClick={() => void copyText("token", tokenLookupCmd)}
+              >
+                {copied === "token" ? <Check size={12} /> : <Copy size={12} />}
+                {copied === "token" ? "Copied" : "Copy token command"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

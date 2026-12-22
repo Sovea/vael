@@ -450,6 +450,122 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     expect((st.mode & 0o111) !== 0).toBe(true);
     expect(await readFile(result.binaryPath, "utf8")).toContain("echo ok");
   });
+
+  it("installBinaryAgent allows slow healthy streams past stallTimeoutMs, aborts true stalls with countdown, and supports cancellation", async () => {
+    const platKey = currentAcpPlatformKey();
+
+    const stageDir = path.join(tmpRoot, "tar-stall-stage");
+    await mkdir(stageDir, { recursive: true });
+    await writeFile(path.join(stageDir, "slow-acp"), "#!/bin/sh\necho slow-ok\n", "utf8");
+    const archivePath = path.join(tmpRoot, "slow-acp.tar.gz");
+    await execFileAsync("tar", ["-czf", archivePath, "-C", stageDir, "slow-acp"]);
+    const archiveBuf = await readFile(archivePath);
+    const validSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
+
+    const registryUrl = "https://offline.invalid/stall-registry.json";
+    const archiveUrl = "https://offline.invalid/slow-acp.tar.gz";
+    const registryDoc: AcpRegistryDocument = {
+      agents: [
+        {
+          id: "slow-bin",
+          name: "Slow Bin",
+          version: "2.0.0",
+          distribution: {
+            binary: {
+              [platKey]: {
+                archive: archiveUrl,
+                cmd: "./slow-acp",
+                sha256: validSha256,
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    const mgr = new AcpRegistryManager(dataDir, {
+      registryUrl,
+      downloadTimeouts: {
+        connectTimeoutMs: 500,
+        stallGraceMs: 60,
+        stallTimeoutMs: 180,
+        stallCheckIntervalMs: 25,
+      },
+    });
+
+    // 1. Slow steady download whose total duration (~320ms) exceeds stallTimeoutMs (180ms) MUST succeed
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url) === registryUrl) {
+        return new Response(JSON.stringify(registryDoc), { status: 200 });
+      }
+      const chunkCount = 8;
+      const chunkSize = Math.ceil(archiveBuf.byteLength / chunkCount);
+      let idx = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (idx >= chunkCount) {
+            controller.close();
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          const start = idx * chunkSize;
+          const end = Math.min(archiveBuf.byteLength, start + chunkSize);
+          idx += 1;
+          controller.enqueue(new Uint8Array(archiveBuf.subarray(start, end)));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-length": String(archiveBuf.byteLength) },
+      });
+    }) as unknown as typeof fetch;
+
+    const slowRes = await mgr.installBinaryAgent("slow-bin");
+    expect(slowRes.sha256Verified).toBe(true);
+    expect(await readFile(slowRes.binaryPath, "utf8")).toContain("slow-ok");
+
+    // 2. Truly stalled stream emits stalled=true with stallDeadlineAt and aborts with stall_timeout
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url) === registryUrl) {
+        return new Response(JSON.stringify(registryDoc), { status: 200 });
+      }
+      let sentFirst = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sentFirst) {
+            sentFirst = true;
+            controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          }
+          // Stall indefinitely after first chunk
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-length": String(archiveBuf.byteLength) },
+      });
+    }) as unknown as typeof fetch;
+
+    const stallUpdates: Array<{ stalled?: boolean; stallDeadlineAt?: number | null }> = [];
+    await expect(
+      mgr.installBinaryAgent("slow-bin", (p) => {
+        if (p.stalled) {
+          stallUpdates.push({ stalled: p.stalled, stallDeadlineAt: p.stallDeadlineAt });
+        }
+      }),
+    ).rejects.toMatchObject({
+      details: expect.objectContaining({ reason: "stall_timeout" }),
+    });
+    expect(stallUpdates.length).toBeGreaterThan(0);
+    expect(stallUpdates[0]?.stallDeadlineAt).toBeGreaterThan(0);
+
+    // 3. Cancellation via AbortSignal aborts immediately with reason=cancelled
+    const ac = new AbortController();
+    const cancelPromise = mgr.installBinaryAgent("slow-bin", undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 30);
+    await expect(cancelPromise).rejects.toMatchObject({
+      details: expect.objectContaining({ reason: "cancelled" }),
+    });
+  });
 });
 
 describe("ACP runner pure helpers", () => {

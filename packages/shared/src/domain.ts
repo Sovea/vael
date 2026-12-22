@@ -651,13 +651,33 @@ export type AgentAuthMethod = z.infer<typeof AgentAuthMethodSchema>;
 export const AgentSetupProgressSchema = z.object({
   agentId: z.string(),
   nodeId: z.string().optional(),
-  stage: z.enum(["downloading", "verifying", "extracting", "probing", "completed", "error"]),
+  stage: z.enum([
+    "downloading",
+    "verifying",
+    "extracting",
+    "probing",
+    "completed",
+    "cancelled",
+    "error",
+  ]),
   message: z.string(),
+  detail: z.string().nullable().optional(),
   downloadedBytes: z.number().int().nonnegative().optional(),
   totalBytes: z.number().int().positive().nullable().optional(),
   percent: z.number().min(0).max(100).nullable().optional(),
+  bytesPerSec: z.number().nonnegative().nullable().optional(),
+  stalled: z.boolean().optional(),
+  stalledForMs: z.number().int().nonnegative().optional(),
+  stallDeadlineAt: z.number().int().positive().nullable().optional(),
+  cancellable: z.boolean().optional(),
 });
 export type AgentSetupProgress = z.infer<typeof AgentSetupProgressSchema>;
+
+export const HubAuthStatusSchema = z.object({
+  authRequired: z.boolean(),
+  authenticated: z.boolean(),
+});
+export type HubAuthStatus = z.infer<typeof HubAuthStatusSchema>;
 
 export const AuthElicitationFieldSchema = z.object({
   name: z.string(),

@@ -4,12 +4,14 @@ import type {
   AgentInstallResult,
   AgentProbeResult,
   AgentProfile,
+  AgentSetupProgress,
   AttachmentRecord,
   AttachmentSource,
   AuthSessionState,
   BrowseDirectoryResult,
   GlobalSettings,
   GlobalSkillRecord,
+  HubAuthStatus,
   InitialRepoMountSpec,
   MountGitStatus,
   NodeDrainResult,
@@ -74,9 +76,15 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly details?: Record<string, unknown>,
+    readonly status?: number,
+    readonly code?: string,
   ) {
     super(message);
   }
+}
+
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED");
 }
 
 async function apiFetch<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -97,11 +105,16 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
-  const payload = (await res.json()) as T & {
+  const payload = (await res.json().catch(() => ({}))) as T & {
     error?: { code?: string; message?: string; details?: Record<string, unknown> };
   };
   if (!res.ok) {
-    throw new ApiError(payload.error?.message ?? `HTTP ${res.status}`, payload.error?.details);
+    throw new ApiError(
+      payload.error?.message ?? `HTTP ${res.status}`,
+      payload.error?.details,
+      res.status,
+      payload.error?.code,
+    );
   }
   return payload;
 }
@@ -250,6 +263,18 @@ export async function downloadAuthenticatedAttachment(
 }
 
 export const vaelApi = {
+  getAuthStatus: async (overrideToken?: string): Promise<HubAuthStatus> => {
+    const token = overrideToken !== undefined ? overrideToken.trim() : getSavedAuthToken();
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch("/api/auth/status", { method: "GET", headers });
+    if (!res.ok) {
+      throw new ApiError(`HTTP ${res.status}`, undefined, res.status);
+    }
+    return (await res.json()) as HubAuthStatus;
+  },
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
@@ -305,11 +330,24 @@ export const vaelApi = {
     const qs = params.toString();
     return apiFetch<{ agents: AgentCatalogEntry[] }>("GET", `/api/agents${qs ? `?${qs}` : ""}`);
   },
+  getAgentSetupProgress: (nodeId?: string) =>
+    apiFetch<{ progress: AgentSetupProgress[] }>(
+      "GET",
+      `/api/agents/setup-progress${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
   installAgent: (agentId: string, nodeId?: string) =>
     apiFetch<{ result: AgentInstallResult }>(
       "POST",
       `/api/agents/${encodeURIComponent(agentId)}/install${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
+  startAgentInstallAsync: (agentId: string, nodeId?: string) => {
+    const params = new URLSearchParams({ async: "true" });
+    if (nodeId) params.set("nodeId", nodeId);
+    return apiFetch<{ accepted: boolean; agentId: string }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/install?${params.toString()}`,
+    );
+  },
   probeAgent: (agentId: string, nodeId?: string) =>
     apiFetch<{ result: AgentProbeResult }>(
       "POST",
@@ -325,6 +363,19 @@ export const vaelApi = {
     }>(
       "POST",
       `/api/agents/${encodeURIComponent(agentId)}/setup${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
+    ),
+  startAgentSetupAsync: (agentId: string, nodeId?: string) => {
+    const params = new URLSearchParams({ async: "true" });
+    if (nodeId) params.set("nodeId", nodeId);
+    return apiFetch<{ accepted: boolean; agentId: string }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/setup?${params.toString()}`,
+    );
+  },
+  cancelAgentSetup: (agentId: string, nodeId?: string) =>
+    apiFetch<{ result: { cancelled: boolean } }>(
+      "POST",
+      `/api/agents/${encodeURIComponent(agentId)}/setup/cancel${nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : ""}`,
     ),
   startAgentAuth: (agentId: string, input: StartAgentAuthInput) =>
     apiFetch<{ session: AuthSessionState }>(

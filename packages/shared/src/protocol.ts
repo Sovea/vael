@@ -916,7 +916,9 @@ export interface NodeExecutor {
   installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentInstallResult>;
+  cancelAgentSetup?(agentId: string): Promise<void>;
   probeAgent(
     agentId: string,
     overrides?: {
@@ -924,6 +926,8 @@ export interface NodeExecutor {
       argsOverride?: string[] | null;
       hostEnv?: Record<string, string>;
     },
+    onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentProbeResult>;
   startAgentAuth?(
     input: {

@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddRepoDialog } from "./components/AddRepoDialog.js";
 import { CommandPalette } from "./components/CommandPalette.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
+import { HubAuthGate } from "./components/HubAuthGate.js";
 import { SettingsView } from "./components/SettingsView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
@@ -123,6 +124,7 @@ function SidebarTaskRow({
 
 export function App() {
   const connection = useVaelStore((s) => s.connection);
+  const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const theme = useVaelStore((s) => s.theme);
   const setTheme = useVaelStore((s) => s.setTheme);
@@ -173,10 +175,13 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
-    const disconnect = connectWebSocket();
     void registerVaelServiceWorker();
-    return disconnect;
-  }, [bootstrap, connectWebSocket]);
+  }, [bootstrap]);
+
+  useEffect(() => {
+    if (hubAuthStatus !== "authenticated") return;
+    return connectWebSocket();
+  }, [hubAuthStatus, connectWebSocket]);
 
   useEffect(() => {
     syncThemeColorMeta(theme);
@@ -620,6 +625,10 @@ export function App() {
     archiveOpen || (normalizedSearch.length > 0 && archivedTasks.length > 0);
   const visibleArchivedTasks = archivedTasks.slice(0, archiveLimit);
   const remainingArchivedCount = Math.max(0, archivedTasks.length - visibleArchivedTasks.length);
+
+  if (hubAuthStatus === "required" || hubAuthStatus === "mismatch") {
+    return <HubAuthGate />;
+  }
 
   return (
     <div

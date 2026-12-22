@@ -2,9 +2,14 @@ import type { DefaultBaseStrategy, PushStatus } from "@vael/shared";
 import {
   Bell,
   BellOff,
+  Check,
   Columns2,
+  Eye,
+  EyeOff,
   FileDiff,
   GitBranch,
+  KeyRound,
+  LogOut,
   Moon,
   PanelRight,
   RefreshCw,
@@ -14,7 +19,7 @@ import {
   Sun,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { vaelApi } from "../api/client.js";
+import { getSavedAuthToken, vaelApi } from "../api/client.js";
 import {
   getExistingPushSubscription,
   getPwaEnvironment,
@@ -96,6 +101,16 @@ export function PreferencesView() {
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
   const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
   const settings = useVaelStore((s) => s.settings);
+  const hubAuthRequired = useVaelStore((s) => s.hubAuthRequired);
+  const verifyAndSaveHubToken = useVaelStore((s) => s.verifyAndSaveHubToken);
+  const signOutHub = useVaelStore((s) => s.signOutHub);
+  const [editingHubToken, setEditingHubToken] = useState(false);
+  const [hubTokenDraft, setHubTokenDraft] = useState("");
+  const [hubTokenRevealed, setHubTokenRevealed] = useState(false);
+  const [savingHubToken, setSavingHubToken] = useState(false);
+  const [hubAuthNotice, setHubAuthNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(
+    null,
+  );
   const [savingResilience, setSavingResilience] = useState(false);
   const [savingGitDefaults, setSavingGitDefaults] = useState(false);
   const [pushEnv, setPushEnv] = useState(() => getPwaEnvironment());
@@ -232,6 +247,25 @@ export function PreferencesView() {
     }
   }
 
+  async function handleSaveHubToken(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingHubToken(true);
+    setHubAuthNotice(null);
+    const res = await verifyAndSaveHubToken(hubTokenDraft);
+    if (res.ok) {
+      setHubTokenDraft("");
+      setEditingHubToken(false);
+      setHubAuthNotice({ kind: "ok", text: "Hub token verified and saved in this browser." });
+    } else {
+      setHubAuthNotice({ kind: "error", text: res.error ?? "Token rejected by hub." });
+    }
+    setSavingHubToken(false);
+  }
+
+  const hubOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
+  const hasSavedToken = Boolean(getSavedAuthToken());
+
   return (
     <div style={{ height: "100%", overflowY: "auto" }}>
       <div className={layout.fullPage}>
@@ -240,8 +274,8 @@ export function PreferencesView() {
             Preferences
           </h2>
           <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-            Customize diff inspection defaults, side-panel behavior, and interface appearance for
-            this browser.
+            Customize hub authentication, diff inspection defaults, side-panel behavior, and
+            interface appearance for this browser.
           </p>
         </div>
 
@@ -252,6 +286,118 @@ export function PreferencesView() {
             borderTop: "1px solid var(--border-hairline)",
           }}
         >
+          {/* Hub Authentication */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 16,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 3, maxWidth: 540 }}>
+                <div className={ui.row} style={{ gap: 7 }}>
+                  <KeyRound size={14} color="var(--brand-gold)" />
+                  <strong style={{ fontSize: 13.5 }}>Hub authentication</strong>
+                  <span className={ui.badge} data-tone={hubAuthRequired ? "review" : "closed"}>
+                    {hubAuthRequired ? "Token protected" : "Local open"}
+                  </span>
+                </div>
+                <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  Connected to <span className="mono">{hubOrigin}</span>.{" "}
+                  {hubAuthRequired
+                    ? "This browser holds a verified bearer token stored locally."
+                    : "This hub is bound to a local loopback interface with authentication off."}
+                </span>
+              </div>
+
+              <div className={ui.row} style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  onClick={() => {
+                    setEditingHubToken((v) => !v);
+                    setHubAuthNotice(null);
+                  }}
+                >
+                  {editingHubToken ? "Cancel" : "Update token"}
+                </button>
+                {(hubAuthRequired || hasSavedToken) && (
+                  <button type="button" className={ui.btn} onClick={() => signOutHub()}>
+                    <LogOut size={13} />
+                    {hubAuthRequired ? "Sign out" : "Clear token"}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {editingHubToken && (
+              <form
+                onSubmit={handleSaveHubToken}
+                style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+              >
+                <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
+                  <input
+                    className={`${ui.input} mono`}
+                    style={{ paddingRight: 34 }}
+                    type={hubTokenRevealed ? "text" : "password"}
+                    placeholder="Paste new bearer token (vael_tok_...)"
+                    value={hubTokenDraft}
+                    onChange={(e) => setHubTokenDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    aria-label={hubTokenRevealed ? "Hide token" : "Show token"}
+                    onClick={() => setHubTokenRevealed((v) => !v)}
+                    style={{
+                      position: "absolute",
+                      right: 6,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      border: 0,
+                      background: "transparent",
+                      color: "var(--text-muted)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      padding: 4,
+                    }}
+                  >
+                    {hubTokenRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={savingHubToken || !hubTokenDraft.trim()}
+                >
+                  <Check size={13} /> {savingHubToken ? "Verifying..." : "Verify and save"}
+                </button>
+              </form>
+            )}
+
+            {hubAuthNotice && (
+              <span
+                style={{
+                  fontSize: 12,
+                  color:
+                    hubAuthNotice.kind === "ok" ? "var(--status-review)" : "var(--status-failed)",
+                }}
+              >
+                {hubAuthNotice.text}
+              </span>
+            )}
+          </div>
           {/* Diff Default Expansion */}
           <div
             style={{

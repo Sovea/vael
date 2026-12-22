@@ -98,6 +98,7 @@ export class LocalInProcessNode implements NodeExecutor {
   private readonly enableMockAgent: boolean;
   private readonly adapters: AgentRuntimeAdapter[];
   private readonly checkpointLock = new KeyedAsyncLock();
+  private readonly activeAgentSetupControllers = new Map<string, Set<AbortController>>();
 
   constructor(options: LocalNodeOptions) {
     this.enableMockAgent =
@@ -155,11 +156,65 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.acpRegistry.listCatalog({ refresh: options?.refreshRegistry });
   }
 
-  installAgent(
+  private registerAgentSetupController(
+    agentId: string,
+    externalSignal?: AbortSignal,
+  ): { controller: AbortController; release: () => void } {
+    const controller = new AbortController();
+    let set = this.activeAgentSetupControllers.get(agentId);
+    if (!set) {
+      set = new Set();
+      this.activeAgentSetupControllers.set(agentId, set);
+    }
+    set.add(controller);
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    return {
+      controller,
+      release: () => {
+        if (externalSignal) {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        const current = this.activeAgentSetupControllers.get(agentId);
+        if (current) {
+          current.delete(controller);
+          if (current.size === 0) {
+            this.activeAgentSetupControllers.delete(agentId);
+          }
+        }
+      },
+    };
+  }
+
+  async cancelAgentSetup(agentId: string): Promise<void> {
+    const controllers = this.activeAgentSetupControllers.get(agentId);
+    if (!controllers) return;
+    for (const c of controllers) {
+      c.abort();
+    }
+  }
+
+  async installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentInstallResult> {
-    return this.acpRegistry.installBinaryAgent(agentId, onProgress);
+    const { controller, release } = this.registerAgentSetupController(agentId, options?.signal);
+    try {
+      return await this.acpRegistry.installBinaryAgent(agentId, onProgress, {
+        signal: controller.signal,
+      });
+    } finally {
+      release();
+    }
   }
 
   startAgentAuth(
@@ -210,6 +265,8 @@ export class LocalInProcessNode implements NodeExecutor {
       argsOverride?: string[] | null;
       hostEnv?: Record<string, string>;
     },
+    onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentProbeResult> {
     if (this.enableMockAgent && (agentId === "mock" || agentId.startsWith("mock:"))) {
       return {
@@ -250,7 +307,14 @@ export class LocalInProcessNode implements NodeExecutor {
         error: null,
       };
     }
-    return this.acpAdapter.probe(agentId, overrides);
+    const { controller, release } = this.registerAgentSetupController(agentId, options?.signal);
+    try {
+      return await this.acpAdapter.probe(agentId, overrides, onProgress, {
+        signal: controller.signal,
+      });
+    } finally {
+      release();
+    }
   }
 
   ensureTaskWorkspace(input: {

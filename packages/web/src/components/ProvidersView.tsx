@@ -32,7 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { getSavedAuthToken, setSavedAuthToken, vaelApi } from "../api/client.js";
+import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
@@ -43,28 +43,209 @@ import {
   VaelSelect,
 } from "./Primitives.js";
 
-function SetupProgressCard({ progress }: { progress: AgentSetupProgress }) {
-  const hasPercent = typeof progress.percent === "number" && progress.stage === "downloading";
+function formatBytesMb(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(0.1, bytes / 1024).toFixed(0)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatRate(bytesPerSec: number): string {
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+}
+
+function formatDurationCompact(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
+
+function isProgressInFlight(progress: AgentSetupProgress | null | undefined): boolean {
+  if (!progress) return false;
   return (
-    <div className={styles.progressCard}>
+    progress.stage === "downloading" ||
+    progress.stage === "verifying" ||
+    progress.stage === "extracting" ||
+    progress.stage === "probing"
+  );
+}
+
+function SetupProgressCard({
+  progress,
+  onCancel,
+  onRetry,
+  onDismiss,
+}: {
+  progress: AgentSetupProgress;
+  onCancel?: () => void;
+  onRetry?: () => void;
+  onDismiss?: () => void;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isStalled = Boolean(progress.stalled && isProgressInFlight(progress));
+
+  useEffect(() => {
+    if (!isStalled || !progress.stallDeadlineAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [isStalled, progress.stallDeadlineAt]);
+
+  const hasPercent = typeof progress.percent === "number" && progress.stage === "downloading";
+  const tone =
+    progress.stage === "error"
+      ? "error"
+      : progress.stage === "completed"
+        ? "completed"
+        : progress.stage === "cancelled"
+          ? "cancelled"
+          : isStalled
+            ? "stalled"
+            : "active";
+
+  const metricsLabel = (() => {
+    if (progress.stage === "downloading") {
+      if (
+        typeof progress.downloadedBytes === "number" &&
+        typeof progress.totalBytes === "number" &&
+        progress.totalBytes > 0
+      ) {
+        return `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(progress.totalBytes)}${hasPercent ? ` (${progress.percent}%)` : ""}`;
+      }
+      if (typeof progress.downloadedBytes === "number" && progress.downloadedBytes > 0) {
+        return formatBytesMb(progress.downloadedBytes);
+      }
+      return "Connecting";
+    }
+    if (progress.stage === "verifying") return "Verifying";
+    if (progress.stage === "extracting") return "Extracting";
+    if (progress.stage === "probing") return "Probing ACP";
+    if (progress.stage === "completed") return "Done";
+    if (progress.stage === "cancelled") return "Cancelled";
+    return "Failed";
+  })();
+
+  const detailText = (() => {
+    if (isStalled && progress.stallDeadlineAt) {
+      const remainingSec = Math.max(0, Math.ceil((progress.stallDeadlineAt - nowMs) / 1_000));
+      const stalledForSec =
+        typeof progress.stalledForMs === "number" ? Math.floor(progress.stalledForMs / 1_000) : 5;
+      return `No data received for ${stalledForSec}s — timing out in ${remainingSec}s unless transfer resumes`;
+    }
+    if (progress.detail) return progress.detail;
+    if (
+      progress.stage === "downloading" &&
+      typeof progress.bytesPerSec === "number" &&
+      progress.bytesPerSec > 0
+    ) {
+      const rate = formatRate(progress.bytesPerSec);
+      if (
+        typeof progress.totalBytes === "number" &&
+        typeof progress.downloadedBytes === "number" &&
+        progress.totalBytes > progress.downloadedBytes
+      ) {
+        const etaSec = Math.max(
+          1,
+          Math.round((progress.totalBytes - progress.downloadedBytes) / progress.bytesPerSec),
+        );
+        return `${rate} · ~${formatDurationCompact(etaSec)} left`;
+      }
+      return rate;
+    }
+    if (progress.stage === "error") {
+      return "Check outbound network or proxy settings on the target node and retry.";
+    }
+    return null;
+  })();
+
+  const showCancel = Boolean(onCancel && progress.cancellable && isProgressInFlight(progress));
+  const showRetry = Boolean(onRetry && (progress.stage === "error" || isStalled));
+  const showDismiss = Boolean(
+    onDismiss && (progress.stage === "error" || progress.stage === "cancelled"),
+  );
+
+  return (
+    <div className={styles.progressCard} data-tone={tone}>
       <div className={styles.progressHeader}>
-        <span className={ui.row} style={{ gap: 7 }}>
-          <Download size={13} color="var(--brand-gold)" />
-          <span>{progress.message}</span>
+        <span className={ui.row} style={{ gap: 7, minWidth: 0 }}>
+          <Download
+            size={13}
+            color={
+              tone === "error"
+                ? "var(--status-failed)"
+                : tone === "completed"
+                  ? "var(--status-review)"
+                  : "var(--brand-gold)"
+            }
+            style={{ flexShrink: 0 }}
+          />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {progress.message}
+          </span>
         </span>
-        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-          {hasPercent ? `${progress.percent}%` : progress.stage}
-        </span>
+        <span className={styles.progressMetrics}>{metricsLabel}</span>
       </div>
-      <div className={styles.progressTrack}>
-        {hasPercent ? (
-          <div className={styles.progressFill} style={{ width: `${progress.percent}%` }} />
-        ) : progress.stage === "completed" ? (
-          <div className={styles.progressFill} style={{ width: "100%" }} />
-        ) : (
-          <div className={styles.progressIndeterminate} />
-        )}
-      </div>
+
+      {progress.stage !== "error" && progress.stage !== "cancelled" && (
+        <div className={styles.progressTrack}>
+          {hasPercent ? (
+            <div className={styles.progressFill} style={{ width: `${progress.percent}%` }} />
+          ) : progress.stage === "completed" ? (
+            <div className={styles.progressFill} style={{ width: "100%" }} />
+          ) : (
+            <div className={styles.progressIndeterminate} />
+          )}
+        </div>
+      )}
+
+      {(detailText || showCancel || showRetry || showDismiss) && (
+        <div className={styles.progressFooter}>
+          <span
+            className={`${styles.progressDetail} ${progress.stage === "probing" && !isStalled ? "mono" : ""}`}
+            title={detailText ?? undefined}
+          >
+            {detailText ?? ""}
+          </span>
+          {(showRetry || showCancel || showDismiss) && (
+            <div className={styles.progressActions}>
+              {showRetry && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={onRetry}
+                >
+                  {isStalled ? "Retry now" : "Retry install"}
+                </button>
+              )}
+              {showCancel && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={onCancel}
+                >
+                  Cancel
+                </button>
+              )}
+              {showDismiss && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={onDismiss}
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -685,20 +866,23 @@ function RegistryCatalogDialog({
   onOpenChange,
   agents,
   nodeId,
-  onAddAndSetup,
+  onSelectConfigured,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   agents: AgentCatalogEntry[];
   nodeId?: string;
-  onAddAndSetup: (agent: AgentCatalogEntry) => Promise<void>;
+  onSelectConfigured: (agentId: string) => void;
 }) {
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
   const agentProgress = useVaelStore((s) => s.agentProgress);
+  const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
+  const cancelAgentSetup = useVaelStore((s) => s.cancelAgentSetup);
+  const clearAgentProgress = useVaelStore((s) => s.clearAgentProgress);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "ready" | "binary">("all");
   const [refreshing, setRefreshing] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [trackingId, setTrackingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const catalogAgents = agents.filter((a) => {
@@ -713,7 +897,17 @@ function RegistryCatalogDialog({
     );
   });
 
-  const activeProgress = busyId ? (agentProgress[busyId] ?? null) : null;
+  const activeProgress = trackingId ? (agentProgress[trackingId] ?? null) : null;
+  const trackingInFlight = isProgressInFlight(activeProgress);
+
+  useEffect(() => {
+    if (!open || !trackingId) return;
+    if (activeProgress?.stage === "completed") {
+      onSelectConfigured(trackingId);
+      setTrackingId(null);
+      onOpenChange(false);
+    }
+  }, [open, trackingId, activeProgress?.stage, onSelectConfigured, onOpenChange]);
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -728,15 +922,17 @@ function RegistryCatalogDialog({
   }
 
   async function handleAdd(agent: AgentCatalogEntry) {
-    setBusyId(agent.id);
+    if (agent.configured) {
+      onSelectConfigured(agent.id);
+      onOpenChange(false);
+      return;
+    }
+    setTrackingId(agent.id);
     setError(null);
     try {
-      await onAddAndSetup(agent);
-      onOpenChange(false);
+      await startAgentSetup(agent.id, nodeId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
     }
   }
 
@@ -753,7 +949,8 @@ function RegistryCatalogDialog({
               <Dialog.Title className={ui.dialogTitle}>Add Provider from ACP Registry</Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
                 Adding a provider downloads its verified binary (when shipped) and discovers models,
-                auth methods, and options via ACP.
+                auth methods, and options via ACP. Downloads continue in the background if you close
+                this dialog.
               </Dialog.Description>
             </div>
             <button
@@ -766,7 +963,17 @@ function RegistryCatalogDialog({
             </button>
           </div>
 
-          {activeProgress && <SetupProgressCard progress={activeProgress} />}
+          {activeProgress && trackingId && (
+            <SetupProgressCard
+              progress={activeProgress}
+              onCancel={() => void cancelAgentSetup(trackingId, nodeId)}
+              onRetry={() => void startAgentSetup(trackingId, nodeId)}
+              onDismiss={() => {
+                clearAgentProgress(trackingId);
+                setTrackingId(null);
+              }}
+            />
+          )}
 
           <div className={ui.rowBetween}>
             <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
@@ -812,7 +1019,8 @@ function RegistryCatalogDialog({
           >
             {catalogAgents.map((agent) => {
               const needsDownload = agent.distributionKinds.includes("binary") && !agent.installed;
-              const isBusy = busyId === agent.id;
+              const rowProgress = agentProgress[agent.id];
+              const isRowInFlight = isProgressInFlight(rowProgress);
               return (
                 <div
                   key={agent.id}
@@ -848,14 +1056,14 @@ function RegistryCatalogDialog({
                   <button
                     type="button"
                     className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
-                    disabled={busyId !== null}
+                    disabled={isRowInFlight || (trackingInFlight && trackingId !== agent.id)}
                     onClick={() => void handleAdd(agent)}
                   >
-                    {isBusy ? (
-                      needsDownload ? (
-                        "Installing..."
-                      ) : (
+                    {isRowInFlight ? (
+                      rowProgress?.stage === "probing" ? (
                         "Probing ACP..."
+                      ) : (
+                        "Installing..."
                       )
                     ) : agent.configured ? (
                       "Open"
@@ -891,11 +1099,14 @@ function ProviderDetailPane({
   const probeResults = useVaelStore((s) => s.probeResults);
   const progress = useVaelStore((s) => s.agentProgress[agent.id] ?? null);
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
-  const setupAgent = useVaelStore((s) => s.setupAgent);
-  const installAgent = useVaelStore((s) => s.installAgent);
+  const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
+  const startAgentInstall = useVaelStore((s) => s.startAgentInstall);
+  const cancelAgentSetup = useVaelStore((s) => s.cancelAgentSetup);
+  const clearAgentProgress = useVaelStore((s) => s.clearAgentProgress);
   const probeAgent = useVaelStore((s) => s.probeAgent);
   const logoutAgent = useVaelStore((s) => s.logoutAgent);
   const unconfigureAgent = useVaelStore((s) => s.unconfigureAgent);
+  const progressInFlight = isProgressInFlight(progress);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -980,12 +1191,18 @@ function ProviderDetailPane({
   }
 
   async function handleDiscoverOrInstall() {
-    setBusyAction("probe");
     setStatusMessage(null);
+    if (needsBinaryInstall) {
+      try {
+        await startAgentSetup(agent.id, nodeId);
+      } catch (err) {
+        setStatusMessage(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    setBusyAction("probe");
     try {
-      const res = needsBinaryInstall
-        ? await setupAgent(agent.id, nodeId)
-        : await probeAgent(agent.id, nodeId);
+      const res = await probeAgent(agent.id, nodeId);
       if (res.status === "ready") {
         setStatusMessage(
           `Connected (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"}, ${res.configOptions.length} option group${res.configOptions.length === 1 ? "" : "s"} discovered.`,
@@ -1001,22 +1218,11 @@ function ProviderDetailPane({
   }
 
   async function handleUpdateRuntime() {
-    setBusyAction("reinstall");
     setStatusMessage(null);
     try {
-      await installAgent(agent.id, nodeId);
-      const res = await probeAgent(agent.id, nodeId);
-      if (res.status === "ready") {
-        setStatusMessage(
-          `Runtime updated (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"} discovered.`,
-        );
-      } else if (res.status !== "auth_required") {
-        setStatusMessage(res.error ?? `Status: ${res.status}`);
-      }
+      await startAgentInstall(agent.id, nodeId);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
     }
   }
 
@@ -1165,7 +1371,16 @@ function ProviderDetailPane({
       </div>
 
       {/* Live Streaming Download / Verification / Extraction / Probe Progress */}
-      {progress && <SetupProgressCard progress={progress} />}
+      {progress && (
+        <SetupProgressCard
+          progress={progress}
+          onCancel={() => void cancelAgentSetup(agent.id, nodeId)}
+          onRetry={() =>
+            void (needsBinaryInstall ? handleDiscoverOrInstall() : handleUpdateRuntime())
+          }
+          onDismiss={() => clearAgentProgress(agent.id)}
+        />
+      )}
 
       {/* Guided Onboarding / Interactive ACP Authentication / Health Banner */}
       {needsBinaryInstall ? (
@@ -1180,11 +1395,11 @@ function ProviderDetailPane({
           <button
             type="button"
             className={`${ui.btn} ${ui.btnPrimary}`}
-            disabled={busyAction !== null}
+            disabled={busyAction !== null || progressInFlight}
             onClick={() => void handleDiscoverOrInstall()}
           >
             <Download size={13} />
-            {busyAction === "probe" ? "Installing..." : "Install & Discover"}
+            {progressInFlight ? "Installing..." : "Install & Discover"}
           </button>
         </div>
       ) : probeStatus === "auth_required" ? (
@@ -1463,11 +1678,11 @@ function ProviderDetailPane({
                 <button
                   type="button"
                   className={ui.btn}
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || progressInFlight}
                   onClick={() => void handleUpdateRuntime()}
                 >
                   <RefreshCw size={13} />
-                  {busyAction === "reinstall"
+                  {progressInFlight
                     ? "Updating runtime..."
                     : agent.distributionKinds.includes("binary")
                       ? "Update / Reinstall Binary"
@@ -1486,9 +1701,12 @@ export function ProvidersView() {
   const settings = useVaelStore((s) => s.settings);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
+  const agentProgress = useVaelStore((s) => s.agentProgress);
   const selectedProviderNodeId = useVaelStore((s) => s.selectedProviderNodeId);
   const setSelectedProviderNodeId = useVaelStore((s) => s.setSelectedProviderNodeId);
-  const setupAgent = useVaelStore((s) => s.setupAgent);
+  const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
+  const cancelAgentSetup = useVaelStore((s) => s.cancelAgentSetup);
+  const clearAgentProgress = useVaelStore((s) => s.clearAgentProgress);
   const bootstrap = useVaelStore((s) => s.bootstrap);
 
   const configuredAgents = agents.filter((a) => a.configured);
@@ -1503,7 +1721,6 @@ export function ProvidersView() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [leadAgent, setLeadAgent] = useState(settings.defaultLeadAgentId);
   const [leadModel, setLeadModel] = useState(settings.defaultLeadModel);
-  const [authToken, setAuthToken] = useState(getSavedAuthToken());
   const [savingDefaults, setSavingDefaults] = useState(false);
   const [defaultsNotice, setDefaultsNotice] = useState<string | null>(null);
 
@@ -1521,21 +1738,15 @@ export function ProvidersView() {
   const selectedAgent =
     selectedId !== "defaults" ? (configuredAgents.find((a) => a.id === selectedId) ?? null) : null;
 
-  async function handleAddAndSetup(agent: AgentCatalogEntry) {
-    if (agent.configured) {
-      setSelectedId(agent.id);
-      return;
-    }
-    await setupAgent(agent.id, activeNodeId);
-    setSelectedId(agent.id);
-  }
+  const backgroundProgressEntries = Object.values(agentProgress).filter(
+    (p) => !configuredAgents.some((a) => a.id === p.agentId),
+  );
 
   async function saveDefaults(e: React.FormEvent) {
     e.preventDefault();
     setSavingDefaults(true);
     setDefaultsNotice(null);
     try {
-      setSavedAuthToken(authToken);
       await vaelApi.updateSettings({
         defaultLeadAgentId: leadAgent,
         defaultLeadModel: leadModel.trim() || "default",
@@ -1641,7 +1852,7 @@ export function ProvidersView() {
           >
             <div className={styles.providerRowLeft}>
               <SlidersHorizontal size={14} color="var(--text-secondary)" />
-              <span className={styles.providerName}>Defaults & Hub Auth</span>
+              <span className={styles.providerName}>Defaults</span>
             </div>
           </button>
         </div>
@@ -1658,6 +1869,19 @@ export function ProvidersView() {
             <span>All providers</span>
           </button>
         </div>
+        {!catalogOpen && backgroundProgressEntries.length > 0 && (
+          <div className={styles.detailInner} style={{ marginBottom: 18 }}>
+            {backgroundProgressEntries.map((prog) => (
+              <SetupProgressCard
+                key={prog.agentId}
+                progress={prog}
+                onCancel={() => void cancelAgentSetup(prog.agentId, activeNodeId)}
+                onRetry={() => void startAgentSetup(prog.agentId, activeNodeId)}
+                onDismiss={() => clearAgentProgress(prog.agentId)}
+              />
+            ))}
+          </div>
+        )}
         {selectedAgent ? (
           <ProviderDetailPane
             key={selectedAgent.id}
@@ -1695,10 +1919,10 @@ export function ProvidersView() {
         ) : (
           <form className={styles.detailInner} onSubmit={saveDefaults}>
             <div>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>Defaults & Hub Auth</h2>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>Defaults</h2>
               <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                Fallback lead provider for new tasks and browser token for authenticated remote
-                hubs.
+                Fallback lead provider and model for new tasks. Manage Hub bearer authentication in
+                Settings &rsaquo; Preferences.
               </span>
             </div>
 
@@ -1736,18 +1960,7 @@ export function ProvidersView() {
                 />
               </div>
 
-              <div className={styles.settingRow}>
-                <span className={styles.settingTitle}>Hub Bearer Token (optional)</span>
-                <input
-                  className={ui.input}
-                  type="password"
-                  value={authToken}
-                  onChange={(e) => setAuthToken(e.target.value)}
-                  placeholder="Stored locally in this browser"
-                />
-              </div>
-
-              <div className={ui.rowBetween}>
+              <div className={ui.rowBetween} style={{ paddingTop: 14 }}>
                 <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                   {defaultsNotice ?? ""}
                 </span>
@@ -1769,7 +1982,10 @@ export function ProvidersView() {
         onOpenChange={setCatalogOpen}
         agents={agents}
         nodeId={activeNodeId}
-        onAddAndSetup={handleAddAndSetup}
+        onSelectConfigured={(id) => {
+          setSelectedId(id);
+          setMobileShowDetail(true);
+        }}
       />
     </div>
   );

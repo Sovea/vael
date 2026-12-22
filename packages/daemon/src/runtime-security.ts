@@ -24,12 +24,13 @@ export async function resolveDaemonAuthToken(input: {
   dataDir: string;
   explicitToken?: string;
   allowInsecureNoAuth?: boolean;
+  requireAuth?: boolean;
 }): Promise<ResolvedDaemonAuth> {
   const trimmed = input.explicitToken?.trim();
   if (trimmed) {
     return { token: trimmed, source: "explicit", tokenFilePath: null };
   }
-  if (isLoopbackBindHost(input.host) || input.allowInsecureNoAuth) {
+  if ((isLoopbackBindHost(input.host) && !input.requireAuth) || input.allowInsecureNoAuth) {
     return { token: undefined, source: "none", tokenFilePath: null };
   }
 
@@ -104,6 +105,96 @@ export function loadOrCreateRunTokenKey(dataDir: string): Buffer {
 export function deriveRunToken(key: Buffer, runId: string, dispatchId: string): string {
   const mac = crypto.createHmac("sha256", key).update(`vael-run-token:v1\0${runId}\0${dispatchId}`);
   return `vrt_${mac.digest("hex")}`;
+}
+
+export function daemonAuthTokenFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), "auth.token");
+}
+
+export async function writePersistedDaemonAuthToken(
+  dataDir: string,
+  token: string,
+): Promise<string> {
+  const dir = path.resolve(dataDir);
+  await mkdir(dir, { recursive: true });
+  const tokenFilePath = daemonAuthTokenFilePath(dir);
+  await writeFile(tokenFilePath, `${token.trim()}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    await chmod(tokenFilePath, 0o600);
+  } catch {
+    // Best-effort permission tightening on non-POSIX filesystems
+  }
+  return tokenFilePath;
+}
+
+export async function readPersistedDaemonAuthToken(
+  dataDir: string,
+): Promise<{ token: string; tokenFilePath: string } | null> {
+  const tokenFilePath = daemonAuthTokenFilePath(dataDir);
+  try {
+    const existing = (await readFile(tokenFilePath, "utf8")).trim();
+    if (existing.length > 0) {
+      return { token: existing, tokenFilePath };
+    }
+  } catch {
+    // Token file does not exist
+  }
+  return null;
+}
+
+/**
+ * Non-secret daemon launch configuration persisted to `daemon.json` so background restarts
+ * and OS services remember host, port, and node mode without placing secrets in config or argv.
+ */
+export interface PersistedDaemonConfig {
+  host: string;
+  port: number;
+  noLocalNode: boolean;
+  allowInsecureNoAuth: boolean;
+  requireAuth: boolean;
+  reattachGraceMs?: number;
+  updatedAt: number;
+}
+
+export function daemonConfigFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), "daemon.json");
+}
+
+export function daemonLogFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), "vaeld.log");
+}
+
+export async function writeDaemonConfig(
+  dataDir: string,
+  config: PersistedDaemonConfig,
+): Promise<string> {
+  const dir = path.resolve(dataDir);
+  await mkdir(dir, { recursive: true });
+  const filePath = daemonConfigFilePath(dir);
+  await writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  return filePath;
+}
+
+export async function readDaemonConfig(dataDir: string): Promise<PersistedDaemonConfig | null> {
+  try {
+    const raw = await readFile(daemonConfigFilePath(dataDir), "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedDaemonConfig>;
+    if (typeof parsed.host !== "string" || typeof parsed.port !== "number") return null;
+    return {
+      host: parsed.host,
+      port: parsed.port,
+      noLocalNode: Boolean(parsed.noLocalNode),
+      allowInsecureNoAuth: Boolean(parsed.allowInsecureNoAuth),
+      requireAuth: Boolean(parsed.requireAuth),
+      reattachGraceMs:
+        typeof parsed.reattachGraceMs === "number" && Number.isFinite(parsed.reattachGraceMs)
+          ? parsed.reattachGraceMs
+          : undefined,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface DaemonPidInfo {

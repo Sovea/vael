@@ -3,6 +3,7 @@ import type * as acpV1 from "@agentclientprotocol/sdk";
 import {
   type AgentConfigOption,
   type AgentProbeResult,
+  type AgentSetupProgress,
   type AgentSlashCommand,
   type AuthElicitationField,
   type AuthLoopbackTarget,
@@ -760,7 +761,16 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       argsOverride?: string[] | null;
       hostEnv?: Record<string, string>;
     },
+    onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentProbeResult> {
+    if (options?.signal?.aborted) {
+      throw new VaelError("INTERNAL_ERROR", `Probe cancelled for '${agentId}'`, {
+        reason: "cancelled",
+        agentId,
+      });
+    }
+
     let launch: Awaited<ReturnType<AcpRegistryManager["resolveLaunchSpec"]>>;
     try {
       launch = await this.registry.resolveLaunchSpec(agentId, overrides);
@@ -792,6 +802,48 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     let notifyUpdateArrived: (() => void) | null = null;
     const runtime: { proc: AcpProcessHandle | null } = { proc: null };
 
+    const isPackageRunner = launch.command === "npx" || launch.command === "uvx";
+    const initIdleTimeoutMs = isPackageRunner ? 45_000 : 30_000;
+    const probeStallGraceMs = 5_000;
+    let lastActivityAt = Date.now();
+    let lastStderrLine: string | null = null;
+    let probeHeartbeat: ReturnType<typeof setInterval> | null = null;
+
+    if (onProgress) {
+      onProgress({
+        agentId,
+        stage: "probing",
+        message: isPackageRunner
+          ? `Probing ${agentId} via ACP (preparing ${launch.command} package)`
+          : `Probing ${agentId} via ACP`,
+        detail: null,
+        stalled: false,
+        stallDeadlineAt: null,
+        cancellable: true,
+      });
+      probeHeartbeat = setInterval(() => {
+        const now = Date.now();
+        const idleMs = now - lastActivityAt;
+        const stalled = idleMs >= probeStallGraceMs;
+        const remainingSec = Math.max(1, Math.ceil((initIdleTimeoutMs - idleMs) / 1_000));
+        onProgress({
+          agentId,
+          stage: "probing",
+          message: isPackageRunner
+            ? `Probing ${agentId} via ACP (preparing ${launch.command} package)`
+            : `Probing ${agentId} via ACP`,
+          detail: stalled
+            ? `Waiting for agent response (${Math.floor(idleMs / 1_000)}s idle · timing out in ${remainingSec}s)`
+            : lastStderrLine,
+          stalled,
+          stalledForMs: stalled ? idleMs : 0,
+          stallDeadlineAt: stalled ? lastActivityAt + initIdleTimeoutMs : null,
+          cancellable: true,
+        });
+      }, 1_000);
+      probeHeartbeat.unref();
+    }
+
     try {
       const acp = await createAcpConnection({
         command: launch.command,
@@ -801,13 +853,39 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
         },
-        // Allow 30s on initialize to cover cold npx package downloads
-        initializeTimeoutMs: 30_000,
-        initializeTimeoutMessage: "ACP initialize probe timed out after 30s",
+        // Resettable idle timeout so slow cold npx/uvx downloads stay alive while producing output
+        initializeTimeoutMs: initIdleTimeoutMs,
+        initializeResetOnStderr: true,
+        initializeTimeoutMessage: `ACP initialize probe timed out after ${Math.round(initIdleTimeoutMs / 1_000)}s of inactivity`,
         spawnErrorMessage: `Failed to spawn '${launch.command}'`,
         disposeGraceMs: 1_500,
+        signal: options?.signal,
+        onStderr: (chunk) => {
+          lastActivityAt = Date.now();
+          const lines = chunk
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const newest = lines[lines.length - 1];
+          if (newest) {
+            lastStderrLine = newest.slice(0, 140);
+            onProgress?.({
+              agentId,
+              stage: "probing",
+              message: isPackageRunner
+                ? `Probing ${agentId} via ACP (preparing ${launch.command} package)`
+                : `Probing ${agentId} via ACP`,
+              detail: lastStderrLine,
+              stalled: false,
+              stalledForMs: 0,
+              stallDeadlineAt: null,
+              cancellable: true,
+            });
+          }
+        },
         // Capture asynchronous config_option_update & available_commands_update emitted right after session/new
         onSessionUpdate: ({ update }) => {
+          lastActivityAt = Date.now();
           let changed = false;
           const caps = extractSessionCapabilities(update);
           if (caps.configOptions.length > 0) {
@@ -831,6 +909,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           runtime.proc = handle;
         },
       });
+
+      if (probeHeartbeat) {
+        clearInterval(probeHeartbeat);
+        probeHeartbeat = null;
+      }
 
       const { authMethods, supportsLogout } = acp.capabilities;
       // Attempt a lightweight session/new to discover models, ACP configOptions & slash commands
@@ -925,6 +1008,19 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         error: probeNote,
       };
     } catch (err) {
+      if (probeHeartbeat) {
+        clearInterval(probeHeartbeat);
+        probeHeartbeat = null;
+      }
+      if (
+        options?.signal?.aborted ||
+        (err instanceof VaelError && isRecord(err.details) && err.details.reason === "cancelled")
+      ) {
+        throw new VaelError("INTERNAL_ERROR", `Probe cancelled for '${agentId}'`, {
+          reason: "cancelled",
+          agentId,
+        });
+      }
       const stderr = runtime.proc?.getStderr().trim() ?? "";
       const msg = err instanceof Error ? err.message : String(err);
       return {

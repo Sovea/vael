@@ -161,9 +161,10 @@ export class VaelServer {
   private buildHttpApp(): Hono {
     const app = new Hono();
 
-    // User/Client API auth (MCP endpoints use their own run-scoped token)
+    // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
+    // an unauthenticated probe returning only booleans so browsers can render the Auth Gate).
     app.use("/api/*", async (c, next) => {
-      if (c.req.path.startsWith("/api/mcp/")) {
+      if (c.req.path.startsWith("/api/mcp/") || c.req.path === "/api/auth/status") {
         await next();
         return;
       }
@@ -174,6 +175,14 @@ export class VaelServer {
         return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
       }
       await next();
+    });
+
+    app.get("/api/auth/status", (c) => {
+      const authRequired = Boolean(this.authToken);
+      const authenticated =
+        !this.authToken ||
+        constantTimeEquals(parseBearerToken(c.req.header("authorization")), this.authToken);
+      return c.json({ authRequired, authenticated });
     });
 
     // Browsers cannot send headers on a WebSocket handshake: they trade their bearer token for a
@@ -272,9 +281,21 @@ export class VaelServer {
       return c.json({ agents });
     });
 
+    app.get("/api/agents/setup-progress", (c) => {
+      const nodeId = c.req.query("nodeId") || undefined;
+      return c.json({ progress: this.controlPlane.listActiveAgentSetupProgress(nodeId) });
+    });
+
     app.post("/api/agents/:id/install", async (c) => {
+      const agentId = c.req.param("id");
       const nodeId = c.req.query("nodeId");
-      const result = await this.controlPlane.installAgent(c.req.param("id"), nodeId);
+      if (c.req.query("async") === "true") {
+        void this.controlPlane.installAgent(agentId, nodeId).catch((err) => {
+          this.controlPlane.logger.warn({ err, agentId, nodeId }, "Async agent install ended");
+        });
+        return c.json({ accepted: true, agentId }, 202);
+      }
+      const result = await this.controlPlane.installAgent(agentId, nodeId);
       return c.json({ result });
     });
 
@@ -285,8 +306,21 @@ export class VaelServer {
     });
 
     app.post("/api/agents/:id/setup", async (c) => {
+      const agentId = c.req.param("id");
       const nodeId = c.req.query("nodeId");
-      const result = await this.controlPlane.setupAgent(c.req.param("id"), nodeId);
+      if (c.req.query("async") === "true") {
+        void this.controlPlane.setupAgent(agentId, nodeId).catch((err) => {
+          this.controlPlane.logger.warn({ err, agentId, nodeId }, "Async agent setup ended");
+        });
+        return c.json({ accepted: true, agentId }, 202);
+      }
+      const result = await this.controlPlane.setupAgent(agentId, nodeId);
+      return c.json({ result });
+    });
+
+    app.post("/api/agents/:id/setup/cancel", async (c) => {
+      const nodeId = c.req.query("nodeId");
+      const result = await this.controlPlane.cancelAgentSetup(c.req.param("id"), nodeId);
       return c.json({ result });
     });
 

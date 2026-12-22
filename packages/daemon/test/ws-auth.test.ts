@@ -1,10 +1,16 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { VaelControlPlane } from "../src/control-plane.js";
+import {
+  readDaemonConfig,
+  readPersistedDaemonAuthToken,
+  writeDaemonConfig,
+  writePersistedDaemonAuthToken,
+} from "../src/runtime-security.js";
 import { VaelServer } from "../src/server.js";
 import { constantTimeEquals, parseBearerToken, WsTicketStore } from "../src/ws-tickets.js";
 
@@ -108,5 +114,70 @@ describe("Hub auth: constant-time token checks and single-use WebSocket tickets"
     expect(parseBearerToken("Bearer  tok ")).toBe("tok");
     expect(parseBearerToken("tok")).toBe("");
     expect(parseBearerToken(undefined)).toBe("");
+  });
+
+  it("exposes unauthenticated /api/auth/status probe without leaking secrets", async () => {
+    // Missing token -> authRequired=true, authenticated=false (HTTP 200, not 401)
+    const missingRes = await fetch(`${baseUrl}/api/auth/status`);
+    expect(missingRes.status).toBe(200);
+    const missingBody = (await missingRes.json()) as Record<string, unknown>;
+    expect(missingBody).toEqual({ authRequired: true, authenticated: false });
+    expect(JSON.stringify(missingBody)).not.toContain(TOKEN);
+
+    // Wrong token -> authRequired=true, authenticated=false
+    const wrongRes = await fetch(`${baseUrl}/api/auth/status`, {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(wrongRes.status).toBe(200);
+    expect(await wrongRes.json()).toEqual({ authRequired: true, authenticated: false });
+
+    // Valid token -> authRequired=true, authenticated=true
+    const validRes = await fetch(`${baseUrl}/api/auth/status`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(validRes.status).toBe(200);
+    expect(await validRes.json()).toEqual({ authRequired: true, authenticated: true });
+
+    // Open server without authToken -> authRequired=false, authenticated=true
+    const openServer = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const openBound = await openServer.start();
+    try {
+      const openRes = await fetch(`${openBound.url}/api/auth/status`);
+      expect(openRes.status).toBe(200);
+      expect(await openRes.json()).toEqual({ authRequired: false, authenticated: true });
+    } finally {
+      await openServer.stop();
+    }
+  });
+
+  it("persists non-secret daemon.json separately from 0600 auth.token", async () => {
+    const cfgDir = path.join(tmpRoot, "daemon-cfg");
+    await writeDaemonConfig(cfgDir, {
+      host: "0.0.0.0",
+      port: 7420,
+      noLocalNode: true,
+      allowInsecureNoAuth: false,
+      requireAuth: true,
+      reattachGraceMs: 15_000,
+      updatedAt: 12345,
+    });
+    const tokenPath = await writePersistedDaemonAuthToken(cfgDir, TOKEN);
+    const st = await stat(tokenPath);
+    expect(st.mode & 0o777).toBe(0o600);
+
+    const cfg = await readDaemonConfig(cfgDir);
+    expect(cfg).toEqual({
+      host: "0.0.0.0",
+      port: 7420,
+      noLocalNode: true,
+      allowInsecureNoAuth: false,
+      requireAuth: true,
+      reattachGraceMs: 15_000,
+      updatedAt: 12345,
+    });
+    expect(JSON.stringify(cfg)).not.toContain(TOKEN);
+
+    const tokenInfo = await readPersistedDaemonAuthToken(cfgDir);
+    expect(tokenInfo?.token).toBe(TOKEN);
   });
 });

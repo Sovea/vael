@@ -72,6 +72,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
       resolve: (val: unknown) => void;
       reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
+      resetTimer: () => void;
     }
   >();
   private readonly runEventListeners = new Map<
@@ -82,10 +83,11 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     string,
     (request: PendingPermissionRequest) => void | Promise<void>
   >();
-  private readonly installProgressListeners = new Map<
+  private readonly agentProgressListeners = new Map<
     string,
     (progress: AgentSetupProgress) => void
   >();
+  private readonly agentProgressRpcIds = new Map<string, Set<number>>();
   private readonly authStateListeners = new Map<string, (state: AuthSessionState) => void>();
   private readonly terminalEventListeners = new Set<NodeTerminalEventListener>();
 
@@ -132,7 +134,13 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   }
 
   handleAgentProgressNotification(progress: AgentSetupProgress): void {
-    const listener = this.installProgressListeners.get(progress.agentId);
+    const rpcIds = this.agentProgressRpcIds.get(progress.agentId);
+    if (rpcIds) {
+      for (const id of rpcIds) {
+        this.pending.get(id)?.resetTimer();
+      }
+    }
+    const listener = this.agentProgressListeners.get(progress.agentId);
     if (listener) {
       listener(progress);
     }
@@ -169,12 +177,18 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
     this.runEventListeners.clear();
     this.permissionListeners.clear();
-    this.installProgressListeners.clear();
+    this.agentProgressListeners.clear();
+    this.agentProgressRpcIds.clear();
     this.authStateListeners.clear();
     this.terminalEventListeners.clear();
   }
 
-  private call<T>(method: string, params: unknown, timeoutMs = 120_000): Promise<T> {
+  private call<T>(
+    method: string,
+    params: unknown,
+    timeoutMs = 120_000,
+    options?: { progressAgentId?: string },
+  ): Promise<T> {
     if (this.ws.readyState !== this.ws.OPEN) {
       return Promise.reject(
         new VaelError("NODE_OFFLINE", `Remote node '${this.descriptor.id}' is not connected`),
@@ -182,23 +196,60 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
 
     const id = this.rpcSeq++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(
-          new VaelError(
-            "INTERNAL_ERROR",
-            `Remote node RPC '${method}' timed out after ${timeoutMs}ms`,
-          ),
-        );
-      }, timeoutMs);
-      timer.unref();
+    const progressAgentId = options?.progressAgentId;
 
-      this.pending.set(id, {
-        resolve: resolve as (val: unknown) => void,
-        reject,
-        timer,
-      });
+    const cleanupProgressLink = () => {
+      if (!progressAgentId) return;
+      const set = this.agentProgressRpcIds.get(progressAgentId);
+      if (set) {
+        set.delete(id);
+        if (set.size === 0) {
+          this.agentProgressRpcIds.delete(progressAgentId);
+        }
+      }
+    };
+
+    return new Promise<T>((resolve, reject) => {
+      const armTimer = () => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          cleanupProgressLink();
+          reject(
+            new VaelError(
+              "INTERNAL_ERROR",
+              `Remote node RPC '${method}' timed out after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+        timer.unref();
+        return timer;
+      };
+
+      const entry = {
+        resolve: (val: unknown) => {
+          cleanupProgressLink();
+          resolve(val as T);
+        },
+        reject: (err: Error) => {
+          cleanupProgressLink();
+          reject(err);
+        },
+        timer: armTimer(),
+        resetTimer: () => {
+          clearTimeout(entry.timer);
+          entry.timer = armTimer();
+        },
+      };
+
+      this.pending.set(id, entry);
+      if (progressAgentId) {
+        let set = this.agentProgressRpcIds.get(progressAgentId);
+        if (!set) {
+          set = new Set();
+          this.agentProgressRpcIds.set(progressAgentId, set);
+        }
+        set.add(id);
+      }
 
       this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
@@ -231,28 +282,75 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   async installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentInstallResult> {
     if (onProgress) {
-      this.installProgressListeners.set(agentId, onProgress);
+      this.agentProgressListeners.set(agentId, onProgress);
+    }
+    const onAbort = () => {
+      void this.cancelAgentSetup(agentId).catch(() => {});
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
     try {
-      return await this.call<AgentInstallResult>("node.installAgent", { agentId }, 180_000);
+      // Idle timeout renewed on every node.agentProgress tick so long healthy downloads never time out.
+      return await this.call<AgentInstallResult>("node.installAgent", { agentId }, 90_000, {
+        progressAgentId: agentId,
+      });
     } finally {
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
       if (onProgress) {
-        this.installProgressListeners.delete(agentId);
+        this.agentProgressListeners.delete(agentId);
       }
     }
   }
 
-  probeAgent(
+  async cancelAgentSetup(agentId: string): Promise<void> {
+    await this.call("node.cancelAgentSetup", { agentId }, 15_000);
+  }
+
+  async probeAgent(
     agentId: string,
     overrides?: {
       commandOverride?: string | null;
       argsOverride?: string[] | null;
       hostEnv?: Record<string, string>;
     },
+    onProgress?: (progress: AgentSetupProgress) => void,
+    options?: { signal?: AbortSignal },
   ): Promise<AgentProbeResult> {
-    return this.call<AgentProbeResult>("node.probeAgent", { agentId, overrides }, 30_000);
+    if (onProgress) {
+      this.agentProgressListeners.set(agentId, onProgress);
+    }
+    const onAbort = () => {
+      void this.cancelAgentSetup(agentId).catch(() => {});
+    };
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+      } else {
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    try {
+      return await this.call<AgentProbeResult>("node.probeAgent", { agentId, overrides }, 75_000, {
+        progressAgentId: agentId,
+      });
+    } finally {
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+      if (onProgress) {
+        this.agentProgressListeners.delete(agentId);
+      }
+    }
   }
 
   async startAgentAuth(

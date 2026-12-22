@@ -1,6 +1,7 @@
 export * from "./diff.js";
 export * from "./git.js";
 export * from "./local-node.js";
+export * from "./node-runtime.js";
 export * from "./process-groups.js";
 export * from "./providers/index.js";
 export * from "./remote-client.js";

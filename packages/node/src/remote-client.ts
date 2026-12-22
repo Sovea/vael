@@ -412,6 +412,27 @@ export class VaelNodeWsClient {
         lastHubActivityAt = Date.now();
       });
 
+      ws.on("unexpected-response", (_req, res) => {
+        const status = res.statusCode ?? 0;
+        const err =
+          status === 401
+            ? new VaelError(
+                "UNAUTHORIZED",
+                "Authentication failed (HTTP 401): hub bearer token is missing or invalid",
+                { status },
+              )
+            : new Error(`Unexpected server response: HTTP ${status}`);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+        if (status === 401) {
+          // Do not spin-reconnect on auth failure when caller is awaiting connect()
+          res.resume();
+        }
+        ws.terminate();
+      });
+
       ws.on("error", (err) => {
         if (!settled) {
           settled = true;
@@ -702,6 +723,11 @@ export class VaelNodeWsClient {
           });
         });
       }
+      case "node.cancelAgentSetup": {
+        const p = params as { agentId: string };
+        await this.localNode.cancelAgentSetup(p.agentId);
+        return { ok: true };
+      }
       case "node.probeAgent": {
         const p = params as {
           agentId: string;
@@ -711,7 +737,12 @@ export class VaelNodeWsClient {
             hostEnv?: Record<string, string>;
           };
         };
-        return await this.localNode.probeAgent(p.agentId, p.overrides);
+        return await this.localNode.probeAgent(p.agentId, p.overrides, (progress) => {
+          this.sendNotification("node.agentProgress", {
+            nodeId: this.descriptor.id,
+            progress,
+          });
+        });
       }
       case "node.startAgentAuth": {
         const p = params as {

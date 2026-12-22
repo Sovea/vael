@@ -35,6 +35,68 @@ import {
 
 export class AgentCatalogService extends ControlPlaneService {
   private readonly authSessions = new Map<string, AuthSessionState>();
+  private readonly activeSetupControllers = new Map<string, AbortController>();
+  private readonly latestSetupProgress = new Map<string, AgentSetupProgress>();
+
+  private setupOpKey(nodeId: string, agentId: string): string {
+    return `${nodeId}::${agentId}`;
+  }
+
+  private emitSetupProgress(nodeId: string, progress: AgentSetupProgress): void {
+    const payload: AgentSetupProgress = { ...progress, nodeId };
+    if (
+      payload.stage === "completed" ||
+      payload.stage === "error" ||
+      payload.stage === "cancelled"
+    ) {
+      this.latestSetupProgress.delete(this.setupOpKey(nodeId, payload.agentId));
+    } else {
+      this.latestSetupProgress.set(this.setupOpKey(nodeId, payload.agentId), payload);
+    }
+    this.ctx.emitTransient("vael.agentProgress", payload);
+  }
+
+  listActiveSetupProgress(nodeId?: string): AgentSetupProgress[] {
+    const all = Array.from(this.latestSetupProgress.values());
+    if (!nodeId) return all;
+    return all.filter((p) => p.nodeId === nodeId);
+  }
+
+  async cancelAgentSetup(agentId: string, nodeId?: string): Promise<{ cancelled: boolean }> {
+    const resolvedNodeId = this.services.nodes.resolveTargetNodeId(nodeId);
+    const key = this.setupOpKey(resolvedNodeId, agentId);
+    const controller = this.activeSetupControllers.get(key);
+    let cancelled = false;
+    if (controller) {
+      controller.abort();
+      cancelled = true;
+    }
+    try {
+      const executor = this.services.nodes.getOnlineExecutor(resolvedNodeId);
+      if (executor.cancelAgentSetup) {
+        await executor.cancelAgentSetup(agentId);
+        cancelled = true;
+      }
+    } catch {
+      // Ignore if node went offline during cancellation
+    }
+    if (cancelled) {
+      this.emitSetupProgress(resolvedNodeId, {
+        agentId,
+        stage: "cancelled",
+        message: "Installation cancelled",
+        cancellable: false,
+      });
+    }
+    return { cancelled };
+  }
+
+  private isCancelledError(err: unknown): boolean {
+    if (err instanceof VaelError && err.details && err.details.reason === "cancelled") {
+      return true;
+    }
+    return false;
+  }
 
   // --- Global & Per-Node Agent Settings ---
 
@@ -285,22 +347,48 @@ export class AgentCatalogService extends ControlPlaneService {
     return { nodeId: resolvedNodeId, agentId };
   }
 
-  async installAgent(agentId: string, nodeId?: string): Promise<AgentInstallResult> {
+  async installAgent(
+    agentId: string,
+    nodeId?: string,
+    options?: { signal?: AbortSignal; managedBySetup?: boolean },
+  ): Promise<AgentInstallResult> {
     const resolvedNodeId = this.services.nodes.resolveTargetNodeId(nodeId);
     const executor = this.services.nodes.getOnlineExecutor(resolvedNodeId);
+    const key = this.setupOpKey(resolvedNodeId, agentId);
+    const ownController = options?.managedBySetup ? null : new AbortController();
+    if (ownController) {
+      this.activeSetupControllers.get(key)?.abort();
+      this.activeSetupControllers.set(key, ownController);
+    }
+    const signal = options?.signal ?? ownController?.signal;
+
     const emitProgress = (progress: AgentSetupProgress) => {
-      this.ctx.emitTransient("vael.agentProgress", { ...progress, nodeId: resolvedNodeId });
+      this.emitSetupProgress(resolvedNodeId, progress);
     };
     let result: AgentInstallResult;
     try {
-      result = await executor.installAgent(agentId, emitProgress);
+      result = await executor.installAgent(agentId, emitProgress, { signal });
     } catch (err) {
-      emitProgress({
-        agentId,
-        stage: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
+      if (this.isCancelledError(err) || signal?.aborted) {
+        emitProgress({
+          agentId,
+          stage: "cancelled",
+          message: "Installation cancelled",
+          cancellable: false,
+        });
+      } else {
+        emitProgress({
+          agentId,
+          stage: "error",
+          message: err instanceof Error ? err.message : String(err),
+          cancellable: false,
+        });
+      }
       throw err;
+    } finally {
+      if (ownController && this.activeSetupControllers.get(key) === ownController) {
+        this.activeSetupControllers.delete(key);
+      }
     }
     const now = Date.now();
     this.ctx.uow.run(() => {
@@ -317,12 +405,33 @@ export class AgentCatalogService extends ControlPlaneService {
         now,
       });
     });
+    if (!options?.managedBySetup) {
+      emitProgress({
+        agentId,
+        stage: "completed",
+        message: `Installed ${agentId} v${result.version}`,
+        percent: 100,
+        cancellable: false,
+      });
+    }
     return result;
   }
 
-  async probeAgent(agentId: string, nodeId?: string): Promise<AgentProbeResult> {
+  async probeAgent(
+    agentId: string,
+    nodeId?: string,
+    options?: { signal?: AbortSignal; managedBySetup?: boolean },
+  ): Promise<AgentProbeResult> {
     const resolvedNodeId = this.services.nodes.resolveTargetNodeId(nodeId);
     const executor = this.services.nodes.getOnlineExecutor(resolvedNodeId);
+    const key = this.setupOpKey(resolvedNodeId, agentId);
+    const ownController = options?.managedBySetup ? null : new AbortController();
+    if (ownController) {
+      this.activeSetupControllers.get(key)?.abort();
+      this.activeSetupControllers.set(key, ownController);
+    }
+    const signal = options?.signal ?? ownController?.signal;
+
     const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
     const hostEnv: Record<string, string> = {};
     if (cfg) {
@@ -330,17 +439,49 @@ export class AgentCatalogService extends ControlPlaneService {
         if (typeof v === "string") hostEnv[k] = v;
       }
     }
-    this.ctx.emitTransient("vael.agentProgress", {
+    const emitProgress = (progress: AgentSetupProgress) => {
+      this.emitSetupProgress(resolvedNodeId, progress);
+    };
+    emitProgress({
       agentId,
-      nodeId: resolvedNodeId,
       stage: "probing",
-      message: `Connecting to ${agentId} via ACP and discovering capabilities...`,
+      message: `Connecting to ${agentId} via ACP and discovering capabilities`,
+      cancellable: true,
     });
-    const result = await executor.probeAgent(agentId, {
-      commandOverride: cfg?.commandOverride ?? null,
-      argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
-      hostEnv,
-    });
+    let result: AgentProbeResult;
+    try {
+      result = await executor.probeAgent(
+        agentId,
+        {
+          commandOverride: cfg?.commandOverride ?? null,
+          argsOverride: cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null,
+          hostEnv,
+        },
+        emitProgress,
+        { signal },
+      );
+    } catch (err) {
+      if (this.isCancelledError(err) || signal?.aborted) {
+        emitProgress({
+          agentId,
+          stage: "cancelled",
+          message: "Probe cancelled",
+          cancellable: false,
+        });
+      } else {
+        emitProgress({
+          agentId,
+          stage: "error",
+          message: err instanceof Error ? err.message : String(err),
+          cancellable: false,
+        });
+      }
+      throw err;
+    } finally {
+      if (ownController && this.activeSetupControllers.get(key) === ownController) {
+        this.activeSetupControllers.delete(key);
+      }
+    }
 
     if (cfg) {
       const now = Date.now();
@@ -384,9 +525,8 @@ export class AgentCatalogService extends ControlPlaneService {
       });
     }
 
-    this.ctx.emitTransient("vael.agentProgress", {
+    emitProgress({
       agentId,
-      nodeId: resolvedNodeId,
       stage: result.status === "error" ? "error" : "completed",
       message:
         result.status === "ready"
@@ -395,6 +535,7 @@ export class AgentCatalogService extends ControlPlaneService {
             ? "Authentication required"
             : (result.error ?? result.status),
       percent: 100,
+      cancellable: false,
     });
 
     return result;
@@ -415,37 +556,63 @@ export class AgentCatalogService extends ControlPlaneService {
     agent: AgentCatalogEntry | null;
   }> {
     const resolvedNodeId = this.services.nodes.resolveTargetNodeId(nodeId);
-    const catalog = await this.listAgents({ nodeId: resolvedNodeId });
-    const entry = catalog.find((a) => a.id === agentId);
+    const key = this.setupOpKey(resolvedNodeId, agentId);
+    const controller = new AbortController();
+    this.activeSetupControllers.get(key)?.abort();
+    this.activeSetupControllers.set(key, controller);
 
-    let installedResult: AgentInstallResult | null = null;
-    if (entry?.distributionKinds.includes("binary") && !entry.installed) {
-      installedResult = await this.installAgent(agentId, resolvedNodeId);
-    }
+    try {
+      const catalog = await this.listAgents({ nodeId: resolvedNodeId });
+      const entry = catalog.find((a) => a.id === agentId);
 
-    this.configureAgent(agentId, {
-      nodeId: resolvedNodeId,
-      enabled: true,
-    });
+      let installedResult: AgentInstallResult | null = null;
+      if (entry?.distributionKinds.includes("binary") && !entry.installed) {
+        installedResult = await this.installAgent(agentId, resolvedNodeId, {
+          signal: controller.signal,
+          managedBySetup: true,
+        });
+      }
 
-    const probe = await this.probeAgent(agentId, resolvedNodeId);
+      if (controller.signal.aborted) {
+        throw new VaelError("INTERNAL_ERROR", `Setup cancelled for '${agentId}'`, {
+          reason: "cancelled",
+          agentId,
+        });
+      }
 
-    // Auto-select first discovered model as defaultModel if none configured yet
-    const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
-    if (cfg && !cfg.defaultModel && probe.models.length > 0) {
-      const modelOpt = probe.configOptions.find((o) => o.category === "model" || o.id === "model");
-      const picked = modelOpt?.currentValue || probe.models[0] || null;
-      if (picked) {
-        this.configureAgent(agentId, { nodeId: resolvedNodeId, defaultModel: picked });
+      this.configureAgent(agentId, {
+        nodeId: resolvedNodeId,
+        enabled: true,
+      });
+
+      const probe = await this.probeAgent(agentId, resolvedNodeId, {
+        signal: controller.signal,
+        managedBySetup: true,
+      });
+
+      // Auto-select first discovered model as defaultModel if none configured yet
+      const cfg = this.getAgentConfigRow(resolvedNodeId, agentId);
+      if (cfg && !cfg.defaultModel && probe.models.length > 0) {
+        const modelOpt = probe.configOptions.find(
+          (o) => o.category === "model" || o.id === "model",
+        );
+        const picked = modelOpt?.currentValue || probe.models[0] || null;
+        if (picked) {
+          this.configureAgent(agentId, { nodeId: resolvedNodeId, defaultModel: picked });
+        }
+      }
+
+      const refreshed = await this.listAgents({ nodeId: resolvedNodeId });
+      return {
+        installed: installedResult,
+        probe,
+        agent: refreshed.find((a) => a.id === agentId) ?? null,
+      };
+    } finally {
+      if (this.activeSetupControllers.get(key) === controller) {
+        this.activeSetupControllers.delete(key);
       }
     }
-
-    const refreshed = await this.listAgents({ nodeId: resolvedNodeId });
-    return {
-      installed: installedResult,
-      probe,
-      agent: refreshed.find((a) => a.id === agentId) ?? null,
-    };
   }
 
   async startAgentAuth(agentId: string, input: StartAgentAuthInput): Promise<AuthSessionState> {
