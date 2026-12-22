@@ -1711,8 +1711,19 @@ export function ProvidersView() {
 
   const configuredAgents = agents.filter((a) => a.configured);
   const enabledConfiguredAgents = configuredAgents.filter((a) => a.enabled);
-  const onlineNodes = nodes.filter((n) => n.status === "online");
-  const activeNodeId = selectedProviderNodeId ?? undefined;
+  const onlineNodes = nodes
+    .filter((n) => n.status === "online")
+    .sort((a, b) => {
+      if (a.transport === "in_process" && b.transport !== "in_process") return -1;
+      if (b.transport === "in_process" && a.transport !== "in_process") return 1;
+      return 0;
+    });
+  const defaultOnlineNode = onlineNodes[0] ?? null;
+  const effectiveSelectedNodeId =
+    selectedProviderNodeId && onlineNodes.some((n) => n.id === selectedProviderNodeId)
+      ? selectedProviderNodeId
+      : (defaultOnlineNode?.id ?? "");
+  const activeNodeId = effectiveSelectedNodeId || undefined;
 
   const [selectedId, setSelectedId] = useState<string | "defaults">(
     configuredAgents[0]?.id ?? "defaults",
@@ -1780,16 +1791,16 @@ export function ProvidersView() {
           {onlineNodes.length > 1 && (
             <VaelSelect
               variant="pill"
+              ariaLabel="Target machine"
               prefix={<Server size={12} />}
-              value={selectedProviderNodeId ?? ""}
+              value={effectiveSelectedNodeId}
               onChange={(val) => void setSelectedProviderNodeId(val || null)}
-              options={[
-                { value: "", label: "Local Node (Default)" },
-                ...onlineNodes.map((n) => ({
-                  value: n.id,
-                  label: `${n.name} (${n.os})`,
-                })),
-              ]}
+              options={onlineNodes.map((n) => ({
+                value: n.id,
+                label: n.name,
+                description: `${n.os} · ${n.arch}`,
+                badge: n.transport === "in_process" ? "Local" : undefined,
+              }))}
             />
           )}
         </div>
