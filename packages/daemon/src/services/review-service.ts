@@ -1,14 +1,13 @@
 import {
   createPrefixedId,
+  isSideRunTrigger,
   modelFamilyLabel,
   modelFamilyOf,
   type OrchestratorReviewStats,
-  type PermissionMode,
   type ReviewOutcome,
   type ReviewRecord,
   ReviewTriggerSchema,
   ReviewVerdictSchema,
-  type RunRole,
   type RunTranscript,
   VaelError,
 } from "@vael/shared";
@@ -24,17 +23,18 @@ import {
 } from "../review-policy.js";
 import { isClosedTaskStatus, isLiveRunStatus } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
-import { parseJsonArray, parseJsonRecord, parseStringRecord } from "./support.js";
+import {
+  continuationInput,
+  describeAgentModel,
+  parseJsonArray,
+  parseJsonRecord,
+} from "./support.js";
 
 type ReviewRow = typeof reviews.$inferSelect;
 type RunRow = typeof runs.$inferSelect;
 
 /** Why a review was not started; manual requests surface it, automatic ones log it. */
 class ReviewSkipped extends Error {}
-
-function describeAgentModel(agentId: string, model: string): string {
-  return model === "default" ? agentId : `${agentId} · ${model}`;
-}
 
 /**
  * Automatic cross-family review: when a top-level turn ends with new commits in a mounted repo,
@@ -110,7 +110,7 @@ export class ReviewService extends ControlPlaneService {
       !run ||
       run.parentRunId ||
       run.readOnly === 1 ||
-      run.triggerKind === "review" ||
+      isSideRunTrigger(run.triggerKind) ||
       run.status !== "completed" ||
       run.supersededByRewindId
     ) {
@@ -243,7 +243,7 @@ export class ReviewService extends ControlPlaneService {
         throw new ReviewSkipped(`No new commits in '${mountSlug}' since the last review.`);
       }
 
-      const parentRun = triggerRun ?? this.latestTopLevelRun(taskId);
+      const parentRun = triggerRun ?? this.services.runs.latestTopLevelRun(taskId);
       if (!parentRun) throw new ReviewSkipped("Start a turn before requesting a review.");
 
       // Everyone who could have written these commits: editing runs since the previous review.
@@ -259,7 +259,7 @@ export class ReviewService extends ControlPlaneService {
           ),
         )
         .all()
-        .filter((r) => r.triggerKind !== "review");
+        .filter((r) => !isSideRunTrigger(r.triggerKind));
       if (implementerRuns.length === 0) {
         implementerRuns.push({
           agentId: parentRun.agentId,
@@ -404,7 +404,7 @@ export class ReviewService extends ControlPlaneService {
       throw new VaelError("CONFLICT", `Review '${reviewId}' has not finished`);
     }
     const reviewRun = this.ctx.db.select().from(runs).where(eq(runs.id, review.runId)).get();
-    const lane = this.latestTopLevelRun(review.taskId);
+    const lane = this.services.runs.latestTopLevelRun(review.taskId);
     if (!reviewRun || !lane) {
       throw new VaelError("CONFLICT", "There is no Lead conversation to hand the findings to");
     }
@@ -422,40 +422,22 @@ export class ReviewService extends ControlPlaneService {
       headSha: review.headSha,
       findings: review.findings ?? "",
     });
-    await this.services.runs.startRun(
-      review.taskId,
-      {
-        profileId: lane.profileId ?? undefined,
-        nodeId: lane.nodeId,
-        alias: lane.alias,
-        role: lane.role as RunRole,
-        triggerKind: "user",
-        agentId: lane.agentId,
-        model: lane.model,
-        cwdScope: lane.cwdScope,
-        prompt,
-        permissionMode: (lane.permissionMode as PermissionMode) || "auto_edits",
-        readOnly: lane.readOnly === 1,
-        providerOptions: parseStringRecord(lane.providerOptionsJson),
-        reuseSession: true,
+    await this.services.runs.startRun(review.taskId, continuationInput(lane, "user", prompt), {
+      routing: {
+        source: lane.profileId ? "user_preset" : "user_selected",
+        reason: `Review findings handed to ${describeAgentModel(lane.agentId, lane.model)}`,
       },
-      {
-        routing: {
-          source: lane.profileId ? "user_preset" : "user_selected",
-          reason: `Review findings handed to ${describeAgentModel(lane.agentId, lane.model)}`,
-        },
-        afterRunInsertInTx: (runId, now) => {
-          const updated = this.ctx.db
-            .update(reviews)
-            .set({ outcome: "handed", outcomeAt: now, handedRunId: runId })
-            .where(and(eq(reviews.id, reviewId), eq(reviews.outcome, "pending")))
-            .run();
-          if (updated.changes === 0) {
-            throw new VaelError("CONFLICT", `Review '${reviewId}' was already handled`);
-          }
-        },
+      afterRunInsertInTx: (runId, now) => {
+        const updated = this.ctx.db
+          .update(reviews)
+          .set({ outcome: "handed", outcomeAt: now, handedRunId: runId })
+          .where(and(eq(reviews.id, reviewId), eq(reviews.outcome, "pending")))
+          .run();
+        if (updated.changes === 0) {
+          throw new VaelError("CONFLICT", `Review '${reviewId}' was already handled`);
+        }
       },
-    );
+    });
     return this.getReview(reviewId);
   }
 
@@ -528,19 +510,6 @@ export class ReviewService extends ControlPlaneService {
       .orderBy(desc(reviews.createdAt))
       .all();
     return rows.find((r) => r.runStatus !== "failed" && r.runStatus !== "cancelled") ?? null;
-  }
-
-  private latestTopLevelRun(taskId: string): RunRow | null {
-    return (
-      this.ctx.db
-        .select()
-        .from(runs)
-        .where(
-          and(eq(runs.taskId, taskId), isNull(runs.parentRunId), isNull(runs.supersededByRewindId)),
-        )
-        .orderBy(desc(runs.createdAt))
-        .get() ?? null
-    );
   }
 
   private mapReviewRow(row: ReviewRow, mountSlug: string): ReviewRecord {

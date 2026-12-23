@@ -4,10 +4,14 @@ import {
   type AgentCatalogEntry,
   type AttachmentRecord,
   buildTranscriptFromEvents,
+  type CounselAnswerRecord,
+  type CounselRecord,
   type DecisionRecord,
   getTranscriptBlocks,
+  isSideRunTrigger,
   modelFamilyLabel,
   type PendingPermissionRequest,
+  parseCounselWeighing,
   type ReviewRecord,
   type ReviewVerdict,
   type RunRecord,
@@ -50,6 +54,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Scale,
   Search,
   Shield,
   Skull,
@@ -61,6 +66,7 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { ApiError, vaelApi } from "../api/client.js";
+import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
@@ -85,6 +91,7 @@ import {
   isNonDefaultBaseRef,
 } from "./BranchPickerPanel.js";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
+import { CounselCard, SeekCounsel } from "./CounselCard.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
 import { PromptRichText } from "./PromptRichText.js";
@@ -1017,26 +1024,24 @@ function ReviewTurn({
   );
 }
 
-/** Compact user turn for a Lead turn that received review findings; the findings live on the card. */
-function HandedReviewPrompt({
-  review,
-  onShowReview,
+/** Compact user turn for a Lead turn that received a card's contents; they live on the card. */
+function HandedPrompt({
+  icon: Icon,
+  linkLabel,
+  onShow,
+  children,
 }: {
-  review: ReviewRecord;
-  onShowReview: (runId: string) => void;
+  icon: typeof Shield;
+  linkLabel: string;
+  onShow: () => void;
+  children: React.ReactNode;
 }) {
   return (
-    <div className={styles.handedReviewPrompt}>
-      <Shield size={13} color="var(--brand-gold)" />
-      <span>
-        Handed the review of <span className="mono">{review.mountSlug}</span> to the Lead
-      </span>
-      <button
-        type="button"
-        className={styles.handedReviewLink}
-        onClick={() => onShowReview(review.runId)}
-      >
-        Show findings
+    <div className={styles.handedPrompt}>
+      <Icon size={13} color="var(--brand-gold)" />
+      <span>{children}</span>
+      <button type="button" className={styles.handedLink} onClick={onShow}>
+        {linkLabel}
       </button>
     </div>
   );
@@ -1483,15 +1488,24 @@ function RunTranscriptTimeline({
   );
 }
 
+function withoutWeighingLines(blocks: RunTranscriptBlock[]): RunTranscriptBlock[] {
+  const idx = blocks.findLastIndex((b) => b.kind === "text" && b.text.trim().length > 0);
+  const last = blocks[idx];
+  if (last?.kind !== "text") return blocks;
+  const { reply } = parseCounselWeighing(last.text);
+  return reply ? blocks.with(idx, { ...last, text: reply }) : blocks;
+}
+
 const RunTurn = memo(function RunTurn({
   attempts,
   review,
   handedReview,
+  weighedCounsel,
   canActOnReview,
   leadBusy,
   onHandReview,
   onDismissReview,
-  onShowReview,
+  onShowRun,
   prevRun,
   rewindRecord,
   canUndoRewind,
@@ -1520,11 +1534,13 @@ const RunTurn = memo(function RunTurn({
   review: ReviewRecord | null;
   /** The review whose findings this turn received through "Hand to Lead". */
   handedReview: ReviewRecord | null;
+  /** The counsel this turn weighed. */
+  weighedCounsel: CounselRecord | null;
   canActOnReview: boolean;
   leadBusy: boolean;
   onHandReview: (reviewId: string) => Promise<void>;
   onDismissReview: (reviewId: string) => Promise<void>;
-  onShowReview: (runId: string) => void;
+  onShowRun: (runId: string) => void;
   /** The previous top-level turn, used to detect a change of agent or model. */
   prevRun: RunRecord | null;
   rewindRecord: TaskRewindRecord | null;
@@ -1643,12 +1659,14 @@ const RunTurn = memo(function RunTurn({
       run.transcript ??
       liveTranscript ??
       buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
+    const allBlocks = getTranscriptBlocks(transcript, run.summary ?? undefined);
     return {
-      blocks: getTranscriptBlocks(transcript, run.summary ?? undefined),
+      // The counsel card shows the closing lines of a turn that weighed it.
+      blocks: weighedCounsel?.position ? withoutWeighingLines(allBlocks) : allBlocks,
       hasDeltaContext: deltaSynced,
       handoffMeta: handoff,
     };
-  }, [runEvents, run.summary, run.transcript, liveTranscript]);
+  }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
   const isStreaming = run.status === "running" || run.status === "starting";
   const isDelegatedChild = Boolean(run.parentRunId);
@@ -1948,7 +1966,22 @@ const RunTurn = memo(function RunTurn({
         <div className={styles.userTurnBlock}>
           <div className={styles.userTurn}>
             {handedReview ? (
-              <HandedReviewPrompt review={handedReview} onShowReview={onShowReview} />
+              <HandedPrompt
+                icon={Shield}
+                linkLabel="Show findings"
+                onShow={() => onShowRun(handedReview.runId)}
+              >
+                Handed the review of <span className="mono">{handedReview.mountSlug}</span> to the
+                Lead
+              </HandedPrompt>
+            ) : weighedCounsel ? (
+              <HandedPrompt
+                icon={Scale}
+                linkLabel="Show counsel"
+                onShow={() => onShowRun(weighedCounsel.targetRunId)}
+              >
+                Asked the Lead to weigh the counsel on its answer
+              </HandedPrompt>
             ) : (
               run.prompt.trim().length > 0 && (
                 <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
@@ -2446,16 +2479,17 @@ export function TaskDetailView({
     [events, task.id],
   );
   const isClosed = task.status === "completed" || task.status === "killed";
-  // Reviews run beside the conversation and never block the composer.
+  // Reviews and counsel run beside the conversation and never block the composer.
   const activeRun =
     task.runs.find(
-      (r) => (r.status === "running" || r.status === "starting") && r.triggerKind !== "review",
+      (r) =>
+        (r.status === "running" || r.status === "starting") && !isSideRunTrigger(r.triggerKind),
     ) ?? null;
   // Mirrors the daemon's single-active rule for the Lead lane: findings wait until its turn ends.
   const leadBusy = task.runs.some(
     (r) =>
       !r.parentRunId &&
-      r.triggerKind !== "review" &&
+      !isSideRunTrigger(r.triggerKind) &&
       (r.status === "queued" || r.status === "starting" || r.status === "running"),
   );
   const { reviewsByRunId, reviewsByHandedRunId } = useMemo(() => {
@@ -2481,8 +2515,58 @@ export function TaskDetailView({
     },
     [refreshTasks],
   );
-  // The composer continues the conversation, so a review that finished last must not pick its model.
-  const lastRun = task.runs.findLast((r) => r.triggerKind !== "review") ?? null;
+  const [seekingOnRunId, setSeekingOnRunId] = useState<string | null>(null);
+  const counselableRunId = counselTargetRunId(task);
+  const { counselsByTargetRunId, counselByWeighedRunId } = useMemo(() => {
+    const byTarget = new Map<string, CounselRecord[]>();
+    const byWeighed = new Map<string, CounselRecord>();
+    for (const c of task.counsels ?? []) {
+      byTarget.set(c.targetRunId, [...(byTarget.get(c.targetRunId) ?? []), c]);
+      if (c.weighedRunId) byWeighed.set(c.weighedRunId, c);
+    }
+    return { counselsByTargetRunId: byTarget, counselByWeighedRunId: byWeighed };
+  }, [task.counsels]);
+  const handleCounselRequested = useCallback(async () => {
+    await refreshTasks();
+    setSeekingOnRunId(null);
+    // The card replaces the form that held focus.
+    requestAnimationFrame(() => {
+      const cards =
+        timelineScrollRef.current?.querySelectorAll<HTMLElement>("[data-counsel-target]");
+      cards?.item(cards.length - 1)?.focus({ preventScroll: true });
+    });
+  }, [refreshTasks]);
+  const handleWeighCounsel = useCallback(
+    async (counselId: string) => {
+      await vaelApi.weighCounsel(counselId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  const handleDismissCounsel = useCallback(
+    async (counselId: string) => {
+      await vaelApi.dismissCounsel(counselId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  const handleAskAdviserAgain = useCallback(
+    async (runId: string) => {
+      await vaelApi.retryRun(runId);
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  const handleStopAdvisers = useCallback(
+    async (runIds: string[]) => {
+      await Promise.all(runIds.map((id) => vaelApi.cancelRun(id)));
+      await refreshTasks();
+    },
+    [refreshTasks],
+  );
+  // The composer continues the conversation, so a side run that finished last must not pick its
+  // model.
+  const lastRun = task.runs.findLast((r) => !isSideRunTrigger(r.triggerKind)) ?? null;
   const primaryPendingDecisionId = task.decisions.find((d) => d.status === "pending")?.id ?? null;
 
   const agentById = useMemo(() => {
@@ -2512,6 +2596,8 @@ export function TaskDetailView({
   const squadMembers = useMemo<SquadMember[]>(() => {
     const map = new Map<string, SquadMember>();
     for (const r of task.runs) {
+      // Advisers appear on their counsel card, not as members of the conversation.
+      if (r.triggerKind === "counsel") continue;
       const key = `${r.alias}:${r.agentId}:${r.model}:${r.cwdScope}`;
       const existing = map.get(key);
       const running = r.status === "running" || r.status === "starting";
@@ -2613,11 +2699,17 @@ export function TaskDetailView({
       const parentRunId = loadedRunsById.get(review.runId)?.parentRunId;
       if (parentRunId) turnsWithPendingReview.add(parentRunId);
     }
+    const turnsWithPendingCounsel = new Set(
+      (task.counsels ?? [])
+        .filter((c) => counselNeedsDecision(c, loadedRunsById))
+        .map((c) => c.targetRunId),
+    );
 
     const items: TimelineScrubberItem[] = topLevelRuns.map((run, idx) => {
       const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
       const hasPendingReview = turnsWithPendingReview.has(run.id);
+      const hasPendingCounsel = turnsWithPendingCounsel.has(run.id);
       const isFailed = run.status === "failed" || run.status === "cancelled";
       const isActive = run.status === "running" || run.status === "starting";
       const agentName = agentNameById.get(run.agentId) ?? run.agentId;
@@ -2642,7 +2734,7 @@ export function TaskDetailView({
         metaLabel,
         tone: isFailed
           ? "failed"
-          : hasDecision || hasPendingReview
+          : hasDecision || hasPendingReview || hasPendingCounsel
             ? "decision"
             : isActive
               ? "active"
@@ -2655,9 +2747,11 @@ export function TaskDetailView({
             ? "Decision"
             : hasPendingReview
               ? "Review"
-              : isActive
-                ? "Working"
-                : undefined,
+              : hasPendingCounsel
+                ? "Counsel"
+                : isActive
+                  ? "Working"
+                  : undefined,
       };
     });
 
@@ -2671,6 +2765,7 @@ export function TaskDetailView({
     remainingOlderCount,
     decisionsByRun,
     task.reviews,
+    task.counsels,
     agentNameById,
     profileNameById,
     eventsByRun,
@@ -2974,7 +3069,8 @@ export function TaskDetailView({
       }
     }
 
-    const groupedChains = groupRetryChains(visibleRuns);
+    // Advisers are shown on the card under the answer they are about.
+    const groupedChains = groupRetryChains(visibleRuns.filter((r) => r.triggerKind !== "counsel"));
     const items: Array<
       | {
           kind: "run";
@@ -3388,7 +3484,12 @@ export function TaskDetailView({
   }, [syncVisibleRunIds, getDistanceFromBottom, scrollToBottomImmediate]);
 
   const scrollToTimelineRun = useCallback(
-    (runId: string) => {
+    (requestedRunId: string) => {
+      const requested = loadedRunsById.get(requestedRunId);
+      const runId =
+        requested?.triggerKind === "counsel"
+          ? (requested.parentRunId ?? requestedRunId)
+          : requestedRunId;
       const idx = timelineItems.findIndex(
         (it) => it.kind === "run" && it.attempts.some((a) => a.id === runId),
       );
@@ -3411,6 +3512,7 @@ export function TaskDetailView({
     },
     [
       timelineItems,
+      loadedRunsById,
       detachFromBottom,
       markProgrammaticScroll,
       getDistanceFromBottom,
@@ -3510,6 +3612,46 @@ export function TaskDetailView({
     });
   }, [task.id]);
 
+  const describeAdviserError = useCallback(
+    (answer: CounselAnswerRecord) => {
+      const run = loadedRunsById.get(answer.runId);
+      return parseRunErrorMessage(
+        run?.errorMessage ?? answer.errorMessage,
+        "failed",
+        run?.interruptedReason,
+      ).summary;
+    },
+    [loadedRunsById],
+  );
+  const renderAdviserActivity = useCallback(
+    (run: RunRecord) => (
+      <RunTranscriptTimeline
+        blocks={getTranscriptBlocks(run.transcript, run.summary ?? undefined)}
+        runMountEvents={EMPTY_EVENTS}
+        isStreaming={false}
+        idlePlaceholder=""
+        onOpenFile={handleOpenFilePreview}
+        onOpenToolOutput={handleOpenToolOutputPreview}
+        onOpenInspectorTool={onOpenInspectorTool}
+        knownFileRefs={knownFileRefs}
+        mountedSlugs={activeMountSlugs}
+        skillPathByNamespacedName={skillPathByNamespacedName}
+      />
+    ),
+    [
+      handleOpenFilePreview,
+      handleOpenToolOutputPreview,
+      onOpenInspectorTool,
+      knownFileRefs,
+      activeMountSlugs,
+      skillPathByNamespacedName,
+    ],
+  );
+  // An open request form holds an edited question, so it must survive being scrolled away.
+  const seekingIdx = timelineItems.findIndex(
+    (it) => it.kind === "run" && it.run.id === seekingOnRunId,
+  );
+
   const renderTimelineItem = useCallback(
     (item: (typeof timelineItems)[number]) => {
       if (item.kind === "mount_event") {
@@ -3548,11 +3690,12 @@ export function TaskDetailView({
             attempts={item.attempts}
             review={reviewsByRunId.get(run.id) ?? null}
             handedReview={reviewsByHandedRunId.get(run.id) ?? null}
+            weighedCounsel={counselByWeighedRunId.get(run.id) ?? null}
             canActOnReview={!isClosed}
             leadBusy={leadBusy}
             onHandReview={handleHandReview}
             onDismissReview={handleDismissReview}
-            onShowReview={handleJumpToRun}
+            onShowRun={handleJumpToRun}
             prevRun={item.prevRun}
             rewindRecord={rewindRecord}
             canUndoRewind={canUndoRewind}
@@ -3579,6 +3722,39 @@ export function TaskDetailView({
             onOpenToolOutput={handleOpenToolOutputPreview}
             onOpenInspectorTool={onOpenInspectorTool}
           />
+          {item.attempts
+            .flatMap((attempt) => counselsByTargetRunId.get(attempt.id) ?? [])
+            .map((counsel) => (
+              <CounselCard
+                key={counsel.id}
+                counsel={counsel}
+                runsById={loadedRunsById}
+                agentById={agentById}
+                lead={lastRun}
+                leadBusy={leadBusy}
+                canAct={!isClosed}
+                describeError={describeAdviserError}
+                renderActivity={renderAdviserActivity}
+                onAskAgain={handleAskAdviserAgain}
+                onStop={handleStopAdvisers}
+                onWeigh={handleWeighCounsel}
+                onDismiss={handleDismissCounsel}
+                onShowRun={handleJumpToRun}
+                onOpenFile={handleOpenFilePreview}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={activeMountSlugs}
+              />
+            ))}
+          {counselableRunId === run.id && (
+            <SeekCounsel
+              taskId={task.id}
+              targetRunId={run.id}
+              open={seekingOnRunId === run.id}
+              onOpenChange={(open) => setSeekingOnRunId(open ? run.id : null)}
+              onRequested={handleCounselRequested}
+              agentById={agentById}
+            />
+          )}
         </div>
       );
     },
@@ -3586,6 +3762,20 @@ export function TaskDetailView({
       highlightedRunId,
       reviewsByRunId,
       reviewsByHandedRunId,
+      counselsByTargetRunId,
+      counselByWeighedRunId,
+      counselableRunId,
+      seekingOnRunId,
+      loadedRunsById,
+      lastRun,
+      task.id,
+      describeAdviserError,
+      renderAdviserActivity,
+      handleCounselRequested,
+      handleAskAdviserAgain,
+      handleStopAdvisers,
+      handleWeighCounsel,
+      handleDismissCounsel,
       leadBusy,
       handleHandReview,
       handleDismissReview,
@@ -4116,7 +4306,7 @@ export function TaskDetailView({
             data-active={selectedSquadKey === "all"}
             onClick={() => setSelectedSquadKey("all")}
           >
-            All ({task.runs.length})
+            All ({task.runs.filter((r) => r.triggerKind !== "counsel").length})
           </button>
           {squadMembers.map((m) => (
             <button
@@ -4195,6 +4385,7 @@ export function TaskDetailView({
                 data={timelineItems}
                 itemSize={280}
                 shift={isPrependRender}
+                keepMounted={seekingIdx >= 0 ? [seekingIdx] : undefined}
                 bufferSize={900}
                 startMargin={timelineStartMargin}
                 onScroll={handleTimelineScroll}

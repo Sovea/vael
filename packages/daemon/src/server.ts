@@ -44,6 +44,7 @@ import {
   RespondPermissionInputSchema,
   RetargetTaskMountInputSchema,
   RewindRunInputSchema,
+  SeekCounselInputSchema,
   StartAgentAuthInputSchema,
   StartReviewInputSchema,
   StartRunInputSchema,
@@ -150,12 +151,21 @@ export class VaelServer {
     this.app = this.buildHttpApp();
   }
 
-  private authenticateMcpHeader(authHeader: string | undefined): RunTokenClaims {
+  private authenticateMcpHeader(
+    authHeader: string | undefined,
+    options?: { allowAdviser?: boolean },
+  ): RunTokenClaims {
     const token = (authHeader ?? "").replace(/^Bearer\s+/i, "").trim();
     if (!token) {
       throw new VaelError("UNAUTHORIZED", "Missing run bearer token");
     }
-    return this.controlPlane.authenticateRunToken(token);
+    const claims = this.controlPlane.authenticateRunToken(token);
+    // An adviser's token only fetches its attachments: every other endpoint could show it the
+    // answer it must not see, or let it act on the task.
+    if (!options?.allowAdviser && this.controlPlane.isAdviserRun(claims.runId)) {
+      throw new VaelError("UNAUTHORIZED", "Advisers cannot use Vael tools");
+    }
+    return claims;
   }
 
   private buildHttpApp(): Hono {
@@ -625,6 +635,27 @@ export class VaelServer {
       return c.json({ review });
     });
 
+    app.get("/api/tasks/:id/counsel/options", async (c) => {
+      const options = await this.controlPlane.getCounselOptions(c.req.param("id"));
+      return c.json({ options });
+    });
+
+    app.post("/api/tasks/:id/counsel", async (c) => {
+      const body = SeekCounselInputSchema.parse(await c.req.json());
+      const counsel = await this.controlPlane.seekCounsel(c.req.param("id"), body);
+      return c.json({ counsel }, 201);
+    });
+
+    app.post("/api/counsel/:counselId/weigh", async (c) => {
+      const counsel = await this.controlPlane.weighCounsel(c.req.param("counselId"));
+      return c.json({ counsel });
+    });
+
+    app.post("/api/counsel/:counselId/dismiss", (c) => {
+      const counsel = this.controlPlane.dismissCounsel(c.req.param("counselId"));
+      return c.json({ counsel });
+    });
+
     app.get("/api/runs/:runId", (c) => {
       return c.json({ run: this.controlPlane.getRun(c.req.param("runId")) });
     });
@@ -828,7 +859,9 @@ export class VaelServer {
     });
 
     app.get("/api/mcp/attachments/:id", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
+        allowAdviser: true,
+      });
       const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"), {
         requiredTaskId: claims.taskId,
       });

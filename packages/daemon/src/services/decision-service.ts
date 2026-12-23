@@ -1,13 +1,10 @@
 import type {
   DecisionOption,
   DecisionRecord,
-  PermissionMode,
   RequestDecisionInput,
   RespondDecisionInput,
   RunRecord,
-  RunRole,
   RunStatus,
-  StartRunInput,
   WaitRunsInput,
 } from "@vael/shared";
 import { createPrefixedId, VaelError } from "@vael/shared";
@@ -15,30 +12,7 @@ import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { decisions, runs, tasks } from "../db/index.js";
 import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
-import { parseJsonArray, parseStringRecord } from "./support.js";
-
-function continuationInput(
-  source: typeof runs.$inferSelect,
-  triggerKind: "decision_resume" | "child_wakeup",
-  prompt: string,
-): StartRunInput {
-  return {
-    parentRunId: source.parentRunId ?? undefined,
-    profileId: source.profileId ?? undefined,
-    nodeId: source.nodeId,
-    alias: source.alias,
-    role: source.role as RunRole,
-    triggerKind,
-    agentId: source.agentId,
-    model: source.model,
-    cwdScope: source.cwdScope,
-    prompt,
-    permissionMode: (source.permissionMode as PermissionMode) || "auto_edits",
-    readOnly: source.readOnly === 1,
-    providerOptions: parseStringRecord(source.providerOptionsJson),
-    reuseSession: true,
-  };
-}
+import { continuationInput, parseJsonArray } from "./support.js";
 
 export class DecisionService extends ControlPlaneService {
   // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---

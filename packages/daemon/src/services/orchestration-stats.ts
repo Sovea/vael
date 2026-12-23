@@ -71,6 +71,7 @@ export class OrchestrationStatsService extends ControlPlaneService {
         .filter((entry) => entry.runs > 0),
       leads: [...leads.values()].sort((a, b) => b.runs - a.runs),
       reviews: this.services.reviews.getStats(since),
+      counsel: this.services.counsel.getStats(since),
     };
   }
 }

@@ -1,6 +1,7 @@
 import { AgentCatalogService } from "./agent-catalog.js";
 import { AttachmentService } from "./attachment-service.js";
 import type { ControlPlaneContext } from "./context.js";
+import { CounselService } from "./counsel-service.js";
 import { DecisionService } from "./decision-service.js";
 import { NodeRegistry } from "./node-registry.js";
 import { OrchestrationStatsService } from "./orchestration-stats.js";
@@ -26,6 +27,7 @@ export interface ServiceRegistry {
   readonly runs: RunService;
   readonly stats: OrchestrationStatsService;
   readonly reviews: ReviewService;
+  readonly counsel: CounselService;
 }
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
@@ -42,5 +44,6 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     runs: new RunService(ctx),
     stats: new OrchestrationStatsService(ctx),
     reviews: new ReviewService(ctx),
+    counsel: new CounselService(ctx),
   };
 }

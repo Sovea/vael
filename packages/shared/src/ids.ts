@@ -38,7 +38,9 @@ export function createPrefixedId(
     | "rw"
     | "push"
     | "att"
-    | "rev",
+    | "rev"
+    | "cns"
+    | "cna",
 ): string {
   return `${prefix}_${longNano()}`;
 }

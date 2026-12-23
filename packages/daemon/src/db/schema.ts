@@ -241,6 +241,37 @@ export const reviews = sqliteTable("reviews", {
   completedAt: integer("completed_at"),
 });
 
+export const counselRequests = sqliteTable("counsel_requests", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  targetRunId: text("target_run_id")
+    .notNull()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  question: text("question").notNull(),
+  outcome: text("outcome").notNull().default("pending"),
+  outcomeAt: integer("outcome_at"),
+  weighedRunId: text("weighed_run_id"),
+  position: text("position"),
+  conclusion: text("conclusion"),
+  createdAt: integer("created_at").notNull(),
+});
+
+export const counselAnswers = sqliteTable("counsel_answers", {
+  id: text("id").primaryKey(),
+  counselId: text("counsel_id")
+    .notNull()
+    .references(() => counselRequests.id, { onDelete: "cascade" }),
+  ordinal: integer("ordinal").notNull(),
+  runId: text("run_id")
+    .notNull()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  family: text("family").notNull(),
+  answer: text("answer"),
+  completedAt: integer("completed_at"),
+});
+
 export const attachments = sqliteTable("attachments", {
   id: text("id").primaryKey(),
   taskId: text("task_id").references(() => tasks.id, { onDelete: "cascade" }),

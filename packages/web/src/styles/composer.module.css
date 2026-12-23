@@ -2003,7 +2003,7 @@
   margin-bottom: 8px;
 }
 
-.handedReviewPrompt {
+.handedPrompt {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2012,7 +2012,7 @@
   color: var(--text-secondary);
 }
 
-.handedReviewLink {
+.handedLink {
   appearance: none;
   background: transparent;
   border: none;
@@ -2030,12 +2030,12 @@
     text-decoration-color 120ms var(--ease-out);
 }
 
-.handedReviewLink:hover {
+.handedLink:hover {
   color: var(--text-primary);
   text-decoration-color: var(--brand-gold);
 }
 
-.handedReviewLink:focus-visible {
+.handedLink:focus-visible {
   outline: 1.5px solid var(--brand-gold);
   outline-offset: 2px;
   border-radius: 2px;

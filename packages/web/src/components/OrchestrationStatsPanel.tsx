@@ -121,6 +121,37 @@ export function OrchestrationStatsPanel() {
                 )}
               </section>
 
+              {stats.counsel && (
+                <section className={styles.orchStatsSection}>
+                  <strong className={styles.orchStatsHeading}>Counsel</strong>
+                  {stats.counsel.total === 0 ? (
+                    <span className={styles.orchStatsMuted}>No counsel sought yet.</span>
+                  ) : (
+                    <>
+                      <div className={styles.orchStatsRow}>
+                        <span>Requests</span>
+                        <span className="mono">
+                          {stats.counsel.total} · {stats.counsel.weighed} weighed ·{" "}
+                          {stats.counsel.dismissed} dismissed (
+                          {formatPercent(stats.counsel.dismissed, stats.counsel.total)})
+                        </span>
+                      </div>
+                      <div className={styles.orchStatsRow}>
+                        <span>Lead position</span>
+                        <span className="mono">
+                          kept {stats.counsel.byPosition.kept} · revised{" "}
+                          {stats.counsel.byPosition.revised} · changed{" "}
+                          {stats.counsel.byPosition.changed}
+                          {stats.counsel.byPosition.unknown > 0
+                            ? ` · did not say ${stats.counsel.byPosition.unknown}`
+                            : ""}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </section>
+              )}
+
               {stats.leads.length > 0 && (
                 <section className={styles.orchStatsSection}>
                   <strong className={styles.orchStatsHeading}>Delegation by top-level model</strong>

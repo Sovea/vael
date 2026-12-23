@@ -24,7 +24,7 @@ Vael orchestrates only what a single agent cannot do on its own. Work that fits 
 
 | Boundary     | Why a single agent cannot cross it                                 | Vael capability                                           |
 | :----------- | :----------------------------------------------------------------- | :-------------------------------------------------------- |
-| Models       | It cannot see its own blind spots                                  | Cross-family review, per-turn model choice                |
+| Models       | It cannot see its own blind spots                                  | Cross-family review and counsel, per-turn model choice    |
 | Devices      | It runs on one machine                                             | Multi-node execution, tag-based placement                 |
 | Repositories | It loads only the instructions and skills of its startup `cwd`     | On-demand mounts, repo-scoped worker runs                 |
 | Time         | Its context ends with its process                                  | Durable tasks, event log, async decisions, crash recovery |
@@ -167,7 +167,8 @@ queued -> starting -> running -> waiting_decision   (Cleanly suspended, process 
 | `TaskService`                        | Tasks, mounts, files, terminals, diff/git status, port leases, artifacts, close + burn-after-use GC, node reconciliation                                                                                     |
 | `RunService`                         | Run admission/dispatch and routing record, event ingestion, permissions, run tokens and dispatch fencing, reattach, cancel/retry/wait                                                                        |
 | `ReviewService`                      | Automatic cross-family review of new commits: trigger, reviewer selection, verdicts, hand-off to the Lead or dismissal                                                                                       |
-| `OrchestrationStatsService`          | Routing and review statistics over a time window                                                                                                                                                             |
+| `CounselService`                     | Independent answers from other model families: adviser selection, blind context, weighing by the Lead or dismissal                                                                                           |
+| `OrchestrationStatsService`          | Routing, review, and counsel statistics over a time window                                                                                                                                                   |
 | `RewindService`                      | Turn checkpoints and rewind/undo                                                                                                                                                                             |
 | `DecisionService`                    | `wait_runs` suspension, parent wakeup, decisions                                                                                                                                                             |
 | `PromptComposer`                     | Session handoffs, referenced task/skill blocks, orchestrator guidance                                                                                                                                        |
@@ -190,6 +191,7 @@ Migrations live in `packages/daemon/src/db/migrations.ts`:
 - **Migration 021**: One-time prune of `run.delta` events of settled runs whose transcript is persisted.
 - **Migration 026**: `runs.routing_source` / `routing_reason` — who chose each run's agent and model, backfilled for existing runs from their trigger, preset, and parent.
 - **Migration 027**: `reviews` — automatic cross-family reviews (reviewed commit range, reviewer family, verdict, findings, and whether the user handed them to the Lead or dismissed them).
+- **Migration 029**: `counsel_requests` and `counsel_answers` — a question put to other model families about one Lead answer, each adviser's reply, and the outcome (weighed by which run, with what position, or dismissed).
 
 ---
 
@@ -278,12 +280,17 @@ The bridge exposes the following tools, registered in `packages/mcp/src/server.t
 
 ### 5.3 Routing Record, Automatic Review & Lead Guidance
 
-- **Routing record**: every run stores who chose its agent and model (`routingSource`) and a one-line reason, decided once at admission: the user's composer pick or preset, a Lead's explicit model or preset, a delegated child inheriting its parent's model, a continuation (child wake-up, decision resume, retry), or a Vael policy. Delegated and review runs show it as a tag; top-level turns show it in the speaker tooltip. Settings → Orchestrator → _Routing activity_ aggregates the last 30 days: runs per routing source, the delegation rate of each top-level model, and review outcomes.
+- **Routing record**: every run stores who chose its agent and model (`routingSource`) and a one-line reason, decided once at admission: the user's composer pick or preset, a Lead's explicit model or preset, a delegated child inheriting its parent's model, a continuation (child wake-up, decision resume, retry), or a Vael policy. Delegated and review runs show it as a tag; top-level turns show it in the speaker tooltip. Settings → Orchestrator → _Routing activity_ aggregates the last 30 days: runs per routing source, the delegation rate of each top-level model, review outcomes, and how often counsel changed the Lead's position.
 - **Automatic cross-family review** (`autoReview`, on by default):
   - **Trigger**: when a top-level, non-read-only turn completes and a mounted repository's `HEAD` moved past the last reviewed commit, Vael reviews the range from that commit (or the mount's base ref) to `HEAD`. The Diff Inspector's per-repository _Review_ button requests the same range manually.
   - **Reviewer**: chosen from the ready agents on the repository's node without configuration. Vael prefers a model family that none of the runs since the previous review used, then another model of the same family, and skips the review when only the implementers' exact models are ready. Families come from the model name, then the agent id (`modelFamilyOf`).
   - **Run shape**: a read-only child of the turn that produced the commits (`triggerKind: "review"`, `cwdScope: "repos/<slug>"`, alias `review:<slug>` so later reviews reuse the session). Its prompt is self-contained (task title, latest user request, commit list, budgeted diff) and carries no task history or orchestrator guidance, so the Lead's reasoning cannot anchor it. It never changes the task status and never blocks the composer.
   - **Result**: the reviewer ends with `VERDICT: clean | issues | blocking`. The timeline shows a review card with the findings; _Hand to Lead_ starts a normal user turn quoting them (refused while the Lead is mid-turn) and _Dismiss_ records the decision. Until one of the two happens, the timeline scrubber marks the turn that produced the commits; clean and handled reviews collapse to their header. Findings never reach the Lead otherwise: review runs are excluded from context deltas.
+- **Counsel** (on request, for questions a diff review cannot cover):
+  - **Trigger**: _Seek counsel_ under the latest Lead answer. The user can edit the question and choose up to two advisers. Vael offers one ready model per family other than the Lead's, and never falls back to the Lead's own family.
+  - **Independence**: advisers run in parallel as read-only children of the answer (`triggerKind: "counsel"`) in fresh sessions. They receive the conversation before the question, never the Lead's answer or each other's. They get no `vael-mcp`, and their run token is accepted only for attachments. Changes the Lead already made to the workspace remain visible to them.
+  - **Result**: each adviser answers under four fixed headings (recommendation, deciding reasons, strongest case against, not verified), so the card compares them point by point. A first answer stays sealed until the others are in, unless the user opens it. A reply that ignores the headings is shown in full.
+  - **Outcome**: _Ask Lead to weigh these_ starts a Lead turn that quotes the answers and ends with `RECOMMENDATION:` and `POSITION: kept | revised | changed`; _Dismiss_ folds the card. There is no debate round, and nothing reaches the Lead otherwise. Like reviews, advisers never change the task's decision state or block the composer.
 - **Lead guidance**: a fresh Lead session receives about eight lines naming only what one session cannot do (another model family, another repository's native context, another machine, a human decision), the automatic review when enabled, and the enabled preset ids. How to call each tool lives in the MCP tool descriptions; `vael_list_profiles` lists ready models on demand. The `manual` delegation policy injects nothing.
 
 ---

@@ -645,6 +645,43 @@ ALTER TABLE task_repos ADD COLUMN pending_review_run_id TEXT;
 CREATE INDEX idx_decisions_resume_pending ON decisions(run_id) WHERE resume_pending = 1;
 `,
   },
+  {
+    version: 29,
+    name: "029_counsel",
+    // Independent answers from other model families to a question the Lead already answered. The
+    // adviser runs hold the transcripts; these rows record the question, each full answer, and
+    // where the Lead ended up after weighing them.
+    sql: `
+CREATE TABLE IF NOT EXISTS counsel_requests (
+  id             TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  target_run_id  TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  question       TEXT NOT NULL,
+  outcome        TEXT NOT NULL DEFAULT 'pending',
+  outcome_at     INTEGER,
+  weighed_run_id TEXT,
+  position       TEXT,
+  conclusion     TEXT,
+  created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS counsel_answers (
+  id           TEXT PRIMARY KEY,
+  counsel_id   TEXT NOT NULL REFERENCES counsel_requests(id) ON DELETE CASCADE,
+  ordinal      INTEGER NOT NULL,
+  run_id       TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  family       TEXT NOT NULL,
+  answer       TEXT,
+  completed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_counsel_requests_task ON counsel_requests(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_counsel_requests_target ON counsel_requests(target_run_id);
+CREATE INDEX IF NOT EXISTS idx_counsel_requests_weighed ON counsel_requests(weighed_run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_counsel_answers_run ON counsel_answers(run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_counsel_answers_ordinal ON counsel_answers(counsel_id, ordinal);
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

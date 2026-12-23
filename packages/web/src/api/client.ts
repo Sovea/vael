@@ -9,6 +9,8 @@ import type {
   AttachmentSource,
   AuthSessionState,
   BrowseDirectoryResult,
+  CounselOptions,
+  CounselRecord,
   GlobalSettings,
   GlobalSkillRecord,
   HubAuthStatus,
@@ -38,6 +40,7 @@ import type {
   RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
+  SeekCounselInput,
   StartAgentAuthInput,
   TaskDetail,
   TaskRepoDiff,
@@ -310,6 +313,29 @@ export const vaelApi = {
     apiFetch<{ review: ReviewRecord }>(
       "POST",
       `/api/reviews/${encodeURIComponent(reviewId)}/dismiss`,
+      {},
+    ),
+  getCounselOptions: (taskId: string) =>
+    apiFetch<{ options: CounselOptions }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}/counsel/options`,
+    ),
+  seekCounsel: (taskId: string, input: SeekCounselInput) =>
+    apiFetch<{ counsel: CounselRecord }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/counsel`,
+      input,
+    ),
+  weighCounsel: (counselId: string) =>
+    apiFetch<{ counsel: CounselRecord }>(
+      "POST",
+      `/api/counsel/${encodeURIComponent(counselId)}/weigh`,
+      {},
+    ),
+  dismissCounsel: (counselId: string) =>
+    apiFetch<{ counsel: CounselRecord }>(
+      "POST",
+      `/api/counsel/${encodeURIComponent(counselId)}/dismiss`,
       {},
     ),
   getOrchestratorStats: (days = 30) =>

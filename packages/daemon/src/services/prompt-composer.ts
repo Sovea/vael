@@ -11,6 +11,7 @@ import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
 import {
+  buildCounselContext,
   buildDeltaProviderHandoff,
   buildFullProviderHandoff,
   formatTurnHistoryForRead,
@@ -128,6 +129,23 @@ export class PromptComposer extends ControlPlaneService {
       mounts: activeMounts,
       decisions: taskDecisions,
       artifacts: taskArtifacts,
+      maxChars: this.ctx.handoffMaxChars,
+    });
+  }
+
+  /** Conversation context for an adviser: `priorRuns` are the turns before its question. */
+  buildCounselContextForTask(taskId: string, priorRuns: Array<typeof runs.$inferSelect>): string {
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    const mounts = this.ctx.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+    return buildCounselContext({
+      taskTitle: task?.title ?? taskId,
+      priorRuns: this.enrichRunsWithAttachmentsForHandoff(priorRuns),
+      mounts,
+      decisions: this.services.decisions.listDecisions(taskId),
       maxChars: this.ctx.handoffMaxChars,
     });
   }

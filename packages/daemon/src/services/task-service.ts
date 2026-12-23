@@ -371,6 +371,7 @@ export class TaskService extends ControlPlaneService {
         artifacts: [],
         rewinds: [],
         reviews: [],
+        counsels: [],
         totalRuns,
         hasMoreRuns: totalRuns > summaryRuns.length,
       };
@@ -403,6 +404,7 @@ export class TaskService extends ControlPlaneService {
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
+      counsels: this.services.counsel.listCounsels(taskId),
       totalRuns,
       hasMoreRuns,
       ...(runIndex ? { runIndex } : {}),

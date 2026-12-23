@@ -5,13 +5,18 @@ import type {
   AgentSlashCommand,
   DiscoveredSkill,
   NodeExecutor,
+  PermissionMode,
+  RunRole,
   RunStreamOp,
+  RunTriggerKind,
+  StartRunInput,
   TaskRepoRecord,
   TaskStatus,
   TranscriptAccumulator,
   VaelEvent,
 } from "@vael/shared";
 import type { Logger } from "pino";
+import type { runs } from "../db/index.js";
 import type { PushSender } from "../push.js";
 import type { RunRouting } from "../routing.js";
 
@@ -98,6 +103,35 @@ export interface StartRunInternalOptions {
   suppressHandoff?: boolean;
   /** Runs inside the admission transaction right after the run row is inserted. */
   afterRunInsertInTx?: (runId: string, now: number) => void;
+}
+
+/** Start request that continues a run's lane: same agent, session, scope, and permissions. */
+export function continuationInput(
+  source: typeof runs.$inferSelect,
+  triggerKind: RunTriggerKind,
+  prompt: string,
+): StartRunInput {
+  return {
+    parentRunId: source.parentRunId ?? undefined,
+    profileId: source.profileId ?? undefined,
+    nodeId: source.nodeId,
+    alias: source.alias,
+    role: source.role as RunRole,
+    triggerKind,
+    agentId: source.agentId,
+    model: source.model,
+    cwdScope: source.cwdScope,
+    prompt,
+    permissionMode: (source.permissionMode as PermissionMode) || "auto_edits",
+    readOnly: source.readOnly === 1,
+    providerOptions: parseStringRecord(source.providerOptionsJson),
+    reuseSession: true,
+  };
+}
+
+/** Agent and model as shown in prompts and routing reasons. */
+export function describeAgentModel(agentId: string, model: string): string {
+  return model === "default" ? agentId : `${agentId} · ${model}`;
 }
 
 export interface MountTaskRepoDetailedResult {

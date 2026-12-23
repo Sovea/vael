@@ -15,6 +15,8 @@ import type {
   BrowseDirectoryResult,
   CloneRepoInput,
   CloseTaskInput,
+  CounselOptions,
+  CounselRecord,
   CreateRepoInput,
   CreateTaskInput,
   CreateTerminalInput,
@@ -66,6 +68,7 @@ import type {
   RunRecord,
   RunRewindPreview,
   RunStatus,
+  SeekCounselInput,
   StartAgentAuthInput,
   StartReviewInput,
   StartRunInput,
@@ -649,6 +652,26 @@ export class VaelControlPlane {
 
   dismissReview(reviewId: string): ReviewRecord {
     return this.services.reviews.dismiss(reviewId);
+  }
+
+  isAdviserRun(runId: string): boolean {
+    return this.services.runs.getRunSummary(runId)?.triggerKind === "counsel";
+  }
+
+  getCounselOptions(taskId: string): Promise<CounselOptions> {
+    return this.services.counsel.getOptions(taskId);
+  }
+
+  seekCounsel(taskId: string, input: SeekCounselInput): Promise<CounselRecord> {
+    return this.services.counsel.seek(taskId, input);
+  }
+
+  weighCounsel(counselId: string): Promise<CounselRecord> {
+    return this.services.counsel.weigh(counselId);
+  }
+
+  dismissCounsel(counselId: string): CounselRecord {
+    return this.services.counsel.dismiss(counselId);
   }
 
   createAttachment(input: {

@@ -39,8 +39,18 @@ export const RunTriggerKindSchema = z.enum([
   "child_wakeup",
   "delegation",
   "review",
+  "counsel",
 ]);
 export type RunTriggerKind = z.infer<typeof RunTriggerKindSchema>;
+
+/**
+ * True for runs that go on beside the conversation (reviews and counsel). They never change the
+ * task's status or block the composer, and their output reaches the Lead only when the user hands
+ * it over.
+ */
+export function isSideRunTrigger(triggerKind: string | null | undefined): boolean {
+  return triggerKind === "review" || triggerKind === "counsel";
+}
 
 /**
  * Who decided which agent and model a run uses. Recorded once at admission so routing is
@@ -525,6 +535,73 @@ export const ReviewRecordSchema = z.object({
 });
 export type ReviewRecord = z.infer<typeof ReviewRecordSchema>;
 
+/** Most advisers one counsel request can ask. */
+export const MAX_COUNSEL_ADVISERS = 2;
+
+/** What the user did with the answers. `weighed` means the Lead was asked to weigh them. */
+export const CounselOutcomeSchema = z.enum(["pending", "weighed", "dismissed"]);
+export type CounselOutcome = z.infer<typeof CounselOutcomeSchema>;
+
+/** Where the Lead ended up after weighing; `unknown` when its reply did not say. */
+export const CounselPositionSchema = z.enum(["kept", "revised", "changed", "unknown"]);
+export type CounselPosition = z.infer<typeof CounselPositionSchema>;
+
+/** One adviser's independent answer. A repeated question replaces the run, not the record. */
+export const CounselAnswerRecordSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  agentId: z.string(),
+  model: z.string(),
+  family: z.string(),
+  status: RunStatusSchema,
+  errorMessage: z.string().nullable(),
+  /** The adviser's full reply; null until its run completes. */
+  answer: z.string().nullable(),
+  completedAt: z.number().int().nullable(),
+});
+export type CounselAnswerRecord = z.infer<typeof CounselAnswerRecordSchema>;
+
+/**
+ * Independent answers from other model families to a question the Lead already answered. Advisers
+ * see neither the Lead's answer nor each other's; the user decides whether the Lead weighs them.
+ */
+export const CounselRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  /** The Lead run whose answer prompted the request. */
+  targetRunId: z.string(),
+  question: z.string(),
+  outcome: CounselOutcomeSchema,
+  outcomeAt: z.number().int().nullable(),
+  /** The Lead turn that weighed the answers. */
+  weighedRunId: z.string().nullable(),
+  weighedRunStatus: RunStatusSchema.nullable(),
+  position: CounselPositionSchema.nullable(),
+  /** The Lead's one-sentence recommendation after weighing. */
+  conclusion: z.string().nullable(),
+  createdAt: z.number().int(),
+  answers: z.array(CounselAnswerRecordSchema),
+});
+export type CounselRecord = z.infer<typeof CounselRecordSchema>;
+
+/** A model that can advise: the default pick of one ready family other than the Lead's. */
+export const CounselAdviserSchema = z.object({
+  agentId: z.string(),
+  agentName: z.string(),
+  model: z.string(),
+  family: z.string(),
+});
+export type CounselAdviser = z.infer<typeof CounselAdviserSchema>;
+
+/** What the user can ask, and whom, about the latest Lead answer. */
+export const CounselOptionsSchema = z.object({
+  targetRunId: z.string(),
+  question: z.string(),
+  leadFamily: z.string(),
+  advisers: z.array(CounselAdviserSchema),
+});
+export type CounselOptions = z.infer<typeof CounselOptionsSchema>;
+
 export const TaskDetailSchema = TaskRecordSchema.extend({
   mounts: z.array(TaskRepoRecordSchema),
   portLeases: z.array(PortLeaseSchema),
@@ -533,6 +610,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),
+  counsels: z.array(CounselRecordSchema).default([]),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),
@@ -861,6 +939,21 @@ export const OrchestratorReviewStatsSchema = z.object({
 });
 export type OrchestratorReviewStats = z.infer<typeof OrchestratorReviewStatsSchema>;
 
+export const OrchestratorCounselStatsSchema = z.object({
+  total: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  weighed: z.number().int().nonnegative(),
+  dismissed: z.number().int().nonnegative(),
+  /** Finished weighings, by where the Lead ended up. */
+  byPosition: z.object({
+    kept: z.number().int().nonnegative(),
+    revised: z.number().int().nonnegative(),
+    changed: z.number().int().nonnegative(),
+    unknown: z.number().int().nonnegative(),
+  }),
+});
+export type OrchestratorCounselStats = z.infer<typeof OrchestratorCounselStatsSchema>;
+
 export const OrchestratorStatsSchema = z.object({
   windowDays: z.number().int().positive(),
   since: z.number().int(),
@@ -870,6 +963,7 @@ export const OrchestratorStatsSchema = z.object({
   ),
   leads: z.array(OrchestratorLeadStatsSchema),
   reviews: OrchestratorReviewStatsSchema,
+  counsel: OrchestratorCounselStatsSchema,
 });
 export type OrchestratorStats = z.infer<typeof OrchestratorStatsSchema>;
 

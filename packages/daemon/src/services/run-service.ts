@@ -26,13 +26,14 @@ import type {
 import {
   appendDeltaOp,
   createPrefixedId,
+  isSideRunTrigger,
   portRangeForSlot,
   stripMarkdownToPlainText,
   TranscriptAccumulator,
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "../attachments.js";
 import type { outboxCommands } from "../db/index.js";
 import {
@@ -662,7 +663,7 @@ export class RunService extends ControlPlaneService {
       if (
         parentRun &&
         settings.delegationPolicy === "same_model" &&
-        effectiveTriggerKind !== "review"
+        !isSideRunTrigger(effectiveTriggerKind)
       ) {
         if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
           throw new VaelError(
@@ -914,8 +915,8 @@ export class RunService extends ControlPlaneService {
           }
         }
 
-        // A review runs beside the conversation: it must not pull a task out of needs_decision.
-        if (effectiveTriggerKind !== "review") {
+        // Side runs go on beside the conversation: they must not pull a task out of needs_decision.
+        if (!isSideRunTrigger(effectiveTriggerKind)) {
           const pending = this.ctx.db
             .select({ id: decisions.id })
             .from(decisions)
@@ -1164,16 +1165,19 @@ export class RunService extends ControlPlaneService {
       ...(this.ctx.hubUrl ? { VAEL_HUB_URL: this.ctx.hubUrl } : {}),
     };
 
-    const mcpServers: NodeMcpServerSpec[] = this.ctx.hubUrl
-      ? [
-          {
-            name: "vael",
-            command: process.execPath, // Absolute path required by ACP v2
-            args: [this.ctx.mcpBinPath, "--hub-url", this.ctx.hubUrl, "--run-token", runToken],
-            env: {},
-          },
-        ]
-      : [];
+    // Advisers answer blind, so they get no tools that could read the Lead's answer.
+    const isAdviser = run.triggerKind === "counsel";
+    const mcpServers: NodeMcpServerSpec[] =
+      this.ctx.hubUrl && !isAdviser
+        ? [
+            {
+              name: "vael",
+              command: process.execPath, // Absolute path required by ACP v2
+              args: [this.ctx.mcpBinPath, "--hub-url", this.ctx.hubUrl, "--run-token", runToken],
+              env: {},
+            },
+          ]
+        : [];
 
     const hostEnv: Record<string, string> = {};
     if (agentCfg) {
@@ -1217,10 +1221,9 @@ export class RunService extends ControlPlaneService {
       prefixBlocks.push(referencedSkillsBlock);
     }
 
-    const referencedTasksBlock = this.services.prompts.buildReferencedTasksBlock(
-      taskId,
-      input.prompt,
-    );
+    const referencedTasksBlock = isAdviser
+      ? null
+      : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
     }
@@ -1756,9 +1759,22 @@ export class RunService extends ControlPlaneService {
                 ctx.transcript.toTranscript(summary),
                 now,
               );
-            } else if (!fresh.parentRunId && fresh.readOnly === 0) {
-              this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
-              autoReviewRunId = runId;
+            } else if (fresh.triggerKind === "counsel") {
+              this.services.counsel.recordAnswerInTx(
+                runId,
+                ctx.transcript.toTranscript(summary),
+                now,
+              );
+            } else if (!fresh.parentRunId) {
+              this.services.counsel.recordWeighingInTx(
+                runId,
+                ctx.transcript.toTranscript(summary),
+                now,
+              );
+              if (fresh.readOnly === 0) {
+                this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
+                autoReviewRunId = runId;
+              }
             }
           }
 
@@ -2121,6 +2137,20 @@ export class RunService extends ControlPlaneService {
     return this.getRun(runId);
   }
 
+  /** The latest run of the conversation itself: not a child, and not rewound. */
+  latestTopLevelRun(taskId: string): typeof runs.$inferSelect | null {
+    return (
+      this.ctx.db
+        .select()
+        .from(runs)
+        .where(
+          and(eq(runs.taskId, taskId), isNull(runs.parentRunId), isNull(runs.supersededByRewindId)),
+        )
+        .orderBy(desc(runs.createdAt), desc(runs.id))
+        .get() ?? null
+    );
+  }
+
   /** The run record without its transcript, or null if the run does not exist. */
   getRunSummary(runId: string): RunRecord | null {
     const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
@@ -2269,27 +2299,34 @@ export class RunService extends ControlPlaneService {
     ) {
       throw new VaelError("CONFLICT", `Run '${runId}' is already '${original.status}'`);
     }
+    if (original.triggerKind === "counsel") return this.services.counsel.askAgain(runId);
     const originalAttachments =
       this.services.attachments.getAttachmentsByRunIds([original.id]).get(original.id) ?? [];
-    return this.startRun(original.taskId, {
-      parentRunId: original.parentRunId ?? undefined,
-      retriedFromRunId: original.id,
-      profileId: original.profileId ?? undefined,
-      nodeId: original.nodeId,
-      alias: original.alias,
-      role: original.role as RunRole,
-      agentId: original.agentId,
-      model: original.model,
-      cwdScope: original.cwdScope,
-      prompt: original.prompt,
-      ...(originalAttachments.length > 0
-        ? { attachmentIds: originalAttachments.map((a) => a.id) }
-        : {}),
-      permissionMode: (original.permissionMode as PermissionMode) || "auto_edits",
-      readOnly: original.readOnly === 1,
-      providerOptions: parseStringRecord(original.providerOptionsJson),
-      reuseSession: true,
-    });
+    return this.startRun(
+      original.taskId,
+      {
+        parentRunId: original.parentRunId ?? undefined,
+        retriedFromRunId: original.id,
+        profileId: original.profileId ?? undefined,
+        nodeId: original.nodeId,
+        alias: original.alias,
+        role: original.role as RunRole,
+        agentId: original.agentId,
+        model: original.model,
+        cwdScope: original.cwdScope,
+        prompt: original.prompt,
+        ...(originalAttachments.length > 0
+          ? { attachmentIds: originalAttachments.map((a) => a.id) }
+          : {}),
+        permissionMode: (original.permissionMode as PermissionMode) || "auto_edits",
+        readOnly: original.readOnly === 1,
+        providerOptions: parseStringRecord(original.providerOptionsJson),
+        reuseSession: true,
+      },
+      {
+        afterRunInsertInTx: (retryId) => this.services.counsel.moveWeighingInTx(runId, retryId),
+      },
+    );
   }
 
   verifyDispatchFence(runId: string, dispatchId: string): void {

@@ -14,6 +14,7 @@ import {
   DefaultBaseStrategySchema,
   DiscoveredSkillSchema,
   type GlobalSkillRecord,
+  MAX_COUNSEL_ADVISERS,
   type MountGitStatus,
   type PendingPermissionRequest,
   PendingPermissionRequestSchema,
@@ -259,6 +260,15 @@ export const StartReviewInputSchema = z.object({
   mountSlug: z.string().min(1),
 });
 export type StartReviewInput = z.infer<typeof StartReviewInputSchema>;
+
+export const SeekCounselInputSchema = z.object({
+  /** The Lead run the user is looking at; refused when it is no longer the latest answer. */
+  targetRunId: z.string().min(1),
+  question: z.string().trim().min(1),
+  /** Families to ask, from the request's options. */
+  families: z.array(z.string().min(1)).min(1).max(MAX_COUNSEL_ADVISERS),
+});
+export type SeekCounselInput = z.infer<typeof SeekCounselInputSchema>;
 
 export const WaitRunsInputSchema = z.object({
   runIds: z.array(z.string().min(1)).min(1),
