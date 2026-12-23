@@ -730,7 +730,8 @@
   color: var(--text-primary);
 }
 
-.footerBtn[data-active="true"] {
+.footerBtn[data-active="true"],
+.footerBtn[data-popup-open] {
   background: var(--bg-surface);
   color: var(--text-primary);
 }

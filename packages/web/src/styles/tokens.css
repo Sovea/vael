@@ -8,6 +8,7 @@
 
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --vael-parchment: #f2efe9;
   --vael-iron: #111110;
   --vael-moss: #233d32;
@@ -86,6 +87,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --vael-parchment: #f7f4ee;
   --vael-iron: #181816;
   --vael-moss: #233d32;

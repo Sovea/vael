@@ -4,6 +4,7 @@ import {
   FolderGit2,
   FolderPlus,
   Layers,
+  Monitor,
   Moon,
   PanelBottom,
   PanelLeft,
@@ -46,8 +47,9 @@ export function CommandPalette({
   onToggleTerminalDock?: () => void;
 }) {
   const tasks = useVaelStore((s) => s.tasks);
-  const theme = useVaelStore((s) => s.theme);
-  const setTheme = useVaelStore((s) => s.setTheme);
+  const themePreference = useVaelStore((s) => s.themePreference);
+  const systemTheme = useVaelStore((s) => s.systemTheme);
+  const setThemePreference = useVaelStore((s) => s.setThemePreference);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const selectTask = useVaelStore((s) => s.selectTask);
   const openSettings = useVaelStore((s) => s.openSettings);
@@ -162,14 +164,33 @@ export function CommandPalette({
         run: () => openSettings("general"),
       },
       {
-        id: "act:theme",
+        id: "act:theme-system",
         group: "Actions",
-        title:
-          theme === "dark"
-            ? "Switch to Archival Paper (light)"
-            : "Switch to Forged Obsidian (dark)",
-        icon: theme === "dark" ? <Sun size={14} /> : <Moon size={14} />,
-        run: () => setTheme(theme === "dark" ? "light" : "dark"),
+        title: "Theme: Follow system",
+        hint:
+          themePreference === "system"
+            ? `Active (${systemTheme === "dark" ? "Dark" : "Light"})`
+            : systemTheme === "dark"
+              ? "Dark"
+              : "Light",
+        icon: <Monitor size={14} />,
+        run: () => setThemePreference("system"),
+      },
+      {
+        id: "act:theme-dark",
+        group: "Actions",
+        title: "Theme: Dark",
+        hint: themePreference === "dark" ? "Active" : "Forged Obsidian",
+        icon: <Moon size={14} />,
+        run: () => setThemePreference("dark"),
+      },
+      {
+        id: "act:theme-light",
+        group: "Actions",
+        title: "Theme: Light",
+        hint: themePreference === "light" ? "Active" : "Archival Paper",
+        icon: <Sun size={14} />,
+        run: () => setThemePreference("light"),
       },
     ];
 
@@ -207,11 +228,12 @@ export function CommandPalette({
     );
   }, [
     tasks,
-    theme,
+    themePreference,
+    systemTheme,
     query,
     openNewTaskDraft,
     openSettings,
-    setTheme,
+    setThemePreference,
     selectTask,
     onOpenAddRepo,
     sidebarCollapsed,

@@ -1,0 +1,318 @@
+/*
+ * Theme Controls — Material Specimen Plates & Minimal 3-Option Menu
+ * Grounded in Vael's Forged Obsidian (#111110) / Archival Paper (#F7F4EE) / Forged Brass (#E5A93C / #B87A14)
+ */
+
+.specimenGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .specimenGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.specimenCard {
+  position: relative;
+  appearance: none;
+  width: 100%;
+  padding: 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  outline: none;
+  transition:
+    border-color 120ms var(--ease-out),
+    background 120ms var(--ease-out);
+}
+
+.specimenCard:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.specimenCard:focus-visible {
+  outline: 2px solid var(--brand-gold);
+  outline-offset: 2px;
+}
+
+.specimenCard[data-checked] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 0.5px var(--accent);
+}
+
+/* Miniature architectural workspace plate (no shadows, crisp 1px edge) */
+.plate {
+  position: relative;
+  height: 58px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  user-select: none;
+}
+
+.plateDark {
+  background: #111110;
+}
+
+.plateLight {
+  background: #f7f4ee;
+}
+
+.plateSplit {
+  background: #111110;
+}
+
+.plateHalf {
+  flex: 1 1 50%;
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.plateHalfDark {
+  background: #111110;
+}
+
+.plateHalfLight {
+  background: #f7f4ee;
+  border-left: 1px solid rgba(128, 124, 114, 0.35);
+}
+
+.miniRailDark {
+  width: 26%;
+  min-width: 18px;
+  background: #161614;
+  border-right: 1px solid rgba(242, 239, 233, 0.08);
+  padding: 7px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.miniRailLight {
+  width: 26%;
+  min-width: 18px;
+  background: #efece4;
+  border-right: 1px solid rgba(24, 24, 22, 0.09);
+  padding: 7px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.miniRailCompact {
+  width: 34%;
+  min-width: 14px;
+}
+
+.miniStage {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.miniCardDark {
+  border-radius: 3px;
+  background: #1b1b19;
+  border: 1px solid rgba(242, 239, 233, 0.09);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.miniCardLight {
+  border-radius: 3px;
+  background: #ffffff;
+  border: 1px solid rgba(24, 24, 22, 0.1);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.miniBarDarkPrimary {
+  height: 4px;
+  width: 58%;
+  border-radius: 2px;
+  background: rgba(242, 239, 233, 0.82);
+}
+
+.miniBarDarkMuted {
+  height: 3px;
+  width: 82%;
+  border-radius: 2px;
+  background: rgba(242, 239, 233, 0.22);
+}
+
+.miniBarLightPrimary {
+  height: 4px;
+  width: 58%;
+  border-radius: 2px;
+  background: rgba(24, 24, 22, 0.78);
+}
+
+.miniBarLightMuted {
+  height: 3px;
+  width: 82%;
+  border-radius: 2px;
+  background: rgba(24, 24, 22, 0.2);
+}
+
+.miniRailLineDark {
+  height: 3px;
+  width: 75%;
+  border-radius: 2px;
+  background: rgba(242, 239, 233, 0.24);
+}
+
+.miniRailLineLight {
+  height: 3px;
+  width: 75%;
+  border-radius: 2px;
+  background: rgba(24, 24, 22, 0.22);
+}
+
+.miniBrassDark {
+  height: 3px;
+  width: 42%;
+  border-radius: 2px;
+  background: #e5a93c;
+}
+
+.miniBrassLight {
+  height: 3px;
+  width: 42%;
+  border-radius: 2px;
+  background: #b87a14;
+}
+
+.specimenMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.specimenTitleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.specimenTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.activeDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-gold);
+  flex-shrink: 0;
+}
+
+.specimenSub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+/* Minimal 3-item Menu popup (Sidebar footer & Auth gate) */
+.menuPopup {
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  padding: 4px;
+  min-width: 176px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  outline: none;
+  transform-origin: var(--transform-origin);
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.menuPopup[data-starting-style],
+.menuPopup[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .specimenCard,
+  .menuPopup {
+    transition: none;
+  }
+}
+
+.menuItem {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+}
+
+.menuItem[data-highlighted] {
+  background: var(--bg-surface-hover);
+}
+
+.menuItem[data-checked] {
+  background: var(--accent-soft);
+}
+
+.menuItemLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.menuItemRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.menuItemMeta {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 450;
+}

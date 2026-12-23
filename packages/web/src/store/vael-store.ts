@@ -33,11 +33,16 @@ import {
   vaelApi,
 } from "../api/client.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
+import { isWebPushSubscribedInSession, syncBrowserAppBadge } from "../lib/pwa.js";
 import {
-  isWebPushSubscribedInSession,
-  syncBrowserAppBadge,
-  syncThemeColorMeta,
-} from "../lib/pwa.js";
+  applyResolvedTheme,
+  getSystemTheme,
+  loadThemePreference,
+  type ResolvedTheme,
+  resolveTheme,
+  saveThemePreference,
+  type ThemePreference,
+} from "../lib/theme.js";
 import {
   appendEventBounded,
   applyEventSnapshot,
@@ -431,6 +436,10 @@ function syncRoute(route: PersistedRoute, historyMode: "push" | "replace" = "pus
 }
 
 const initialUiPreferences = loadUiPreferences();
+const initialThemePreference = loadThemePreference();
+const initialSystemTheme = getSystemTheme();
+const initialResolvedTheme = resolveTheme(initialThemePreference, initialSystemTheme);
+applyResolvedTheme(initialResolvedTheme);
 const initialInspectorState = loadInspectorTabs();
 const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
@@ -510,7 +519,9 @@ interface VaelStoreState {
   hubAuthRequired: boolean;
   bootstrapped: boolean;
   lastSeq: number;
-  theme: "dark" | "light";
+  themePreference: ThemePreference;
+  systemTheme: ResolvedTheme;
+  theme: ResolvedTheme;
   nav: NavSection;
   settingsTab: SettingsTab;
   selectedTaskId: string | null;
@@ -557,7 +568,10 @@ interface VaelStoreState {
   activeTerminalIdByTask: Record<string, string | null>;
   errorBanner: string | null;
 
-  setTheme: (theme: "dark" | "light") => void;
+  setThemePreference: (preference: ThemePreference) => void;
+  setTheme: (theme: ResolvedTheme) => void;
+  syncSystemTheme: (systemTheme: ResolvedTheme) => void;
+  syncThemePreferenceFromStorage: (preference: ThemePreference) => void;
   setUiPreferences: (patch: Partial<UiPreferences>) => void;
   openInspectorTab: (tool: InspectorToolId) => void;
   openPreviewTab: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
@@ -688,7 +702,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   hubAuthRequired: false,
   bootstrapped: false,
   lastSeq: 0,
-  theme: "dark",
+  themePreference: initialThemePreference,
+  systemTheme: initialSystemTheme,
+  theme: initialResolvedTheme,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
   selectedTaskId: initialRoute.selectedTaskId,
@@ -742,10 +758,27 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   activeTerminalIdByTask: {},
   errorBanner: null,
 
+  setThemePreference(preference) {
+    saveThemePreference(preference);
+    const resolved = resolveTheme(preference, get().systemTheme);
+    applyResolvedTheme(resolved);
+    set({ themePreference: preference, theme: resolved });
+  },
+
   setTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    syncThemeColorMeta(theme);
-    set({ theme });
+    get().setThemePreference(theme);
+  },
+
+  syncSystemTheme(systemTheme) {
+    const resolved = resolveTheme(get().themePreference, systemTheme);
+    applyResolvedTheme(resolved);
+    set({ systemTheme, theme: resolved });
+  },
+
+  syncThemePreferenceFromStorage(preference) {
+    const resolved = resolveTheme(preference, get().systemTheme);
+    applyResolvedTheme(resolved);
+    set({ themePreference: preference, theme: resolved });
   },
 
   setUiPreferences(patch) {

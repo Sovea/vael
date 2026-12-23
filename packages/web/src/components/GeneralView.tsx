@@ -18,14 +18,12 @@ import {
   GitBranch,
   KeyRound,
   LogOut,
-  Moon,
   PanelRight,
   RefreshCw,
   RotateCcw,
   Rows2,
   Send,
   Server,
-  Sun,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
@@ -44,6 +42,7 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { ThemeSpecimenPicker } from "./ThemeControls.js";
 
 const EXPAND_OPTIONS: Array<{
   value: DiffDefaultExpand;
@@ -125,8 +124,9 @@ function formatCheckedAt(ts: number | null): string {
 }
 
 export function GeneralView() {
-  const theme = useVaelStore((s) => s.theme);
-  const setTheme = useVaelStore((s) => s.setTheme);
+  const themePreference = useVaelStore((s) => s.themePreference);
+  const systemTheme = useVaelStore((s) => s.systemTheme);
+  const setThemePreference = useVaelStore((s) => s.setThemePreference);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -831,30 +831,19 @@ export function GeneralView() {
             </div>
 
             <div className={styles.ledger}>
-              {/* Theme */}
-              <div className={styles.row}>
+              {/* Appearance */}
+              <div className={styles.rowStack}>
                 <div className={styles.rowCopy}>
-                  <strong className={styles.rowTitle}>Theme</strong>
+                  <strong className={styles.rowTitle}>Appearance</strong>
                   <span className={styles.rowDesc}>
-                    Switch between Forged Obsidian (dark) and Archival Paper (light).
+                    Choose how {BRAND.name} renders in this browser.
                   </span>
                 </div>
-                <div className={ui.row} style={{ gap: 6 }}>
-                  <button
-                    type="button"
-                    className={theme === "dark" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                    onClick={() => setTheme("dark")}
-                  >
-                    <Moon size={13} /> Dark
-                  </button>
-                  <button
-                    type="button"
-                    className={theme === "light" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                    onClick={() => setTheme("light")}
-                  >
-                    <Sun size={13} /> Light
-                  </button>
-                </div>
+                <ThemeSpecimenPicker
+                  preference={themePreference}
+                  systemTheme={systemTheme}
+                  onChange={setThemePreference}
+                />
               </div>
 
               {/* Diff Default Expansion */}

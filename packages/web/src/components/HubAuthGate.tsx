@@ -1,14 +1,16 @@
 import { BRAND, defaultHubUrl } from "@vael/shared";
-import { Check, Copy, Eye, EyeOff, Moon, Sun } from "lucide-react";
+import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/auth-gate.module.css";
 import ui from "../styles/ui.module.css";
+import { ThemeMenuTrigger } from "./ThemeControls.js";
 
 export function HubAuthGate() {
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
-  const theme = useVaelStore((s) => s.theme);
-  const setTheme = useVaelStore((s) => s.setTheme);
+  const themePreference = useVaelStore((s) => s.themePreference);
+  const systemTheme = useVaelStore((s) => s.systemTheme);
+  const setThemePreference = useVaelStore((s) => s.setThemePreference);
   const verifyAndSaveHubToken = useVaelStore((s) => s.verifyAndSaveHubToken);
   const clearSavedHubToken = useVaelStore((s) => s.clearSavedHubToken);
 
@@ -68,14 +70,16 @@ export function HubAuthGate() {
           />
           <span>{BRAND.name}</span>
         </div>
-        <button
-          type="button"
-          className={styles.themeBtn}
-          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-        >
-          {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
-          <span>{theme === "dark" ? "Light" : "Dark"}</span>
-        </button>
+        <ThemeMenuTrigger
+          preference={themePreference}
+          systemTheme={systemTheme}
+          onChange={setThemePreference}
+          triggerClassName={styles.themeBtn}
+          side="bottom"
+          align="end"
+          showLabel
+          iconSize={13}
+        />
       </header>
 
       <main className={styles.stage}>

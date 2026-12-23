@@ -17,6 +17,28 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-v3.png" />
     <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/icons/apple-touch-icon-v3.png" />
     <title>Vael</title>
+    <script>
+      (() => {
+        try {
+          const pref = window.localStorage.getItem("vael.theme.v1");
+          const dark =
+            pref === "dark" ||
+            (pref !== "light" &&
+              window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+          const theme = dark ? "dark" : "light";
+          const root = document.documentElement;
+          root.setAttribute("data-theme", theme);
+          root.style.colorScheme = theme;
+          let meta = document.querySelector('meta[name="theme-color"]:not([media])');
+          if (!meta) {
+            meta = document.createElement("meta");
+            meta.name = "theme-color";
+            document.head.appendChild(meta);
+          }
+          meta.content = theme === "dark" ? "#111110" : "#f7f4ee";
+        } catch {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

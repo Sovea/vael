@@ -7,13 +7,11 @@ import {
   FolderGit2,
   FolderPlus,
   ListFilter,
-  Moon,
   PanelLeft,
   PanelLeftClose,
   Search,
   Settings,
   SquarePen,
-  Sun,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -25,16 +23,14 @@ import { SettingsView } from "./components/SettingsView.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
+import { ThemeMenuTrigger } from "./components/ThemeControls.js";
 import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
 } from "./lib/machines.js";
-import {
-  installMobileViewportSync,
-  registerVaelServiceWorker,
-  syncThemeColorMeta,
-} from "./lib/pwa.js";
+import { installMobileViewportSync, registerVaelServiceWorker } from "./lib/pwa.js";
+import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -138,7 +134,11 @@ export function App() {
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const theme = useVaelStore((s) => s.theme);
-  const setTheme = useVaelStore((s) => s.setTheme);
+  const themePreference = useVaelStore((s) => s.themePreference);
+  const systemTheme = useVaelStore((s) => s.systemTheme);
+  const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const syncSystemTheme = useVaelStore((s) => s.syncSystemTheme);
+  const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
   const nav = useVaelStore((s) => s.nav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
@@ -199,8 +199,17 @@ export function App() {
   }, [hubAuthStatus, connectWebSocket]);
 
   useEffect(() => {
-    syncThemeColorMeta(theme);
+    applyResolvedTheme(theme);
   }, [theme]);
+
+  useEffect(() => {
+    const unsubSystem = subscribeSystemTheme(syncSystemTheme);
+    const unsubStorage = subscribeThemeStorage(syncThemePreferenceFromStorage);
+    return () => {
+      unsubSystem();
+      unsubStorage();
+    };
+  }, [syncSystemTheme, syncThemePreferenceFromStorage]);
 
   useEffect(() => installMobileViewportSync(), []);
 
@@ -1522,18 +1531,15 @@ export function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              className={layout.footerBtn}
-              title={
-                theme === "dark"
-                  ? "Switch to Archival Paper (light)"
-                  : "Switch to Forged Obsidian (dark)"
-              }
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            >
-              {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-            </button>
+            <ThemeMenuTrigger
+              preference={themePreference}
+              systemTheme={systemTheme}
+              onChange={setThemePreference}
+              triggerClassName={layout.footerBtn}
+              side="top"
+              align="end"
+              iconSize={14}
+            />
           </div>
         </div>
       </aside>
