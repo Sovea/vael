@@ -20,7 +20,8 @@
     "vaeld": "tsx packages/daemon/src/bin.ts",
     "vael-node": "tsx packages/node/src/bin.ts",
     "dev:isolated": "VAEL_PORT=7421 VAEL_DATA_DIR=$HOME/.vael-dev tsx packages/daemon/src/bin.ts",
-    "upgrade:local": "node scripts/vael-upgrade.mjs"
+    "upgrade:local": "node scripts/vael-upgrade.mjs",
+    "pack:npm": "node scripts/prepare-npm-package.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",

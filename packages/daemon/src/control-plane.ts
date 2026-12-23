@@ -31,7 +31,9 @@ import type {
   ListTaskFilesInput,
   MountGitStatus,
   MountTaskRepoInput,
+  NodeCapability,
   NodeConnectionMode,
+  NodeDescriptor,
   NodeDrainRequest,
   NodeDrainResult,
   NodeExecutor,
@@ -40,6 +42,8 @@ import type {
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
+  NodeSelfUpdateRequest,
+  NodeSelfUpdateResult,
   NodeTerminalAttachResult,
   NormalizedRunEvent,
   OrchestratorPreview,
@@ -303,6 +307,33 @@ export class VaelControlPlane {
     },
   ): NodeRecord {
     return this.services.nodes.registerNodeExecutor(executor, options);
+  }
+
+  markNodeIncompatible(
+    desc: NodeDescriptor,
+    reason: string,
+    options?: {
+      connectionMode?: NodeConnectionMode;
+      endpointUrl?: string | null;
+    },
+  ): NodeRecord {
+    return this.services.nodes.markNodeIncompatible(desc, reason, options);
+  }
+
+  hasNodeCapability(nodeId: string, capability: NodeCapability | string): boolean {
+    return this.services.nodes.hasNodeCapability(nodeId, capability);
+  }
+
+  assertNodeCapability(
+    nodeId: string,
+    capability: NodeCapability | string,
+    featureLabel: string,
+  ): void {
+    this.services.nodes.assertNodeCapability(nodeId, capability, featureLabel);
+  }
+
+  updateRemoteNode(nodeId: string, input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult> {
+    return this.services.nodes.updateRemoteNode(nodeId, input);
   }
 
   connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {

@@ -5,6 +5,7 @@ export * from "./mcp-bridge.js";
 export * from "./node-rpc-session.js";
 export * from "./node-runtime.js";
 export * from "./node-server.js";
+export * from "./package-update.js";
 export * from "./process-groups.js";
 export * from "./providers/index.js";
 export * from "./remote-client.js";

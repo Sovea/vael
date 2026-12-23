@@ -9,6 +9,7 @@ import {
   type BrowseDirectoryResult,
   type GlobalSkillRecord,
   type InspectedLocalRepo,
+  MIN_PROTOCOL_VERSION,
   type MountGitStatus,
   type NodeCaptureCheckpointRequest,
   type NodeCaptureCheckpointResult,
@@ -38,17 +39,21 @@ import {
   type NodeRestoreCheckpointResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
+  type NodeSelfUpdateRequest,
+  type NodeSelfUpdateResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  PROTOCOL_VERSION,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
   type TaskRepoDiff,
   type TerminalSessionRecord,
+  type UpdateStrategy,
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
@@ -60,6 +65,7 @@ import {
   restoreWorkspaceCheckpoint,
 } from "./checkpoints.js";
 import { collectWorktreeDiff } from "./diff.js";
+import { detectNodeCapabilities, readRuntimePackageMetadata } from "./package-update.js";
 import {
   AcpAgentAdapter,
   AcpRegistryManager,
@@ -86,6 +92,13 @@ export interface LocalNodeOptions {
   registryUrl?: string;
   enableMockAgent?: boolean;
   mockAdapter?: MockProviderAdapter;
+  /** Optional overrides for version/capability handshake (useful in tests). */
+  appVersion?: string;
+  protocolVersion?: number;
+  minProtocolVersion?: number;
+  capabilities?: string[];
+  updateStrategy?: UpdateStrategy;
+  onSelfUpdate?: (input: NodeSelfUpdateRequest) => Promise<NodeSelfUpdateResult>;
 }
 
 export class LocalInProcessNode implements NodeExecutor {
@@ -99,11 +112,18 @@ export class LocalInProcessNode implements NodeExecutor {
   private readonly adapters: AgentRuntimeAdapter[];
   private readonly checkpointLock = new KeyedAsyncLock();
   private readonly activeAgentSetupControllers = new Map<string, Set<AbortController>>();
+  private readonly selfUpdateHandler?: (
+    input: NodeSelfUpdateRequest,
+  ) => Promise<NodeSelfUpdateResult>;
 
   constructor(options: LocalNodeOptions) {
     this.enableMockAgent =
       options.enableMockAgent ??
       (Boolean(options.mockAdapter) || process.env.VAEL_ENABLE_MOCK_AGENT === "1");
+    this.selfUpdateHandler = options.onSelfUpdate;
+    const pkgMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
+    const updateStrategy = options.updateStrategy ?? pkgMeta.updateStrategy;
+    const capabilities = options.capabilities ?? detectNodeCapabilities(updateStrategy);
     this.descriptor = {
       id: options.nodeId ?? "node_local",
       name: options.name ?? os.hostname(),
@@ -114,6 +134,11 @@ export class LocalInProcessNode implements NodeExecutor {
       tags: options.tags ?? [process.platform, "local"],
       agents: this.enableMockAgent ? ["mock", "acp"] : ["acp"],
       maxConcurrency: options.maxConcurrency ?? 6,
+      appVersion: options.appVersion ?? pkgMeta.currentVersion,
+      protocolVersion: options.protocolVersion ?? PROTOCOL_VERSION,
+      minProtocolVersion: options.minProtocolVersion ?? MIN_PROTOCOL_VERSION,
+      capabilities,
+      updateStrategy,
     };
     this.worktreeManager = new WorktreeManager(options.dataDir);
     this.terminalManager = new TerminalManager({
@@ -476,6 +501,20 @@ export class LocalInProcessNode implements NodeExecutor {
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
     this.terminalManager.closeTaskTerminals(input.taskId);
     return this.worktreeManager.cleanupTask(input);
+  }
+
+  async selfUpdate(input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult> {
+    if (this.selfUpdateHandler) {
+      return await this.selfUpdateHandler(input);
+    }
+    return {
+      ok: false,
+      status: "unsupported",
+      currentVersion: this.descriptor.appVersion ?? "0.1.0",
+      targetVersion: input.targetVersion,
+      activeRuns: 0,
+      message: "In-process node updates together with the hub.",
+    };
   }
 
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {

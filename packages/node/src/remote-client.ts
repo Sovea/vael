@@ -125,6 +125,7 @@ export class VaelNodeWsClient {
 
   private scheduleReconnect(closeCode?: number): void {
     if (this.stopped || !this.autoReconnect) return;
+    if (closeCode === 4002) return;
     if (this.reconnectTimer !== null) return;
 
     let delay: number;

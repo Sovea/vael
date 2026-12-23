@@ -334,7 +334,11 @@ export class VaelNodeServer {
     if (method === "GET" && reqUrl.pathname === "/health") {
       sendJson(res, 200, {
         ok: true,
-        protocolVersion: PROTOCOL_VERSION,
+        appVersion: this.descriptor.appVersion ?? null,
+        protocolVersion: this.descriptor.protocolVersion ?? PROTOCOL_VERSION,
+        minProtocolVersion: this.descriptor.minProtocolVersion ?? 1,
+        capabilities: this.descriptor.capabilities ?? [],
+        updateStrategy: this.descriptor.updateStrategy ?? "manual",
         mode: "node_server",
         paired: Boolean(this.pairing),
         connected: this.session.isConnected(),
@@ -478,7 +482,11 @@ export class VaelNodeServer {
         nodeId: this.descriptor.id,
         descriptor: this.descriptor,
         nodeToken,
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion: this.descriptor.protocolVersion ?? PROTOCOL_VERSION,
+        minProtocolVersion: this.descriptor.minProtocolVersion ?? 1,
+        appVersion: this.descriptor.appVersion ?? null,
+        capabilities: this.descriptor.capabilities ?? [],
+        updateStrategy: this.descriptor.updateStrategy ?? "manual",
       });
       return;
     }

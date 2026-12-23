@@ -20,10 +20,13 @@ import {
 } from "@vael/daemon";
 import {
   type IssuedNodePairingCode,
+  installGlobalPackageVersion,
   nodeConfigFilePath,
   nodeLogFilePath,
+  queryLatestPackageVersion,
   readNodeConfig,
   readNodePidFile,
+  readRuntimePackageMetadata,
   removeNodeConfig,
   removeNodePidFile,
   VaelNodeServer,
@@ -36,12 +39,20 @@ import type {
   DecisionRecord,
   ExchangeHubPairingCodeResult,
   NodeRecord,
+  NodeSelfUpdateResult,
   RepoWithLocations,
   RunRecord,
   TaskDetail,
   TaskRepoRecord,
 } from "@vael/shared";
-import { DEFAULT_NODE_LISTEN_PORT, parsePairingInput, slugify } from "@vael/shared";
+import {
+  DEFAULT_NODE_LISTEN_PORT,
+  isNewerVersion,
+  isValidUpdateVersionTarget,
+  parsePairingInput,
+  resolveEffectiveRegistry,
+  slugify,
+} from "@vael/shared";
 import { Command } from "commander";
 import { VaelHttpClient } from "./client.js";
 import {
@@ -322,11 +333,12 @@ async function isNodeOnlineOnHub(
 }
 
 function createProgram(): Command {
+  const runtimeMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
   const program = new Command();
   program
     .name("vael")
     .description("Vael — Task-Centric Multi-Agent & Multi-Device Orchestrator CLI")
-    .version("0.1.0")
+    .version(runtimeMeta.currentVersion)
     .option("--url <url>", "vaeld HTTP URL", process.env.VAEL_URL ?? "http://127.0.0.1:7420")
     .option("--token <token>", "Auth bearer token", process.env.VAEL_AUTH_TOKEN)
     .option("--json", "Output raw JSON", false);
@@ -1974,6 +1986,162 @@ function createProgram(): Command {
         }
       });
     });
+
+  // --- update ---
+  program
+    .command("update")
+    .description("Check for or install Vael updates via npm/pnpm (respects publishConfig.registry)")
+    .option("--check", "Only check for available updates without installing", false)
+    .option("--version <target>", "Target semver or dist-tag (default: latest)")
+    .option("--registry <url>", "Override npm registry URL (defaults to publishConfig.registry)")
+    .option("--node <nodeId>", "Trigger self-update on a remote connected machine via the hub")
+    .option("--force", "Restart embedded hub even if runs are currently active", false)
+    .option(
+      "--data-dir <dir>",
+      "Local daemon data directory",
+      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .option(
+      "--node-data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(
+      async (opts: {
+        check: boolean;
+        version?: string;
+        registry?: string;
+        node?: string;
+        force: boolean;
+        dataDir: string;
+        nodeDataDir: string;
+      }) => {
+        const meta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
+        const registryUrl = resolveEffectiveRegistry({
+          envRegistry: opts.registry ?? process.env.VAEL_UPDATE_REGISTRY,
+          publishConfigRegistry: meta.publishRegistry,
+        });
+
+        if (opts.node) {
+          const targetVersion = opts.version?.trim() || "latest";
+          if (!isValidUpdateVersionTarget(targetVersion)) {
+            throw new Error(`Invalid target version '${targetVersion}'`);
+          }
+          const res = await getClient().request<{ result: NodeSelfUpdateResult }>(
+            "POST",
+            `/api/nodes/${encodeURIComponent(opts.node)}/update`,
+            {
+              targetVersion,
+              registryUrl,
+              waitForIdle: !opts.force,
+            },
+          );
+          printOutput(res, () => {
+            console.log(res.result.message);
+          });
+          return;
+        }
+
+        if (opts.check) {
+          const latestVersion = await queryLatestPackageVersion({
+            packageName: meta.packageName,
+            registryUrl,
+            updateStrategy: meta.updateStrategy,
+          }).catch(() => null);
+          const updateAvailable = isNewerVersion(latestVersion, meta.currentVersion);
+          const payload = {
+            packageName: meta.packageName,
+            currentVersion: meta.currentVersion,
+            latestVersion,
+            updateAvailable,
+            registryUrl,
+            updateStrategy: meta.updateStrategy,
+          };
+          printOutput(payload, () => {
+            console.log(`Package:  ${meta.packageName}`);
+            console.log(`Current:  v${meta.currentVersion}`);
+            console.log(`Latest:   ${latestVersion ? `v${latestVersion}` : "unknown"}`);
+            console.log(`Registry: ${registryUrl}`);
+            console.log(`Strategy: ${meta.updateStrategy}`);
+            if (updateAvailable && latestVersion) {
+              console.log(`Run 'vael update' to upgrade to v${latestVersion}.`);
+            } else if (latestVersion) {
+              console.log("Already up to date.");
+            }
+          });
+          return;
+        }
+
+        const targetVersion = opts.version?.trim() || "latest";
+        if (!isValidUpdateVersionTarget(targetVersion)) {
+          throw new Error(`Invalid target version '${targetVersion}'`);
+        }
+
+        if (meta.updateStrategy === "manual") {
+          throw new Error(
+            `This Vael installation (${meta.packageName}@${meta.currentVersion}) is running from a local source checkout rather than a global npm/pnpm package.\n` +
+              "Update from source with 'pnpm upgrade:local', or install globally with:\n" +
+              `  npm install -g ${meta.packageName}@${targetVersion} --registry ${registryUrl}`,
+          );
+        }
+
+        const daemonSpec = buildDaemonServiceSpec(opts.dataDir);
+        const daemonStatus = await getManagedStatus(daemonSpec);
+        const nodeSpec = buildNodeServiceSpec(opts.nodeDataDir);
+        const nodeStatus = await getManagedStatus(nodeSpec);
+
+        if (daemonStatus.running && !nodeStatus.running && !opts.force) {
+          const cfg = await readDaemonConfig(opts.dataDir);
+          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? 7420);
+          const health = await fetchDaemonHealth(probe);
+          if (health && (health.activeRuns ?? 0) > 0) {
+            throw new Error(
+              `Refusing to restart embedded vaeld while ${health.activeRuns} run(s) are active. Re-run with --force to override.`,
+            );
+          }
+        }
+
+        console.log(
+          `Installing ${meta.packageName}@${targetVersion} via ${meta.updateStrategy} (${registryUrl})...`,
+        );
+        await installGlobalPackageVersion({
+          packageName: meta.packageName,
+          targetVersion,
+          registryUrl,
+          updateStrategy: meta.updateStrategy,
+        });
+
+        const restarted: string[] = [];
+        if (daemonStatus.running) {
+          const cfg = await readDaemonConfig(opts.dataDir);
+          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? 7420);
+          await restartManagedProcess(daemonSpec, {
+            waitReady: async () => Boolean((await fetchDaemonHealth(probe))?.ok),
+          });
+          restarted.push("vaeld");
+        }
+        if (nodeStatus.running) {
+          await restartManagedProcess(nodeSpec);
+          restarted.push("vael-node");
+        }
+
+        printOutput(
+          {
+            ok: true,
+            packageName: meta.packageName,
+            targetVersion,
+            registryUrl,
+            restarted,
+          },
+          () => {
+            console.log(`Updated ${meta.packageName} to ${targetVersion}.`);
+            if (restarted.length > 0) {
+              console.log(`Restarted services: ${restarted.join(", ")}`);
+            }
+          },
+        );
+      },
+    );
 
   // --- reconcile ---
   program

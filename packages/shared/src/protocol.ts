@@ -28,6 +28,7 @@ import {
   RunTriggerKindSchema,
   type TaskRepoDiff,
 } from "./domain.js";
+import type { NodeSelfUpdateRequest, NodeSelfUpdateResult, UpdateStrategy } from "./version.js";
 
 export const PROTOCOL_VERSION = 1 as const;
 /**
@@ -686,6 +687,11 @@ export interface NodeDescriptor {
   tags: string[];
   agents: string[];
   maxConcurrency: number;
+  appVersion?: string | null;
+  protocolVersion?: number | null;
+  minProtocolVersion?: number | null;
+  capabilities?: string[];
+  updateStrategy?: UpdateStrategy;
 }
 
 export const StartAgentAuthInputSchema = z.object({
@@ -1055,6 +1061,7 @@ export interface NodeExecutor {
   reattachRun?(input: NodeReattachRunRequest): Promise<NodeReattachRunResult>;
   ackRunEvents?(input: NodeAckRunEventsRequest): Promise<void>;
   drain?(input?: NodeDrainRequest): Promise<NodeDrainResult>;
+  selfUpdate?(input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult>;
   respondRunPermission?(
     runId: string,
     requestId: string,

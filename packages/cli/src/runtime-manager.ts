@@ -92,15 +92,12 @@ export function renderSystemdUserUnit(options: {
   dataDir: string;
   logPath?: string;
 }): string {
-  const execStart = [
-    options.nodeExecutable,
-    options.entryScript,
-    "--data-dir",
-    path.resolve(options.dataDir),
-  ]
+  const resolvedDataDir = path.resolve(options.dataDir);
+  const execStart = [options.nodeExecutable, options.entryScript, "--data-dir", resolvedDataDir]
     .map(escapeSystemdArg)
     .join(" ");
 
+  const envFile = path.join(resolvedDataDir, "env");
   const lines = [
     "[Unit]",
     `Description=${options.description}`,
@@ -109,6 +106,7 @@ export function renderSystemdUserUnit(options: {
     "",
     "[Service]",
     "Type=simple",
+    `EnvironmentFile=-${escapeSystemdArg(envFile)}`,
     `ExecStart=${execStart}`,
     "Restart=on-failure",
     "RestartSec=3",
@@ -487,6 +485,18 @@ export async function restartManagedProcess(
 ): Promise<ManagedStartResult> {
   const status = await getManagedStatus(spec);
   if (status.serviceInstalled && status.backend === "systemd-user") {
+    // Refresh the installed unit's ExecStart so upgrades that change the package install path take effect
+    if (status.serviceFilePath && isUsingDefaultDataDir(spec)) {
+      const refreshedUnit = renderSystemdUserUnit({
+        description: spec.description,
+        nodeExecutable: process.execPath,
+        entryScript: spec.entryScript,
+        dataDir: spec.dataDir,
+        logPath: spec.logPath,
+      });
+      await writeFile(status.serviceFilePath, refreshedUnit, "utf8");
+      await execFileAsync("systemctl", ["--user", "daemon-reload"]);
+    }
     await execFileAsync("systemctl", ["--user", "restart", spec.systemdUnit]);
     let ready = false;
     const deadline = Date.now() + 8_000;
@@ -523,11 +533,27 @@ export async function restartManagedProcess(
 
   if (status.serviceInstalled && status.backend === "launchd") {
     const domain = launchdDomain();
-    try {
-      await execFileAsync("launchctl", ["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
-    } catch {
-      if (status.serviceFilePath) {
-        await execFileAsync("launchctl", ["bootstrap", domain, status.serviceFilePath]);
+    if (status.serviceFilePath && isUsingDefaultDataDir(spec)) {
+      const refreshedPlist = renderLaunchdPlist({
+        label: spec.launchdLabel,
+        nodeExecutable: process.execPath,
+        entryScript: spec.entryScript,
+        dataDir: spec.dataDir,
+        logPath: spec.logPath,
+        autostart: status.autostart,
+      });
+      await writeFile(status.serviceFilePath, refreshedPlist, "utf8");
+      await execFileAsync("launchctl", ["bootout", `${domain}/${spec.launchdLabel}`]).catch(
+        () => {},
+      );
+      await execFileAsync("launchctl", ["bootstrap", domain, status.serviceFilePath]);
+    } else {
+      try {
+        await execFileAsync("launchctl", ["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
+      } catch {
+        if (status.serviceFilePath) {
+          await execFileAsync("launchctl", ["bootstrap", domain, status.serviceFilePath]);
+        }
       }
     }
     let ready = false;

@@ -1,0 +1,938 @@
+import { type DefaultBaseStrategy, isNewerVersion, type PushStatus } from "@vael/shared";
+import {
+  ArrowRight,
+  ArrowUpCircle,
+  Bell,
+  BellOff,
+  Check,
+  Columns2,
+  Eye,
+  EyeOff,
+  FileDiff,
+  GitBranch,
+  KeyRound,
+  LogOut,
+  Moon,
+  PanelRight,
+  RefreshCw,
+  RotateCcw,
+  Rows2,
+  Send,
+  Server,
+  Sun,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { getSavedAuthToken, vaelApi } from "../api/client.js";
+import {
+  getExistingPushSubscription,
+  getPwaEnvironment,
+  setWebPushSubscribedInSession,
+  subscribeBrowserWebPush,
+  unsubscribeBrowserWebPush,
+} from "../lib/pwa.js";
+import {
+  type DiffDefaultExpand,
+  type DiffDefaultStyle,
+  useVaelStore,
+} from "../store/vael-store.js";
+import styles from "../styles/general.module.css";
+import layout from "../styles/layout.module.css";
+import ui from "../styles/ui.module.css";
+
+const EXPAND_OPTIONS: Array<{
+  value: DiffDefaultExpand;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Expand when 5 or fewer files changed; collapse larger diffs automatically.",
+  },
+  {
+    value: "expanded",
+    label: "Always expanded",
+    description: "Open every file patch inline by default.",
+  },
+  {
+    value: "collapsed",
+    label: "Always collapsed",
+    description: "Start with a compact changed-files list and expand files on demand.",
+  },
+];
+
+const STYLE_OPTIONS: Array<{
+  value: DiffDefaultStyle;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "unified",
+    label: "Unified",
+    description: "Single-column inline additions and deletions.",
+  },
+  {
+    value: "split",
+    label: "Split",
+    description: "Side-by-side comparison of base and updated lines.",
+  },
+];
+
+const BASE_STRATEGY_OPTIONS: Array<{
+  value: DefaultBaseStrategy;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "remote_default",
+    label: "Remote default branch",
+    description:
+      "Start every new task worktree from origin's default branch (e.g. origin/main) for a clean, consistent baseline.",
+  },
+  {
+    value: "local_head",
+    label: "Local checked-out branch",
+    description:
+      "Follow whichever Git branch is currently checked out in the local source repository (committed state only).",
+  },
+];
+
+function strategyLabel(strategy: "npm" | "pnpm" | "manual"): string {
+  if (strategy === "npm") return "npm global";
+  if (strategy === "pnpm") return "pnpm global";
+  return "Source / manual";
+}
+
+function formatCheckedAt(ts: number | null): string {
+  if (!ts) return "Not checked yet";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 45) return "Just now";
+  if (diffSec < 3600) {
+    const mins = Math.round(diffSec / 60);
+    return `${mins} min${mins === 1 ? "" : "s"} ago`;
+  }
+  if (diffSec < 86400) {
+    const hrs = Math.round(diffSec / 3600);
+    return `${hrs} hr${hrs === 1 ? "" : "s"} ago`;
+  }
+  return new Date(ts).toLocaleString();
+}
+
+export function GeneralView() {
+  const theme = useVaelStore((s) => s.theme);
+  const setTheme = useVaelStore((s) => s.setTheme);
+  const uiPreferences = useVaelStore((s) => s.uiPreferences);
+  const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
+  const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
+  const settings = useVaelStore((s) => s.settings);
+  const nodes = useVaelStore((s) => s.nodes);
+  const openSettings = useVaelStore((s) => s.openSettings);
+  const systemUpdate = useVaelStore((s) => s.systemUpdate);
+  const serverVersion = useVaelStore((s) => s.serverVersion);
+  const refreshSystemUpdate = useVaelStore((s) => s.refreshSystemUpdate);
+  const checkSystemUpdate = useVaelStore((s) => s.checkSystemUpdate);
+  const hubAuthRequired = useVaelStore((s) => s.hubAuthRequired);
+  const verifyAndSaveHubToken = useVaelStore((s) => s.verifyAndSaveHubToken);
+  const signOutHub = useVaelStore((s) => s.signOutHub);
+
+  // Server & Updates state
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingServer, setUpdatingServer] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<{
+    kind: "ok" | "error" | "info";
+    text: string;
+  } | null>(null);
+
+  // Hub Auth state
+  const [editingHubToken, setEditingHubToken] = useState(false);
+  const [hubTokenDraft, setHubTokenDraft] = useState("");
+  const [hubTokenRevealed, setHubTokenRevealed] = useState(false);
+  const [savingHubToken, setSavingHubToken] = useState(false);
+  const [hubAuthNotice, setHubAuthNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(
+    null,
+  );
+
+  // Server settings state
+  const [savingResilience, setSavingResilience] = useState(false);
+  const [savingGitDefaults, setSavingGitDefaults] = useState(false);
+
+  // Web Push state
+  const [pushEnv, setPushEnv] = useState(() => getPwaEnvironment());
+  const [pushStatus, setPushStatus] = useState<PushStatus | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
+  const [pushNotice, setPushNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const loadPushState = useCallback(async () => {
+    setPushEnv(getPwaEnvironment());
+    try {
+      const existing = await getExistingPushSubscription();
+      const status = await vaelApi.getPushStatus(existing?.endpoint);
+      setPushStatus(status);
+      setWebPushSubscribedInSession(status.subscribed);
+    } catch {
+      // Ignore if push status cannot be fetched yet
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPushState();
+    if (!systemUpdate) {
+      void refreshSystemUpdate();
+    }
+  }, [loadPushState, refreshSystemUpdate, systemUpdate]);
+
+  const fleetVersionSummary = useMemo(() => {
+    const desired = systemUpdate?.latestVersion ?? systemUpdate?.currentVersion ?? serverVersion;
+    let incompatible = 0;
+    let outdated = 0;
+    for (const node of nodes) {
+      const isLocal = node.transport === "in_process" || node.connectionMode === "in_process";
+      if (isLocal) continue;
+      if (node.status === "incompatible") {
+        incompatible += 1;
+      } else if (node.appVersion && isNewerVersion(desired, node.appVersion)) {
+        outdated += 1;
+      }
+    }
+    return { incompatible, outdated, total: incompatible + outdated };
+  }, [nodes, serverVersion, systemUpdate]);
+
+  async function handleCheckUpdates() {
+    setCheckingUpdate(true);
+    setUpdateNotice(null);
+    try {
+      const updated = await checkSystemUpdate();
+      if (!updated) {
+        setUpdateNotice({
+          kind: "error",
+          text: "Could not reach the configured package registry.",
+        });
+        return;
+      }
+      if (updated.error) {
+        setUpdateNotice({ kind: "error", text: updated.error });
+        return;
+      }
+      if (updated.updateAvailable && updated.latestVersion) {
+        setUpdateNotice({
+          kind: "info",
+          text: `Version v${updated.latestVersion} is available on ${updated.registryUrl}.`,
+        });
+      } else if (updated.latestVersion) {
+        setUpdateNotice({
+          kind: "ok",
+          text: `Server is up to date (v${updated.currentVersion}).`,
+        });
+      } else {
+        setUpdateNotice({
+          kind: "info",
+          text: `Running v${updated.currentVersion} (${strategyLabel(updated.updateStrategy)}). No published release found on ${updated.registryUrl}.`,
+        });
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleApplyServerUpdate() {
+    setUpdatingServer(true);
+    setUpdateNotice(null);
+    try {
+      const { result } = await vaelApi.applyHubUpdate({
+        targetVersion: systemUpdate?.latestVersion ?? "latest",
+      });
+      setUpdateNotice({
+        kind: result.ok ? "ok" : "error",
+        text: result.message,
+      });
+    } catch (err) {
+      setUpdateNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to start server update.",
+      });
+    } finally {
+      setUpdatingServer(false);
+    }
+  }
+
+  async function handleEnablePush() {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const status = pushStatus ?? (await vaelApi.getPushStatus());
+      const sub = await subscribeBrowserWebPush(status.vapidPublicKey);
+      const saved = await vaelApi.subscribePush(sub);
+      setPushStatus(saved.status);
+      setPushEnv(getPwaEnvironment());
+      setPushNotice({
+        kind: "ok",
+        text: "Push notifications enabled on this device.",
+      });
+    } catch (err) {
+      setPushEnv(getPwaEnvironment());
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleDisablePush() {
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const endpoint = await unsubscribeBrowserWebPush();
+      if (endpoint) {
+        const res = await vaelApi.unsubscribePush(endpoint);
+        setPushStatus(res.status);
+      } else {
+        await loadPushState();
+      }
+      setPushNotice({
+        kind: "ok",
+        text: "Push notifications disabled for this device.",
+      });
+    } catch (err) {
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleTestPush() {
+    setPushTesting(true);
+    setPushNotice(null);
+    try {
+      const { result } = await vaelApi.sendTestPush();
+      if (result.sent > 0) {
+        setPushNotice({
+          kind: "ok",
+          text: `Delivered test notification to ${result.sent} device${result.sent === 1 ? "" : "s"}.`,
+        });
+      } else {
+        setPushNotice({
+          kind: "error",
+          text:
+            result.failed > 0
+              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}. Re-enable push on this device and try again.`
+              : "No active push subscriptions found. Enable push notifications first.",
+        });
+      }
+      await loadPushState();
+    } catch (err) {
+      setPushNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPushTesting(false);
+    }
+  }
+
+  async function toggleAutoResume() {
+    setSavingResilience(true);
+    try {
+      const next = !settings.autoResumeInterruptedRuns;
+      const res = await vaelApi.updateSettings({ autoResumeInterruptedRuns: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingResilience(false);
+    }
+  }
+
+  async function updateBaseStrategy(defaultBaseStrategy: DefaultBaseStrategy) {
+    if (settings.defaultBaseStrategy === defaultBaseStrategy) return;
+    setSavingGitDefaults(true);
+    try {
+      const res = await vaelApi.updateSettings({ defaultBaseStrategy });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingGitDefaults(false);
+    }
+  }
+
+  async function toggleFetchRemoteOnMount() {
+    setSavingGitDefaults(true);
+    try {
+      const next = !settings.fetchRemoteOnMount;
+      const res = await vaelApi.updateSettings({ fetchRemoteOnMount: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingGitDefaults(false);
+    }
+  }
+
+  async function handleSaveHubToken(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingHubToken(true);
+    setHubAuthNotice(null);
+    const res = await verifyAndSaveHubToken(hubTokenDraft);
+    if (res.ok) {
+      setHubTokenDraft("");
+      setEditingHubToken(false);
+      setHubAuthNotice({ kind: "ok", text: "Hub token verified and saved in this browser." });
+    } else {
+      setHubAuthNotice({ kind: "error", text: res.error ?? "Token rejected by hub." });
+    }
+    setSavingHubToken(false);
+  }
+
+  const hubOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
+  const hasSavedToken = Boolean(getSavedAuthToken());
+  const displayVersion = systemUpdate?.currentVersion ?? serverVersion ?? "0.1.0";
+  const canSelfUpdateServer = Boolean(
+    systemUpdate?.updateAvailable &&
+      systemUpdate.latestVersion &&
+      systemUpdate.updateStrategy !== "manual",
+  );
+
+  return (
+    <div className={styles.pageScroll}>
+      <div className={layout.fullPage}>
+        <div className={styles.header}>
+          <h2 className={styles.title}>General</h2>
+          <p className={styles.subtitle}>
+            Server version and updates, hub security, worktree defaults, and browser preferences.
+          </p>
+        </div>
+
+        <div className={styles.sections}>
+          {/* 1. Server & Updates */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Server &amp; Updates</h3>
+              <span className={styles.sectionScope}>Hub control plane</span>
+            </div>
+
+            <div
+              className={styles.serverPanel}
+              data-update-available={systemUpdate?.updateAvailable ? "true" : "false"}
+            >
+              <div className={styles.serverTopRow}>
+                <div className={styles.serverIdentity}>
+                  <div className={styles.versionHeadline}>
+                    <Server size={15} color="var(--brand-gold)" />
+                    <span className={styles.versionPrimary}>
+                      Vael Server <span className="mono">v{displayVersion}</span>
+                    </span>
+                    <span className={`${styles.protocolTag} mono`}>
+                      Protocol v{systemUpdate?.protocolVersion ?? 1}
+                    </span>
+                    {systemUpdate && (
+                      <span className={ui.badge} data-tone="closed">
+                        {strategyLabel(systemUpdate.updateStrategy)}
+                      </span>
+                    )}
+                    {systemUpdate?.updateAvailable && systemUpdate.latestVersion && (
+                      <span className={styles.updateReadyTag}>
+                        v{systemUpdate.latestVersion} available
+                      </span>
+                    )}
+                  </div>
+                  <span className={styles.rowDesc}>
+                    {systemUpdate?.updateStrategy === "manual"
+                      ? "Running from a local or source checkout. Automatic background registry checks are paused; you can still check manually."
+                      : "Updates are resolved from the configured package registry and applied cleanly without interrupting active runs."}
+                  </span>
+                </div>
+
+                <div className={styles.serverActions}>
+                  {canSelfUpdateServer && systemUpdate && (
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      disabled={updatingServer || systemUpdate.updating}
+                      onClick={() => void handleApplyServerUpdate()}
+                    >
+                      <ArrowUpCircle size={14} />
+                      {updatingServer || systemUpdate.updating ? "Updating..." : "Update server"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    disabled={checkingUpdate || updatingServer}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw size={13} />
+                    {checkingUpdate ? "Checking..." : "Check for updates"}
+                  </button>
+                </div>
+              </div>
+
+              {systemUpdate && (
+                <div className={styles.metaGrid}>
+                  <div className={styles.metaCell}>
+                    <span className={styles.metaLabel}>Package</span>
+                    <span className={`${styles.metaValue} mono`} title={systemUpdate.packageName}>
+                      {systemUpdate.packageName}
+                    </span>
+                  </div>
+                  <div className={styles.metaCell}>
+                    <span className={styles.metaLabel}>Registry</span>
+                    <span className={`${styles.metaValue} mono`} title={systemUpdate.registryUrl}>
+                      {systemUpdate.registryUrl}
+                    </span>
+                  </div>
+                  <div className={styles.metaCell}>
+                    <span className={styles.metaLabel}>Web build</span>
+                    <span className={`${styles.metaValue} mono`}>{systemUpdate.webBuildHash}</span>
+                  </div>
+                  <div className={styles.metaCell}>
+                    <span className={styles.metaLabel}>Last checked</span>
+                    <span className={styles.metaValue}>
+                      {formatCheckedAt(systemUpdate.checkedAt)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {systemUpdate?.updateAvailable &&
+                systemUpdate.latestVersion &&
+                systemUpdate.updateStrategy === "manual" && (
+                  <span className={styles.noticeLine} data-kind="warn">
+                    Version <span className="mono">v{systemUpdate.latestVersion}</span> is available
+                    on <span className="mono">{systemUpdate.registryUrl}</span>. Pull and rebuild
+                    this source checkout (for example{" "}
+                    <span className="mono">pnpm upgrade:local</span>) or switch to a global npm
+                    install for one-click updates.
+                  </span>
+                )}
+
+              {updateNotice && (
+                <span className={styles.noticeLine} data-kind={updateNotice.kind}>
+                  {updateNotice.text}
+                </span>
+              )}
+
+              {!updateNotice && systemUpdate?.error && (
+                <span className={styles.noticeLine} data-kind="error">
+                  Last update check failed: {systemUpdate.error}
+                </span>
+              )}
+
+              {fleetVersionSummary.total > 0 && (
+                <div className={styles.fleetCallout}>
+                  <span className={styles.fleetCalloutText}>
+                    {fleetVersionSummary.incompatible > 0 ? (
+                      <>
+                        <strong>
+                          {fleetVersionSummary.incompatible} remote{" "}
+                          {fleetVersionSummary.incompatible === 1 ? "machine has" : "machines have"}{" "}
+                          an incompatible protocol
+                        </strong>
+                        {fleetVersionSummary.outdated > 0
+                          ? ` and ${fleetVersionSummary.outdated} running an older version.`
+                          : "."}
+                      </>
+                    ) : (
+                      <>
+                        {fleetVersionSummary.outdated} remote{" "}
+                        {fleetVersionSummary.outdated === 1 ? "machine is" : "machines are"} running
+                        an older Vael version.
+                      </>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ padding: "4px 8px", fontSize: 12 }}
+                    onClick={() => openSettings("nodes")}
+                  >
+                    Review in Machines <ArrowRight size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 2. Hub & Reliability */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Hub &amp; Reliability</h3>
+              <span className={styles.sectionScope}>Control plane &amp; alerts</span>
+            </div>
+
+            <div className={styles.ledger}>
+              {/* Hub Authentication */}
+              <div className={styles.rowStack}>
+                <div className={styles.rowTop}>
+                  <div className={styles.rowCopy}>
+                    <div className={ui.row} style={{ gap: 7 }}>
+                      <KeyRound size={14} color="var(--brand-gold)" />
+                      <strong className={styles.rowTitle}>Hub authentication</strong>
+                      <span className={ui.badge} data-tone={hubAuthRequired ? "review" : "closed"}>
+                        {hubAuthRequired ? "Token protected" : "Local open"}
+                      </span>
+                    </div>
+                    <span className={styles.rowDesc}>
+                      Connected to <span className="mono">{hubOrigin}</span>.{" "}
+                      {hubAuthRequired
+                        ? "This browser holds a verified bearer token stored locally."
+                        : "This hub is bound to a local loopback interface with authentication off."}
+                    </span>
+                  </div>
+
+                  <div className={ui.row} style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      onClick={() => {
+                        setEditingHubToken((v) => !v);
+                        setHubAuthNotice(null);
+                      }}
+                    >
+                      {editingHubToken ? "Cancel" : "Update token"}
+                    </button>
+                    {(hubAuthRequired || hasSavedToken) && (
+                      <button type="button" className={ui.btn} onClick={() => signOutHub()}>
+                        <LogOut size={13} />
+                        {hubAuthRequired ? "Sign out" : "Clear token"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {editingHubToken && (
+                  <form
+                    onSubmit={handleSaveHubToken}
+                    style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+                  >
+                    <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
+                      <input
+                        className={`${ui.input} mono`}
+                        style={{ paddingRight: 34 }}
+                        type={hubTokenRevealed ? "text" : "password"}
+                        placeholder="Paste new bearer token (vael_tok_...)"
+                        value={hubTokenDraft}
+                        onChange={(e) => setHubTokenDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        aria-label={hubTokenRevealed ? "Hide token" : "Show token"}
+                        onClick={() => setHubTokenRevealed((v) => !v)}
+                        style={{
+                          position: "absolute",
+                          right: 6,
+                          top: "50%",
+                          transform: "translateY(-50%)",
+                          border: 0,
+                          background: "transparent",
+                          color: "var(--text-muted)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: 4,
+                        }}
+                      >
+                        {hubTokenRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      disabled={savingHubToken || !hubTokenDraft.trim()}
+                    >
+                      <Check size={13} /> {savingHubToken ? "Verifying..." : "Verify and save"}
+                    </button>
+                  </form>
+                )}
+
+                {hubAuthNotice && (
+                  <span className={styles.noticeLine} data-kind={hubAuthNotice.kind}>
+                    {hubAuthNotice.text}
+                  </span>
+                )}
+              </div>
+
+              {/* Push Notifications & PWA */}
+              <div className={styles.rowStack}>
+                <div className={styles.rowTop}>
+                  <div className={styles.rowCopy}>
+                    <div className={ui.row} style={{ gap: 7 }}>
+                      <Bell size={14} color="var(--brand-gold)" />
+                      <strong className={styles.rowTitle}>Background push notifications</strong>
+                      {pushStatus?.subscribed && (
+                        <span className={ui.badge} data-tone="review">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <span className={styles.rowDesc}>
+                      Receive native alerts when an agent needs a decision, requests tool
+                      permission, finishes a task, or fails — even while your phone is locked.
+                      {pushStatus && pushStatus.subscriptionCount > 0
+                        ? ` ${pushStatus.subscriptionCount} device${pushStatus.subscriptionCount === 1 ? "" : "s"} connected.`
+                        : ""}
+                    </span>
+                  </div>
+
+                  <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
+                    {pushStatus?.subscribed ? (
+                      <>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          disabled={pushTesting || pushBusy}
+                          onClick={() => void handleTestPush()}
+                        >
+                          <Send size={13} />
+                          {pushTesting ? "Sending…" : "Send test"}
+                        </button>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          disabled={pushBusy}
+                          onClick={() => void handleDisablePush()}
+                        >
+                          <BellOff size={13} />
+                          {pushBusy ? "Updating…" : "Disable"}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        disabled={pushBusy || !pushEnv.pushSupported}
+                        onClick={() => void handleEnablePush()}
+                      >
+                        <Bell size={13} />
+                        {pushBusy ? "Enabling…" : "Enable push"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {!pushEnv.isSecureContext && (
+                  <span className={styles.noticeLine} data-kind="warn">
+                    Web Push requires HTTPS. Open Vael via your HTTPS URL (such as Cloudflare Tunnel
+                    or Tailscale Serve) to enable notifications.
+                  </span>
+                )}
+
+                {pushEnv.isSecureContext && pushEnv.isIos && !pushEnv.isStandalone && (
+                  <span className={styles.noticeLine} data-kind="warn">
+                    On iOS, tap Share → Add to Home Screen first, then open Vael from your Home
+                    Screen to enable push notifications.
+                  </span>
+                )}
+
+                {pushNotice && (
+                  <span className={styles.noticeLine} data-kind={pushNotice.kind}>
+                    {pushNotice.text}
+                  </span>
+                )}
+              </div>
+
+              {/* Session Resilience */}
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <RefreshCw size={14} color="var(--brand-gold)" />
+                    <strong className={styles.rowTitle}>
+                      Auto-resume interrupted runs on restart
+                    </strong>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    When an execution node restarts or reboots mid-run, automatically resume the run
+                    using its saved provider session. Off by default to avoid re-running commands
+                    with side effects.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={
+                    settings.autoResumeInterruptedRuns ? `${ui.btn} ${ui.btnPrimary}` : ui.btn
+                  }
+                  disabled={savingResilience}
+                  onClick={() => void toggleAutoResume()}
+                >
+                  {settings.autoResumeInterruptedRuns ? "Enabled" : "Disabled"}
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 3. Git & Worktrees */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Git &amp; Worktrees</h3>
+              <span className={styles.sectionScope}>Workspace defaults</span>
+            </div>
+
+            <div className={styles.ledger}>
+              <div className={styles.rowStack}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <GitBranch size={14} color="var(--brand-gold)" />
+                  <strong className={styles.rowTitle}>Default base branch for new worktrees</strong>
+                </div>
+                <div className={styles.optionGridWide}>
+                  {BASE_STRATEGY_OPTIONS.map((opt) => {
+                    const selected = settings.defaultBaseStrategy === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={ui.optionBtn}
+                        data-selected={selected}
+                        disabled={savingGitDefaults}
+                        onClick={() => void updateBaseStrategy(opt.value)}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                        <span
+                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                        >
+                          {opt.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <strong className={styles.rowTitle}>Fetch remote refs before mounting</strong>
+                  <span className={styles.rowDesc}>
+                    Runs a fast best-effort git fetch before branching a worktree so tasks start
+                    from up-to-date remote refs. Falls back cleanly to cached refs when offline.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={settings.fetchRemoteOnMount ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                  disabled={savingGitDefaults}
+                  onClick={() => void toggleFetchRemoteOnMount()}
+                >
+                  {settings.fetchRemoteOnMount ? "Enabled" : "Disabled"}
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 4. Interface */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Interface</h3>
+              <span className={styles.sectionScope}>This browser</span>
+            </div>
+
+            <div className={styles.ledger}>
+              {/* Theme */}
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <strong className={styles.rowTitle}>Theme</strong>
+                  <span className={styles.rowDesc}>
+                    Switch between Forged Obsidian (dark) and Archival Paper (light).
+                  </span>
+                </div>
+                <div className={ui.row} style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={theme === "dark" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => setTheme("dark")}
+                  >
+                    <Moon size={13} /> Dark
+                  </button>
+                  <button
+                    type="button"
+                    className={theme === "light" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => setTheme("light")}
+                  >
+                    <Sun size={13} /> Light
+                  </button>
+                </div>
+              </div>
+
+              {/* Diff Default Expansion */}
+              <div className={styles.rowStack}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <FileDiff size={14} color="var(--brand-gold)" />
+                  <strong className={styles.rowTitle}>Diff default file expansion</strong>
+                </div>
+                <div className={styles.optionGrid}>
+                  {EXPAND_OPTIONS.map((opt) => {
+                    const selected = uiPreferences.diffDefaultExpand === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={ui.optionBtn}
+                        data-selected={selected}
+                        onClick={() => setUiPreferences({ diffDefaultExpand: opt.value })}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                        <span
+                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                        >
+                          {opt.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Diff Default Layout */}
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <strong className={styles.rowTitle}>Default diff layout</strong>
+                  <span className={styles.rowDesc}>
+                    Choose unified or side-by-side patches when opening the Diff tool.
+                  </span>
+                </div>
+                <div className={ui.row} style={{ gap: 6 }}>
+                  {STYLE_OPTIONS.map((opt) => {
+                    const active = uiPreferences.diffDefaultStyle === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={active ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                        onClick={() => setUiPreferences({ diffDefaultStyle: opt.value })}
+                      >
+                        {opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />}
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Side Panel Tabs */}
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <PanelRight size={14} color="var(--text-secondary)" />
+                    <strong className={styles.rowTitle}>Side panel tabs</strong>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    {inspectorTabs.length === 0
+                      ? "No saved tabs — opening the side panel starts at the tool picker."
+                      : `${inspectorTabs.length} open tool tab${inspectorTabs.length > 1 ? "s" : ""} remembered across sessions.`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  disabled={inspectorTabs.length === 0}
+                  onClick={resetInspectorTabs}
+                >
+                  <RotateCcw size={13} /> Reset tabs
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -7,3 +7,4 @@ export * from "./pairing.js";
 export * from "./protocol.js";
 export * from "./text.js";
 export * from "./transcript.js";
+export * from "./version.js";

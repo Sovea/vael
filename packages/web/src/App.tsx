@@ -154,6 +154,9 @@ export function App() {
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
+  const systemUpdate = useVaelStore((s) => s.systemUpdate);
+  const serverVersion = useVaelStore((s) => s.serverVersion);
+  const staleWebUi = useVaelStore((s) => s.staleWebUi);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
@@ -588,6 +591,7 @@ export function App() {
     nav === "profiles" ||
     nav === "repos" ||
     nav === "nodes" ||
+    nav === "general" ||
     nav === "preferences";
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
@@ -1495,11 +1499,18 @@ export function App() {
               type="button"
               className={layout.footerBtn}
               data-active={isSettingsView}
-              onClick={() => openSettingsAndCloseDrawer("providers")}
+              title={
+                systemUpdate?.updateAvailable && systemUpdate.latestVersion
+                  ? `Update available (v${systemUpdate.latestVersion})`
+                  : "Settings"
+              }
+              onClick={() =>
+                openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "general" : "providers")
+              }
             >
               <Settings size={13} />
               <span>Settings</span>
-              {bootstrapped && configuredProviderCount === 0 && (
+              {bootstrapped && (configuredProviderCount === 0 || systemUpdate?.updateAvailable) && (
                 <span
                   style={{
                     width: 6,
@@ -1534,6 +1545,42 @@ export function App() {
             <span>{errorBanner}</span>
             <button type="button" className={ui.btn} onClick={clearError}>
               Dismiss
+            </button>
+          </div>
+        )}
+
+        {staleWebUi && (
+          <div className={layout.attentionBar}>
+            <span className={ui.row} style={{ gap: 8 }}>
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  background: "var(--brand-gold)",
+                }}
+              />
+              <strong>Vael updated{serverVersion ? ` to v${serverVersion}` : ""}</strong>
+              <span style={{ color: "var(--text-secondary)" }}>
+                Reload to switch to the latest interface.
+              </span>
+            </span>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => {
+                if ("serviceWorker" in window.navigator) {
+                  void window.navigator.serviceWorker
+                    .getRegistrations()
+                    .then((regs) => Promise.all(regs.map((r) => r.update().catch(() => {}))))
+                    .finally(() => window.location.reload());
+                } else {
+                  window.location.reload();
+                }
+              }}
+            >
+              Reload
             </button>
           </div>
         )}

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { UpdateStrategySchema } from "./version.js";
 
 export const NodeTransportSchema = z.enum(["in_process", "ws"]);
 export type NodeTransport = z.infer<typeof NodeTransportSchema>;
@@ -6,7 +7,7 @@ export type NodeTransport = z.infer<typeof NodeTransportSchema>;
 export const NodeConnectionModeSchema = z.enum(["in_process", "hub_outbound", "node_outbound"]);
 export type NodeConnectionMode = z.infer<typeof NodeConnectionModeSchema>;
 
-export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
+export const NodeStatusSchema = z.enum(["online", "offline", "draining", "incompatible"]);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 
 export const RepoSourceModeSchema = z.enum(["local", "bare_pool"]);
@@ -148,6 +149,10 @@ export const NodeRecordSchema = z.object({
   agents: z.array(z.string()),
   maxConcurrency: z.number().int().positive(),
   status: NodeStatusSchema,
+  appVersion: z.string().nullable().default(null),
+  protocolVersion: z.number().int().nullable().default(null),
+  capabilities: z.array(z.string()).default([]),
+  updateStrategy: UpdateStrategySchema.default("manual"),
   lastHeartbeatAt: z.number().int().nullable(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),

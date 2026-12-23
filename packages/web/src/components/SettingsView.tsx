@@ -10,8 +10,8 @@ import {
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { GeneralView } from "./GeneralView.js";
 import { NodesView } from "./NodesView.js";
-import { PreferencesView } from "./PreferencesView.js";
 import { ProfilesView } from "./ProfilesView.js";
 import { ProvidersView } from "./ProvidersView.js";
 import { ReposView } from "./ReposView.js";
@@ -32,12 +32,19 @@ export function SettingsView({
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
+  const systemUpdate = useVaelStore((s) => s.systemUpdate);
 
   const configuredProviders = agents.filter((a) => a.configured && a.enabled).length;
   const enabledProfiles = profiles.filter((p) => p.enabled).length;
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
 
-  const tabs: Array<{ id: SettingsTab; label: string; count?: string; icon: React.ReactNode }> = [
+  const tabs: Array<{
+    id: SettingsTab;
+    label: string;
+    count?: string;
+    alert?: boolean;
+    icon: React.ReactNode;
+  }> = [
     {
       id: "providers",
       label: "Providers",
@@ -63,8 +70,9 @@ export function SettingsView({
       icon: <Server size={14} />,
     },
     {
-      id: "preferences",
-      label: "Preferences",
+      id: "general",
+      label: "General",
+      alert: Boolean(systemUpdate?.updateAvailable),
       icon: <SlidersHorizontal size={14} />,
     },
   ];
@@ -139,6 +147,7 @@ export function SettingsView({
                 <button
                   key={tab.id}
                   type="button"
+                  title={tab.alert ? "Update available" : undefined}
                   onClick={() => openSettings(tab.id)}
                   style={{
                     border: 0,
@@ -159,6 +168,17 @@ export function SettingsView({
                   {tab.icon}
                   <span>{tab.label}</span>
                   {tab.count !== undefined && <span className={ui.countPill}>{tab.count}</span>}
+                  {tab.alert && (
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: "50%",
+                        background: "var(--brand-gold)",
+                      }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
@@ -173,8 +193,8 @@ export function SettingsView({
           <ProfilesView />
         ) : settingsTab === "repos" ? (
           <ReposView />
-        ) : settingsTab === "preferences" ? (
-          <PreferencesView />
+        ) : settingsTab === "general" ? (
+          <GeneralView />
         ) : (
           <NodesView />
         )}

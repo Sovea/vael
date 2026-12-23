@@ -747,9 +747,14 @@ export class TaskService extends ControlPlaneService {
       );
     }
     const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
+    this.services.nodes.assertNodeCapability(
+      targetNodeId,
+      "terminal.pty.v1",
+      "interactive terminals",
+    );
     if (!executor.openTerminal) {
       throw new VaelError(
-        "VALIDATION_ERROR",
+        "CAPABILITY_UNSUPPORTED",
         `Node '${targetNodeId}' does not support interactive terminals`,
       );
     }
@@ -1019,9 +1024,14 @@ export class TaskService extends ControlPlaneService {
       }
 
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
+      this.services.nodes.assertNodeCapability(
+        mount.nodeId,
+        "repo.retarget_branch.v1",
+        "worktree branch retargeting",
+      );
       if (!executor.retargetMount) {
         throw new VaelError(
-          "VALIDATION_ERROR",
+          "CAPABILITY_UNSUPPORTED",
           `Node '${mount.nodeId}' does not support retargeting worktree base branches`,
         );
       }

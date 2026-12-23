@@ -24,8 +24,18 @@ export function getMachineBeaconState(node: NodeRecord | null | undefined): Mach
   if (!node) return "offline";
   if (node.status === "online") return "online";
   if (node.status === "draining") return "draining";
-  if (node.lastError) return "error";
+  if (node.status === "incompatible" || node.lastError) return "error";
   return "offline";
+}
+
+export function nodeHasCapability(
+  node: NodeRecord | null | undefined,
+  capability: string,
+): boolean {
+  if (!node) return true;
+  // Backward compatibility for legacy records that predate capability reporting
+  if (!node.capabilities || node.capabilities.length === 0) return true;
+  return node.capabilities.includes(capability);
 }
 
 export function getMachineTopologyLabel(node: NodeRecord): string {

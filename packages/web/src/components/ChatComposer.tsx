@@ -308,8 +308,12 @@ export function ChatComposer({
     [profiles, enabledProviders],
   );
 
+  const isTargetNodeIncompatible = Boolean(
+    effectiveNode && effectiveNode.status === "incompatible",
+  );
   const isTargetNodeOffline = Boolean(
-    (effectiveNode && effectiveNode.status === "offline") ||
+    (effectiveNode &&
+      (effectiveNode.status === "offline" || effectiveNode.status === "incompatible")) ||
       (mode === "reply" && taskMachineMissing),
   );
   const isTargetNodeDraining = Boolean(effectiveNode && effectiveNode.status === "draining");
@@ -1817,11 +1821,13 @@ export function ChatComposer({
           <div className={styles.composerBanner} data-tone="error">
             <span className={ui.row} style={{ gap: 6 }}>
               <AlertCircle size={14} color="var(--status-failed)" />
-              {mode === "draft"
-                ? `${effectiveNode.name} is offline. Reconnect it or choose another machine to start.`
-                : `${effectiveNode.name} is offline. Reconnect to send new messages.`}
+              {isTargetNodeIncompatible
+                ? `${effectiveNode.name} has an incompatible protocol version. Update it in Machines.`
+                : mode === "draft"
+                  ? `${effectiveNode.name} is offline. Reconnect it or choose another machine to start.`
+                  : `${effectiveNode.name} is offline. Reconnect to send new messages.`}
             </span>
-            {effectiveNode.connectionMode === "hub_outbound" ? (
+            {!isTargetNodeIncompatible && effectiveNode.connectionMode === "hub_outbound" ? (
               <button
                 type="button"
                 className={ui.btn}

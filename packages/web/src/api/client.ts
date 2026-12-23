@@ -23,6 +23,7 @@ import type {
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
+  NodeSelfUpdateResult,
   OrchestratorPreview,
   OrchestratorStats,
   PendingPermissionRequest,
@@ -44,6 +45,7 @@ import type {
   RunRewindPreview,
   SeekCounselInput,
   StartAgentAuthInput,
+  SystemUpdateStatus,
   TaskDetail,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -370,6 +372,28 @@ export const vaelApi = {
       `/api/nodes/${encodeURIComponent(nodeId)}/drain`,
       { exitWhenIdle },
     ),
+  triggerNodeUpdate: (
+    nodeId: string,
+    input?: { targetVersion?: string; registryUrl?: string; waitForIdle?: boolean },
+  ) =>
+    apiFetch<{ result: NodeSelfUpdateResult }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/update`,
+      input ?? {},
+    ),
+  getSystemUpdate: () => apiFetch<{ update: SystemUpdateStatus }>("GET", "/api/system/update"),
+  checkSystemUpdate: () =>
+    apiFetch<{ update: SystemUpdateStatus }>("POST", "/api/system/update/check", {}),
+  applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
+    apiFetch<{
+      result: {
+        ok: boolean;
+        status: string;
+        currentVersion: string;
+        targetVersion: string;
+        message: string;
+      };
+    }>("POST", "/api/system/update/apply", input ?? {}),
 
   listAgents: (refresh = false, nodeId?: string) => {
     const params = new URLSearchParams();

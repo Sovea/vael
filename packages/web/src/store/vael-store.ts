@@ -17,6 +17,7 @@ import type {
   RunStreamMessage,
   RunTranscript,
   StartAgentAuthInput,
+  SystemUpdateStatus,
   TaskDetail,
   TerminalSessionRecord,
   UpsertAgentProfileInput,
@@ -45,7 +46,7 @@ import {
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
-export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "preferences";
+export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "general";
 export type NavSection =
   | "tasks"
   | "settings"
@@ -53,6 +54,7 @@ export type NavSection =
   | "profiles"
   | "repos"
   | "nodes"
+  | "general"
   | "preferences";
 
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
@@ -119,8 +121,16 @@ const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   "profiles",
   "repos",
   "nodes",
-  "preferences",
+  "general",
 ]);
+
+function normalizeSettingsTab(raw: unknown): SettingsTab | null {
+  if (raw === "preferences") return "general";
+  if (typeof raw === "string" && VALID_SETTINGS_TABS.has(raw as SettingsTab)) {
+    return raw as SettingsTab;
+  }
+  return null;
+}
 const VALID_TOOLS = new Set<InspectorToolId>([
   "diff",
   "files",
@@ -270,10 +280,7 @@ function parseRouteFromSearch(search: string): PersistedRoute | null {
   const tabParam = params.get("tab");
 
   if (view === "settings") {
-    const settingsTab: SettingsTab =
-      tabParam && VALID_SETTINGS_TABS.has(tabParam as SettingsTab)
-        ? (tabParam as SettingsTab)
-        : "providers";
+    const settingsTab: SettingsTab = normalizeSettingsTab(tabParam) ?? "providers";
     return {
       nav: "settings",
       settingsTab,
@@ -353,10 +360,7 @@ function loadInitialRoute(): PersistedRoute {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedRoute>;
     const nav = parsed.nav === "settings" ? "settings" : "tasks";
-    const settingsTab: SettingsTab =
-      parsed.settingsTab && VALID_SETTINGS_TABS.has(parsed.settingsTab)
-        ? parsed.settingsTab
-        : "providers";
+    const settingsTab: SettingsTab = normalizeSettingsTab(parsed.settingsTab) ?? "providers";
     const selectedTaskId =
       typeof parsed.selectedTaskId === "string" && parsed.selectedTaskId.trim().length > 0
         ? parsed.selectedTaskId.trim()
@@ -517,6 +521,10 @@ interface VaelStoreState {
   timelineFocusTarget: TimelineFocusTarget | null;
 
   settings: GlobalSettings;
+  systemUpdate: SystemUpdateStatus | null;
+  serverVersion: string | null;
+  initialWebBuildHash: string | null;
+  staleWebUi: boolean;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
   agentsByNode: Record<string, AgentCatalogEntry[]>;
@@ -608,6 +616,8 @@ interface VaelStoreState {
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
+  refreshSystemUpdate: () => Promise<void>;
+  checkSystemUpdate: () => Promise<SystemUpdateStatus | null>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
   updateSettings: (patch: Partial<GlobalSettings>) => Promise<GlobalSettings>;
@@ -692,6 +702,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     fetchRemoteOnMount: true,
     autoReview: true,
   },
+  systemUpdate: null,
+  serverVersion: null,
+  initialWebBuildHash: null,
+  staleWebUi: false,
   nodes: [],
   agents: [],
   agentsByNode: {},
@@ -852,16 +866,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       nav === "profiles" ||
       nav === "repos" ||
       nav === "nodes" ||
+      nav === "general" ||
       nav === "preferences"
     ) {
+      const resolvedTab: SettingsTab = nav === "preferences" ? "general" : nav;
       const next: PersistedRoute = {
         nav: "settings",
-        settingsTab: nav,
+        settingsTab: resolvedTab,
         selectedTaskId: get().selectedTaskId,
         draftMode: false,
       };
       syncRoute(next);
-      set({ nav: "settings", settingsTab: nav });
+      set({ nav: "settings", settingsTab: resolvedTab });
     } else {
       const curr = get();
       const next: PersistedRoute = {
@@ -1196,15 +1212,40 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.listProfiles(false).catch(() => null),
         vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
         vaelApi.getAgentSetupProgress().catch(() => ({ progress: [] })),
+        vaelApi.getSystemUpdate().catch(() => null),
       ]).then(
-        ([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, permsRes, progressRes]) => {
+        ([
+          settingsRes,
+          reposRes,
+          edgesRes,
+          skillsRes,
+          profilesRes,
+          permsRes,
+          progressRes,
+          updateRes,
+        ]) => {
           set((s) => {
             const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
             for (const prog of progressRes.progress) {
               hydratedProgress[prog.agentId] = prog;
             }
+            const nextUpdate = updateRes?.update ?? s.systemUpdate;
+            const nextBuildHash = nextUpdate?.webBuildHash ?? null;
+            const initialHash = s.initialWebBuildHash ?? nextBuildHash;
+            const stale =
+              Boolean(
+                s.initialWebBuildHash &&
+                  nextBuildHash &&
+                  s.initialWebBuildHash !== "dev" &&
+                  nextBuildHash !== "dev" &&
+                  s.initialWebBuildHash !== nextBuildHash,
+              ) || s.staleWebUi;
             return {
               settings: settingsRes?.settings ?? s.settings,
+              systemUpdate: nextUpdate,
+              serverVersion: nextUpdate?.currentVersion ?? s.serverVersion,
+              initialWebBuildHash: initialHash,
+              staleWebUi: stale,
               repos: reposRes?.repos ?? s.repos,
               repoEdges: edgesRes.edges,
               globalSkills: skillsRes.skills,
@@ -1563,6 +1604,33 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async refreshNodes() {
     const { nodes } = await vaelApi.listNodes();
     set({ nodes });
+  },
+
+  async refreshSystemUpdate() {
+    try {
+      const { update } = await vaelApi.getSystemUpdate();
+      set((s) => ({
+        systemUpdate: update,
+        serverVersion: update.currentVersion,
+        initialWebBuildHash: s.initialWebBuildHash ?? update.webBuildHash,
+      }));
+    } catch {
+      // Non-critical
+    }
+  },
+
+  async checkSystemUpdate() {
+    try {
+      const { update } = await vaelApi.checkSystemUpdate();
+      set((s) => ({
+        systemUpdate: update,
+        serverVersion: update.currentVersion,
+        initialWebBuildHash: s.initialWebBuildHash ?? update.webBuildHash,
+      }));
+      return update;
+    } catch {
+      return null;
+    }
   },
 
   async refreshAgents(forceRegistryRefresh = false, nodeId?: string) {
@@ -1926,11 +1994,34 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             liveRuns.resyncAll();
             tasksAwaitingResync = new Set();
             const hello = parsed.result as
-              | { latestSeq?: number; resyncRequired?: boolean }
+              | {
+                  latestSeq?: number;
+                  resyncRequired?: boolean;
+                  serverVersion?: string;
+                  webBuildHash?: string;
+                }
               | undefined;
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
               set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
+            }
+            if (hello?.serverVersion || hello?.webBuildHash) {
+              set((s) => {
+                const nextHash = hello.webBuildHash ?? null;
+                const initialHash = s.initialWebBuildHash ?? nextHash;
+                const becameStale = Boolean(
+                  s.initialWebBuildHash &&
+                    nextHash &&
+                    s.initialWebBuildHash !== "dev" &&
+                    nextHash !== "dev" &&
+                    s.initialWebBuildHash !== nextHash,
+                );
+                return {
+                  serverVersion: hello.serverVersion ?? s.serverVersion,
+                  initialWebBuildHash: initialHash,
+                  staleWebUi: s.staleWebUi || becameStale,
+                };
+              });
             }
             if (hello?.resyncRequired) {
               // Too far behind for an event replay: refetch state and live run streams.

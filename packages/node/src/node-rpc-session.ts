@@ -1,8 +1,10 @@
 import {
   isVaelError,
+  isValidUpdateVersionTarget,
   type JsonRpcErrorResponse,
   JsonRpcRequestSchema,
   type JsonRpcSuccessResponse,
+  MIN_PROTOCOL_VERSION,
   type NodeAckRunEventsRequest,
   type NodeBufferedRunEvent,
   type NodeCaptureCheckpointRequest,
@@ -30,6 +32,8 @@ import {
   type NodeReconcileRequest,
   type NodeRestoreCheckpointRequest,
   type NodeRetargetMountRequest,
+  NodeSelfUpdateRequestSchema,
+  type NodeSelfUpdateResult,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -45,6 +49,7 @@ import {
   NodeMcpTunnelBridge,
   rewriteRunRequestForRemoteTunnel,
 } from "./mcp-bridge.js";
+import { readRuntimePackageMetadata, spawnDetachedPackageUpdater } from "./package-update.js";
 
 const MAX_BUFFERED_EVENTS_PER_RUN = 6000;
 const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
@@ -87,7 +92,20 @@ export class NodeRpcSession {
   private readonly hubRequestTimeoutMs: number;
   private readonly keepProcessAlive: boolean;
   private readonly mcpBinPath: string;
+  private readonly dataDir: string;
   private readonly onDrainComplete?: () => void;
+  private readonly customSelfUpdateHandler?: (input: {
+    targetVersion: string;
+    registryUrl?: string;
+    waitForIdle: boolean;
+  }) => Promise<NodeSelfUpdateResult>;
+  private hubCapabilities = new Set<string>();
+  private pendingSelfUpdate: {
+    targetVersion: string;
+    registryUrl: string;
+    packageName: string;
+    updateStrategy: "npm" | "pnpm";
+  } | null = null;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -119,7 +137,9 @@ export class NodeRpcSession {
     this.hubRequestTimeoutMs = options.hubRequestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.mcpBinPath = options.mcpBinPath ?? defaultNodeMcpBinPath();
+    this.dataDir = options.dataDir;
     this.onDrainComplete = options.onDrainComplete;
+    this.customSelfUpdateHandler = options.onSelfUpdate;
     this.mcpBridge = new NodeMcpTunnelBridge((req) => this.proxyMcpRequestToHub(req));
     this.unsubscribeTerminalEvents = this.localNode.subscribeTerminalEvents({
       onOutput: (event) => {
@@ -237,12 +257,22 @@ export class NodeRpcSession {
       }
     });
 
-    await this.sendHubRequest("node.register", {
-      protocolVersion: PROTOCOL_VERSION,
+    const registerResult = (await this.sendHubRequest("node.register", {
+      protocolVersion: this.descriptor.protocolVersion ?? PROTOCOL_VERSION,
+      minProtocolVersion: this.descriptor.minProtocolVersion ?? MIN_PROTOCOL_VERSION,
+      appVersion: this.descriptor.appVersion ?? null,
+      capabilities: this.descriptor.capabilities ?? [],
+      updateStrategy: this.descriptor.updateStrategy ?? "manual",
       descriptor: this.descriptor,
       draining: this.draining,
       activeRuns: this.getManagedRunSummaries(),
-    });
+    })) as { hubCapabilities?: unknown } | undefined;
+
+    if (Array.isArray(registerResult?.hubCapabilities)) {
+      this.hubCapabilities = new Set(
+        registerResult.hubCapabilities.filter((c): c is string => typeof c === "string"),
+      );
+    }
 
     if (closed || this.ws !== ws) {
       return;
@@ -326,6 +356,75 @@ export class NodeRpcSession {
     return false;
   }
 
+  getHubCapabilities(): string[] {
+    return [...this.hubCapabilities];
+  }
+
+  private async handleSelfUpdate(input: {
+    targetVersion: string;
+    registryUrl?: string;
+    waitForIdle: boolean;
+  }): Promise<NodeSelfUpdateResult> {
+    if (!isValidUpdateVersionTarget(input.targetVersion)) {
+      throw new VaelError("VALIDATION_ERROR", `Invalid target version '${input.targetVersion}'`);
+    }
+    if (this.customSelfUpdateHandler) {
+      return await this.customSelfUpdateHandler(input);
+    }
+    const meta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
+    const strategy = this.descriptor.updateStrategy ?? meta.updateStrategy;
+    const currentVersion = this.descriptor.appVersion ?? meta.currentVersion;
+    if (strategy === "manual") {
+      return {
+        ok: false,
+        status: "unsupported",
+        currentVersion,
+        targetVersion: input.targetVersion,
+        activeRuns: this.getActiveRunCount(),
+        message:
+          "This machine was not installed from an npm/pnpm global package. Update it manually.",
+      };
+    }
+
+    const registryUrl = input.registryUrl ?? meta.registryUrl;
+    const activeRuns = this.getActiveRunCount();
+
+    if (input.waitForIdle && activeRuns > 0) {
+      this.pendingSelfUpdate = {
+        targetVersion: input.targetVersion,
+        registryUrl,
+        packageName: meta.packageName,
+        updateStrategy: strategy,
+      };
+      this.requestDrain(true);
+      return {
+        ok: true,
+        status: "draining",
+        currentVersion,
+        targetVersion: input.targetVersion,
+        activeRuns,
+        message: `Draining ${activeRuns} active run(s); will install ${meta.packageName}@${input.targetVersion} and restart once idle.`,
+      };
+    }
+
+    spawnDetachedPackageUpdater({
+      kind: "node",
+      packageName: meta.packageName,
+      targetVersion: input.targetVersion,
+      registryUrl,
+      updateStrategy: strategy,
+      dataDir: this.dataDir,
+    });
+    return {
+      ok: true,
+      status: "scheduled",
+      currentVersion,
+      targetVersion: input.targetVersion,
+      activeRuns,
+      message: `Scheduled update to ${meta.packageName}@${input.targetVersion} from ${registryUrl}.`,
+    };
+  }
+
   private maybeTriggerDrainComplete(): boolean {
     if (!this.draining || !this.exitWhenIdle || this.drainExitScheduled) {
       return false;
@@ -334,6 +433,18 @@ export class NodeRpcSession {
       return false;
     }
     this.drainExitScheduled = true;
+    const pendingUpdate = this.pendingSelfUpdate;
+    this.pendingSelfUpdate = null;
+    if (pendingUpdate) {
+      spawnDetachedPackageUpdater({
+        kind: "node",
+        packageName: pendingUpdate.packageName,
+        targetVersion: pendingUpdate.targetVersion,
+        registryUrl: pendingUpdate.registryUrl,
+        updateStrategy: pendingUpdate.updateStrategy,
+        dataDir: this.dataDir,
+      });
+    }
     const timer = setTimeout(() => {
       void this.dispose().finally(() => {
         this.onDrainComplete?.();
@@ -743,6 +854,10 @@ export class NodeRpcSession {
       case "node.drain": {
         const p = (params ?? {}) as NodeDrainRequest;
         return this.requestDrain(Boolean(p.exitWhenIdle));
+      }
+      case "node.selfUpdate": {
+        const parsed = NodeSelfUpdateRequestSchema.parse(params ?? {});
+        return await this.handleSelfUpdate(parsed);
       }
       case "node.executeRun": {
         const rawInput = params as NodeExecuteRunRequest;

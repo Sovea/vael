@@ -1,5 +1,6 @@
-import type { NodeRecord } from "@vael/shared";
+import { isNewerVersion, type NodeRecord } from "@vael/shared";
 import {
+  ArrowUpCircle,
   Cpu,
   Globe,
   PauseCircle,
@@ -31,20 +32,21 @@ function topologyLabel(node: NodeRecord): string {
 function statusState(node: NodeRecord): "online" | "draining" | "offline" | "error" {
   if (node.status === "online") return "online";
   if (node.status === "draining") return "draining";
-  if (node.lastError) return "error";
+  if (node.status === "incompatible" || node.lastError) return "error";
   return "offline";
 }
 
 function statusTone(node: NodeRecord): "review" | "decision" | "failed" | "closed" {
   if (node.status === "online") return "review";
   if (node.status === "draining") return "decision";
-  if (node.lastError) return "failed";
+  if (node.status === "incompatible" || node.lastError) return "failed";
   return "closed";
 }
 
 function statusLabel(node: NodeRecord): string {
   if (node.status === "online") return "Online";
   if (node.status === "draining") return "Draining";
+  if (node.status === "incompatible") return "Incompatible";
   if (node.lastError) return "Connection issue";
   return "Offline";
 }
@@ -52,11 +54,15 @@ function statusLabel(node: NodeRecord): string {
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
+  const systemUpdate = useVaelStore((s) => s.systemUpdate);
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectTab, setConnectTab] = useState<ConnectDialogTab>("direct");
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<{ nodeId: string; message: string } | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ nodeId: string; message: string } | null>(
+    null,
+  );
 
   // Inline editing state
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
@@ -154,6 +160,7 @@ export function NodesView() {
   async function handleRemove(nodeId: string) {
     setBusyNodeId(nodeId);
     setActionError(null);
+    setActionNotice(null);
     try {
       await vaelApi.removeNode(nodeId);
       setConfirmRemoveId(null);
@@ -163,6 +170,28 @@ export function NodesView() {
       setActionError({
         nodeId,
         message: err instanceof Error ? err.message : "Failed to remove machine.",
+      });
+    } finally {
+      setBusyNodeId(null);
+    }
+  }
+
+  async function handleUpdateNode(node: NodeRecord, targetVersion: string) {
+    setBusyNodeId(node.id);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const { result } = await vaelApi.triggerNodeUpdate(node.id, {
+        targetVersion,
+        registryUrl: systemUpdate?.registryUrl,
+        waitForIdle: true,
+      });
+      setActionNotice({ nodeId: node.id, message: result.message });
+      await refreshNodes();
+    } catch (err) {
+      setActionError({
+        nodeId: node.id,
+        message: err instanceof Error ? err.message : "Failed to update machine.",
       });
     } finally {
       setBusyNodeId(null);
@@ -200,6 +229,18 @@ export function NodesView() {
             const isEditing = editingNodeId === node.id;
             const isConfirmingRemove = confirmRemoveId === node.id;
             const rowError = actionError?.nodeId === node.id ? actionError.message : null;
+            const rowNotice = actionNotice?.nodeId === node.id ? actionNotice.message : null;
+            const desiredVersion =
+              systemUpdate?.latestVersion ?? systemUpdate?.currentVersion ?? null;
+            const nodeUpdateAvailable = Boolean(
+              !isLocal && node.appVersion && isNewerVersion(desiredVersion, node.appVersion),
+            );
+            const canRemoteSelfUpdate = Boolean(
+              nodeUpdateAvailable &&
+                node.status === "online" &&
+                node.updateStrategy !== "manual" &&
+                node.capabilities.includes("node.self_update.v1"),
+            );
 
             return (
               <div key={node.id} className={styles.machineBlock}>
@@ -217,6 +258,12 @@ export function NodesView() {
                           {statusLabel(node)}
                         </span>
                         <span className={styles.topologyTag}>{topologyLabel(node)}</span>
+                        {node.appVersion && (
+                          <span className={`${styles.versionTag} mono`}>v{node.appVersion}</span>
+                        )}
+                        {nodeUpdateAvailable && desiredVersion && (
+                          <span className={styles.versionDelta}>v{desiredVersion} available</span>
+                        )}
                       </div>
 
                       <div className={styles.detailLine}>
@@ -255,6 +302,18 @@ export function NodesView() {
                   </div>
 
                   <div className={styles.actionRail}>
+                    {canRemoteSelfUpdate && desiredVersion && (
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        disabled={isBusy}
+                        onClick={() => void handleUpdateNode(node, desiredVersion)}
+                      >
+                        <ArrowUpCircle size={13} />
+                        {isBusy ? "Updating..." : "Update"}
+                      </button>
+                    )}
+
                     {isDirect && node.status !== "online" && (
                       <button
                         type="button"
@@ -320,6 +379,12 @@ export function NodesView() {
                         Retry now
                       </button>
                     )}
+                  </div>
+                )}
+
+                {rowNotice && (
+                  <div className={styles.inlineConfirm}>
+                    <span className={styles.inlineConfirmCopy}>{rowNotice}</span>
                   </div>
                 )}
 

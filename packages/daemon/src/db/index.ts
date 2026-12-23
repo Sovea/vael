@@ -23,7 +23,7 @@ export function openVaelDatabase(dbPath: string): VaelDatabaseHandle {
   sqlite.pragma("foreign_keys = ON");
   sqlite.pragma("busy_timeout = 5000");
 
-  runMigrations(sqlite);
+  runMigrations(sqlite, { dbPath });
 
   const db = drizzle(sqlite, { schema });
   return {

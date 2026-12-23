@@ -214,6 +214,10 @@ export class HubOutboundNodeManager {
         entry.ws = null;
       }
       if (!entry.stopped && isCurrent) {
+        // Close code 4002 signals protocol incompatibility — pause automatic reconnects until updated/manual retry.
+        if (closeCode === 4002) {
+          return;
+        }
         this.scheduleReconnect(entry, closeCode);
       }
     };

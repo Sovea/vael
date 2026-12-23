@@ -154,12 +154,12 @@ export function CommandPalette({
         run: () => openSettings("nodes"),
       },
       {
-        id: "act:preferences",
+        id: "act:general",
         group: "Actions",
-        title: "Settings: Preferences",
-        hint: "Diff & UI defaults",
+        title: "Settings: General",
+        hint: "Server version, updates & preferences",
         icon: <SlidersHorizontal size={14} />,
-        run: () => openSettings("preferences"),
+        run: () => openSettings("general"),
       },
       {
         id: "act:theme",

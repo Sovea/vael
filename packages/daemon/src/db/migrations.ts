@@ -1,3 +1,5 @@
+import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import path from "node:path";
 import type Database from "better-sqlite3";
 
 interface Migration {
@@ -719,9 +721,53 @@ CREATE TABLE IF NOT EXISTS hub_pairing_codes (
 CREATE INDEX IF NOT EXISTS idx_hub_pairing_codes_expires ON hub_pairing_codes(expires_at);
 `,
   },
+  {
+    version: 31,
+    name: "031_node_version_and_capabilities",
+    sql: `
+ALTER TABLE nodes ADD COLUMN app_version TEXT;
+ALTER TABLE nodes ADD COLUMN protocol_version INTEGER;
+ALTER TABLE nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE nodes ADD COLUMN update_strategy TEXT NOT NULL DEFAULT 'manual';
+`,
+  },
 ];
 
-export function runMigrations(sqlite: Database.Database): void {
+const MAX_MIGRATION_BACKUPS = 3;
+
+export function createPreMigrationBackup(
+  sqlite: Database.Database,
+  dbPath: string,
+  fromVersion: number,
+): string | null {
+  if (dbPath === ":memory:" || !existsSync(dbPath)) return null;
+  const resolved = path.resolve(dbPath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  const backupPath = path.join(dir, `${base}.bak-v${fromVersion}-${Date.now()}`);
+  try {
+    sqlite.pragma("wal_checkpoint(TRUNCATE)");
+    copyFileSync(resolved, backupPath);
+
+    // Prune older migration backups, keeping the newest MAX_MIGRATION_BACKUPS
+    const prefix = `${base}.bak-v`;
+    const backups = readdirSync(dir)
+      .filter((name) => name.startsWith(prefix))
+      .sort()
+      .reverse();
+    for (const stale of backups.slice(MAX_MIGRATION_BACKUPS)) {
+      rmSync(path.join(dir, stale), { force: true });
+    }
+    return backupPath;
+  } catch {
+    return null;
+  }
+}
+
+export function runMigrations(
+  sqlite: Database.Database,
+  options?: { dbPath?: string },
+): { appliedCount: number; backupPath: string | null } {
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS _vael_migrations (
       version    INTEGER PRIMARY KEY,
@@ -730,14 +776,23 @@ export function runMigrations(sqlite: Database.Database): void {
     );
   `);
 
-  const applied = new Set<number>(
-    (
-      sqlite.prepare("SELECT version FROM _vael_migrations").all() as Array<{ version: number }>
-    ).map((r) => r.version),
-  );
+  const appliedVersions = (
+    sqlite.prepare("SELECT version FROM _vael_migrations").all() as Array<{ version: number }>
+  ).map((r) => r.version);
+  const applied = new Set<number>(appliedVersions);
 
-  for (const migration of MIGRATIONS) {
-    if (applied.has(migration.version)) continue;
+  const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+  if (pending.length === 0) {
+    return { appliedCount: 0, backupPath: null };
+  }
+
+  let backupPath: string | null = null;
+  if (options?.dbPath && appliedVersions.length > 0) {
+    const currentVersion = Math.max(...appliedVersions);
+    backupPath = createPreMigrationBackup(sqlite, options.dbPath, currentVersion);
+  }
+
+  for (const migration of pending) {
     const applyTx = sqlite.transaction(() => {
       sqlite.exec(migration.sql);
       sqlite
@@ -746,4 +801,6 @@ export function runMigrations(sqlite: Database.Database): void {
     });
     applyTx();
   }
+
+  return { appliedCount: pending.length, backupPath };
 }

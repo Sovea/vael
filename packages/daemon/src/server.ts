@@ -20,11 +20,14 @@ import {
   CreateTerminalInputSchema,
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
+  HUB_CAPABILITIES,
+  isProtocolCompatible,
   isVaelError,
   type JsonRpcErrorResponse,
   JsonRpcRequestSchema,
   type JsonRpcSuccessResponse,
   ListTaskFilesInputSchema,
+  MIN_PROTOCOL_VERSION,
   MountTaskRepoInputSchema,
   type NodeConnectionMode,
   type NodeDescriptor,
@@ -33,6 +36,7 @@ import {
   type NodeManagedRunSummary,
   NodeMcpProxyRequestSchema,
   type NodeMcpProxyResponse,
+  NodeSelfUpdateRequestSchema,
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
@@ -57,6 +61,7 @@ import {
   TaskStatusSchema,
   UpdateNodeInputSchema,
   UpdateRepoInputSchema,
+  type UpdateStrategy,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
   VaelError,
@@ -70,6 +75,7 @@ import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
+import { UpdateService } from "./services/update-service.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
 import { constantTimeEquals, parseBearerToken, WsTicketStore } from "./ws-tickets.js";
 
@@ -83,6 +89,8 @@ export interface VaelServerOptions {
   wsNodeHeartbeatTimeoutMs?: number;
   /** How long a `/ws/client` connection may stay silent before live events flow without `hello`. */
   helloGraceMs?: number;
+  updateService?: UpdateService;
+  disableAutoUpdateCheck?: boolean;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -145,6 +153,7 @@ export class VaelServer {
   private readonly wsTerminals = new Set<WebSocket>();
   private readonly clientSync: ClientEventSync;
   private readonly outboundNodes: HubOutboundNodeManager;
+  private readonly updateService: UpdateService;
   private readonly pairExchangeAttempts: number[] = [];
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
@@ -159,6 +168,13 @@ export class VaelServer {
     this.wsPingIntervalMs = options.wsPingIntervalMs;
     this.wsPongTimeoutMs = options.wsPongTimeoutMs;
     this.wsNodeHeartbeatTimeoutMs = options.wsNodeHeartbeatTimeoutMs;
+    this.updateService =
+      options.updateService ??
+      new UpdateService({
+        dataDir: controlPlane.dataDir,
+        webDistDir: this.webDistDir,
+        disableAutoCheck: options.disableAutoUpdateCheck,
+      });
     this.outboundNodes = new HubOutboundNodeManager({
       listLinks: () => this.controlPlane.listOutboundNodeLinks(),
       getLink: (nodeId) => this.controlPlane.getOutboundNodeLink(nodeId),
@@ -274,9 +290,38 @@ export class VaelServer {
     app.get("/health", (c) => {
       return c.json({
         ok: true,
+        appVersion: this.updateService.appVersion,
         protocolVersion: PROTOCOL_VERSION,
+        minProtocolVersion: MIN_PROTOCOL_VERSION,
+        webBuildHash: this.updateService.currentWebBuildHash,
+        hubCapabilities: [...HUB_CAPABILITIES],
         ...this.controlPlane.getRuntimeHealth(),
       });
+    });
+
+    // --- System Version & Self-Update ---
+    app.get("/api/system/update", (c) => {
+      return c.json({ update: this.updateService.getStatus() });
+    });
+
+    app.post("/api/system/update/check", async (c) => {
+      const update = await this.updateService.checkNow();
+      return c.json({ update });
+    });
+
+    app.post("/api/system/update/apply", async (c) => {
+      const raw = (await c.req.json().catch(() => ({}))) as {
+        targetVersion?: unknown;
+        force?: unknown;
+      };
+      const health = this.controlPlane.getRuntimeHealth();
+      const result = this.updateService.applyHubUpdate({
+        targetVersion: typeof raw.targetVersion === "string" ? raw.targetVersion : undefined,
+        force: raw.force === true,
+        activeRuns: health.activeRuns,
+        mode: health.mode,
+      });
+      return c.json({ result });
     });
 
     // --- Settings & ACP Agent Catalog ---
@@ -423,6 +468,18 @@ export class VaelServer {
     app.post("/api/nodes/:id/drain", async (c) => {
       const body = NodeDrainRequestSchema.parse(await c.req.json().catch(() => ({})));
       const result = await this.controlPlane.drainNode(c.req.param("id"), body);
+      return c.json({ result });
+    });
+
+    app.post("/api/nodes/:id/update", async (c) => {
+      const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const status = this.updateService.getStatus();
+      const body = NodeSelfUpdateRequestSchema.parse({
+        targetVersion: raw.targetVersion ?? status.latestVersion ?? status.currentVersion,
+        registryUrl: raw.registryUrl ?? status.registryUrl,
+        waitForIdle: raw.waitForIdle ?? true,
+      });
+      const result = await this.controlPlane.updateRemoteNode(c.req.param("id"), body);
       return c.json({ result });
     });
 
@@ -1310,6 +1367,7 @@ export class VaelServer {
     const url = `http://${boundHost}:${addr.port}`;
     this.controlPlane.setHubUrl(url);
     this.outboundNodes.startAll();
+    this.updateService.start();
 
     return {
       host: boundHost,
@@ -1511,6 +1569,11 @@ export class VaelServer {
       if (req.method === "node.register") {
         try {
           const p = req.params as {
+            protocolVersion?: number;
+            minProtocolVersion?: number;
+            appVersion?: string | null;
+            capabilities?: string[];
+            updateStrategy?: UpdateStrategy;
             descriptor?: NodeDescriptor;
             draining?: boolean;
             activeRuns?: NodeManagedRunSummary[];
@@ -1527,10 +1590,61 @@ export class VaelServer {
               `Credential is bound to node '${options.expectedNodeId}', not '${p.descriptor.id}'`,
             );
           }
+
+          const peerProtocol =
+            typeof p.protocolVersion === "number"
+              ? p.protocolVersion
+              : (p.descriptor.protocolVersion ?? 1);
+          const peerMinProtocol =
+            typeof p.minProtocolVersion === "number"
+              ? p.minProtocolVersion
+              : (p.descriptor.minProtocolVersion ?? 1);
+          const mergedDescriptor: NodeDescriptor = {
+            ...p.descriptor,
+            appVersion: p.appVersion ?? p.descriptor.appVersion ?? null,
+            protocolVersion: peerProtocol,
+            minProtocolVersion: peerMinProtocol,
+            capabilities: Array.isArray(p.capabilities)
+              ? p.capabilities.filter((c): c is string => typeof c === "string")
+              : (p.descriptor.capabilities ?? []),
+            updateStrategy: p.updateStrategy ?? p.descriptor.updateStrategy ?? "manual",
+          };
+
+          const compat = isProtocolCompatible({
+            localProtocol: PROTOCOL_VERSION,
+            localMinProtocol: MIN_PROTOCOL_VERSION,
+            peerProtocol,
+            peerMinProtocol,
+          });
+          if (!compat.compatible) {
+            const reason =
+              compat.reason ??
+              `Incompatible protocol version (machine v${peerProtocol}, hub v${PROTOCOL_VERSION}).`;
+            this.controlPlane.markNodeIncompatible(mergedDescriptor, reason, {
+              connectionMode: options?.connectionMode,
+              endpointUrl: options?.endpointUrl,
+            });
+            const err = new VaelError("PROTOCOL_INCOMPATIBLE", reason, {
+              peerProtocol,
+              peerMinProtocol,
+              hubProtocol: PROTOCOL_VERSION,
+              hubMinProtocol: MIN_PROTOCOL_VERSION,
+            });
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: req.id,
+                error: { code: err.rpcCode, message: err.message, data: err.toJSON() },
+              }),
+            );
+            ws.close(4002, "Protocol incompatible");
+            return;
+          }
+
           const draining = Boolean(p.draining);
           const activeRuns = Array.isArray(p.activeRuns) ? p.activeRuns : [];
-          remoteExecutor = new RemoteWsNodeExecutor(p.descriptor, ws);
-          this.wsNodeById.set(p.descriptor.id, ws);
+          remoteExecutor = new RemoteWsNodeExecutor(mergedDescriptor, ws);
+          this.wsNodeById.set(mergedDescriptor.id, ws);
           this.controlPlane.registerNodeExecutor(remoteExecutor, {
             draining,
             activeRuns,
@@ -1543,13 +1657,20 @@ export class VaelServer {
             JSON.stringify({
               jsonrpc: "2.0",
               id: req.id,
-              result: { ok: true, protocolVersion: PROTOCOL_VERSION, nodeId: p.descriptor.id },
+              result: {
+                ok: true,
+                protocolVersion: PROTOCOL_VERSION,
+                minProtocolVersion: MIN_PROTOCOL_VERSION,
+                appVersion: this.updateService.appVersion,
+                hubCapabilities: [...HUB_CAPABILITIES],
+                nodeId: mergedDescriptor.id,
+              },
             }),
           );
           options?.onRegistered?.();
 
           // First reattach any live/un-acked runs seamlessly, then reconcile & flush delayed outbox
-          const joinedNodeId = p.descriptor.id;
+          const joinedNodeId = mergedDescriptor.id;
           void this.controlPlane
             .reattachRunsForNode(joinedNodeId, activeRuns, { draining })
             .then(() => this.controlPlane.reconcileNode(joinedNodeId))
@@ -1780,11 +1901,17 @@ export class VaelServer {
     switch (method) {
       case "hello": {
         const p = (params ?? {}) as HelloParams;
-        return this.clientSync.handleHello(ws, {
+        const hello = this.clientSync.handleHello(ws, {
           lastSeq: typeof p.lastSeq === "number" ? p.lastSeq : 0,
           replay: p.replay !== false,
           ...(p.taskIds === undefined ? {} : { taskIds: parseTaskIdScope(p.taskIds) }),
         });
+        return {
+          ...hello,
+          serverVersion: this.updateService.appVersion,
+          webBuildHash: this.updateService.currentWebBuildHash,
+          hubCapabilities: [...HUB_CAPABILITIES],
+        };
       }
       case "subscribe": {
         const p = (params ?? {}) as { taskIds?: unknown };
@@ -1883,6 +2010,7 @@ export class VaelServer {
   }
 
   async stop(): Promise<void> {
+    this.updateService.stop();
     this.controlPlane.setHubDraining(true);
     this.outboundNodes.stopAll();
     this.unsubscribeEvents?.();

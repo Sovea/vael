@@ -5,6 +5,7 @@ import type {
   ExchangeHubPairingCodeInput,
   ExchangeHubPairingCodeResult,
   HubPairingCodeRecord,
+  NodeCapability,
   NodeConnectionMode,
   NodeDescriptor,
   NodeDrainRequest,
@@ -12,7 +13,10 @@ import type {
   NodeExecutor,
   NodeManagedRunSummary,
   NodeRecord,
+  NodeSelfUpdateRequest,
+  NodeSelfUpdateResult,
   UpdateNodeInput,
+  UpdateStrategy,
 } from "@vael/shared";
 import {
   createPrefixedId,
@@ -202,6 +206,10 @@ export class NodeRegistry extends ControlPlaneService {
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
             status: nextStatus,
+            appVersion: desc.appVersion ?? existing.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? existing.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? existing.updateStrategy ?? "manual",
             lastHeartbeatAt: now,
             updatedAt: now,
           })
@@ -226,6 +234,10 @@ export class NodeRegistry extends ControlPlaneService {
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
             status: nextStatus,
+            appVersion: desc.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? "manual",
             lastHeartbeatAt: now,
             createdAt: now,
             updatedAt: now,
@@ -243,12 +255,156 @@ export class NodeRegistry extends ControlPlaneService {
       this.ctx.insertEventInTx({
         nodeId: desc.id,
         type: nextStatus === "draining" ? "node.draining" : "node.online",
-        payload: { nodeId: desc.id, name: desc.name, transport: desc.transport },
+        payload: {
+          nodeId: desc.id,
+          name: desc.name,
+          transport: desc.transport,
+          appVersion: desc.appVersion ?? null,
+          protocolVersion: desc.protocolVersion ?? null,
+        },
         now,
       });
     });
 
     return this.getNode(desc.id);
+  }
+
+  markNodeIncompatible(
+    desc: NodeDescriptor,
+    reason: string,
+    options?: {
+      connectionMode?: NodeConnectionMode;
+      endpointUrl?: string | null;
+    },
+  ): NodeRecord {
+    const now = Date.now();
+    this.ctx.executors.delete(desc.id);
+    this.clearNodeReattachGrace(desc.id);
+
+    this.ctx.uow.run(() => {
+      const existing = this.ctx.db.select().from(nodes).where(eq(nodes.id, desc.id)).get();
+      const resolvedMode: NodeConnectionMode =
+        options?.connectionMode ??
+        (existing?.connectionMode as NodeConnectionMode | undefined) ??
+        "node_outbound";
+      const resolvedEndpointUrl =
+        options?.endpointUrl !== undefined ? options.endpointUrl : (existing?.endpointUrl ?? null);
+
+      if (existing) {
+        this.ctx.db
+          .update(nodes)
+          .set({
+            status: "incompatible",
+            lastError: reason,
+            removedAt: null,
+            appVersion: desc.appVersion ?? existing.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? existing.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? existing.updateStrategy ?? "manual",
+            updatedAt: now,
+          })
+          .where(eq(nodes.id, desc.id))
+          .run();
+      } else {
+        const uniqueName = this.resolveUniqueNodeName(desc.name, desc.id);
+        this.ctx.db
+          .insert(nodes)
+          .values({
+            id: desc.id,
+            name: uniqueName,
+            transport: desc.transport,
+            connectionMode: resolvedMode,
+            endpointUrl: resolvedEndpointUrl,
+            lastError: reason,
+            removedAt: null,
+            os: desc.os,
+            arch: desc.arch,
+            sshHost: desc.sshHost,
+            tagsJson: JSON.stringify(desc.tags),
+            agentsJson: JSON.stringify(desc.agents),
+            maxConcurrency: desc.maxConcurrency,
+            status: "incompatible",
+            appVersion: desc.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? "manual",
+            lastHeartbeatAt: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId: desc.id,
+        type: "node.incompatible",
+        payload: {
+          nodeId: desc.id,
+          reason,
+          appVersion: desc.appVersion ?? null,
+          protocolVersion: desc.protocolVersion ?? null,
+        },
+        now,
+      });
+    });
+
+    return this.getNode(desc.id);
+  }
+
+  hasNodeCapability(nodeId: string, capability: NodeCapability | string): boolean {
+    const node = this.ctx.db
+      .select()
+      .from(nodes)
+      .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+      .get();
+    if (!node) return false;
+    return parseJsonArray(node.capabilitiesJson).includes(capability);
+  }
+
+  assertNodeCapability(
+    nodeId: string,
+    capability: NodeCapability | string,
+    featureLabel: string,
+  ): void {
+    const node = this.getNode(nodeId);
+    if (!node.capabilities.includes(capability)) {
+      throw new VaelError(
+        "CAPABILITY_UNSUPPORTED",
+        `${node.name} does not support ${featureLabel} (missing capability '${capability}'). Update this machine to enable it.`,
+        { nodeId, capability },
+      );
+    }
+  }
+
+  async updateRemoteNode(
+    nodeId: string,
+    input: NodeSelfUpdateRequest,
+  ): Promise<NodeSelfUpdateResult> {
+    const node = this.getNode(nodeId);
+    const executor = this.getOnlineExecutor(nodeId);
+    if (node.transport === "in_process" || node.connectionMode === "in_process") {
+      return {
+        ok: false,
+        status: "unsupported",
+        currentVersion: node.appVersion ?? "0.1.0",
+        targetVersion: input.targetVersion,
+        activeRuns: 0,
+        message: "Local host updates together with the hub.",
+      };
+    }
+    this.assertNodeCapability(nodeId, "node.self_update.v1", "remote self-update");
+    if (!executor.selfUpdate) {
+      throw new VaelError(
+        "CAPABILITY_UNSUPPORTED",
+        `${node.name} does not support remote self-update.`,
+        { nodeId, capability: "node.self_update.v1" },
+      );
+    }
+    const result = await executor.selfUpdate(input);
+    if (result.status === "draining") {
+      this.setNodeDraining(nodeId);
+    }
+    return result;
   }
 
   /**
@@ -367,6 +523,10 @@ export class NodeRegistry extends ControlPlaneService {
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
             status: "offline",
+            appVersion: desc.appVersion ?? existing.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? existing.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? existing.updateStrategy ?? "manual",
             updatedAt: now,
           })
           .where(eq(nodes.id, nodeId))
@@ -389,6 +549,10 @@ export class NodeRegistry extends ControlPlaneService {
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
             status: "offline",
+            appVersion: desc.appVersion ?? null,
+            protocolVersion: desc.protocolVersion ?? null,
+            capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
+            updateStrategy: desc.updateStrategy ?? "manual",
             lastHeartbeatAt: null,
             createdAt: now,
             updatedAt: now,
@@ -1068,6 +1232,10 @@ export class NodeRegistry extends ControlPlaneService {
       agents: parseJsonArray(row.agentsJson),
       maxConcurrency: row.maxConcurrency,
       status: row.status as NodeRecord["status"],
+      appVersion: row.appVersion ?? null,
+      protocolVersion: row.protocolVersion ?? null,
+      capabilities: parseJsonArray(row.capabilitiesJson),
+      updateStrategy: (row.updateStrategy as UpdateStrategy) || "manual",
       lastHeartbeatAt: row.lastHeartbeatAt,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

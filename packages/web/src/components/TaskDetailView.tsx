@@ -73,6 +73,7 @@ import {
   getMachineBeaconState,
   getMachineTopologyLabel,
   getTaskPrimaryNodeId,
+  nodeHasCapability,
 } from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
@@ -2286,6 +2287,7 @@ export function TaskDetailView({
   const primaryNodeId = useMemo(() => getTaskPrimaryNodeId(task), [task]);
   const primaryNode = primaryNodeId ? (nodeById.get(primaryNodeId) ?? null) : null;
   const taskMachineMissing = Boolean(primaryNodeId && nodes.length > 0 && !primaryNode);
+  const terminalSupported = nodeHasCapability(primaryNode, "terminal.pty.v1");
   const showHeaderHost =
     nodes.length >= 2 ||
     taskMachineMissing ||
@@ -4135,7 +4137,12 @@ export function TaskDetailView({
             <button
               type="button"
               className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
-              title="Toggle terminal (Ctrl+`)"
+              disabled={!terminalSupported}
+              title={
+                terminalSupported
+                  ? "Toggle terminal (Ctrl+`)"
+                  : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+              }
               onClick={onToggleTerminal}
             >
               <Terminal size={14} />

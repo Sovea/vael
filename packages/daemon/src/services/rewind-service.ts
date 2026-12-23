@@ -114,7 +114,10 @@ export class RewindService extends ControlPlaneService {
     const snapshots: RunCheckpointRepoSnapshot[] = [];
     for (const [nodeId, mounts] of byNode.entries()) {
       const exec = this.ctx.executors.get(nodeId);
-      if (exec?.captureCheckpoint) {
+      const supportsCheckpoints =
+        Boolean(exec?.captureCheckpoint) &&
+        this.services.nodes.hasNodeCapability(nodeId, "checkpoints.rewind.v1");
+      if (exec?.captureCheckpoint && supportsCheckpoints) {
         const res = await exec.captureCheckpoint({ taskId, checkpointId, mounts });
         snapshots.push(...res.repos);
       } else {
@@ -177,6 +180,13 @@ export class RewindService extends ControlPlaneService {
           );
         }
         continue;
+      }
+      if (snapshots.some((s) => !s.skippedReason && s.treeSha)) {
+        this.services.nodes.assertNodeCapability(
+          nodeId,
+          "checkpoints.rewind.v1",
+          "workspace checkpoint restore",
+        );
       }
       await exec.restoreCheckpoint({ taskId: checkpoint.taskId, snapshots });
     }

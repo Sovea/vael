@@ -42,6 +42,21 @@
 }
 
 /* Fleet ledger */
+.versionTag {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.versionDelta {
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--brand-gold);
+}
+
 .ledger {
   display: flex;
   flex-direction: column;

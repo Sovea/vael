@@ -41,6 +41,8 @@ import {
   type NodeRestoreCheckpointResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
+  type NodeSelfUpdateRequest,
+  type NodeSelfUpdateResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeTerminalExitEvent,
@@ -472,6 +474,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   drain(input?: NodeDrainRequest): Promise<NodeDrainResult> {
     return this.call<NodeDrainResult>("node.drain", input ?? {}, 15_000);
+  }
+
+  selfUpdate(input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult> {
+    return this.call<NodeSelfUpdateResult>("node.selfUpdate", input, 30_000);
   }
 
   async executeRun(
