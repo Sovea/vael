@@ -51,7 +51,7 @@ function parseArgs(argv: string[]): NodeCliOptions {
   let dataDir =
     readBrandEnv("NODE_DATA_DIR") ??
     readBrandEnv("DATA_DIR") ??
-    path.join(os.homedir(), BRAND.dataDirName);
+    path.join(os.homedir(), BRAND.nodeDataDirName);
   let logFile = readBrandEnv("LOG_FILE");
   let authToken = readBrandEnv("AUTH_TOKEN");
   const tagsEnv = readBrandEnv("NODE_TAGS");

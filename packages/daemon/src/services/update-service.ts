@@ -136,8 +136,8 @@ export class UpdateService {
 
   start(): void {
     if (this.timer) return;
-    if (this.disableAutoCheck) return;
     primeToolchainEnvIfStripped(this.env);
+    if (this.disableAutoCheck) return;
     const noUpdateCheck = readBrandEnv("NO_UPDATE_CHECK", this.env);
     if (noUpdateCheck === "1" || noUpdateCheck === "true") {
       return;
@@ -245,6 +245,16 @@ export class UpdateService {
       }
     }
 
+    if (this.updating) {
+      return {
+        ok: true,
+        status: "scheduled",
+        currentVersion: this.meta.currentVersion,
+        targetVersion: requested,
+        message: "A hub update is already in progress.",
+      };
+    }
+
     const activeRuns = options?.activeRuns ?? 0;
     if (options?.mode === "embedded" && activeRuns > 0 && !options.force) {
       throw new VaelError(
@@ -255,15 +265,32 @@ export class UpdateService {
     }
 
     this.updating = true;
+    this.lastError = null;
     const proxy = this.getProxyConfig?.();
-    this.spawnHubUpdaterFn({
-      packageName: this.meta.packageName,
-      targetVersion: requested,
-      registryUrl: this.meta.registryUrl,
-      updateStrategy: this.meta.updateStrategy,
-      dataDir: this.dataDir,
-      ...(proxy ? { proxy } : {}),
-    });
+    try {
+      this.spawnHubUpdaterFn({
+        packageName: this.meta.packageName,
+        targetVersion: requested,
+        registryUrl: this.meta.registryUrl,
+        updateStrategy: this.meta.updateStrategy,
+        dataDir: this.dataDir,
+        ...(proxy ? { proxy } : {}),
+      });
+    } catch (err) {
+      this.updating = false;
+      this.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
+
+    // If the detached updater fails without restarting this process, clear the stuck updating
+    // flag after 3 minutes so the user sees an actionable message and can retry.
+    const watchdog = setTimeout(() => {
+      if (this.updating) {
+        this.updating = false;
+        this.lastError = `Update to ${requested} did not complete within 3 minutes. Inspect updater.log in ${this.dataDir}.`;
+      }
+    }, 180_000);
+    watchdog.unref();
 
     return {
       ok: true,

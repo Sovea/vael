@@ -236,7 +236,7 @@
   padding: 0 7px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--accent-interactive) 55%, var(--border-subtle));
-  background: var(--status-decision-bg);
+  background: var(--accent-interactive-soft);
   color: var(--accent-interactive);
   font-size: 10.5px;
   font-weight: 600;
@@ -254,7 +254,7 @@
 
 .nodeMountBtn:hover:not(:disabled) {
   background: var(--accent-interactive);
-  color: var(--vael-iron);
+  color: #ffffff;
 }
 
 .nodeWorkerPill {
@@ -262,7 +262,7 @@
   font-weight: 600;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  background: var(--status-decision-bg);
+  background: var(--accent-interactive-soft);
   color: var(--accent-interactive);
   flex-shrink: 0;
 }

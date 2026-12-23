@@ -249,12 +249,27 @@ export class VaelNodeServer {
     }
 
     const server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
+      void this.handleHttpRequest(req, res).catch(() => {
+        if (!res.headersSent) {
+          sendJson(res, 500, {
+            error: { code: "INTERNAL_ERROR", message: "Internal server error" },
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
     const wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
-      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(req.url ?? "/", "http://localhost");
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (reqUrl.pathname !== "/ws/node") {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
@@ -329,7 +344,13 @@ export class VaelNodeServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      sendJson(res, 400, { error: { code: "VALIDATION_ERROR", message: "Malformed request URL" } });
+      return;
+    }
     const method = (req.method ?? "GET").toUpperCase();
 
     if (method === "GET" && reqUrl.pathname === "/health") {

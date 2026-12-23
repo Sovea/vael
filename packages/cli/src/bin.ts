@@ -431,7 +431,11 @@ function createProgram(): Command {
         const allowInsecureNoAuth = allowInsecureFromCli
           ? opts.allowInsecureNoAuth
           : (prev?.allowInsecureNoAuth ?? false);
-        const explicitToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
+        const globalTokenFromCli = program.getOptionValueSource("token") === "cli";
+        const explicitToken =
+          opts.token?.trim() ||
+          (globalTokenFromCli ? globalOpts.token?.trim() : undefined) ||
+          undefined;
         const requireAuth =
           (Boolean(explicitToken) || Boolean(prev?.requireAuth)) && !allowInsecureNoAuth;
         const reattachGraceMs = opts.reattachGraceMs
@@ -1736,6 +1740,16 @@ function createProgram(): Command {
           logPath: res.logPath,
           expectedVersion,
         });
+      } else if (cfg.mode === "join" && !res.ready) {
+        assertPostRestartHealth({
+          serviceLabel: BRAND.nodeBin,
+          ready: res.ready,
+          evaluation: { status: "waiting" },
+          newPid: res.pid,
+          isNewPidAlive: Boolean(res.pid && isProcessAlive(res.pid)),
+          logPath: res.logPath,
+          expectedVersion,
+        });
       }
       printOutput({ restarted: true, appVersion: expectedVersion, ...res }, () => {
         console.log(
@@ -2210,13 +2224,13 @@ function createProgram(): Command {
         const nodeSpec = buildNodeServiceSpec(opts.nodeDataDir);
         const nodeStatus = await getManagedStatus(nodeSpec);
 
-        if (daemonStatus.running && !nodeStatus.running && !opts.force) {
+        if (daemonStatus.running && !opts.force) {
           const cfg = await readDaemonConfig(opts.dataDir);
           const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? BRAND.defaultHubPort);
           const health = await fetchDaemonHealth(probe);
           if (health && (health.activeRuns ?? 0) > 0) {
             throw new Error(
-              `Refusing to restart embedded ${BRAND.daemonBin} while ${health.activeRuns} run(s) are active. Re-run with --force to override.`,
+              `Refusing to restart ${BRAND.daemonBin} while ${health.activeRuns} run(s) are active. Re-run with --force to override.`,
             );
           }
         }

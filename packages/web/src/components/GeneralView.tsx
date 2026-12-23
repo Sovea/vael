@@ -190,7 +190,9 @@ export function GeneralView() {
   }, [loadPushState, refreshSystemUpdate, systemUpdate]);
 
   const fleetVersionSummary = useMemo(() => {
-    const desired = systemUpdate?.latestVersion ?? systemUpdate?.currentVersion ?? serverVersion;
+    const current = systemUpdate?.currentVersion ?? serverVersion;
+    const latest = systemUpdate?.latestVersion ?? null;
+    const desired = latest && isNewerVersion(latest, current) ? latest : current;
     let incompatible = 0;
     let outdated = 0;
     for (const node of nodes) {
@@ -253,6 +255,9 @@ export function GeneralView() {
         kind: result.ok ? "ok" : "error",
         text: result.message,
       });
+      if (result.ok) {
+        void refreshSystemUpdate();
+      }
     } catch (err) {
       setUpdateNotice({
         kind: "error",

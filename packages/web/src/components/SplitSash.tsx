@@ -59,10 +59,6 @@ export function SplitSash({
       let rafId: number | null = null;
       let moved = false;
 
-      setDragging(true);
-      onDraggingChange?.(true);
-      document.body.dataset.vaelResizing = "col";
-
       const flushFrame = () => {
         rafId = null;
         onDrag(latestWidth);
@@ -70,8 +66,13 @@ export function SplitSash({
 
       const onPointerMove = (moveEvent: PointerEvent) => {
         const delta = (moveEvent.clientX - startX) * direction;
-        if (!moved && Math.abs(delta) < 1) return;
-        moved = true;
+        if (!moved) {
+          if (Math.abs(delta) < 2) return;
+          moved = true;
+          setDragging(true);
+          onDraggingChange?.(true);
+          document.body.dataset.vaelResizing = "col";
+        }
         const clamped = Math.max(
           bounds.min,
           Math.min(bounds.max, Math.round(bounds.startWidth + delta)),
@@ -91,11 +92,11 @@ export function SplitSash({
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
-        delete document.body.dataset.vaelResizing;
         cleanupRef.current = null;
-        setDragging(false);
-        onDraggingChange?.(false);
         if (moved) {
+          delete document.body.dataset.vaelResizing;
+          setDragging(false);
+          onDraggingChange?.(false);
           onDrag(latestWidth);
           onDragEnd(latestWidth);
         }
@@ -109,8 +110,11 @@ export function SplitSash({
         window.removeEventListener("pointermove", onPointerMove);
         window.removeEventListener("pointerup", finish);
         window.removeEventListener("pointercancel", finish);
-        delete document.body.dataset.vaelResizing;
-        onDraggingChange?.(false);
+        if (moved) {
+          delete document.body.dataset.vaelResizing;
+          onDraggingChange?.(false);
+          onDrag(bounds.startWidth);
+        }
       };
 
       window.addEventListener("pointermove", onPointerMove);

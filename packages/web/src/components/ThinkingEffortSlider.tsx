@@ -145,6 +145,7 @@ export function ThinkingEffortSlider({
             }
             if (targetIdx !== null) {
               event.preventDefault();
+              event.stopPropagation();
               handleIndexChange(targetIdx);
               const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button");
               buttons[targetIdx]?.focus();

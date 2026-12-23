@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { type ExecManagedFn, execManaged } from "./exec.js";
 
@@ -100,6 +101,18 @@ export function detectDownloadedArtifactFormat(
  * - `.tar.bz2` / `.tbz2`: uses `tar -xjf`.
  * - `.tar.xz` / `.txz`: uses `tar -xJf`.
  */
+function resolveTarCommand(platform: NodeJS.Platform): string {
+  if (platform === "win32") {
+    const systemRoot =
+      process.env.SystemRoot?.trim() || process.env.WINDIR?.trim() || "C:\\Windows";
+    const builtInTar = `${systemRoot.replace(/[\\/]+$/, "")}\\System32\\tar.exe`;
+    if (existsSync(builtInTar)) {
+      return builtInTar;
+    }
+  }
+  return "tar";
+}
+
 export async function extractArchive(
   archivePath: string,
   destDir: string,
@@ -113,6 +126,7 @@ export async function extractArchive(
     signal: options.signal,
     platform,
   };
+  const tarCmd = resolveTarCommand(platform);
 
   if (!isZip) {
     const tarFlag =
@@ -121,13 +135,13 @@ export async function extractArchive(
         : lower.endsWith(".tar.xz") || lower.endsWith(".txz")
           ? "-xJf"
           : "-xzf";
-    await execManaged("tar", [tarFlag, archivePath, "-C", destDir], common, options.execFn);
+    await execManaged(tarCmd, [tarFlag, archivePath, "-C", destDir], common, options.execFn);
     return;
   }
 
   if (platform === "win32") {
     try {
-      await execManaged("tar", ["-xf", archivePath, "-C", destDir], common, options.execFn);
+      await execManaged(tarCmd, ["-xf", archivePath, "-C", destDir], common, options.execFn);
       return;
     } catch (tarErr) {
       if (options.signal?.aborted) throw tarErr;

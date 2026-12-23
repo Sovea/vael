@@ -17,6 +17,8 @@ import {
   isProcessTreeAlive,
   linkDirectory,
   needsWindowsShell,
+  probeProcessLiveness,
+  quoteWindowsShellArg,
   resolveCommandForPlatform,
   resolveSpawnInvocation,
   resolveWindowsLegacyEncoding,
@@ -211,6 +213,74 @@ describe("Layer 1: cross-platform OS primitives", () => {
       { pid: -7777, sig: "SIGTERM" },
       { pid: -7777, sig: "SIGKILL" },
     ]);
+  });
+
+  it("probeProcessLiveness distinguishes alive, dead (ESRCH), and permission_denied (EPERM) and terminateProcessTree exits early when Windows taskkill reports not found", async () => {
+    expect(probeProcessLiveness(0)).toBe("dead");
+    expect(probeProcessLiveness(-5)).toBe("dead");
+    expect(probeProcessLiveness(1234, () => {})).toBe("alive");
+    expect(
+      probeProcessLiveness(1234, () => {
+        throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      }),
+    ).toBe("dead");
+    expect(
+      probeProcessLiveness(1234, () => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      }),
+    ).toBe("permission_denied");
+
+    // Even when kill(pid, 0) throws EPERM, taskkill exit code 128 ("not found") terminates immediately
+    const taskkillCalls: string[][] = [];
+    const killed = await terminateProcessTree(8888, 5_000, {
+      platform: "win32",
+      kill: () => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      },
+      execTaskkill: async (args) => {
+        taskkillCalls.push(args);
+        throw Object.assign(new Error('ERROR: The process "8888" not found.'), { code: 128 });
+      },
+    });
+    expect(killed).toBe(false);
+    expect(taskkillCalls).toEqual([["/PID", "8888", "/T"]]);
+  });
+
+  it("quotes Windows shell arguments with spaces/metacharacters and terminates non-group-leader POSIX PIDs", async () => {
+    expect(quoteWindowsShellArg("C:\\Users\\admin\\.vael")).toBe("C:\\Users\\admin\\.vael");
+    expect(quoteWindowsShellArg("C:\\Users\\John Doe\\.vael")).toBe('"C:\\Users\\John Doe\\.vael"');
+    expect(quoteWindowsShellArg("foo&bar")).toBe('"foo&bar"');
+
+    // POSIX non-group-leader: kill(-pid) returns ESRCH, falls back to kill(pid)
+    let singleAlive = true;
+    const signals: Array<{ pid: number; sig: NodeJS.Signals | number | undefined }> = [];
+    let fakeNow = 0;
+
+    const stopped = await terminateProcessTree(9999, 100, {
+      platform: "linux",
+      kill: (pid, sig) => {
+        if (pid < 0) {
+          throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+        }
+        if (sig === 0) {
+          if (!singleAlive) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+          return;
+        }
+        signals.push({ pid, sig });
+        if (sig === "SIGTERM") singleAlive = false;
+      },
+      sleep: async (ms) => {
+        fakeNow += ms;
+      },
+      now: () => fakeNow,
+    });
+    expect(stopped).toBe(true);
+    expect(signals).toEqual([{ pid: 9999, sig: "SIGTERM" }]);
+
+    // Windows controlIpcEndpoint is case-insensitive on Windows paths
+    expect(controlIpcEndpoint("node", "C:\\Users\\Alice\\.vael-node", { platform: "win32" })).toBe(
+      controlIpcEndpoint("node", "c:\\users\\alice\\.vael-node", { platform: "win32" }),
+    );
   });
 
   it("extractArchive uses built-in tar (with PowerShell fallback) for zip on Windows and unzip (with tar fallback) on POSIX", async () => {

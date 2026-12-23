@@ -283,6 +283,7 @@ export function DiffInspectorDrawer({
   return (
     <aside
       className={styles.drawer}
+      data-embedded={embedded ? "true" : "false"}
       style={embedded ? { borderLeft: 0, flex: 1, minHeight: 0 } : undefined}
     >
       <div className={styles.header}>

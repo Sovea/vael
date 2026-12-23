@@ -152,7 +152,7 @@
 }
 
 .tabChip[data-active="true"] {
-  border-bottom-color: var(--brand-gold);
+  border-bottom-color: var(--accent-interactive);
 }
 
 .tabChipMain {
@@ -188,7 +188,7 @@
   color: var(--text-muted);
   width: 20px;
   height: 20px;
-  border-radius: var(--radius-xs);
+  border-radius: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -330,7 +330,7 @@
 }
 
 @media (max-width: 900px) {
-  .drawer {
+  .drawer:not([data-embedded="true"]) {
     position: fixed;
     top: var(--app-offset-top);
     left: 0;

@@ -329,6 +329,8 @@ export const launchdBackend: ServiceBackend = {
         readPid: spec.readPid,
         deps: ldeps,
       });
+      await stopDetachedProcess(spec);
+      await spec.clearPid();
       const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
       const refreshedPlist = renderLaunchdPlist({
         label: spec.launchdLabel,
@@ -376,14 +378,31 @@ export const launchdBackend: ServiceBackend = {
     return { stopped: stopRes.stopped, removedServiceFile };
   },
 
-  async status(spec: ManagedServiceSpec): Promise<BackendStatusOutcome> {
+  async status(
+    spec: ManagedServiceSpec,
+    options?: { deps?: BackendRuntimeDeps },
+  ): Promise<BackendStatusOutcome> {
     const installed = this.isInstalled(spec);
+    const ldeps = options?.deps?.launchdDeps;
+    const isAlive = ldeps?.isAlive ?? isProcessAlive;
     const trackedPid = await spec.readPid();
-    const pidAlive = trackedPid ? isProcessAlive(trackedPid) : false;
+    let pid = trackedPid && isAlive(trackedPid) ? trackedPid : null;
+    if (!pid && installed.installed) {
+      try {
+        const execLaunchctl = ldeps?.execLaunchctl ?? defaultExecLaunchctl;
+        const printed = await execLaunchctl(["print", `${launchdDomain()}/${spec.launchdLabel}`]);
+        const launchdPid = parseLaunchctlPrintPid(printed.stdout);
+        if (launchdPid && isAlive(launchdPid)) {
+          pid = launchdPid;
+        }
+      } catch {
+        // Not currently loaded
+      }
+    }
     const autostart = await readPlistAutostart(installed.filePath);
     return {
-      running: pidAlive,
-      pid: pidAlive ? trackedPid : null,
+      running: pid !== null,
+      pid,
       serviceInstalled: installed.installed,
       serviceFilePath: installed.filePath,
       autostart,

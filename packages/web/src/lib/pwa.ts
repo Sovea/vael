@@ -185,11 +185,19 @@ export function syncBrowserAppBadge(count: number): void {
 export function syncThemeColorMeta(theme: "dark" | "light"): void {
   if (typeof document === "undefined") return;
   const color = theme === "dark" ? "#111110" : "#ffffff";
-  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
+  // Browsers honor the first matching `<meta name="theme-color">`, so update/remove
+  // any media-qualified static tags or place the active override first.
+  const existing = Array.from(
+    document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
+  );
+  let meta = existing.find((el) => !el.media) ?? null;
+  for (const el of existing) {
+    if (el !== meta) el.remove();
+  }
   if (!meta) {
     meta = document.createElement("meta");
     meta.name = "theme-color";
-    document.head.appendChild(meta);
+    document.head.prepend(meta);
   }
   meta.content = color;
 }

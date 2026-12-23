@@ -290,12 +290,6 @@
     0 0 0 3.5px var(--accent-interactive);
 }
 
-:global([data-theme="light"]) .sliderThumb {
-  background: #ffffff;
-  border-color: var(--accent-interactive);
-  box-shadow: 0 1px 3px rgba(24, 25, 27, 0.16);
-}
-
 .sliderRoot[data-dragging] .sliderThumb {
   cursor: grabbing;
   transform: scale(1.12);
@@ -304,6 +298,31 @@
     box-shadow 100ms var(--ease-out);
   box-shadow:
     0 2px 8px rgba(0, 0, 0, 0.36),
+    0 0 0 4px color-mix(in srgb, var(--accent-interactive) 22%, transparent);
+}
+
+:global([data-theme="light"]) .sliderThumb {
+  background: #ffffff;
+  border-color: var(--accent-interactive);
+  box-shadow: 0 1px 3px rgba(24, 25, 27, 0.16);
+}
+
+:global([data-theme="light"]) .sliderThumb:hover {
+  box-shadow:
+    0 2px 6px rgba(24, 25, 27, 0.16),
+    0 0 0 3px color-mix(in srgb, var(--accent-interactive) 18%, transparent);
+}
+
+:global([data-theme="light"]) .sliderThumb:focus-visible,
+:global([data-theme="light"]) .sliderThumb:has(:focus-visible) {
+  box-shadow:
+    0 0 0 2px var(--bg-surface),
+    0 0 0 3.5px var(--accent-interactive);
+}
+
+:global([data-theme="light"]) .sliderRoot[data-dragging] .sliderThumb {
+  box-shadow:
+    0 2px 8px rgba(24, 25, 27, 0.18),
     0 0 0 4px color-mix(in srgb, var(--accent-interactive) 22%, transparent);
 }
 

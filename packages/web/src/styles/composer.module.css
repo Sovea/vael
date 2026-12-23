@@ -663,6 +663,12 @@
   border-color: transparent;
 }
 
+:global([data-theme="light"]) .agentCapsule:focus-visible {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
 :global([data-theme="light"]) .agentCapsule:hover:not(:disabled) {
   background: var(--bg-surface-hover);
   border-color: var(--border-subtle);

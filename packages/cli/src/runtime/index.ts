@@ -4,6 +4,7 @@ import {
   execManaged,
   extractExecErrorOutput,
   isProcessAlive,
+  resolveUpdateProcessEnv,
   sendLocalControlCommand,
 } from "@vael/node";
 import { detachedBackend, stopDetachedProcess } from "./backends/detached.js";
@@ -47,11 +48,11 @@ export {
   encodeWindowsTaskXml,
   matchWindowsManagedProcess,
   parseWindowsProcessListJson,
+  parseWindowsTasklistCsv,
   renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
   resolveCurrentWindowsUserId,
   resolveWscriptExecutable,
-  type WindowsProcessInfo,
   windowsTaskBackend,
   windowsTaskLauncherFilePath,
   windowsTaskXmlFilePath,
@@ -184,7 +185,7 @@ export async function startManagedProcess(
 
   const ready = await waitForServiceReady(spec, backendName, outcome.pid, options.waitReady, deps);
 
-  let finalPid = outcome.pid ?? (await spec.readPid());
+  let finalPid = (await spec.readPid()) ?? outcome.pid;
   if (backendName === "systemd-user") {
     const unitState = await getSystemdUnitStatus(spec.systemdUnit, deps.systemdDeps);
     if (unitState.pid) finalPid = unitState.pid;
@@ -291,7 +292,7 @@ export async function restartManagedProcess(
       options?.waitReady,
       deps,
     );
-    let finalPid = outcome.pid ?? (await spec.readPid());
+    let finalPid = (await spec.readPid()) ?? outcome.pid;
     if (installedBackend.name === "systemd-user") {
       const after = await getSystemdUnitStatus(spec.systemdUnit, deps.systemdDeps);
       if (after.pid) finalPid = after.pid;
@@ -408,6 +409,8 @@ export async function restartServiceViaInstalledCli(options: {
   const args = [options.kind, "restart", "--data-dir", resolvedDir];
   const binLabel = platform === "win32" ? `${options.cliBinName}.cmd` : options.cliBinName;
 
+  const childEnv = await resolveUpdateProcessEnv(process.env, undefined, { platform });
+
   try {
     return await execManaged(
       options.cliBinName,
@@ -417,7 +420,7 @@ export async function restartServiceViaInstalledCli(options: {
         extraWinShims: [options.cliBinName],
         timeout: options.timeoutMs ?? 30_000,
         maxBuffer: 1024 * 1024,
-        env: process.env,
+        env: childEnv,
       },
       options.execFileFn
         ? (file, execArgs, execOpts) =>

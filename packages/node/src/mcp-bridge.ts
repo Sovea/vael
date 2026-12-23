@@ -35,6 +35,25 @@ export type NodeMcpProxyHandler = (req: NodeMcpProxyRequest) => Promise<NodeMcpP
  * This allows remote machines to invoke Hub MCP tools and fetch attachments even when the Hub
  * is bound to `127.0.0.1` or sits behind NAT.
  */
+function normalizeMcpTunnelPath(rawUrl: string): string | null {
+  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, "http://vael-hub.internal");
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== "http://vael-hub.internal") return null;
+  if (!parsed.pathname.startsWith("/api/mcp/")) return null;
+  // Reject encoded dot-segments (`%2e`) or raw `..` traversal attempts
+  if (/(?:^|\/)(?:\.\.?|%2e%2e?)(?:\/|$)/i.test(parsed.pathname)) {
+    return null;
+  }
+  return `${parsed.pathname}${parsed.search}`;
+}
+
 export class NodeMcpTunnelBridge {
   private server: http.Server | null = null;
   private baseUrl: string | null = null;
@@ -89,7 +108,8 @@ export class NodeMcpTunnelBridge {
     const method = (req.method ?? "GET").toUpperCase();
     const auth = req.headers.authorization;
 
-    if (!reqUrl.startsWith("/api/mcp/")) {
+    const safePath = normalizeMcpTunnelPath(reqUrl);
+    if (!safePath) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { code: "NOT_FOUND", message: "Not found" } }));
       return;
@@ -160,7 +180,7 @@ export class NodeMcpTunnelBridge {
         : contentTypeHeader;
       const proxied = await this.proxyHandler({
         method,
-        path: reqUrl,
+        path: safePath,
         authorization: auth,
         contentType,
         bodyText,

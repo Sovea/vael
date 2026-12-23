@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
   isProcessAlive,
+  probeProcessLiveness,
   sendLocalControlCommand,
   spawnManaged,
   terminateProcessTree,
@@ -110,11 +111,37 @@ export const detachedBackend: ServiceBackend = {
   },
 
   async status(spec: ManagedServiceSpec): Promise<BackendStatusOutcome> {
+    const platform = spec.platform ?? process.platform;
     const trackedPid = await spec.readPid();
-    const pidAlive = trackedPid ? isProcessAlive(trackedPid) : false;
+    let pidAlive = false;
+    let resolvedPid: number | null = null;
+
+    if (trackedPid) {
+      const liveness = probeProcessLiveness(trackedPid);
+      if (liveness === "alive") {
+        pidAlive = true;
+        resolvedPid = trackedPid;
+      } else if (liveness === "permission_denied") {
+        if (platform === "win32") {
+          // On Windows, EPERM is inconclusive; verify against Local Control IPC.
+          const ipc = await sendLocalControlCommand(spec.kind, spec.dataDir, "status", {
+            timeoutMs: 1_500,
+            platform,
+          });
+          if (ipc.reachable && ipc.response.ok && typeof ipc.response.data?.pid === "number") {
+            pidAlive = true;
+            resolvedPid = ipc.response.data.pid;
+          }
+        } else {
+          pidAlive = true;
+          resolvedPid = trackedPid;
+        }
+      }
+    }
+
     return {
       running: pidAlive,
-      pid: pidAlive ? trackedPid : null,
+      pid: resolvedPid,
       serviceInstalled: false,
       serviceFilePath: null,
       autostart: false,

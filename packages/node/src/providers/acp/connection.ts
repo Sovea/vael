@@ -15,6 +15,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import {
+  augmentRuntimeToolchainEnvSync,
   type DecodeOutputOptions,
   decodeProcessOutput,
   spawnManaged,
@@ -73,7 +74,7 @@ function isHarnessRedirectedGeminiHome(env: NodeJS.ProcessEnv): boolean {
  */
 const STRIPPED_HOST_CREDENTIAL_SUFFIXES = ["AUTH_TOKEN", "HUB_TOKEN", "NODE_TOKEN"] as const;
 
-function isHostCredentialEnvKey(key: string): boolean {
+export function isHostCredentialEnvKey(key: string): boolean {
   const prefixes = BRAND.envPrefix === "VAEL_" ? ["VAEL_"] : [BRAND.envPrefix, "VAEL_"];
   for (const prefix of prefixes) {
     if (!key.startsWith(prefix)) continue;
@@ -85,14 +86,25 @@ function isHostCredentialEnvKey(key: string): boolean {
   return false;
 }
 
-const PROXY_ENV_KEY_SET = new Set<string>(PROXY_ENV_KEYS);
+const PROXY_ENV_KEY_LOWER_SET = new Set<string>(PROXY_ENV_KEYS.map((k) => k.toLowerCase()));
+
+export function stripHostCredentialEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (isHostCredentialEnvKey(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
 
 export function buildAcpChildEnv(
   ...overrides: Array<Record<string, string> | undefined>
 ): Record<string, string> {
   const stripHarnessGeminiHome = isHarnessRedirectedGeminiHome(process.env);
+  const augmented = augmentRuntimeToolchainEnvSync(process.env);
   const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(augmented)) {
     if (value === undefined) continue;
     if (NESTED_HARNESS_ENV_KEYS.has(key)) continue;
     if (isHostCredentialEnvKey(key)) continue;
@@ -102,15 +114,29 @@ export function buildAcpChildEnv(
   for (const layer of overrides) {
     if (!layer) continue;
     for (const [key, value] of Object.entries(layer)) {
-      if (value === "" && PROXY_ENV_KEY_SET.has(key)) {
-        delete clean[key];
+      const lowerKey = key.toLowerCase();
+      if (value === "" && PROXY_ENV_KEY_LOWER_SET.has(lowerKey)) {
+        for (const existingKey of Object.keys(clean)) {
+          if (existingKey.toLowerCase() === lowerKey) {
+            delete clean[existingKey];
+          }
+        }
       } else {
+        if (PROXY_ENV_KEY_LOWER_SET.has(lowerKey)) {
+          for (const existingKey of Object.keys(clean)) {
+            if (existingKey !== key && existingKey.toLowerCase() === lowerKey) {
+              delete clean[existingKey];
+            }
+          }
+        }
         clean[key] = value;
       }
     }
   }
   // Guarantee loopback addresses bypass any active proxy so local hub/MCP/OAuth callbacks work.
-  const hasAnyProxy = PROXY_ENV_KEYS.some((k) => Boolean(clean[k]?.trim()));
+  const hasAnyProxy = Object.entries(clean).some(
+    ([k, v]) => PROXY_ENV_KEY_LOWER_SET.has(k.toLowerCase()) && Boolean(v.trim()),
+  );
   if (hasAnyProxy) {
     const mergedNoProxy = mergeNoProxyList(clean.NO_PROXY, clean.no_proxy);
     clean.NO_PROXY = mergedNoProxy;

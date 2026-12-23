@@ -445,7 +445,7 @@
 
 .switchRow[data-checked="true"] .switchThumb {
   transform: translateX(12px);
-  background: var(--vael-iron);
+  background: #ffffff;
 }
 
 .headerMeta {

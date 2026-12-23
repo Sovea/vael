@@ -17,6 +17,7 @@ import {
   type ManagedServiceSpec,
   matchWindowsManagedProcess,
   parseWindowsProcessListJson,
+  parseWindowsTasklistCsv,
   renderLaunchdPlist,
   renderSystemdUserUnit,
   renderWindowsTaskLauncherScript,
@@ -942,5 +943,363 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     ).rejects.toThrow(/Failed to terminate existing node process \(pid=4200\)/);
 
     expect(runInvoked).toBe(false);
+  });
+
+  it("auto-cleans stale Windows PID file when kill(0) returns EPERM for an absent process and allows repeated restarts", async () => {
+    const dataDir = path.join(tmpRoot, "win-eperm-absent");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200; // Dead process whose kill(0) throws EPERM on Windows
+    let clearCount = 0;
+    const terminated: number[] = [];
+    const runningProcs = new Map<number, { name: string; commandLine: string | null }>();
+    let nextSpawnPid = 6000;
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        clearCount += 1;
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const winDeps = {
+      execSchtasks: async (args: string[]) => {
+        if (args[0] === "/Query") {
+          return { stdout: "Status: Ready\r\n", stderr: "" };
+        }
+        if (args[0] === "/Run") {
+          nextSpawnPid += 1;
+          trackedPid = nextSpawnPid;
+          runningProcs.set(nextSpawnPid, {
+            name: "node.exe",
+            commandLine: `node.exe "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js" --data-dir "${dataDir}"`,
+          });
+        }
+        return { stdout: "SUCCESS", stderr: "" };
+      },
+      probeLiveness: (pid: number) => {
+        if (pid === 4200) return "permission_denied" as const;
+        return runningProcs.has(pid) ? ("alive" as const) : ("dead" as const);
+      },
+      sleep: async (ms: number) => {
+        fakeNow += ms;
+      },
+      now: () => fakeNow,
+      stopGracefully: async () => false,
+      probeControlStatus: async () => null,
+      listProcesses: async () => ({
+        available: true,
+        processes: Array.from(runningProcs.entries()).map(([pid, info]) => ({
+          pid,
+          name: info.name,
+          commandLine: info.commandLine,
+        })),
+      }),
+      terminatePid: async (pid: number) => {
+        terminated.push(pid);
+        runningProcs.delete(pid);
+      },
+    };
+
+    // Status recognizes PID 4200 is absent despite EPERM, auto-clears stale PID file, and reports stopped
+    const st = await getManagedStatus(spec, { windowsTaskDeps: winDeps });
+    expect(st.running).toBe(false);
+    expect(st.pid).toBeNull();
+    expect(trackedPid).toBeNull();
+    expect(clearCount).toBe(1);
+
+    // Re-seed stale EPERM PID and run restart: cleans up stale PID without trying to kill 4200
+    trackedPid = 4200;
+    const first = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => trackedPid === 6001 && runningProcs.has(6001),
+    });
+    expect(first.ready).toBe(true);
+    expect(first.pid).toBe(6001);
+    expect(terminated).toEqual([]);
+
+    // Repeated restart cleanly replaces 6001 with 6002
+    const second = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => trackedPid === 6002 && runningProcs.has(6002),
+    });
+    expect(second.ready).toBe(true);
+    expect(second.pid).toBe(6002);
+    expect(terminated).toEqual([6001]);
+  });
+
+  it("protects against Windows PID reuse (svchost.exe with EPERM and unrelated node.exe) and never kills unrelated processes", async () => {
+    const dataDir = path.join(tmpRoot, "win-pid-reuse");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    const terminated: number[] = [];
+    const runningProcs = new Map<number, { name: string; commandLine: string | null }>([
+      // Case 1: PID 4200 was reused by elevated Windows svchost.exe (kill(0) returns EPERM)
+      [4200, { name: "svchost.exe", commandLine: "C:\\Windows\\System32\\svchost.exe -k netsvcs" }],
+      // Case 2: PID 4201 was reused by an unrelated user-space node.exe (kill(0) returns alive)
+      [4201, { name: "node.exe", commandLine: 'node.exe "C:\\projects\\other-app\\index.js"' }],
+    ]);
+    let spawnedPid = 7000;
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const winDeps = {
+      execSchtasks: async (args: string[]) => {
+        if (args[0] === "/Query") return { stdout: "Status: Ready\r\n", stderr: "" };
+        if (args[0] === "/Run") {
+          spawnedPid += 1;
+          trackedPid = spawnedPid;
+          runningProcs.set(spawnedPid, {
+            name: "node.exe",
+            commandLine: `node.exe "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js" --data-dir "${dataDir}"`,
+          });
+        }
+        return { stdout: "SUCCESS", stderr: "" };
+      },
+      probeLiveness: (pid: number) => {
+        if (pid === 4200) return "permission_denied" as const;
+        return runningProcs.has(pid) ? ("alive" as const) : ("dead" as const);
+      },
+      sleep: async (ms: number) => {
+        fakeNow += ms;
+      },
+      now: () => fakeNow,
+      stopGracefully: async () => false,
+      probeControlStatus: async () => null,
+      listProcesses: async () => ({
+        available: true,
+        processes: Array.from(runningProcs.entries()).map(([pid, info]) => ({
+          pid,
+          name: info.name,
+          commandLine: info.commandLine,
+        })),
+      }),
+      terminatePid: async (pid: number) => {
+        terminated.push(pid);
+        runningProcs.delete(pid);
+      },
+    };
+
+    // svchost.exe PID reuse: status reports stopped, restart does NOT kill 4200, starts 7001
+    const res1 = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => runningProcs.has(7001),
+    });
+    expect(res1.ready).toBe(true);
+    expect(res1.pid).toBe(7001);
+    expect(terminated).toEqual([]);
+    expect(runningProcs.has(4200)).toBe(true);
+
+    // Unrelated node.exe PID reuse (4201): stop 7001 first, point node.pid to 4201, restart must NOT kill 4201
+    runningProcs.delete(7001);
+    trackedPid = 4201;
+    const res2 = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => runningProcs.has(7002),
+    });
+    expect(res2.ready).toBe(true);
+    expect(res2.pid).toBe(7002);
+    expect(terminated).toEqual([]);
+    expect(runningProcs.has(4201)).toBe(true);
+  });
+
+  it("preserves conservative behavior when EPERM occurs and Windows process enumeration is unavailable", async () => {
+    const dataDir = path.join(tmpRoot, "win-eperm-unverified");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    const terminated: number[] = [];
+    let runCalled = false;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    await expect(
+      restartManagedProcess(spec, {
+        windowsTaskDeps: {
+          execSchtasks: async (args) => {
+            if (args[0] === "/Run") runCalled = true;
+            return { stdout: "Status: Ready\r\n", stderr: "" };
+          },
+          probeLiveness: () => "permission_denied",
+          stopGracefully: async () => false,
+          probeControlStatus: async () => null,
+          listProcesses: async () => ({ available: false, processes: [] }),
+          terminatePid: async (pid) => {
+            terminated.push(pid);
+          },
+        },
+      }),
+    ).rejects.toThrow(/received EPERM and process identity could not be confirmed/);
+
+    expect(terminated).toEqual([]);
+    expect(runCalled).toBe(false);
+    expect(trackedPid).toBe(4200);
+  });
+
+  it("handles post-termination EPERM zombie handles and parses tasklist CSV output cleanly", async () => {
+    const dataDir = path.join(tmpRoot, "win-postkill-eperm");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    let procStillInTable = true;
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const res = await restartManagedProcess(spec, {
+      windowsTaskDeps: {
+        execSchtasks: async (args) => {
+          if (args[0] === "/Query") return { stdout: "Status: Ready\r\n", stderr: "" };
+          if (args[0] === "/Run") trackedPid = 8100;
+          return { stdout: "SUCCESS", stderr: "" };
+        },
+        probeLiveness: (pid) => {
+          // After termination, Windows kill(4200, 0) lingers with EPERM even though process is gone
+          if (pid === 4200) return procStillInTable ? "alive" : "permission_denied";
+          return pid === 8100 ? "alive" : "dead";
+        },
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+        now: () => fakeNow,
+        stopGracefully: async () => false,
+        probeControlStatus: async () => null,
+        listProcesses: async () => ({
+          available: true,
+          processes: procStillInTable
+            ? [
+                {
+                  pid: 4200,
+                  name: "node.exe",
+                  commandLine: `node.exe "C:\\pnpm\\vael@0.1.0-beta.5\\dist\\node.js" --data-dir "${dataDir}"`,
+                },
+              ]
+            : [],
+        }),
+        terminatePid: async () => {
+          procStillInTable = false;
+        },
+      },
+      waitReady: async () => trackedPid === 8100,
+    });
+
+    expect(res.ready).toBe(true);
+    expect(res.pid).toBe(8100);
+
+    expect(
+      parseWindowsTasklistCsv(
+        [
+          '"node.exe","4200","Console","1","45,120 K"',
+          '"svchost.exe","912","Services","0","12,400 K"',
+          "INFO: No tasks are running which match the specified criteria.",
+        ].join("\r\n"),
+      ),
+    ).toEqual([
+      { pid: 4200, name: "node.exe", commandLine: null },
+      { pid: 912, name: "svchost.exe", commandLine: null },
+    ]);
   });
 });

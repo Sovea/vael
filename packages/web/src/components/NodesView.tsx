@@ -77,16 +77,27 @@ export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
+  const serverVersion = useVaelStore((s) => s.serverVersion);
+  const refreshSystemUpdate = useVaelStore((s) => s.refreshSystemUpdate);
   const pendingMachineEditNodeId = useVaelStore((s) => s.pendingMachineEditNodeId);
   const consumePendingMachineEditNodeId = useVaelStore((s) => s.consumePendingMachineEditNodeId);
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectTab, setConnectTab] = useState<ConnectDialogTab>("direct");
-  const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{
+    nodeId: string;
+    action: "update" | "reconnect" | "drain" | "remove";
+  } | null>(null);
   const [actionError, setActionError] = useState<{ nodeId: string; message: string } | null>(null);
   const [actionNotice, setActionNotice] = useState<{ nodeId: string; message: string } | null>(
     null,
   );
+
+  useEffect(() => {
+    if (!systemUpdate) {
+      void refreshSystemUpdate();
+    }
+  }, [refreshSystemUpdate, systemUpdate]);
 
   // Inline editing state
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
@@ -198,7 +209,7 @@ export function NodesView() {
   }
 
   async function handleReconnect(nodeId: string) {
-    setBusyNodeId(nodeId);
+    setBusyAction({ nodeId, action: "reconnect" });
     setActionError(null);
     try {
       await vaelApi.reconnectNode(nodeId);
@@ -209,12 +220,12 @@ export function NodesView() {
         message: err instanceof Error ? err.message : "Failed to reconnect machine.",
       });
     } finally {
-      setBusyNodeId(null);
+      setBusyAction(null);
     }
   }
 
   async function handleDrain(nodeId: string) {
-    setBusyNodeId(nodeId);
+    setBusyAction({ nodeId, action: "drain" });
     setActionError(null);
     try {
       await vaelApi.drainNode(nodeId, false);
@@ -225,12 +236,12 @@ export function NodesView() {
         message: err instanceof Error ? err.message : "Failed to drain machine.",
       });
     } finally {
-      setBusyNodeId(null);
+      setBusyAction(null);
     }
   }
 
   async function handleRemove(nodeId: string) {
-    setBusyNodeId(nodeId);
+    setBusyAction({ nodeId, action: "remove" });
     setActionError(null);
     setActionNotice(null);
     try {
@@ -244,12 +255,12 @@ export function NodesView() {
         message: err instanceof Error ? err.message : "Failed to remove machine.",
       });
     } finally {
-      setBusyNodeId(null);
+      setBusyAction(null);
     }
   }
 
   async function handleUpdateNode(node: NodeRecord, targetVersion: string) {
-    setBusyNodeId(node.id);
+    setBusyAction({ nodeId: node.id, action: "update" });
     setActionError(null);
     setActionNotice(null);
     try {
@@ -258,7 +269,11 @@ export function NodesView() {
         registryUrl: systemUpdate?.registryUrl,
         waitForIdle: true,
       });
-      setActionNotice({ nodeId: node.id, message: result.message });
+      if (result.ok) {
+        setActionNotice({ nodeId: node.id, message: result.message });
+      } else {
+        setActionError({ nodeId: node.id, message: result.message });
+      }
       await refreshNodes();
     } catch (err) {
       setActionError({
@@ -266,7 +281,7 @@ export function NodesView() {
         message: err instanceof Error ? err.message : "Failed to update machine.",
       });
     } finally {
-      setBusyNodeId(null);
+      setBusyAction(null);
     }
   }
 
@@ -297,13 +312,18 @@ export function NodesView() {
           {nodes.map((node) => {
             const isLocal = node.transport === "in_process" || node.connectionMode === "in_process";
             const isDirect = node.connectionMode === "hub_outbound";
-            const isBusy = busyNodeId === node.id;
+            const isBusy = busyAction?.nodeId === node.id;
+            const busyKind = isBusy ? busyAction.action : null;
             const isEditing = editingNodeId === node.id;
             const isConfirmingRemove = confirmRemoveId === node.id;
             const rowError = actionError?.nodeId === node.id ? actionError.message : null;
             const rowNotice = actionNotice?.nodeId === node.id ? actionNotice.message : null;
+            const currentHubVersion = systemUpdate?.currentVersion ?? serverVersion ?? null;
+            const latestRegistryVersion = systemUpdate?.latestVersion ?? null;
             const desiredVersion =
-              systemUpdate?.latestVersion ?? systemUpdate?.currentVersion ?? null;
+              latestRegistryVersion && isNewerVersion(latestRegistryVersion, currentHubVersion)
+                ? latestRegistryVersion
+                : currentHubVersion;
             const nodeUpdateAvailable = Boolean(
               !isLocal && node.appVersion && isNewerVersion(desiredVersion, node.appVersion),
             );
@@ -390,7 +410,7 @@ export function NodesView() {
                         onClick={() => void handleUpdateNode(node, desiredVersion)}
                       >
                         <ArrowUpCircle size={13} />
-                        {isBusy ? "Updating..." : "Update"}
+                        {busyKind === "update" ? "Updating..." : "Update"}
                       </button>
                     )}
 
@@ -402,7 +422,7 @@ export function NodesView() {
                         onClick={() => void handleReconnect(node.id)}
                       >
                         <RefreshCw size={12} />
-                        {isBusy ? "Reconnecting..." : "Reconnect"}
+                        {busyKind === "reconnect" ? "Reconnecting..." : "Reconnect"}
                       </button>
                     )}
 
@@ -414,7 +434,7 @@ export function NodesView() {
                         onClick={() => void handleDrain(node.id)}
                       >
                         <PauseCircle size={13} />
-                        {isBusy ? "Draining..." : "Drain"}
+                        {busyKind === "drain" ? "Draining..." : "Drain"}
                       </button>
                     )}
 
@@ -533,7 +553,7 @@ export function NodesView() {
                     <div className={styles.proxySection}>
                       <div className={styles.proxyHeader}>
                         <div className={ui.row} style={{ gap: 6 }}>
-                          <Network size={13} color="var(--brand-gold)" />
+                          <Network size={13} color="var(--accent-interactive)" />
                           <strong style={{ fontSize: 13 }}>Outbound proxy</strong>
                         </div>
                         <SegmentedControl
@@ -776,7 +796,7 @@ export function NodesView() {
                         onClick={() => void handleRemove(node.id)}
                       >
                         <Trash2 size={12} />
-                        {isBusy ? "Unpairing..." : "Confirm unpair"}
+                        {busyKind === "remove" ? "Unpairing..." : "Confirm unpair"}
                       </button>
                     </div>
                   </div>

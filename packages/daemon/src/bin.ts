@@ -153,8 +153,8 @@ async function main() {
     shuttingDown = true;
     logger.info({ signal }, `Shutting down ${BRAND.daemonBin}`);
     await controlIpc?.close().catch(() => {});
-    await removeDaemonPidFile(cli.dataDir, process.pid);
     await server.stop();
+    await removeDaemonPidFile(cli.dataDir, process.pid);
     process.exit(0);
   };
 

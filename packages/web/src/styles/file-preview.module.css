@@ -39,7 +39,7 @@
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  background: var(--status-decision-bg);
+  background: var(--accent-interactive-soft);
   color: var(--accent-interactive);
   border: 1px solid oklch(from var(--accent-interactive) l c h / 0.28);
   flex-shrink: 0;

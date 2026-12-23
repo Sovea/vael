@@ -20,7 +20,7 @@ import {
   spawnManaged,
   terminateProcessTree,
 } from "../../platform/index.js";
-import { BoundedStderrBuffer, shouldDetachAcpChild } from "./connection.js";
+import { BoundedStderrBuffer, shouldDetachAcpChild, stripHostCredentialEnv } from "./connection.js";
 import { fetchWithProxy, resolveEffectiveProxyForUrl } from "./proxy-fetch.js";
 
 export const OFFICIAL_ACP_REGISTRY_URL =
@@ -939,7 +939,9 @@ export class AcpRegistryManager {
         heartbeat.unref();
 
         try {
-          const env = await resolveUpdateProcessEnv(process.env, options?.proxy);
+          const env = stripHostCredentialEnv(
+            await resolveUpdateProcessEnv(process.env, options?.proxy),
+          );
           await this.npmInstallRunner({
             agentId,
             agentName: record.name,

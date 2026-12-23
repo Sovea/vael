@@ -3,7 +3,8 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   execManaged,
-  isProcessAlive,
+  type ProcessLivenessState,
+  probeProcessLiveness,
   sendLocalControlCommand,
   terminateProcessTree,
 } from "@vael/node";
@@ -16,6 +17,8 @@ import {
   type ManagedServiceSpec,
   resolveWindowsTaskName,
   type ServiceBackend,
+  type WindowsProcessInfo,
+  type WindowsProcessSnapshot,
   type WindowsTaskDeps,
 } from "../types.js";
 
@@ -228,19 +231,14 @@ async function queryWindowsTaskState(
   const execSchtasks = deps?.execSchtasks ?? defaultExecSchtasks;
   try {
     const { stdout } = await execSchtasks(["/Query", "/TN", taskName, "/FO", "LIST"]);
-    const running = /^(?:Status|状态|狀態|状態):\s*(?:Running|正在运行|執行中|実行中)$/im.test(
-      stdout,
-    );
+    const running =
+      /^(?:Status|状态|狀態|状態|Statut|Estado|상태|Состояние):\s*(?:Running|正在运行|正在執行|執行中|実行中|Wird ausgeführt|En cours|En ejecución|실행 중|Выполняется)$/im.test(
+        stdout,
+      );
     return { exists: true, running };
   } catch {
     return { exists: false, running: false };
   }
-}
-
-export interface WindowsProcessInfo {
-  pid: number;
-  name: string;
-  commandLine: string | null;
 }
 
 function normalizeWinPath(raw: string): string {
@@ -333,6 +331,26 @@ export function parseWindowsProcessListJson(stdout: string): WindowsProcessInfo[
 }
 
 /**
+ * Parses `tasklist.exe /FO CSV /NH` output as a zero-PowerShell fallback for checking
+ * whether a PID exists on Windows and what image name owns it.
+ */
+export function parseWindowsTasklistCsv(stdout: string): WindowsProcessInfo[] {
+  const results: WindowsProcessInfo[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('"')) continue;
+    const match = /^"([^"]+)","(\d+)"/.exec(line);
+    if (!match) continue;
+    const name = match[1]?.trim() ?? "";
+    const pid = Number(match[2]);
+    if (name && Number.isInteger(pid) && pid > 0) {
+      results.push({ pid, name, commandLine: null });
+    }
+  }
+  return results;
+}
+
+/**
  * Strictly identifies whether a Windows process belongs to `spec`:
  * - `wscript.exe` executing this service's generated `<kind>.launcher.js`, OR
  * - `node.exe` launched with `--data-dir` matching `path.resolve(spec.dataDir)`.
@@ -362,20 +380,48 @@ export function matchWindowsManagedProcess(
   return false;
 }
 
-async function defaultFindOrphanWindowsPids(spec: ManagedServiceSpec): Promise<number[]> {
-  if ((spec.platform ?? process.platform) !== "win32") return [];
-  const psScript =
-    "Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='wscript.exe'\" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+function isManagedImageName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return lower === "node.exe" || lower === "wscript.exe";
+}
+
+async function defaultListWindowsProcesses(
+  spec: ManagedServiceSpec,
+  pidsOfInterest: readonly number[],
+): Promise<WindowsProcessSnapshot> {
+  if ((spec.platform ?? process.platform) !== "win32") {
+    return { available: false, processes: [] };
+  }
+  const extraPidFilters = Array.from(
+    new Set(pidsOfInterest.filter((pid) => Number.isInteger(pid) && pid > 0)),
+  ).map((pid) => `ProcessId=${pid}`);
+  const filter = ["Name='node.exe'", "Name='wscript.exe'", ...extraPidFilters].join(" OR ");
+  const psScript = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+
   try {
     const { stdout } = await execManaged(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       { platform: "win32", timeout: 5_000, maxBuffer: 2 * 1024 * 1024 },
     );
-    const procs = parseWindowsProcessListJson(stdout);
-    return procs.filter((p) => matchWindowsManagedProcess(p, spec)).map((p) => p.pid);
+    const trimmed = stdout.trim();
+    if (trimmed) {
+      // Ensure stdout is valid JSON before trusting PowerShell output; otherwise fall through to tasklist
+      JSON.parse(trimmed);
+    }
+    return { available: true, processes: parseWindowsProcessListJson(stdout) };
   } catch {
-    return [];
+    // Fallback to native tasklist.exe when PowerShell is unavailable or restricted
+    try {
+      const { stdout } = await execManaged("tasklist.exe", ["/FO", "CSV", "/NH"], {
+        platform: "win32",
+        timeout: 5_000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      return { available: true, processes: parseWindowsTasklistCsv(stdout) };
+    } catch {
+      return { available: false, processes: [] };
+    }
   }
 }
 
@@ -394,60 +440,242 @@ async function defaultProbeControlStatus(
   return { pid, appVersion };
 }
 
-async function discoverManagedWindowsPids(
+function resolveLivenessProbe(deps?: WindowsTaskDeps): (pid: number) => ProcessLivenessState {
+  if (deps?.probeLiveness) return deps.probeLiveness;
+  if (deps?.isAlive) {
+    const isAliveFn = deps.isAlive;
+    return (pid) => (isAliveFn(pid) ? "alive" : "dead");
+  }
+  return probeProcessLiveness;
+}
+
+interface ReconciledWindowsPids {
+  /** Confirmed alive processes owned by `spec` (`node.exe` listed ahead of `wscript.exe`). */
+  managedPids: number[];
+  /** Live PID reported directly by `spec`'s own Local Control IPC pipe. */
+  ipcPid: number | null;
+  /** Raw PID read from `<kind>.pid`, if any. */
+  trackedPid: number | null;
+  /** True when `<kind>.pid` exists but is confirmed dead, absent, or reused by another process. */
+  staleTrackedPid: boolean;
+  /** Tracked PIDs whose liveness returned `EPERM` and could not be verified via process table. */
+  unverifiedPermissionDeniedPids: number[];
+}
+
+async function fetchProcessSnapshot(
+  spec: ManagedServiceSpec,
+  pidsOfInterest: readonly number[],
+  deps?: WindowsTaskDeps,
+): Promise<WindowsProcessSnapshot> {
+  if (deps?.listProcesses) {
+    try {
+      return await deps.listProcesses(spec, pidsOfInterest);
+    } catch {
+      return { available: false, processes: [] };
+    }
+  }
+  if (deps?.findOrphanPids) {
+    try {
+      const orphanPids = await deps.findOrphanPids(spec);
+      const resolvedDir = path.resolve(spec.dataDir);
+      return {
+        available: false,
+        processes: orphanPids
+          .filter((pid) => Number.isInteger(pid) && pid > 0)
+          .map((pid) => ({
+            pid,
+            name: "node.exe",
+            commandLine: `node.exe --data-dir "${resolvedDir}"`,
+          })),
+      };
+    } catch {
+      return { available: false, processes: [] };
+    }
+  }
+  return await defaultListWindowsProcesses(spec, pidsOfInterest);
+}
+
+/**
+ * Reconciles `<kind>.pid`, Local Control IPC status, and the Windows process table:
+ * - Treats `EPERM` from `process.kill(pid, 0)` as inconclusive and verifies existence/identity
+ *   against the Windows process table.
+ * - Detects stale PID files (absent process) and PID reuse (PID owned by an unrelated process).
+ * - Preserves conservative behavior when process enumeration is unavailable.
+ */
+async function reconcileManagedWindowsPids(
   spec: ManagedServiceSpec,
   deps?: WindowsTaskDeps,
-): Promise<{ pids: number[]; ipcPid: number | null; trackedPid: number | null }> {
-  const isAlive = deps?.isAlive ?? isProcessAlive;
+): Promise<ReconciledWindowsPids> {
+  const probeLiveness = resolveLivenessProbe(deps);
   const probeControl = deps?.probeControlStatus ?? defaultProbeControlStatus;
-  const findOrphans = deps?.findOrphanPids ?? defaultFindOrphanWindowsPids;
 
-  const pidSet = new Set<number>();
+  const managedSet = new Set<number>();
+  const unverifiedPermissionDeniedSet = new Set<number>();
   const trackedPid = await spec.readPid();
-  if (trackedPid && trackedPid !== process.pid && isAlive(trackedPid)) {
-    pidSet.add(trackedPid);
-  }
 
   let ipcPid: number | null = null;
   try {
     const ipcStatus = await probeControl(spec);
-    if (ipcStatus && ipcStatus.pid !== process.pid && isAlive(ipcStatus.pid)) {
+    if (ipcStatus && ipcStatus.pid !== process.pid && probeLiveness(ipcStatus.pid) !== "dead") {
       ipcPid = ipcStatus.pid;
-      pidSet.add(ipcStatus.pid);
+      managedSet.add(ipcStatus.pid);
     }
   } catch {
     // Ignore IPC probe errors
   }
 
-  try {
-    const orphanPids = await findOrphans(spec);
-    for (const pid of orphanPids) {
-      if (pid > 0 && pid !== process.pid && isAlive(pid)) {
-        pidSet.add(pid);
+  const pidsOfInterest = [trackedPid, ipcPid].filter(
+    (pid): pid is number => typeof pid === "number" && Number.isInteger(pid) && pid > 0,
+  );
+  const snapshot = await fetchProcessSnapshot(spec, pidsOfInterest, deps);
+  const procByPid = new Map<number, WindowsProcessInfo>();
+  const matchedNodePids: number[] = [];
+  const matchedWscriptPids: number[] = [];
+  for (const proc of snapshot.processes) {
+    procByPid.set(proc.pid, proc);
+    if (
+      proc.pid !== process.pid &&
+      matchWindowsManagedProcess(proc, spec) &&
+      probeLiveness(proc.pid) !== "dead"
+    ) {
+      if (proc.name.trim().toLowerCase() === "wscript.exe") {
+        matchedWscriptPids.push(proc.pid);
+      } else {
+        matchedNodePids.push(proc.pid);
       }
     }
-  } catch {
-    // Ignore process-table scan errors
+  }
+  for (const pid of matchedNodePids) managedSet.add(pid);
+  for (const pid of matchedWscriptPids) managedSet.add(pid);
+
+  let staleTrackedPid = false;
+  if (trackedPid !== null && trackedPid !== process.pid) {
+    if (managedSet.has(trackedPid)) {
+      // Confirmed ours via IPC or exact command-line match in process snapshot
+      staleTrackedPid = false;
+    } else {
+      const liveness = probeLiveness(trackedPid);
+      if (liveness === "dead") {
+        staleTrackedPid = true;
+      } else if (snapshot.available) {
+        const proc = procByPid.get(trackedPid);
+        if (!proc) {
+          // Independent process enumeration confirms the PID does not exist (EPERM false positive).
+          staleTrackedPid = true;
+        } else if (!isManagedImageName(proc.name)) {
+          // PID was reused by a completely different program/service (e.g. svchost.exe).
+          staleTrackedPid = true;
+        } else if (proc.commandLine !== null) {
+          // Process is node.exe/wscript.exe with inspectable CommandLine that does NOT match spec.
+          staleTrackedPid = true;
+        } else if (liveness === "permission_denied") {
+          // tasklist fallback saw node.exe/wscript.exe without CommandLine and kill(0) hit EPERM.
+          unverifiedPermissionDeniedSet.add(trackedPid);
+        } else {
+          // tasklist fallback saw an accessible node.exe/wscript.exe without CommandLine;
+          // treat conservatively as managed only if not proven unrelated.
+          managedSet.add(trackedPid);
+        }
+      } else if (liveness === "permission_denied") {
+        // Conservative: EPERM with no available process-table verification.
+        unverifiedPermissionDeniedSet.add(trackedPid);
+      } else {
+        // Legacy fallback when process enumeration is unavailable and kill(0) succeeded.
+        managedSet.add(trackedPid);
+      }
+    }
   }
 
-  return { pids: Array.from(pidSet), ipcPid, trackedPid };
+  return {
+    managedPids: Array.from(managedSet),
+    ipcPid,
+    trackedPid,
+    staleTrackedPid,
+    unverifiedPermissionDeniedPids: Array.from(unverifiedPermissionDeniedSet),
+  };
 }
 
-async function waitForPidsExit(
+async function filterSurvivingManagedPids(
+  spec: ManagedServiceSpec,
+  pids: readonly number[],
+  deps?: WindowsTaskDeps,
+): Promise<{ confirmedAlive: number[]; unverifiedPermissionDenied: number[] }> {
+  if (pids.length === 0) {
+    return { confirmedAlive: [], unverifiedPermissionDenied: [] };
+  }
+  const probeLiveness = resolveLivenessProbe(deps);
+  const directAlive: number[] = [];
+  const needsVerification: number[] = [];
+
+  for (const pid of pids) {
+    const state = probeLiveness(pid);
+    if (state === "alive") {
+      directAlive.push(pid);
+    } else if (state === "permission_denied") {
+      needsVerification.push(pid);
+    }
+  }
+
+  if (needsVerification.length === 0) {
+    return { confirmedAlive: directAlive, unverifiedPermissionDenied: [] };
+  }
+
+  // Verify any EPERM PIDs against the Windows process table so exited zombie handles
+  // or reused elevated PIDs never trigger false-positive termination failures.
+  const snapshot = await fetchProcessSnapshot(spec, needsVerification, deps);
+  if (!snapshot.available) {
+    return {
+      confirmedAlive: directAlive,
+      unverifiedPermissionDenied: needsVerification,
+    };
+  }
+
+  const procByPid = new Map<number, WindowsProcessInfo>();
+  for (const proc of snapshot.processes) {
+    procByPid.set(proc.pid, proc);
+  }
+
+  const confirmedAlive = [...directAlive];
+  const unverifiedPermissionDenied: number[] = [];
+  for (const pid of needsVerification) {
+    const proc = procByPid.get(pid);
+    if (!proc) continue; // Confirmed absent -> exited
+    if (!isManagedImageName(proc.name)) continue; // PID reused by another image -> exited
+    if (proc.commandLine !== null) {
+      if (matchWindowsManagedProcess(proc, spec)) {
+        confirmedAlive.push(pid);
+      }
+      continue;
+    }
+    unverifiedPermissionDenied.push(pid);
+  }
+
+  return { confirmedAlive, unverifiedPermissionDenied };
+}
+
+async function waitForManagedPidsExit(
+  spec: ManagedServiceSpec,
   pids: readonly number[],
   timeoutMs: number,
-  isAlive: (pid: number) => boolean,
-  sleep: (ms: number) => Promise<void>,
-  now: () => number,
-): Promise<number[]> {
-  if (pids.length === 0) return [];
-  const deadline = now() + timeoutMs;
-  let alive = pids.filter((pid) => isAlive(pid));
-  while (alive.length > 0 && now() < deadline) {
-    await sleep(100);
-    alive = alive.filter((pid) => isAlive(pid));
+  deps?: WindowsTaskDeps,
+): Promise<{ confirmedAlive: number[]; unverifiedPermissionDenied: number[] }> {
+  if (pids.length === 0) {
+    return { confirmedAlive: [], unverifiedPermissionDenied: [] };
   }
-  return alive;
+  const sleep = deps?.sleep ?? defaultSleep;
+  const now = deps?.now ?? Date.now;
+  const deadline = now() + timeoutMs;
+
+  let check = await filterSurvivingManagedPids(spec, pids, deps);
+  while (
+    (check.confirmedAlive.length > 0 || check.unverifiedPermissionDenied.length > 0) &&
+    now() < deadline
+  ) {
+    await sleep(100);
+    const remainingPids = [...check.confirmedAlive, ...check.unverifiedPermissionDenied];
+    check = await filterSurvivingManagedPids(spec, remainingPids, deps);
+  }
+  return check;
 }
 
 async function stopWindowsTaskProcess(
@@ -456,7 +684,6 @@ async function stopWindowsTaskProcess(
 ): Promise<boolean> {
   const taskName = resolveWindowsTaskName(spec);
   const execSchtasks = deps?.execSchtasks ?? defaultExecSchtasks;
-  const isAlive = deps?.isAlive ?? isProcessAlive;
   const sleep = deps?.sleep ?? defaultSleep;
   const now = deps?.now ?? Date.now;
   const terminatePid =
@@ -468,9 +695,25 @@ async function stopWindowsTaskProcess(
         now,
       }));
 
-  const initial = await discoverManagedWindowsPids(spec, deps);
-  const trackedPids = new Set<number>(initial.pids);
+  const initial = await reconcileManagedWindowsPids(spec, deps);
+  if (initial.unverifiedPermissionDeniedPids.length > 0 && initial.managedPids.length === 0) {
+    throw new Error(
+      `Unable to verify whether existing ${spec.kind} process (pid=${initial.unverifiedPermissionDeniedPids.join(", ")}) is still running (received EPERM and process identity could not be confirmed). Verify the process manually or remove the stale PID file and retry.`,
+    );
+  }
+
+  const trackedPids = new Set<number>(initial.managedPids);
   let stopped = false;
+
+  // If the PID file was confirmed stale (absent or reused) and no managed process or task is live,
+  // clean up the stale PID file immediately without attempting to kill unrelated PIDs.
+  const initialTaskState = await queryWindowsTaskState(taskName, deps);
+  if (trackedPids.size === 0 && !initialTaskState.running) {
+    if (initial.staleTrackedPid || initial.trackedPid !== null) {
+      await spec.clearPid();
+    }
+    return false;
+  }
 
   // 1. Prefer graceful shutdown over Local Control IPC so the process exits cleanly with code 0
   //    (avoiding Task Scheduler's RestartOnFailure trigger).
@@ -486,42 +729,55 @@ async function stopWindowsTaskProcess(
     }
   }
 
-  let survivors = await waitForPidsExit(Array.from(trackedPids), 5_000, isAlive, sleep, now);
+  let waitRes = await waitForManagedPidsExit(spec, Array.from(trackedPids), 5_000, deps);
 
   // 2. Ensure Task Scheduler marks the task ended if it's still running (or if any managed
   //    process is still alive on a non-English locale where `schtasks /Query` output is localized).
   const state = await queryWindowsTaskState(taskName, deps);
-  if (state.exists && (state.running || survivors.length > 0)) {
+  if (state.exists && (state.running || waitRes.confirmedAlive.length > 0)) {
     try {
       await execSchtasks(["/End", "/TN", taskName]);
       stopped = true;
+      // Wait briefly for Task Scheduler to transition out of Running so a subsequent
+      // `schtasks /Run` is not silently dropped by MultipleInstancesPolicy=IgnoreNew.
+      const endDeadline = now() + 1_500;
+      while (now() < endDeadline) {
+        const postEnd = await queryWindowsTaskState(taskName, deps);
+        if (!postEnd.running) break;
+        await sleep(100);
+      }
     } catch {
       // Already ended
     }
   }
 
   // 3. Re-scan for any orphaned child processes (e.g. `node.exe` left alive after `schtasks /End`
-  //    killed `wscript.exe`, or when `node.pid` was missing/stale) and force-terminate survivors.
-  const afterEnd = await discoverManagedWindowsPids(spec, deps);
-  for (const pid of afterEnd.pids) {
+  //    killed `wscript.exe`, or when `node.pid` was missing/stale) and force-terminate confirmed
+  //    managed survivors only (never terminating reused/unverified PIDs).
+  const afterEnd = await reconcileManagedWindowsPids(spec, deps);
+  for (const pid of afterEnd.managedPids) {
     trackedPids.add(pid);
   }
-  survivors = Array.from(trackedPids).filter((pid) => isAlive(pid));
-
-  for (const pid of survivors) {
+  const toTerminate = await filterSurvivingManagedPids(spec, Array.from(trackedPids), deps);
+  for (const pid of toTerminate.confirmedAlive) {
     await terminatePid(pid, 3_000);
     stopped = true;
   }
 
-  // 4. Verify all discovered managed processes have actually exited before returning.
-  const remaining = await waitForPidsExit(Array.from(trackedPids), 2_000, isAlive, sleep, now);
-  if (remaining.length > 0) {
+  // 4. Verify all confirmed managed processes have actually exited before returning.
+  waitRes = await waitForManagedPidsExit(spec, Array.from(trackedPids), 2_000, deps);
+  if (waitRes.confirmedAlive.length > 0) {
     throw new Error(
-      `Failed to terminate existing ${spec.kind} process (pid=${remaining.join(", ")}) before restarting. Stop the process manually and retry.`,
+      `Failed to terminate existing ${spec.kind} process (pid=${waitRes.confirmedAlive.join(", ")}) before restarting. Stop the process manually and retry.`,
+    );
+  }
+  if (waitRes.unverifiedPermissionDenied.length > 0) {
+    throw new Error(
+      `Unable to confirm termination of ${spec.kind} process (pid=${waitRes.unverifiedPermissionDenied.join(", ")}) due to EPERM without process-table verification. Verify the process manually and retry.`,
     );
   }
 
-  if (stopped || initial.trackedPid !== null) {
+  if (stopped || initial.staleTrackedPid || initial.trackedPid !== null) {
     await spec.clearPid();
   }
   return stopped;
@@ -673,12 +929,16 @@ export const windowsTaskBackend: ServiceBackend = {
   ): Promise<BackendStatusOutcome> {
     const wdeps = options?.deps?.windowsTaskDeps;
     const xmlPath = windowsTaskXmlFilePath(spec);
-    const discovered = await discoverManagedWindowsPids(spec, wdeps);
+    const reconciled = await reconcileManagedWindowsPids(spec, wdeps);
     const query = await queryWindowsTaskState(resolveWindowsTaskName(spec), wdeps);
     const fileExists = existsSync(xmlPath);
     const autostart = fileExists ? await readTaskXmlAutostart(xmlPath) : false;
 
-    const livePid = discovered.ipcPid ?? discovered.pids[0] ?? null;
+    if (reconciled.staleTrackedPid && reconciled.managedPids.length === 0 && !query.running) {
+      await spec.clearPid();
+    }
+
+    const livePid = reconciled.ipcPid ?? reconciled.managedPids[0] ?? null;
     const running = livePid !== null || query.running;
 
     return {

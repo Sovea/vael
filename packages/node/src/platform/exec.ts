@@ -215,6 +215,18 @@ export function resolveSpawnInvocation(
   return { command: resolvedCommand, args, shell: useShell };
 }
 
+/**
+ * Quotes a single argument safely for Windows `cmd.exe` when `shell: true` is required
+ * (e.g. `.cmd` / `.bat` shims). Prevents space-splitting (like `C:\Users\John Doe\.vael`)
+ * and `cmd.exe` metacharacter interpretation (`&`, `|`, `<`, `>`, `(`, `)`, `^`, `%`).
+ */
+export function quoteWindowsShellArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (!/[\s"&|<>()^%!]/.test(arg)) return arg;
+  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
 export interface SpawnManagedOptions extends SpawnOptions {
   platform?: NodeJS.Platform;
   extraWinShims?: Iterable<string>;
@@ -223,7 +235,8 @@ export interface SpawnManagedOptions extends SpawnOptions {
 /**
  * Cross-platform `spawn` wrapper that resolves Windows `.cmd` shims (preferring direct
  * `node.exe` execution for `npx`/`npm` to avoid `cmd.exe`), enables `windowsHide: true`,
- * and sets `shell: true` only when invoking `.cmd`/`.bat` wrappers on Windows.
+ * and sets `shell: true` only when invoking `.cmd`/`.bat` wrappers on Windows (quoting
+ * command & arguments safely so paths containing spaces never split inside `cmd.exe`).
  */
 export function spawnManaged(
   command: string,
@@ -237,7 +250,15 @@ export function spawnManaged(
     shell: typeof spawnOpts.shell === "boolean" ? spawnOpts.shell : undefined,
     env: spawnOpts.env,
   });
-  return spawn(resolved.command, resolved.args, {
+  const finalCommand =
+    resolved.shell && platform === "win32"
+      ? quoteWindowsShellArg(resolved.command)
+      : resolved.command;
+  const finalArgs =
+    resolved.shell && platform === "win32"
+      ? resolved.args.map(quoteWindowsShellArg)
+      : resolved.args;
+  return spawn(finalCommand, finalArgs, {
     windowsHide: true,
     ...spawnOpts,
     ...(resolved.shell ? { shell: resolved.shell } : {}),
@@ -291,7 +312,12 @@ export async function execManaged(
     execFn ??
     (async (file, execArgs, execOpts) => {
       if (platform === "win32") {
-        const res = await execFileAsync(file, execArgs, { ...execOpts, encoding: "buffer" });
+        const execFileTarget = execOpts.shell ? quoteWindowsShellArg(file) : file;
+        const execFileArgs = execOpts.shell ? execArgs.map(quoteWindowsShellArg) : execArgs;
+        const res = await execFileAsync(execFileTarget, execFileArgs, {
+          ...execOpts,
+          encoding: "buffer",
+        });
         return {
           stdout: decodeProcessOutput(res.stdout, { platform }),
           stderr: decodeProcessOutput(res.stderr, { platform }),

@@ -1,6 +1,8 @@
 import type { ChildProcess } from "node:child_process";
 import { execManaged, type SpawnManagedOptions, spawnManaged } from "./exec.js";
 
+export type ProcessLivenessState = "alive" | "dead" | "permission_denied";
+
 export interface ProcessTreeDeps {
   platform?: NodeJS.Platform;
   kill?: (pid: number, signal?: NodeJS.Signals | number) => void;
@@ -18,18 +20,35 @@ function defaultKill(pid: number, signal?: NodeJS.Signals | number): void {
 }
 
 /**
- * Checks whether a single PID is alive on any platform (Linux, macOS, Windows).
+ * Probes a single PID via signal `0` while distinguishing:
+ * - `"alive"`: signal `0` succeeded (process confirmed running and accessible)
+ * - `"permission_denied"`: `EPERM` (on POSIX implies another user owns the PID; on Windows
+ *   this is inconclusive and may occur for reused elevated PIDs or exited zombie handles)
+ * - `"dead"`: `ESRCH` / invalid PID
  */
-export function isProcessAlive(pid: number, killFn: typeof defaultKill = defaultKill): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+export function probeProcessLiveness(
+  pid: number,
+  killFn: typeof defaultKill = defaultKill,
+): ProcessLivenessState {
+  if (!Number.isInteger(pid) || pid <= 0) return "dead";
   try {
     killFn(pid, 0);
-    return true;
+    return "alive";
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    // EPERM means the process exists, even if owned by another user.
-    return code === "EPERM";
+    if (code === "EPERM") return "permission_denied";
+    return "dead";
   }
+}
+
+/**
+ * Checks whether a single PID is alive on any platform (Linux, macOS, Windows).
+ * Note: On Windows, callers that need to distinguish `EPERM` false positives or PID reuse
+ * should use `probeProcessLiveness()` paired with process-table identity verification.
+ */
+export function isProcessAlive(pid: number, killFn: typeof defaultKill = defaultKill): boolean {
+  const state = probeProcessLiveness(pid, killFn);
+  return state === "alive" || state === "permission_denied";
 }
 
 /**
@@ -47,8 +66,28 @@ export function isProcessTreeAlive(pid: number, deps?: ProcessTreeDeps): boolean
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    return code === "EPERM";
+    if (code === "EPERM") return true;
+    // If pid is not a process group leader (e.g. foreground or wrapper-spawned process),
+    // kill(-pid, 0) returns ESRCH while the process itself is still alive.
+    return isProcessAlive(pid, killFn);
   }
+}
+
+function isTaskkillNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as {
+    code?: unknown;
+    stderr?: unknown;
+    stdout?: unknown;
+    message?: unknown;
+    cause?: { code?: unknown; stderr?: unknown; stdout?: unknown };
+  };
+  if (rec.code === 128 || rec.cause?.code === 128) return true;
+  const combined = [rec.stderr, rec.stdout, rec.message, rec.cause?.stderr, rec.cause?.stdout]
+    .filter((v) => v !== undefined && v !== null)
+    .map(String)
+    .join("\n");
+  return /not found|没有找到进程|找不到處理程序|プロセス.*見つかりません/i.test(combined);
 }
 
 /**
@@ -75,8 +114,9 @@ export async function terminateProcessTree(
 
     try {
       await runTaskkill(["/PID", String(pid), "/T"]);
-    } catch {
-      // Process may already have exited or require /F
+    } catch (err) {
+      if (isTaskkillNotFoundError(err)) return false;
+      // Process may require /F
     }
 
     const deadline = now() + graceMs;
@@ -87,8 +127,9 @@ export async function terminateProcessTree(
 
     try {
       await runTaskkill(["/PID", String(pid), "/T", "/F"]);
-    } catch {
-      // Process already exited
+    } catch (err) {
+      if (isTaskkillNotFoundError(err)) return true;
+      // Process already exited or access denied
     }
 
     const killDeadline = now() + 1_000;
@@ -99,11 +140,19 @@ export async function terminateProcessTree(
     return true;
   }
 
+  let useGroupSignal = true;
   try {
     killFn(-pid, "SIGTERM");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ESRCH") return false;
+    if (code === "ESRCH") {
+      useGroupSignal = false;
+      try {
+        killFn(pid, "SIGTERM");
+      } catch (singleErr) {
+        if ((singleErr as NodeJS.ErrnoException).code === "ESRCH") return false;
+      }
+    }
   }
 
   const deadline = now() + graceMs;
@@ -113,10 +162,18 @@ export async function terminateProcessTree(
   }
 
   try {
-    killFn(-pid, "SIGKILL");
+    killFn(useGroupSignal ? -pid : pid, "SIGKILL");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ESRCH") return true;
+    if (code === "ESRCH" && useGroupSignal) {
+      try {
+        killFn(pid, "SIGKILL");
+      } catch (singleErr) {
+        if ((singleErr as NodeJS.ErrnoException).code === "ESRCH") return true;
+      }
+    } else if (code === "ESRCH") {
+      return true;
+    }
   }
 
   const killDeadline = now() + 1_000;

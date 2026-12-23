@@ -331,6 +331,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           name: BRAND.nodeBin,
           version: "0.1.0",
         },
+        initializeTimeoutMs: 60_000,
+        initializeResetOnStderr: true,
+        initializeTimeoutMessage: "ACP agent initialization timed out after 60s of inactivity",
         clientCapabilities: {
           session: {
             cursors: {},
@@ -1097,6 +1100,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         args: launch.args,
         envOverrides: [launch.env, input.hostEnv],
         clientInfo: { name: `${BRAND.cli}-auth`, version: "0.1.0" },
+        initializeTimeoutMs: 45_000,
+        initializeResetOnStderr: true,
+        initializeTimeoutMessage: "ACP auth initialization timed out after 45s of inactivity",
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
         },
@@ -1367,6 +1373,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       args: launch.args,
       envOverrides: [launch.env, overrides?.hostEnv],
       clientInfo: { name: `${BRAND.cli}-auth`, version: "0.1.0" },
+      initializeTimeoutMs: 30_000,
+      initializeResetOnStderr: true,
+      initializeTimeoutMessage: "ACP logout initialization timed out after 30s of inactivity",
       clientCapabilities: {},
       spawnErrorMessage: `Failed to spawn '${launch.command}' for logout`,
       disposeGraceMs: 1_500,

@@ -359,7 +359,7 @@ export class NodeRpcSession {
     this.pruneExpiredFinishedRuns();
     for (const entry of this.managedRuns.values()) {
       if (entry.status === "running") return true;
-      if (this.ws && this.ws.readyState === WebSocket.OPEN && entry.events.length > 0) {
+      if (entry.events.length > 0) {
         return true;
       }
     }
@@ -397,6 +397,25 @@ export class NodeRpcSession {
       };
     }
 
+    const normalizedTarget = input.targetVersion.trim().replace(/^v/i, "");
+    const normalizedCurrent = currentVersion.trim().replace(/^v/i, "");
+    if (normalizedTarget !== "latest" && normalizedTarget === normalizedCurrent) {
+      return {
+        ok: true,
+        status: "up_to_date",
+        currentVersion,
+        targetVersion: input.targetVersion,
+        activeRuns: this.getActiveRunCount(),
+        message: `Machine is already on v${currentVersion}.`,
+      };
+    }
+
+    // Warm login-shell PATH cache before either deferred or immediate detached update
+    // so stripped POSIX service environments (launchd/systemd) can resolve pnpm/npm/vael.
+    if (isStrippedPosixEnv()) {
+      await probeLoginShellEnv();
+    }
+
     const registryUrl = input.registryUrl ?? meta.registryUrl;
     const activeRuns = this.getActiveRunCount();
 
@@ -419,9 +438,8 @@ export class NodeRpcSession {
       };
     }
 
-    if (isStrippedPosixEnv()) {
-      await probeLoginShellEnv();
-    }
+    // Mark draining immediately so the Hub stops dispatching new runs during package installation.
+    this.requestDrain(false);
     spawnDetachedPackageUpdater({
       kind: "node",
       packageName: meta.packageName,
@@ -452,6 +470,8 @@ export class NodeRpcSession {
     const pendingUpdate = this.pendingSelfUpdate;
     this.pendingSelfUpdate = null;
     if (pendingUpdate) {
+      // Keep the drained node process alive while the detached updater installs the new package
+      // and invokes `<cli> node restart` (so a transient install failure never strands the node).
       spawnDetachedPackageUpdater({
         kind: "node",
         packageName: pendingUpdate.packageName,
@@ -461,6 +481,7 @@ export class NodeRpcSession {
         dataDir: this.dataDir,
         proxy: pendingUpdate.proxy,
       });
+      return true;
     }
     const timer = setTimeout(() => {
       void this.dispose().finally(() => {

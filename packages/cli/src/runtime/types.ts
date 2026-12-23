@@ -1,6 +1,19 @@
 import path from "node:path";
+import type { ProcessLivenessState } from "@vael/node";
 
 export type RuntimeBackend = "systemd-user" | "launchd" | "windows-task" | "detached";
+
+export interface WindowsProcessInfo {
+  pid: number;
+  name: string;
+  commandLine: string | null;
+}
+
+export interface WindowsProcessSnapshot {
+  /** Whether process enumeration succeeded. When `false`, callers stay conservative. */
+  available: boolean;
+  processes: WindowsProcessInfo[];
+}
 
 export interface ManagedServiceSpec {
   kind: "daemon" | "node";
@@ -72,6 +85,8 @@ export interface LaunchdControlDeps {
 export interface WindowsTaskDeps {
   execSchtasks?: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
   isAlive?: (pid: number) => boolean;
+  /** 3-state liveness probe (`"alive" | "dead" | "permission_denied"`). */
+  probeLiveness?: (pid: number) => ProcessLivenessState;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   stopGracefully?: (spec: ManagedServiceSpec) => Promise<boolean>;
@@ -79,7 +94,12 @@ export interface WindowsTaskDeps {
   probeControlStatus?: (
     spec: ManagedServiceSpec,
   ) => Promise<{ pid: number; appVersion?: string | null } | null>;
-  /** Discovers live orphaned Windows processes owned by this managed service spec. */
+  /** Lists Windows processes (including any queried PIDs) for existence & identity verification. */
+  listProcesses?: (
+    spec: ManagedServiceSpec,
+    pidsOfInterest: readonly number[],
+  ) => Promise<WindowsProcessSnapshot>;
+  /** Legacy test hook: returns PIDs of orphaned managed Windows processes. */
   findOrphanPids?: (spec: ManagedServiceSpec) => Promise<number[]>;
   /** Terminates a surviving process tree (defaults to `terminateProcessTree`). */
   terminatePid?: (pid: number, timeoutMs: number) => Promise<void>;
@@ -129,7 +149,12 @@ export type InstalledCliExecFn = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export function isUsingDefaultDataDir(spec: ManagedServiceSpec): boolean {
-  return path.resolve(spec.dataDir) === path.resolve(spec.defaultDataDir);
+  const resolved = path.resolve(spec.dataDir);
+  const defaultResolved = path.resolve(spec.defaultDataDir);
+  if ((spec.platform ?? process.platform) === "win32") {
+    return resolved.toLowerCase() === defaultResolved.toLowerCase();
+  }
+  return resolved === defaultResolved;
 }
 
 export function resolveWindowsTaskName(spec: ManagedServiceSpec): string {

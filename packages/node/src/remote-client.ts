@@ -125,7 +125,8 @@ export class VaelNodeWsClient {
 
   private scheduleReconnect(closeCode?: number): void {
     if (this.stopped || !this.autoReconnect) return;
-    if (closeCode === 4002) return;
+    // 4002 = Protocol incompatible, 4003 = Node unpaired / credentials revoked
+    if (closeCode === 4002 || closeCode === 4003) return;
     if (this.reconnectTimer !== null) return;
 
     let delay: number;

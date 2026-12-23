@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -463,7 +463,7 @@ export class VaelServer {
       if (existingSock) {
         this.wsNodeById.delete(nodeId);
         try {
-          existingSock.close(1000, "Node unpaired");
+          existingSock.close(4003, "Node unpaired");
         } catch {
           existingSock.terminate();
         }
@@ -1215,12 +1215,20 @@ export class VaelServer {
       // Serve any root-level iOS apple-touch-icon probe (e.g. /apple-touch-icon-180x180-precomposed.png)
       // directly with the real PNG instead of falling through to SPA index.html.
       const isRootAppleTouchIconProbe = /^apple-touch-icon(?:-[a-z0-9x]+)*\.png$/i.test(relPath);
+      const isReadableFile = (p: string): boolean => {
+        try {
+          return statSync(p).isFile();
+        } catch {
+          return false;
+        }
+      };
+
       let candidate = isRootAppleTouchIconProbe
         ? path.resolve(resolvedRoot, "icons/apple-touch-icon-v3.png")
         : path.resolve(resolvedRoot, relPath);
       if (
         (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) ||
-        !existsSync(candidate)
+        !isReadableFile(candidate)
       ) {
         // Never serve HTML for missing static image/icon probes
         if (/\.(?:png|ico|svg|jpg|jpeg|webp|gif|avif|webmanifest)$/i.test(relPath)) {
@@ -1229,7 +1237,7 @@ export class VaelServer {
         candidate = path.join(resolvedRoot, "index.html");
       }
 
-      if (!existsSync(candidate)) {
+      if (!isReadableFile(candidate)) {
         return c.text("index.html not found", 404);
       }
       const ext = path.extname(candidate).toLowerCase();
@@ -1258,7 +1266,7 @@ export class VaelServer {
   async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
     await this.controlPlane.start();
 
-    const server = await new Promise<Server>((resolve) => {
+    const server = await new Promise<Server>((resolve, reject) => {
       const srv = serve(
         {
           fetch: this.app.fetch,
@@ -1266,16 +1274,29 @@ export class VaelServer {
           port: this.port,
         },
         () => {
+          (srv as Server).off("error", onError);
           resolve(srv as Server);
         },
       );
+      const onError = (err: Error) => {
+        this.controlPlane.stop();
+        reject(err);
+      };
+      (srv as Server).once("error", onError);
     });
 
     this.httpServer = server;
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
-      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(req.url ?? "/", "http://localhost");
+      } catch {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (
         reqUrl.pathname !== "/ws/client" &&
         reqUrl.pathname !== "/ws/node" &&
@@ -1295,7 +1316,10 @@ export class VaelServer {
           const perNodeId = this.controlPlane.authenticateInboundNodeToken(headerToken);
           if (perNodeId) {
             boundInboundNodeId = perNodeId;
-          } else if (this.authToken && !constantTimeEquals(headerToken, this.authToken)) {
+          } else if (
+            headerToken.startsWith("vnt_") ||
+            (this.authToken && !constantTimeEquals(headerToken, this.authToken))
+          ) {
             socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
             socket.destroy();
             return;
@@ -1334,6 +1358,7 @@ export class VaelServer {
           this.handleNodeWebSocket(ws, {
             connectionMode: "node_outbound",
             expectedNodeId: boundInboundNodeId,
+            preserveHubMetadata: true,
           });
         } else if (reqUrl.pathname === "/ws/terminal") {
           void this.handleTerminalWebSocket(ws, reqUrl);
@@ -1398,6 +1423,23 @@ export class VaelServer {
 
   private async handleNodeMcpProxy(rawParams: unknown): Promise<NodeMcpProxyResponse> {
     const req = NodeMcpProxyRequestSchema.parse(rawParams);
+    if (!req.path.startsWith("/") || req.path.startsWith("//") || req.path.includes("\\")) {
+      throw new VaelError("VALIDATION_ERROR", "Invalid MCP proxy path");
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.path, "http://vael-hub.internal");
+    } catch {
+      throw new VaelError("VALIDATION_ERROR", "Malformed MCP proxy path");
+    }
+    if (
+      parsedUrl.origin !== "http://vael-hub.internal" ||
+      !parsedUrl.pathname.startsWith("/api/mcp/") ||
+      /(?:^|\/)(?:\.\.?|%2e%2e?)(?:\/|$)/i.test(parsedUrl.pathname)
+    ) {
+      throw new VaelError("FORBIDDEN", "MCP proxy path must remain under /api/mcp/");
+    }
+    const safePath = `${parsedUrl.pathname}${parsedUrl.search}`;
     const headers: Record<string, string> = {
       Authorization: req.authorization,
       Accept: "application/json",
@@ -1405,7 +1447,7 @@ export class VaelServer {
     if (req.contentType) {
       headers["Content-Type"] = req.contentType;
     }
-    const fetchReq = new Request(`http://vael-hub.internal${req.path}`, {
+    const fetchReq = new Request(`http://vael-hub.internal${safePath}`, {
       method: req.method,
       headers,
       body:
@@ -1663,7 +1705,15 @@ export class VaelServer {
           const draining = Boolean(p.draining);
           const activeRuns = Array.isArray(p.activeRuns) ? p.activeRuns : [];
           remoteExecutor = new RemoteWsNodeExecutor(mergedDescriptor, ws);
+          const prevWs = this.wsNodeById.get(mergedDescriptor.id);
           this.wsNodeById.set(mergedDescriptor.id, ws);
+          if (prevWs && prevWs !== ws) {
+            try {
+              prevWs.close(1000, "Superseded by new connection");
+            } catch {
+              prevWs.terminate();
+            }
+          }
           this.controlPlane.registerNodeExecutor(remoteExecutor, {
             draining,
             activeRuns,
@@ -2060,10 +2110,12 @@ export class VaelServer {
     }
 
     if (this.httpServer) {
-      await new Promise<void>((resolve, reject) =>
-        this.httpServer?.close((err) => (err ? reject(err) : resolve())),
-      );
+      const srv = this.httpServer;
       this.httpServer = null;
+      srv.closeIdleConnections?.();
+      await new Promise<void>((resolve, reject) =>
+        srv.close((err) => (err ? reject(err) : resolve())),
+      );
     }
 
     this.controlPlane.stop();

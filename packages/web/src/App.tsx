@@ -35,6 +35,7 @@ import {
   clampSidebarWidth,
   computeInspectorBounds,
   INSPECTOR_MIN_WIDTH,
+  INSPECTOR_STORED_MAX_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -773,18 +774,27 @@ export function App() {
   const visibleArchivedTasks = archivedTasks.slice(0, archiveLimit);
   const remainingArchivedCount = Math.max(0, archivedTasks.length - visibleArchivedTasks.length);
 
+  const inspectorShowing = Boolean(selectedTask && inspectorOpen && !isNarrowViewport);
+
+  useEffect(() => {
+    if (!inspectorShowing && autoCollapsedForInspector) {
+      setAutoCollapsedForInspector(false);
+    }
+  }, [inspectorShowing, autoCollapsedForInspector]);
+
   const handleSidebarDragStart = useCallback(() => {
     const shellWidth = shellRef.current?.getBoundingClientRect().width ?? window.innerWidth;
     const currentWidth = Math.round(
       railRef.current?.getBoundingClientRect().width ?? uiPreferences.sidebarWidth,
     );
-    const max = clampSidebarWidth(SIDEBAR_MAX_WIDTH, shellWidth);
+    const availableForSidebar = inspectorShowing ? shellWidth - INSPECTOR_MIN_WIDTH : shellWidth;
+    const max = clampSidebarWidth(SIDEBAR_MAX_WIDTH, availableForSidebar);
     return {
       startWidth: Math.max(SIDEBAR_MIN_WIDTH, Math.min(max, currentWidth)),
       min: SIDEBAR_MIN_WIDTH,
       max,
     };
-  }, [uiPreferences.sidebarWidth]);
+  }, [uiPreferences.sidebarWidth, inspectorShowing]);
 
   const handleSidebarDrag = useCallback((nextWidth: number) => {
     shellRef.current?.style.setProperty("--sidebar-width", `${nextWidth}px`);
@@ -803,11 +813,12 @@ export function App() {
       const currentWidth = Math.round(
         railRef.current?.getBoundingClientRect().width ?? uiPreferences.sidebarWidth,
       );
-      const next = clampSidebarWidth(currentWidth + delta, shellWidth);
+      const availableForSidebar = inspectorShowing ? shellWidth - INSPECTOR_MIN_WIDTH : shellWidth;
+      const next = clampSidebarWidth(currentWidth + delta, availableForSidebar);
       shellRef.current?.style.setProperty("--sidebar-width", `${next}px`);
       setUiPreferences({ sidebarWidth: next });
     },
-    [uiPreferences.sidebarWidth, setUiPreferences],
+    [uiPreferences.sidebarWidth, inspectorShowing, setUiPreferences],
   );
 
   const handleSidebarReset = useCallback(() => {
@@ -1907,7 +1918,7 @@ export function App() {
                     ariaLabel="Resize inspector panel"
                     valueNow={uiPreferences.inspectorWidth ?? 480}
                     valueMin={INSPECTOR_MIN_WIDTH}
-                    valueMax={1200}
+                    valueMax={INSPECTOR_STORED_MAX_WIDTH}
                     onDragStart={handleInspectorDragStart}
                     onDrag={handleInspectorDrag}
                     onDragEnd={handleInspectorDragEnd}

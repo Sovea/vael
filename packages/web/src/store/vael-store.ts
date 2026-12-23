@@ -1681,11 +1681,22 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async refreshSystemUpdate() {
     try {
       const { update } = await vaelApi.getSystemUpdate();
-      set((s) => ({
-        systemUpdate: update,
-        serverVersion: update.currentVersion,
-        initialWebBuildHash: s.initialWebBuildHash ?? update.webBuildHash,
-      }));
+      set((s) => {
+        const nextHash = update.webBuildHash ?? null;
+        const becameStale = Boolean(
+          s.initialWebBuildHash &&
+            nextHash &&
+            s.initialWebBuildHash !== "dev" &&
+            nextHash !== "dev" &&
+            s.initialWebBuildHash !== nextHash,
+        );
+        return {
+          systemUpdate: update,
+          serverVersion: update.currentVersion,
+          initialWebBuildHash: s.initialWebBuildHash ?? nextHash,
+          staleWebUi: s.staleWebUi || becameStale,
+        };
+      });
     } catch {
       // Non-critical
     }
@@ -1694,11 +1705,22 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async checkSystemUpdate() {
     try {
       const { update } = await vaelApi.checkSystemUpdate();
-      set((s) => ({
-        systemUpdate: update,
-        serverVersion: update.currentVersion,
-        initialWebBuildHash: s.initialWebBuildHash ?? update.webBuildHash,
-      }));
+      set((s) => {
+        const nextHash = update.webBuildHash ?? null;
+        const becameStale = Boolean(
+          s.initialWebBuildHash &&
+            nextHash &&
+            s.initialWebBuildHash !== "dev" &&
+            nextHash !== "dev" &&
+            s.initialWebBuildHash !== nextHash,
+        );
+        return {
+          systemUpdate: update,
+          serverVersion: update.currentVersion,
+          initialWebBuildHash: s.initialWebBuildHash ?? nextHash,
+          staleWebUi: s.staleWebUi || becameStale,
+        };
+      });
       return update;
     } catch {
       return null;
@@ -2047,6 +2069,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         );
         if (wasReconnect) {
           void get().refreshNodes();
+          void get().refreshSystemUpdate();
           void get()
             .refreshTasks()
             .then(() => {
@@ -2098,6 +2121,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
             }
             if (hello?.serverVersion || hello?.webBuildHash) {
+              const prevServerVersion = get().serverVersion;
               set((s) => {
                 const nextHash = hello.webBuildHash ?? null;
                 const initialHash = s.initialWebBuildHash ?? nextHash;
@@ -2114,6 +2138,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   staleWebUi: s.staleWebUi || becameStale,
                 };
               });
+              if (
+                hello.serverVersion &&
+                prevServerVersion &&
+                hello.serverVersion !== prevServerVersion
+              ) {
+                void get().refreshSystemUpdate();
+              }
             }
             if (hello?.resyncRequired) {
               // Too far behind for an event replay: refetch state and live run streams.

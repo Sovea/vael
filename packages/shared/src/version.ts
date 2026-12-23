@@ -29,7 +29,11 @@ export type UpdateStrategy = z.infer<typeof UpdateStrategySchema>;
 
 export const NodeSelfUpdateRequestSchema = z.object({
   targetVersion: z.string().min(1).max(64).default("latest"),
-  registryUrl: z.string().url().optional(),
+  registryUrl: z
+    .string()
+    .url()
+    .refine((val) => /^https?:\/\//i.test(val), "registryUrl must use http:// or https://")
+    .optional(),
   waitForIdle: z.boolean().default(true),
   proxy: NodeProxyConfigSchema.optional(),
 });

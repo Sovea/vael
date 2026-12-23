@@ -19,8 +19,8 @@ import {
 import {
   type ExecManagedFn,
   execManaged,
-  needsWindowsShell,
-  resolveCommandForPlatform,
+  quoteWindowsShellArg,
+  resolveSpawnInvocation,
 } from "./platform/exec.js";
 import {
   augmentRuntimeToolchainEnvSync,
@@ -426,25 +426,92 @@ export function spawnDetachedPackageUpdater(options: {
       `Invalid update target version '${options.targetVersion}'`,
     );
   }
-  const pmBin = resolveCommandForPlatform(options.updateStrategy);
-  const pmUseShell = needsWindowsShell(pmBin);
+  const childEnv = buildUpdateProcessEnv(process.env, options.proxy);
   const spec = `${options.packageName}@${options.targetVersion.trim()}`;
-  const installArgs =
+  const rawInstallArgs =
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
-  const cliBin = resolveCommandForPlatform(BRAND.cli, { extraWinShims: [BRAND.cli] });
-  const cliUseShell = needsWindowsShell(cliBin);
-  const restartArgs = [options.kind, "restart", "--data-dir", path.resolve(options.dataDir)];
+  const pmInvocation = resolveSpawnInvocation(options.updateStrategy, rawInstallArgs, {
+    env: childEnv,
+  });
+  const resolvedDataDir = path.resolve(options.dataDir);
+  const restartInvocation = resolveSpawnInvocation(
+    BRAND.cli,
+    [options.kind, "restart", "--data-dir", resolvedDataDir],
+    { extraWinShims: [BRAND.cli], env: childEnv },
+  );
+  const stopInvocation = resolveSpawnInvocation(
+    BRAND.cli,
+    [options.kind, "stop", "--data-dir", resolvedDataDir],
+    { extraWinShims: [BRAND.cli], env: childEnv },
+  );
+  const startInvocation = resolveSpawnInvocation(
+    BRAND.cli,
+    [options.kind, "start", "--data-dir", resolvedDataDir],
+    { extraWinShims: [BRAND.cli], env: childEnv },
+  );
+
+  const fmtInvocation = (inv: { command: string; args: string[]; shell: boolean }) => ({
+    command:
+      inv.shell && process.platform === "win32" ? quoteWindowsShellArg(inv.command) : inv.command,
+    args: inv.shell && process.platform === "win32" ? inv.args.map(quoteWindowsShellArg) : inv.args,
+    shell: inv.shell,
+  });
+
+  const pmRun = fmtInvocation(pmInvocation);
+  const restartRun = fmtInvocation(restartInvocation);
+  const stopRun = fmtInvocation(stopInvocation);
+  const startRun = fmtInvocation(startInvocation);
+  const stopBeforeInstall = process.platform === "win32" && options.updateStrategy === "npm";
+  const updaterLogPath = path.join(resolvedDataDir, "updater.log");
   const delayMs = options.delayMs ?? 400;
 
   const helperScript = `
+    const fs = require("node:fs");
+    const path = require("node:path");
     const { execFileSync } = require("node:child_process");
-    setTimeout(() => {
+    const logPath = ${JSON.stringify(updaterLogPath)};
+    const log = (msg) => {
       try {
-        execFileSync(${JSON.stringify(pmBin)}, ${JSON.stringify(installArgs)}, { stdio: "ignore", windowsHide: true, shell: ${JSON.stringify(pmUseShell)} });
-        execFileSync(${JSON.stringify(cliBin)}, ${JSON.stringify(restartArgs)}, { stdio: "ignore", windowsHide: true, shell: ${JSON.stringify(cliUseShell)} });
-      } catch {
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.appendFileSync(logPath, "[" + new Date().toISOString() + "] " + msg + "\\n");
+      } catch {}
+    };
+    const run = (label, inv) => {
+      log("Running " + label + ": " + inv.command + " " + inv.args.join(" "));
+      const out = execFileSync(inv.command, inv.args, {
+        encoding: "utf8",
+        windowsHide: true,
+        shell: inv.shell,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (out && out.trim()) log(label + " stdout: " + out.trim().slice(-2000));
+    };
+    setTimeout(() => {
+      let stoppedBeforeInstall = false;
+      try {
+        if (${JSON.stringify(stopBeforeInstall)}) {
+          try {
+            run("pre-install-stop", ${JSON.stringify(stopRun)});
+            stoppedBeforeInstall = true;
+          } catch (stopErr) {
+            log("pre-install-stop warning: " + (stopErr && stopErr.message ? stopErr.message : String(stopErr)));
+          }
+        }
+        run("install", ${JSON.stringify(pmRun)});
+        run("restart", ${JSON.stringify(restartRun)});
+        log("Update completed successfully.");
+      } catch (err) {
+        const stderr = err && err.stderr ? String(err.stderr).trim() : "";
+        log("Update failed: " + (err && err.message ? err.message : String(err)) + (stderr ? " | stderr: " + stderr.slice(-2000) : ""));
+        if (stoppedBeforeInstall) {
+          try {
+            run("recovery-start", ${JSON.stringify(startRun)});
+          } catch (recErr) {
+            log("Recovery start failed: " + (recErr && recErr.message ? recErr.message : String(recErr)));
+          }
+        }
         process.exitCode = 1;
       }
     }, ${delayMs});
@@ -454,7 +521,7 @@ export function spawnDetachedPackageUpdater(options: {
     detached: true,
     windowsHide: true,
     stdio: "ignore",
-    env: buildUpdateProcessEnv(process.env, options.proxy),
+    env: childEnv,
   });
   child.unref();
 }

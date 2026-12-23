@@ -57,8 +57,9 @@ export function controlIpcEndpoint(
 ): string {
   const platform = options?.platform ?? process.platform;
   const resolvedDir = path.resolve(dataDir);
+  const hashInput = platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
   const cliSlug = (options?.cliName ?? BRAND.cli).replace(/[^a-z0-9_-]+/gi, "-");
-  const hash = crypto.createHash("sha256").update(resolvedDir).digest("hex").slice(0, 12);
+  const hash = crypto.createHash("sha256").update(hashInput).digest("hex").slice(0, 12);
 
   if (platform === "win32") {
     return `\\\\.\\pipe\\${cliSlug}-${kind}-${hash}`;
