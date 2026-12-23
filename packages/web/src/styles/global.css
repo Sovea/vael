@@ -50,6 +50,11 @@ body {
   text-rendering: optimizeLegibility;
 }
 
+body[data-vael-resizing="col"] {
+  cursor: col-resize;
+  user-select: none;
+}
+
 button,
 input,
 textarea,

@@ -33,6 +33,11 @@ import {
   vaelApi,
 } from "../api/client.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  sanitizeStoredInspectorWidth,
+  sanitizeStoredSidebarWidth,
+} from "../lib/pane-sizing.js";
 import { isWebPushSubscribedInSession, syncBrowserAppBadge } from "../lib/pwa.js";
 import {
   applyResolvedTheme,
@@ -77,6 +82,8 @@ export interface UiPreferences {
   diffDefaultStyle: DiffDefaultStyle;
   sidebarGroupBy: SidebarGroupBy;
   sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  inspectorWidth: number | null;
   terminalDock: TerminalDockMode;
   terminalBottomHeight: number;
 }
@@ -156,6 +163,8 @@ function loadUiPreferences(): UiPreferences {
     diffDefaultStyle: "unified",
     sidebarGroupBy: "status",
     sidebarCollapsed: false,
+    sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+    inspectorWidth: null,
     terminalDock: "right",
     terminalBottomHeight: 260,
   };
@@ -190,6 +199,8 @@ function loadUiPreferences(): UiPreferences {
         typeof parsed.sidebarCollapsed === "boolean"
           ? parsed.sidebarCollapsed
           : defaults.sidebarCollapsed,
+      sidebarWidth: sanitizeStoredSidebarWidth(parsed.sidebarWidth),
+      inspectorWidth: sanitizeStoredInspectorWidth(parsed.inspectorWidth),
       terminalDock:
         parsed.terminalDock === "bottom" || parsed.terminalDock === "right"
           ? parsed.terminalDock

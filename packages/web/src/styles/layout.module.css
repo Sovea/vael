@@ -1,9 +1,15 @@
 .shell {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns:
+    clamp(200px, var(--sidebar-width, 248px), max(200px, min(420px, calc(100% - 360px))))
+    minmax(0, 1fr);
   height: 100%;
   background: var(--bg-canvas);
   transition: grid-template-columns 180ms var(--ease-out);
+}
+
+.shell[data-resizing="true"] {
+  transition: none;
 }
 
 .shell[data-sidebar-collapsed="true"] {
@@ -11,27 +17,43 @@
 }
 
 .rail {
+  position: relative;
   display: flex;
   flex-direction: column;
   background: var(--bg-rail);
   border-right: 1px solid var(--border-hairline);
   padding: 0;
+  min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
   transition:
     opacity 150ms var(--ease-out),
     border-color 150ms var(--ease-out);
 }
 
+.railClip {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .railInner {
-  width: 248px;
-  min-width: 248px;
+  width: 100%;
+  min-width: 200px;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   padding: 14px 10px 10px;
   gap: 10px;
+}
+
+.shell[data-sidebar-collapsed="true"] .railInner {
+  width: var(--sidebar-width, 248px);
+  min-width: var(--sidebar-width, 248px);
 }
 
 .shell[data-sidebar-collapsed="true"] .rail {
@@ -769,7 +791,76 @@
 }
 
 .stageGrid[data-inspector-open="true"] {
-  grid-template-columns: minmax(0, 1fr) minmax(420px, 46%);
+  grid-template-columns:
+    minmax(0, 1fr)
+    clamp(320px, var(--inspector-width, max(420px, 46%)), max(320px, min(72%, calc(100% - 360px))));
+}
+
+.inspectorSlot {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+
+.splitSash {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  z-index: 25;
+  touch-action: none;
+  outline: none;
+}
+
+.splitSash:focus-visible {
+  outline: none;
+}
+
+.splitSash[data-edge="right"] {
+  right: -5px;
+}
+
+.splitSash[data-edge="left"] {
+  left: -5px;
+}
+
+.splitSash::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background-color 140ms var(--ease-out) 60ms;
+}
+
+.splitSash:hover::after,
+.splitSash:focus-visible::after,
+.splitSash[data-dragging="true"]::after {
+  background: var(--brand-gold);
+  transition: background-color 90ms var(--ease-out) 0ms;
+}
+
+.shell[data-sidebar-collapsed="true"] .splitSash[data-edge="right"] {
+  display: none;
+}
+
+.resizeShield {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  cursor: col-resize;
 }
 
 .detailCol {
@@ -953,6 +1044,7 @@
     height: var(--app-height);
     width: min(304px, 88vw);
     z-index: 45;
+    overflow: hidden;
     border-right: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-popup);
     transform: translateX(-100%);
@@ -963,12 +1055,21 @@
       opacity 150ms var(--ease-out);
   }
 
-  .railInner {
+  .railInner,
+  .shell[data-sidebar-collapsed="true"] .railInner {
     width: 100%;
     min-width: 0;
     padding: calc(14px + env(safe-area-inset-top)) 12px max(12px, var(--safe-bottom))
       calc(12px + env(safe-area-inset-left));
     gap: 10px;
+  }
+
+  .splitSash {
+    display: none;
+  }
+
+  .inspectorSlot {
+    display: contents;
   }
 
   .sidebarToggleBtn {
