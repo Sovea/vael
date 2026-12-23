@@ -14,6 +14,7 @@ import {
 import { resolveUpdateProcessEnv } from "../../package-update.js";
 import {
   decodeProcessOutput,
+  detectDownloadedArtifactFormat,
   extractArchive,
   makeExecutable,
   spawnManaged,
@@ -1313,10 +1314,19 @@ export class AcpRegistryManager {
 
     assertNotCancelled();
 
+    const artifactFormat = detectDownloadedArtifactFormat(
+      archiveBytes,
+      binEntry.archive,
+      binEntry.cmd,
+    );
+
     onProgress?.({
       agentId,
       stage: "extracting",
-      message: `Extracting ${record.name} v${record.version}`,
+      message:
+        artifactFormat === "raw-binary"
+          ? `Installing ${record.name} v${record.version}`
+          : `Extracting ${record.name} v${record.version}`,
       detail: null,
       downloadedBytes: archiveBytes.byteLength,
       totalBytes: totalBytes ?? archiveBytes.byteLength,
@@ -1330,58 +1340,84 @@ export class AcpRegistryManager {
     await rm(installDir, { recursive: true, force: true });
     await mkdir(installDir, { recursive: true });
 
-    const archiveLower = binEntry.archive.toLowerCase();
-    const tmpArchivePath = path.join(
-      installDir,
-      archiveLower.endsWith(".zip") ? "__archive.zip" : "__archive.tar.gz",
-    );
-    await writeFile(tmpArchivePath, archiveBytes);
-
-    // Emit gentle heartbeats during large archive extraction so remote-node RPC idle timers stay alive.
-    const extractHeartbeat = setInterval(() => {
-      onProgress?.({
-        agentId,
-        stage: "extracting",
-        message: `Extracting ${record.name} v${record.version}`,
-        detail: "Unpacking archive files...",
-        downloadedBytes: archiveBytes.byteLength,
-        totalBytes: totalBytes ?? archiveBytes.byteLength,
-        percent: 100,
-        bytesPerSec: null,
-        stalled: false,
-        stallDeadlineAt: null,
-        cancellable: true,
-      });
-    }, 3_000);
-    extractHeartbeat.unref();
-
-    try {
-      await extractArchive(tmpArchivePath, installDir, {
-        timeoutMs: this.extractTimeoutMs,
-        signal: externalSignal,
-      });
-    } catch (err) {
-      await rm(installDir, { recursive: true, force: true }).catch(() => {});
-      if (externalSignal?.aborted) {
-        throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
-          reason: "cancelled",
-          agentId,
-        });
+    if (artifactFormat === "raw-binary") {
+      const resolvedInstallDir = path.resolve(installDir);
+      const isInsideInstallDir =
+        binaryPath === resolvedInstallDir ||
+        binaryPath.startsWith(`${resolvedInstallDir}${path.sep}`);
+      if (!isInsideInstallDir) {
+        await rm(installDir, { recursive: true, force: true }).catch(() => {});
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `Invalid binary target path '${binEntry.cmd}' for '${agentId}'`,
+        );
       }
-      throw err;
-    } finally {
-      clearInterval(extractHeartbeat);
-      await rm(tmpArchivePath, { force: true });
-    }
+      try {
+        await mkdir(path.dirname(binaryPath), { recursive: true });
+        await writeFile(binaryPath, archiveBytes);
+        await makeExecutable(binaryPath);
+      } catch (err) {
+        await rm(installDir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+    } else {
+      const archiveFilename =
+        artifactFormat === "zip"
+          ? "__archive.zip"
+          : artifactFormat === "tar.bz2"
+            ? "__archive.tar.bz2"
+            : artifactFormat === "tar.xz"
+              ? "__archive.tar.xz"
+              : "__archive.tar.gz";
+      const tmpArchivePath = path.join(installDir, archiveFilename);
+      await writeFile(tmpArchivePath, archiveBytes);
 
-    if (!(await fileExists(binaryPath))) {
-      await rm(installDir, { recursive: true, force: true }).catch(() => {});
-      throw new VaelError(
-        "INTERNAL_ERROR",
-        `Extracted archive for '${agentId}' did not contain expected binary '${binEntry.cmd}'`,
-      );
+      // Emit gentle heartbeats during large archive extraction so remote-node RPC idle timers stay alive.
+      const extractHeartbeat = setInterval(() => {
+        onProgress?.({
+          agentId,
+          stage: "extracting",
+          message: `Extracting ${record.name} v${record.version}`,
+          detail: "Unpacking archive files...",
+          downloadedBytes: archiveBytes.byteLength,
+          totalBytes: totalBytes ?? archiveBytes.byteLength,
+          percent: 100,
+          bytesPerSec: null,
+          stalled: false,
+          stallDeadlineAt: null,
+          cancellable: true,
+        });
+      }, 3_000);
+      extractHeartbeat.unref();
+
+      try {
+        await extractArchive(tmpArchivePath, installDir, {
+          timeoutMs: this.extractTimeoutMs,
+          signal: externalSignal,
+        });
+      } catch (err) {
+        await rm(installDir, { recursive: true, force: true }).catch(() => {});
+        if (externalSignal?.aborted) {
+          throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
+            reason: "cancelled",
+            agentId,
+          });
+        }
+        throw err;
+      } finally {
+        clearInterval(extractHeartbeat);
+        await rm(tmpArchivePath, { force: true });
+      }
+
+      if (!(await fileExists(binaryPath))) {
+        await rm(installDir, { recursive: true, force: true }).catch(() => {});
+        throw new VaelError(
+          "INTERNAL_ERROR",
+          `Extracted archive for '${agentId}' did not contain expected binary '${binEntry.cmd}'`,
+        );
+      }
+      await makeExecutable(binaryPath);
     }
-    await makeExecutable(binaryPath);
 
     return {
       agentId,

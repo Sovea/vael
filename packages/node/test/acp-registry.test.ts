@@ -453,6 +453,91 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     expect(await readFile(result.binaryPath, "utf8")).toContain("echo ok");
   });
 
+  it("installBinaryAgent installs raw executable binaries (Windows PE MZ) directly without invoking tar and extracts .tar.bz2 archives", async () => {
+    const platKey = currentAcpPlatformKey();
+
+    // 1. Raw executable binary (simulating antigravity-acp cli_windows_x64.exe with MZ header)
+    const rawPeBytes = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00]);
+    const rawPeSha256 = crypto.createHash("sha256").update(rawPeBytes).digest("hex");
+
+    // 2. Real .tar.bz2 archive (simulating goose)
+    const bz2SrcDir = path.join(tmpRoot, "bz2-src");
+    await mkdir(bz2SrcDir, { recursive: true });
+    await writeFile(path.join(bz2SrcDir, "goose"), "#!/bin/sh\necho goose-ok\n", "utf8");
+    const bz2ArchivePath = path.join(tmpRoot, "goose.tar.bz2");
+    await execFileAsync("tar", ["-cjf", bz2ArchivePath, "-C", bz2SrcDir, "goose"]);
+    const bz2Bytes = await readFile(bz2ArchivePath);
+    const bz2Sha256 = crypto.createHash("sha256").update(bz2Bytes).digest("hex");
+
+    const registryDoc: AcpRegistryDocument = {
+      agents: [
+        {
+          id: "antigravity-acp",
+          name: "Antigravity ACP",
+          version: "1.6.2",
+          distribution: {
+            binary: {
+              [platKey]: {
+                archive: "https://offline.invalid/antigravity/cli_windows_x64.exe",
+                cmd: "./cli_windows_x64.exe",
+                sha256: rawPeSha256,
+              },
+            },
+          },
+        },
+        {
+          id: "goose",
+          name: "Goose",
+          version: "1.64.0",
+          distribution: {
+            binary: {
+              [platKey]: {
+                archive: "https://offline.invalid/goose/goose-release.tar.bz2",
+                cmd: "./goose",
+                sha256: bz2Sha256,
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("registry.json")) {
+        return new Response(JSON.stringify(registryDoc), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("cli_windows_x64.exe")) {
+        return new Response(rawPeBytes, { status: 200 });
+      }
+      if (url.endsWith("goose-release.tar.bz2")) {
+        return new Response(bz2Bytes, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const mgr = new AcpRegistryManager(dataDir, {
+      registryUrl: "https://offline.invalid/registry.json",
+    });
+
+    // Raw PE binary installs directly without tar/unzip and preserves exact bytes
+    const rawRes = await mgr.installBinaryAgent("antigravity-acp");
+    expect(rawRes.sha256Verified).toBe(true);
+    expect(rawRes.binaryPath).toBe(
+      path.resolve(agentsDir, "bin", "antigravity-acp", "1.6.2", "cli_windows_x64.exe"),
+    );
+    expect(await readFile(rawRes.binaryPath)).toEqual(rawPeBytes);
+
+    // .tar.bz2 archive extracts cleanly using tar -xjf
+    const bz2Res = await mgr.installBinaryAgent("goose");
+    expect(bz2Res.sha256Verified).toBe(true);
+    expect(bz2Res.binaryPath).toBe(path.resolve(agentsDir, "bin", "goose", "1.64.0", "goose"));
+    expect(await readFile(bz2Res.binaryPath, "utf8")).toContain("goose-ok");
+  });
+
   it("installBinaryAgent allows slow healthy streams past stallTimeoutMs, aborts true stalls with countdown, and supports cancellation", async () => {
     const platKey = currentAcpPlatformKey();
 

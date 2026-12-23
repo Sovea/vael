@@ -9,6 +9,7 @@ import {
 } from "../src/control-ipc.js";
 import {
   decodeProcessOutput,
+  detectDownloadedArtifactFormat,
   execManaged,
   extractArchive,
   extractExecErrorOutput,
@@ -244,6 +245,87 @@ describe("Layer 1: cross-platform OS primitives", () => {
       { file: "unzip", args: ["-o", "/tmp/agent.zip", "-d", "/tmp/out"] },
       { file: "tar", args: ["-xf", "/tmp/agent.zip", "-C", "/tmp/out"] },
     ]);
+
+    // Tarball compression flags: .tar.gz (-xzf), .tar.bz2 (-xjf), .tar.xz (-xJf)
+    const tarCalls: Array<{ file: string; args: string[] }> = [];
+    const recordTar = async (file: string, args: string[]) => {
+      tarCalls.push({ file, args });
+      return { stdout: "", stderr: "" };
+    };
+    await extractArchive("/tmp/a.tar.gz", "/tmp/out", { platform: "linux", execFn: recordTar });
+    await extractArchive("/tmp/b.tar.bz2", "/tmp/out", { platform: "darwin", execFn: recordTar });
+    await extractArchive("C:\\tmp\\c.tar.xz", "C:\\tmp\\out", {
+      platform: "win32",
+      execFn: recordTar,
+    });
+    expect(tarCalls).toEqual([
+      { file: "tar", args: ["-xzf", "/tmp/a.tar.gz", "-C", "/tmp/out"] },
+      { file: "tar", args: ["-xjf", "/tmp/b.tar.bz2", "-C", "/tmp/out"] },
+      { file: "tar", args: ["-xJf", "C:\\tmp\\c.tar.xz", "-C", "C:\\tmp\\out"] },
+    ]);
+  });
+
+  it("detectDownloadedArtifactFormat classifies archives and raw binaries by magic bytes first, then URL pathname fallback", () => {
+    // Magic bytes work even when URL has no file extension (e.g., muse-code)
+    const extlessUrl = "https://cdn.example.com/lookaside/muse/download/?token=abc#frag";
+    expect(
+      detectDownloadedArtifactFormat(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00]), extlessUrl),
+    ).toBe("zip");
+    expect(
+      detectDownloadedArtifactFormat(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]), extlessUrl),
+    ).toBe("tar.gz");
+    expect(
+      detectDownloadedArtifactFormat(new Uint8Array([0x42, 0x5a, 0x68, 0x39]), extlessUrl),
+    ).toBe("tar.bz2");
+    expect(
+      detectDownloadedArtifactFormat(
+        new Uint8Array([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
+        extlessUrl,
+      ),
+    ).toBe("tar.xz");
+
+    // Raw executable magic bytes: Windows PE (MZ), Linux ELF, macOS Mach-O / Universal, Shebang
+    expect(
+      detectDownloadedArtifactFormat(
+        new Uint8Array([0x4d, 0x5a, 0x90, 0x00]),
+        "https://cdn.example.com/cli_windows_x64.exe",
+      ),
+    ).toBe("raw-binary");
+    expect(
+      detectDownloadedArtifactFormat(
+        new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x02]),
+        "https://gitlab.example.com/packages/duo-linux-x64",
+      ),
+    ).toBe("raw-binary");
+    expect(
+      detectDownloadedArtifactFormat(new Uint8Array([0xcf, 0xfa, 0xed, 0xfe]), extlessUrl),
+    ).toBe("raw-binary");
+    expect(
+      detectDownloadedArtifactFormat(new Uint8Array([0xca, 0xfe, 0xba, 0xbe]), extlessUrl),
+    ).toBe("raw-binary");
+    expect(detectDownloadedArtifactFormat(Buffer.from("#!/usr/bin/env node\n"), extlessUrl)).toBe(
+      "raw-binary",
+    );
+
+    // Extension & cmd-basename fallback when bytes have unknown header
+    const unknown = new Uint8Array([0x00, 0x01, 0x02, 0x03]);
+    expect(detectDownloadedArtifactFormat(unknown, "https://example.com/a.tar.bz2?dl=1#top")).toBe(
+      "tar.bz2",
+    );
+    expect(detectDownloadedArtifactFormat(unknown, "https://example.com/a.tar.xz?dl=1")).toBe(
+      "tar.xz",
+    );
+    expect(detectDownloadedArtifactFormat(unknown, "https://example.com/a.zip")).toBe("zip");
+    expect(detectDownloadedArtifactFormat(unknown, "https://example.com/tool.exe")).toBe(
+      "raw-binary",
+    );
+    expect(
+      detectDownloadedArtifactFormat(
+        unknown,
+        "https://example.com/releases/sigit-linux-amd64",
+        "./sigit-linux-amd64",
+      ),
+    ).toBe("raw-binary");
   });
 
   it("linkDirectory uses NTFS junction on Windows and dir symlink on POSIX, and hardenSecretPath invokes icacls on Windows", async () => {
