@@ -677,7 +677,7 @@ interface VaelStoreState {
   ) => Promise<{ result: RelayAuthCallbackResult; session: AuthSessionState }>;
   cancelAgentAuth: (sessionId: string) => Promise<AuthSessionState>;
   logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
-  clearAuthSession: (agentId: string) => void;
+  clearAuthSession: (agentId: string, nodeId?: string) => void;
   connectWebSocket: () => () => void;
 }
 
@@ -1057,7 +1057,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async setSelectedProviderNodeId(nodeId) {
-    set({ selectedProviderNodeId: nodeId });
+    set((s) => {
+      const cached = nodeId ? s.agentsByNode[nodeId] : undefined;
+      return {
+        selectedProviderNodeId: nodeId,
+        ...(cached ? { agents: cached } : {}),
+      };
+    });
+    const targetNode = nodeId ? get().nodes.find((n) => n.id === nodeId) : null;
+    if (targetNode && targetNode.status !== "online") {
+      return;
+    }
     await get().refreshAgents(false, nodeId ?? undefined);
   },
 
@@ -1731,10 +1741,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
     const { agents } = await vaelApi.listAgents(forceRegistryRefresh, targetNode);
     const cacheNodeId = targetNode ?? resolveDefaultOnlineNodeId(get().nodes);
-    set((s) => ({
-      agents,
-      ...(cacheNodeId ? { agentsByNode: { ...s.agentsByNode, [cacheNodeId]: agents } } : {}),
-    }));
+    set((s) => {
+      const activeProviderNode = s.selectedProviderNodeId ?? resolveDefaultOnlineNodeId(s.nodes);
+      const shouldUpdateActiveAgents =
+        !cacheNodeId || !activeProviderNode || cacheNodeId === activeProviderNode;
+      return {
+        ...(shouldUpdateActiveAgents ? { agents } : {}),
+        ...(cacheNodeId ? { agentsByNode: { ...s.agentsByNode, [cacheNodeId]: agents } } : {}),
+      };
+    });
   },
 
   async refreshProfiles() {
@@ -1760,20 +1775,30 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async probeAgent(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
     const { result } = await vaelApi.probeAgent(agentId, targetNode);
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => ({
-      probeResults: { ...s.probeResults, [agentId]: result },
+      probeResults: { ...s.probeResults, [key]: result },
     }));
     await get().refreshAgents(false, targetNode);
     return result;
   },
 
   async setupAgent(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
     const { result } = await vaelApi.setupAgent(agentId, targetNode);
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => ({
-      probeResults: { ...s.probeResults, [agentId]: result.probe },
+      probeResults: { ...s.probeResults, [key]: result.probe },
     }));
     await get().refreshAgents(false, targetNode);
     return result.probe;
@@ -1894,54 +1919,92 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async startAgentAuth(agentId, input) {
-    const targetNode = input.nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      input.nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
     const { session } = await vaelApi.startAgentAuth(agentId, { ...input, nodeId: targetNode });
+    const key = agentProgressKey(session.nodeId ?? targetNode, session.agentId);
     set((s) => ({
-      authSessions: { ...s.authSessions, [agentId]: session },
+      authSessions: { ...s.authSessions, [key]: session },
     }));
     if (session.status === "completed") {
-      await get().refreshAgents(false, targetNode);
+      await get().refreshAgents(false, session.nodeId ?? targetNode);
     }
     return session;
   },
 
   async respondAgentAuth(sessionId, input) {
     const { session } = await vaelApi.respondAgentAuth(sessionId, input);
+    const key = agentProgressKey(
+      session.nodeId ??
+        get().selectedProviderNodeId ??
+        resolveDefaultOnlineNodeId(get().nodes) ??
+        undefined,
+      session.agentId,
+    );
     set((s) => ({
-      authSessions: { ...s.authSessions, [session.agentId]: session },
+      authSessions: { ...s.authSessions, [key]: session },
     }));
     return session;
   },
 
   async relayAgentAuthCallback(sessionId, callbackUrl) {
     const res = await vaelApi.relayAgentAuthCallback(sessionId, callbackUrl);
+    const key = agentProgressKey(
+      res.session.nodeId ??
+        get().selectedProviderNodeId ??
+        resolveDefaultOnlineNodeId(get().nodes) ??
+        undefined,
+      res.session.agentId,
+    );
     set((s) => ({
-      authSessions: { ...s.authSessions, [res.session.agentId]: res.session },
+      authSessions: { ...s.authSessions, [key]: res.session },
     }));
     return res;
   },
 
   async cancelAgentAuth(sessionId) {
     const { session } = await vaelApi.cancelAgentAuth(sessionId);
+    const key = agentProgressKey(
+      session.nodeId ??
+        get().selectedProviderNodeId ??
+        resolveDefaultOnlineNodeId(get().nodes) ??
+        undefined,
+      session.agentId,
+    );
     set((s) => ({
-      authSessions: { ...s.authSessions, [session.agentId]: session },
+      authSessions: { ...s.authSessions, [key]: session },
     }));
     return session;
   },
 
   async logoutAgent(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
     const { result } = await vaelApi.logoutAgent(agentId, targetNode);
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => ({
-      probeResults: { ...s.probeResults, [agentId]: result },
+      probeResults: { ...s.probeResults, [key]: result },
     }));
     await get().refreshAgents(false, targetNode);
     return result;
   },
 
-  clearAuthSession(agentId) {
+  clearAuthSession(agentId, nodeId) {
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => {
       const next = { ...s.authSessions };
+      delete next[key];
       delete next[agentId];
       return { authSessions: next };
     });
@@ -2206,11 +2269,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.agentAuth" && parsed.params) {
             const authState = parsed.params as AuthSessionState;
+            const resolvedNode =
+              authState.nodeId ??
+              get().selectedProviderNodeId ??
+              resolveDefaultOnlineNodeId(get().nodes) ??
+              undefined;
+            const key = agentProgressKey(resolvedNode, authState.agentId);
             set((s) => ({
-              authSessions: { ...s.authSessions, [authState.agentId]: authState },
+              authSessions: { ...s.authSessions, [key]: authState },
             }));
             if (authState.status === "completed") {
-              void get().refreshAgents(false);
+              void get().refreshAgents(false, resolvedNode);
             }
             return;
           }

@@ -7,6 +7,8 @@ import {
   Server,
   SlidersHorizontal,
 } from "lucide-react";
+import { useEffect, useMemo } from "react";
+import { countConfiguredProvidersAcrossNodes } from "../lib/providers.js";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
@@ -29,12 +31,36 @@ export function SettingsView({
   const openSettings = useVaelStore((s) => s.openSettings);
   const setNav = useVaelStore((s) => s.setNav);
   const agents = useVaelStore((s) => s.agents);
+  const agentsByNode = useVaelStore((s) => s.agentsByNode);
+  const selectedProviderNodeId = useVaelStore((s) => s.selectedProviderNodeId);
+  const loadAgentsForNode = useVaelStore((s) => s.loadAgentsForNode);
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
 
-  const configuredProviders = agents.filter((a) => a.configured && a.enabled).length;
+  const onlineNodeIdsKey = useMemo(
+    () =>
+      nodes
+        .filter((n) => n.status === "online")
+        .map((n) => n.id)
+        .join(","),
+    [nodes],
+  );
+
+  useEffect(() => {
+    if (!onlineNodeIdsKey) return;
+    const ids = onlineNodeIdsKey.split(",");
+    if (ids.length <= 1) return;
+    for (const id of ids) {
+      void loadAgentsForNode(id);
+    }
+  }, [onlineNodeIdsKey, loadAgentsForNode]);
+
+  const configuredProviders = useMemo(
+    () => countConfiguredProvidersAcrossNodes(nodes, agentsByNode, agents, selectedProviderNodeId),
+    [nodes, agentsByNode, agents, selectedProviderNodeId],
+  );
   const enabledProfiles = profiles.filter((p) => p.enabled).length;
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
 

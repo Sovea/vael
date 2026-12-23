@@ -15,6 +15,7 @@ import {
   ArrowRight,
   Bot,
   Check,
+  ChevronDown,
   ChevronRight,
   Clock,
   Copy,
@@ -35,8 +36,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { getMachineBeaconState, resolveDefaultOnlineNodeId } from "../lib/machines.js";
+import {
+  getAgentsForNode,
+  isLocalMachine,
+  type ProviderSelection,
+  resolveInitialProviderSelection,
+  sortProviderNodes,
+} from "../lib/providers.js";
 import { agentProgressKey, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
@@ -680,7 +689,9 @@ function DynamicAuthPanel({
   busy: boolean;
   onRetryProbe: () => Promise<void>;
 }) {
-  const authSession = useVaelStore((s) => s.authSessions[agent.id] ?? null);
+  const authSession = useVaelStore(
+    (s) => s.authSessions[agentProgressKey(nodeId, agent.id)] ?? null,
+  );
   const startAgentAuth = useVaelStore((s) => s.startAgentAuth);
   const respondAgentAuth = useVaelStore((s) => s.respondAgentAuth);
   const relayAgentAuthCallback = useVaelStore((s) => s.relayAgentAuthCallback);
@@ -788,7 +799,7 @@ function DynamicAuthPanel({
           onCancel={async () => {
             await cancelAgentAuth(authSession.sessionId);
           }}
-          onDismiss={() => clearAuthSession(agent.id)}
+          onDismiss={() => clearAuthSession(agent.id, nodeId)}
         />
       )}
 
@@ -926,20 +937,24 @@ function DynamicAuthPanel({
 function RegistryCatalogDialog({
   open,
   onOpenChange,
-  agents,
-  nodeId,
-  activeNode,
+  onlineNodes,
+  targetNodeId,
+  onChangeTargetNodeId,
   onSelectConfigured,
   onConfigureProxy,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  agents: AgentCatalogEntry[];
-  nodeId?: string;
-  activeNode: NodeRecord | null;
-  onSelectConfigured: (agentId: string) => void;
-  onConfigureProxy: () => void;
+  onlineNodes: NodeRecord[];
+  targetNodeId: string;
+  onChangeTargetNodeId: (nodeId: string) => void;
+  onSelectConfigured: (nodeId: string, agentId: string) => void;
+  onConfigureProxy: (nodeId: string) => void;
 }) {
+  const agentsByNode = useVaelStore((s) => s.agentsByNode);
+  const fallbackAgents = useVaelStore((s) => s.agents);
+  const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
+  const loadAgentsForNode = useVaelStore((s) => s.loadAgentsForNode);
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
   const agentProgress = useVaelStore((s) => s.agentProgress);
   const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
@@ -949,6 +964,24 @@ function RegistryCatalogDialog({
   const [filter, setFilter] = useState<"all" | "ready" | "binary">("all");
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const defaultOnlineId = resolveDefaultOnlineNodeId(onlineNodes);
+  const activeNode = onlineNodes.find((n) => n.id === targetNodeId) ?? onlineNodes[0] ?? null;
+  const effectiveNodeId = activeNode?.id;
+
+  useEffect(() => {
+    if (!open || !effectiveNodeId) return;
+    if (!agentsByNode[effectiveNodeId]) {
+      void loadAgentsForNode(effectiveNodeId);
+    }
+  }, [open, effectiveNodeId, agentsByNode, loadAgentsForNode]);
+
+  const agents = effectiveNodeId
+    ? getAgentsForNode(effectiveNodeId, agentsByNode, fallbackAgents, defaultOnlineId)
+    : fallbackAgents;
+  const isLoadingCatalog = Boolean(
+    effectiveNodeId && loadingAgentsByNode[effectiveNodeId] && agents.length === 0,
+  );
 
   const catalogAgents = agents.filter((a) => {
     if (filter === "ready" && !a.installed) return false;
@@ -963,7 +996,7 @@ function RegistryCatalogDialog({
   });
 
   const nodeProgressEntries = Object.values(agentProgress).filter(
-    (p) => !nodeId || !p.nodeId || p.nodeId === nodeId,
+    (p) => !effectiveNodeId || !p.nodeId || p.nodeId === effectiveNodeId,
   );
   const activeCount = nodeProgressEntries.filter(
     (p) => isProgressInFlight(p) && p.stage !== "queued",
@@ -972,10 +1005,11 @@ function RegistryCatalogDialog({
   const totalInFlight = activeCount + queuedCount;
 
   async function handleRefresh() {
+    if (!effectiveNodeId) return;
     setRefreshing(true);
     setError(null);
     try {
-      await refreshAgents(true, nodeId);
+      await refreshAgents(true, effectiveNodeId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -984,14 +1018,15 @@ function RegistryCatalogDialog({
   }
 
   async function handleAdd(agent: AgentCatalogEntry) {
+    if (!effectiveNodeId) return;
     if (agent.configured) {
-      onSelectConfigured(agent.id);
+      onSelectConfigured(effectiveNodeId, agent.id);
       onOpenChange(false);
       return;
     }
     setError(null);
     try {
-      await startAgentSetup(agent.id, nodeId);
+      await startAgentSetup(agent.id, effectiveNodeId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -1028,7 +1063,7 @@ function RegistryCatalogDialog({
               <button
                 type="button"
                 className={ui.btn}
-                disabled={refreshing}
+                disabled={refreshing || !effectiveNodeId}
                 onClick={() => void handleRefresh()}
               >
                 <RefreshCw size={13} /> {refreshing ? "Syncing..." : "Sync Registry"}
@@ -1042,6 +1077,46 @@ function RegistryCatalogDialog({
               </button>
             </div>
           </div>
+
+          {onlineNodes.length > 1 && (
+            <div className={styles.dialogTargetSection}>
+              <span className={styles.dialogTargetLabel}>Install on</span>
+              <div className={styles.dialogTargetList} role="tablist" aria-label="Target machine">
+                {onlineNodes.map((n) => {
+                  const selected = n.id === effectiveNodeId;
+                  const nInFlight = Object.values(agentProgress).filter(
+                    (p) => p.nodeId === n.id && isProgressInFlight(p),
+                  ).length;
+                  return (
+                    <button
+                      key={n.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      className={styles.dialogTargetBtn}
+                      data-active={selected ? "true" : "false"}
+                      onClick={() => {
+                        setError(null);
+                        onChangeTargetNodeId(n.id);
+                      }}
+                    >
+                      <span
+                        className={styles.machineBeacon}
+                        data-state={getMachineBeaconState(n)}
+                      />
+                      <span className={styles.dialogTargetName} title={n.name}>
+                        {n.name}
+                      </span>
+                      {isLocalMachine(n) && <span className={styles.machineRoleTag}>Local</span>}
+                      {nInFlight > 0 && (
+                        <span className={styles.dialogTargetBusy}>{nInFlight}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {activeNode && (
             <div className={styles.networkStrip}>
@@ -1062,7 +1137,7 @@ function RegistryCatalogDialog({
                 style={{ padding: "3px 8px", fontSize: 11.5, flexShrink: 0 }}
                 onClick={() => {
                   onOpenChange(false);
-                  onConfigureProxy();
+                  onConfigureProxy(activeNode.id);
                 }}
               >
                 Configure proxy
@@ -1112,76 +1187,94 @@ function RegistryCatalogDialog({
               overflowY: "auto",
             }}
           >
-            {catalogAgents.map((agent) => {
-              const needsDownload = agent.distributionKinds.includes("binary") && !agent.installed;
-              const rowProgress = agentProgress[agentProgressKey(nodeId, agent.id)] ?? null;
-              const isRowInFlight = isProgressInFlight(rowProgress);
-              return (
-                <div key={agent.id} className={styles.catalogRowCard}>
-                  <div className={styles.catalogRowMain}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                      <div className={ui.row}>
-                        <strong style={{ fontSize: 13.5 }}>{agent.name}</strong>
-                        <span className={ui.monoChip}>{agent.id}</span>
-                        <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
-                        {agent.configured && !isRowInFlight && (
-                          <span className={ui.badge} data-tone="review">
-                            Added
+            {isLoadingCatalog ? (
+              <div
+                style={{
+                  padding: "28px 16px",
+                  textAlign: "center",
+                  fontSize: 12.5,
+                  color: "var(--text-muted)",
+                }}
+              >
+                Loading ACP catalog for {activeNode?.name ?? "selected machine"}...
+              </div>
+            ) : (
+              catalogAgents.map((agent) => {
+                const needsDownload =
+                  agent.distributionKinds.includes("binary") && !agent.installed;
+                const rowProgress =
+                  agentProgress[agentProgressKey(effectiveNodeId, agent.id)] ?? null;
+                const isRowInFlight = isProgressInFlight(rowProgress);
+                return (
+                  <div key={agent.id} className={styles.catalogRowCard}>
+                    <div className={styles.catalogRowMain}>
+                      <div
+                        style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}
+                      >
+                        <div className={ui.row}>
+                          <strong style={{ fontSize: 13.5 }}>{agent.name}</strong>
+                          <span className={ui.monoChip}>{agent.id}</span>
+                          <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
+                          {agent.configured && !isRowInFlight && (
+                            <span className={ui.badge} data-tone="review">
+                              Added
+                            </span>
+                          )}
+                        </div>
+                        {agent.description && (
+                          <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                            {agent.description}
                           </span>
                         )}
                       </div>
-                      {agent.description && (
-                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                          {agent.description}
-                        </span>
-                      )}
+
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
+                        style={{ flexShrink: 0 }}
+                        disabled={isRowInFlight || !effectiveNodeId}
+                        onClick={() => void handleAdd(agent)}
+                      >
+                        {isRowInFlight ? (
+                          rowProgress?.stage === "queued" ? (
+                            "Queued"
+                          ) : rowProgress?.stage === "probing" ? (
+                            "Probing ACP..."
+                          ) : (
+                            "Installing..."
+                          )
+                        ) : agent.configured ? (
+                          "Open"
+                        ) : needsDownload ? (
+                          <>
+                            <Download size={13} /> Install & Add
+                          </>
+                        ) : (
+                          <>
+                            <Plus size={13} /> Add & Discover
+                          </>
+                        )}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
-                      style={{ flexShrink: 0 }}
-                      disabled={isRowInFlight}
-                      onClick={() => void handleAdd(agent)}
-                    >
-                      {isRowInFlight ? (
-                        rowProgress?.stage === "queued" ? (
-                          "Queued"
-                        ) : rowProgress?.stage === "probing" ? (
-                          "Probing ACP..."
-                        ) : (
-                          "Installing..."
-                        )
-                      ) : agent.configured ? (
-                        "Open"
-                      ) : needsDownload ? (
-                        <>
-                          <Download size={13} /> Install & Add
-                        </>
-                      ) : (
-                        <>
-                          <Plus size={13} /> Add & Discover
-                        </>
-                      )}
-                    </button>
+                    {rowProgress && (
+                      <SetupProgressCard
+                        compact
+                        progress={rowProgress}
+                        onCancel={() => void cancelAgentSetup(agent.id, effectiveNodeId)}
+                        onRetry={() => void startAgentSetup(agent.id, effectiveNodeId)}
+                        onDismiss={() => clearAgentProgress(agent.id, effectiveNodeId)}
+                        onConfigureProxy={() => {
+                          if (!activeNode) return;
+                          onOpenChange(false);
+                          onConfigureProxy(activeNode.id);
+                        }}
+                      />
+                    )}
                   </div>
-
-                  {rowProgress && (
-                    <SetupProgressCard
-                      compact
-                      progress={rowProgress}
-                      onCancel={() => void cancelAgentSetup(agent.id, nodeId)}
-                      onRetry={() => void startAgentSetup(agent.id, nodeId)}
-                      onDismiss={() => clearAgentProgress(agent.id, nodeId)}
-                      onConfigureProxy={() => {
-                        onOpenChange(false);
-                        onConfigureProxy();
-                      }}
-                    />
-                  )}
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </Dialog.Popup>
       </Dialog.Portal>
@@ -1192,11 +1285,15 @@ function RegistryCatalogDialog({
 function ProviderDetailPane({
   agent,
   nodeId,
+  node,
+  showMachineContext,
   onRemoved,
   onConfigureProxy,
 }: {
   agent: AgentCatalogEntry;
   nodeId?: string;
+  node: NodeRecord | null;
+  showMachineContext: boolean;
   onRemoved: () => void;
   onConfigureProxy: () => void;
 }) {
@@ -1231,7 +1328,7 @@ function ProviderDetailPane({
     setStatusMessage(null);
   }, [agent.commandOverride, agent.argsOverride]);
 
-  const liveProbe = probeResults[agent.id];
+  const liveProbe = probeResults[agentProgressKey(nodeId, agent.id)];
   const probeStatus = liveProbe?.status ?? agent.lastProbeStatus ?? null;
   const probeError = liveProbe?.error ?? agent.lastProbeError ?? null;
   const authMethods =
@@ -1420,6 +1517,23 @@ function ProviderDetailPane({
             <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
               {agent.description}
             </span>
+          )}
+          {showMachineContext && node && (
+            <div className={styles.detailMachineContext}>
+              <span className={styles.detailMachineLabel}>
+                <Server size={12} />
+                <span>
+                  on <strong>{node.name}</strong>
+                </span>
+                <span className={styles.detailMachineArch}>
+                  {node.os} · {node.arch}
+                </span>
+              </span>
+              <button type="button" className={styles.detailProxyLink} onClick={onConfigureProxy}>
+                <Network size={11} />
+                <span>{nodeProxyLabel(node)}</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -1808,6 +1922,9 @@ export function ProvidersView() {
   const settings = useVaelStore((s) => s.settings);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
+  const agentsByNode = useVaelStore((s) => s.agentsByNode);
+  const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
+  const loadAgentsForNode = useVaelStore((s) => s.loadAgentsForNode);
   const agentProgress = useVaelStore((s) => s.agentProgress);
   const selectedProviderNodeId = useVaelStore((s) => s.selectedProviderNodeId);
   const setSelectedProviderNodeId = useVaelStore((s) => s.setSelectedProviderNodeId);
@@ -1817,28 +1934,41 @@ export function ProvidersView() {
   const openSettings = useVaelStore((s) => s.openSettings);
   const bootstrap = useVaelStore((s) => s.bootstrap);
 
-  const configuredAgents = agents.filter((a) => a.configured);
-  const enabledConfiguredAgents = configuredAgents.filter((a) => a.enabled);
-  const onlineNodes = nodes
-    .filter((n) => n.status === "online")
-    .sort((a, b) => {
-      if (a.transport === "in_process" && b.transport !== "in_process") return -1;
-      if (b.transport === "in_process" && a.transport !== "in_process") return 1;
-      return 0;
-    });
-  const defaultOnlineNode = onlineNodes[0] ?? null;
-  const effectiveSelectedNodeId =
-    selectedProviderNodeId && onlineNodes.some((n) => n.id === selectedProviderNodeId)
-      ? selectedProviderNodeId
-      : (defaultOnlineNode?.id ?? "");
-  const activeNodeId = effectiveSelectedNodeId || undefined;
-  const activeNode = nodes.find((n) => n.id === effectiveSelectedNodeId) ?? null;
-
-  const [selectedId, setSelectedId] = useState<string | "defaults">(
-    configuredAgents[0]?.id ?? "defaults",
+  const sortedNodes = useMemo(() => sortProviderNodes(nodes), [nodes]);
+  const onlineNodes = useMemo(
+    () => sortedNodes.filter((n) => n.status === "online"),
+    [sortedNodes],
   );
+  const defaultOnlineId = useMemo(() => resolveDefaultOnlineNodeId(sortedNodes), [sortedNodes]);
+  const isMultiMachine = sortedNodes.length > 1;
+  const onlineNodeIdsKey = useMemo(() => onlineNodes.map((n) => n.id).join(","), [onlineNodes]);
+
+  // Preload provider lists for every online machine so counts and rows render immediately.
+  useEffect(() => {
+    if (!onlineNodeIdsKey) return;
+    for (const id of onlineNodeIdsKey.split(",")) {
+      void loadAgentsForNode(id);
+    }
+  }, [onlineNodeIdsKey, loadAgentsForNode]);
+
+  const userNavigatedRef = useRef(false);
+  const prevExternalNodeRef = useRef<string | null>(selectedProviderNodeId);
+
+  const [selection, setSelection] = useState<ProviderSelection>(() =>
+    resolveInitialProviderSelection({
+      sortedNodes,
+      agentsByNode,
+      fallbackAgents: agents,
+      preferredNodeId: selectedProviderNodeId,
+    }),
+  );
+  const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
+  const [railQuery, setRailQuery] = useState("");
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogTargetNodeId, setCatalogTargetNodeId] = useState<string>(
+    () => selectedProviderNodeId ?? defaultOnlineId ?? "",
+  );
   const [leadAgent, setLeadAgent] = useState(settings.defaultLeadAgentId);
   const [leadModel, setLeadModel] = useState(settings.defaultLeadModel);
   const [savingDefaults, setSavingDefaults] = useState(false);
@@ -1849,14 +1979,113 @@ export function ProvidersView() {
     setLeadModel(settings.defaultLeadModel);
   }, [settings.defaultLeadAgentId, settings.defaultLeadModel]);
 
+  // Honor explicit external navigation targeting a specific node (e.g. from Machines view).
   useEffect(() => {
-    if (selectedId !== "defaults" && !configuredAgents.some((a) => a.id === selectedId)) {
-      setSelectedId(configuredAgents[0]?.id ?? "defaults");
+    if (selectedProviderNodeId === prevExternalNodeRef.current) return;
+    prevExternalNodeRef.current = selectedProviderNodeId;
+    if (!selectedProviderNodeId) return;
+    const target = sortedNodes.find((n) => n.id === selectedProviderNodeId);
+    if (!target) return;
+    setCollapsedNodes((prev) => ({ ...prev, [target.id]: false }));
+    setSelection((cur) => {
+      if (cur.kind === "agent" && cur.nodeId === target.id) return cur;
+      const entries = getAgentsForNode(target.id, agentsByNode, agents, defaultOnlineId);
+      const firstConfigured = target.status === "online" ? entries.find((a) => a.configured) : null;
+      if (firstConfigured) {
+        return { kind: "agent", nodeId: target.id, agentId: firstConfigured.id };
+      }
+      return { kind: "machine", nodeId: target.id };
+    });
+  }, [selectedProviderNodeId, sortedNodes, agentsByNode, agents, defaultOnlineId]);
+
+  // Reconcile selection when providers hydrate, get removed, or nodes go offline.
+  useEffect(() => {
+    if (selection.kind === "defaults") return;
+
+    const currentNode = sortedNodes.find((n) => n.id === selection.nodeId) ?? null;
+    if (!currentNode) {
+      setSelection(
+        resolveInitialProviderSelection({
+          sortedNodes,
+          agentsByNode,
+          fallbackAgents: agents,
+          preferredNodeId: selectedProviderNodeId,
+        }),
+      );
+      return;
     }
-  }, [configuredAgents, selectedId]);
+
+    if (selection.kind === "agent") {
+      if (currentNode.status !== "online") {
+        setSelection({ kind: "machine", nodeId: currentNode.id });
+        return;
+      }
+      const entries = getAgentsForNode(currentNode.id, agentsByNode, agents, defaultOnlineId);
+      if (entries.length > 0 && !entries.some((a) => a.configured && a.id === selection.agentId)) {
+        const nextConfigured = entries.find((a) => a.configured);
+        setSelection(
+          nextConfigured
+            ? { kind: "agent", nodeId: currentNode.id, agentId: nextConfigured.id }
+            : { kind: "machine", nodeId: currentNode.id },
+        );
+      }
+      return;
+    }
+
+    // If we landed on an empty machine before caches hydrated and user hasn't clicked yet,
+    // upgrade automatically to a configured provider once data arrives.
+    if (!userNavigatedRef.current) {
+      const hydrated = resolveInitialProviderSelection({
+        sortedNodes,
+        agentsByNode,
+        fallbackAgents: agents,
+        preferredNodeId: selectedProviderNodeId,
+      });
+      if (hydrated.kind === "agent") {
+        setSelection(hydrated);
+      }
+    }
+  }, [selection, sortedNodes, agentsByNode, agents, defaultOnlineId, selectedProviderNodeId]);
+
+  const activeNodeId =
+    selection.kind === "agent" || selection.kind === "machine"
+      ? selection.nodeId
+      : (selectedProviderNodeId ?? defaultOnlineId ?? undefined);
+  const activeNode = sortedNodes.find((n) => n.id === activeNodeId) ?? null;
+  const activeOnlineNodeId =
+    activeNode && activeNode.status === "online" ? activeNode.id : (onlineNodes[0]?.id ?? "");
+
+  const activeNodeAgents = activeNodeId
+    ? getAgentsForNode(activeNodeId, agentsByNode, agents, defaultOnlineId)
+    : agents;
 
   const selectedAgent =
-    selectedId !== "defaults" ? (configuredAgents.find((a) => a.id === selectedId) ?? null) : null;
+    selection.kind === "agent"
+      ? (activeNodeAgents.find((a) => a.configured && a.id === selection.agentId) ?? null)
+      : null;
+
+  // Aggregate enabled configured providers across all online nodes for Global Defaults.
+  const allEnabledConfiguredAgents = useMemo(() => {
+    const seen = new Map<string, AgentCatalogEntry>();
+    for (const node of onlineNodes) {
+      const list = getAgentsForNode(node.id, agentsByNode, agents, defaultOnlineId);
+      for (const entry of list) {
+        if (entry.configured && entry.enabled && !seen.has(entry.id)) {
+          seen.set(entry.id, entry);
+        }
+      }
+    }
+    return Array.from(seen.values());
+  }, [onlineNodes, agentsByNode, agents, defaultOnlineId]);
+
+  const totalConfiguredAcrossFleet = useMemo(() => {
+    let total = 0;
+    for (const node of onlineNodes) {
+      const list = getAgentsForNode(node.id, agentsByNode, agents, defaultOnlineId);
+      total += list.filter((a) => a.configured).length;
+    }
+    return total;
+  }, [onlineNodes, agentsByNode, agents, defaultOnlineId]);
 
   const nodeProgressEntries = Object.values(agentProgress).filter(
     (p) => !activeNodeId || !p.nodeId || p.nodeId === activeNodeId,
@@ -1864,12 +2093,51 @@ export function ProvidersView() {
   const backgroundProgressEntries = nodeProgressEntries.filter(
     (p) => !selectedAgent || p.agentId !== selectedAgent.id,
   );
-  const unconfiguredInFlightEntries = nodeProgressEntries.filter(
-    (p) => isProgressInFlight(p) && !configuredAgents.some((a) => a.id === p.agentId),
-  );
 
-  function openMachineProxySettings() {
-    openSettings("nodes", activeNode ? { machineNodeId: activeNode.id } : undefined);
+  function selectAgent(nodeId: string, agentId: string) {
+    userNavigatedRef.current = true;
+    prevExternalNodeRef.current = nodeId;
+    setSelection({ kind: "agent", nodeId, agentId });
+    setCollapsedNodes((prev) => ({ ...prev, [nodeId]: false }));
+    setMobileShowDetail(true);
+    if (selectedProviderNodeId !== nodeId) {
+      void setSelectedProviderNodeId(nodeId);
+    }
+  }
+
+  function selectMachine(nodeId: string) {
+    userNavigatedRef.current = true;
+    prevExternalNodeRef.current = nodeId;
+    setSelection({ kind: "machine", nodeId });
+    setCollapsedNodes((prev) => ({ ...prev, [nodeId]: false }));
+    setMobileShowDetail(true);
+    const node = sortedNodes.find((n) => n.id === nodeId);
+    if (node?.status === "online" && selectedProviderNodeId !== nodeId) {
+      void setSelectedProviderNodeId(nodeId);
+    }
+  }
+
+  function toggleNodeCollapsed(node: NodeRecord) {
+    const currentlyCollapsed = collapsedNodes[node.id] ?? node.status !== "online";
+    setCollapsedNodes((prev) => ({ ...prev, [node.id]: !currentlyCollapsed }));
+    if (currentlyCollapsed) {
+      // Expanding an offline or empty node also previews it on the right when appropriate.
+      if (node.status !== "online") {
+        selectMachine(node.id);
+      }
+    }
+  }
+
+  function openCatalogForNode(nodeId?: string) {
+    const target = nodeId && onlineNodes.some((n) => n.id === nodeId) ? nodeId : activeOnlineNodeId;
+    if (!target) return;
+    setCatalogTargetNodeId(target);
+    setCatalogOpen(true);
+  }
+
+  function openMachineSettings(nodeId?: string) {
+    const target = nodeId ?? activeNode?.id;
+    openSettings("nodes", target ? { machineNodeId: target } : undefined);
   }
 
   async function saveDefaults(e: React.FormEvent) {
@@ -1890,7 +2158,81 @@ export function ProvidersView() {
     }
   }
 
-  const selectedLeadEntry = enabledConfiguredAgents.find((a) => a.id === leadAgent);
+  const selectedLeadEntry = allEnabledConfiguredAgents.find((a) => a.id === leadAgent);
+
+  const normalizedQuery = railQuery.trim().toLowerCase();
+  const visibleNodes = useMemo(() => {
+    if (!normalizedQuery) return sortedNodes;
+    return sortedNodes.filter((node) => {
+      if (
+        node.name.toLowerCase().includes(normalizedQuery) ||
+        node.os.toLowerCase().includes(normalizedQuery) ||
+        node.arch.toLowerCase().includes(normalizedQuery)
+      ) {
+        return true;
+      }
+      const list = getAgentsForNode(node.id, agentsByNode, agents, defaultOnlineId);
+      return list.some(
+        (a) =>
+          a.configured &&
+          (a.name.toLowerCase().includes(normalizedQuery) ||
+            a.id.toLowerCase().includes(normalizedQuery)),
+      );
+    });
+  }, [normalizedQuery, sortedNodes, agentsByNode, agents, defaultOnlineId]);
+
+  const singleNode = !isMultiMachine ? (sortedNodes[0] ?? null) : null;
+  const singleNodeAgents = singleNode
+    ? getAgentsForNode(singleNode.id, agentsByNode, agents, defaultOnlineId)
+    : agents;
+  const singleNodeConfigured = singleNodeAgents.filter((a) => a.configured);
+  const singleNodeUnconfiguredInFlight = singleNode
+    ? Object.values(agentProgress).filter(
+        (p) =>
+          (!p.nodeId || p.nodeId === singleNode.id) &&
+          isProgressInFlight(p) &&
+          !singleNodeConfigured.some((a) => a.id === p.agentId),
+      )
+    : [];
+
+  function renderProviderRow(nodeId: string, agent: AgentCatalogEntry, indented: boolean) {
+    const rowProg = agentProgress[agentProgressKey(nodeId, agent.id)] ?? null;
+    const rowBusy = isProgressInFlight(rowProg);
+    const isSelected =
+      selection.kind === "agent" && selection.nodeId === nodeId && selection.agentId === agent.id;
+    return (
+      <button
+        key={`${nodeId}::${agent.id}`}
+        type="button"
+        className={styles.providerRow}
+        data-indented={indented ? "true" : "false"}
+        data-selected={isSelected}
+        onClick={() => selectAgent(nodeId, agent.id)}
+      >
+        <div className={styles.providerRowLeft}>
+          <span
+            className={styles.statusDot}
+            data-status={rowBusy ? "busy" : (agent.lastProbeStatus ?? "unknown")}
+          />
+          <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+            <span className={styles.providerName}>{agent.name}</span>
+            <span className={styles.providerSub}>
+              {rowProg && rowBusy
+                ? progressShortStatus(rowProg)
+                : agent.enabled
+                  ? agent.defaultModel || "Provider default"
+                  : "Disabled"}
+            </span>
+          </div>
+        </div>
+        {!agent.enabled && !rowBusy && (
+          <span className={ui.badge} data-tone="closed">
+            Off
+          </span>
+        )}
+      </button>
+    );
+  }
 
   return (
     <div className={styles.shell} data-mobile-detail={mobileShowDetail ? "true" : "false"}>
@@ -1902,30 +2244,88 @@ export function ProvidersView() {
               type="button"
               className={`${ui.btn} ${ui.btnPrimary}`}
               style={{ padding: "5px 10px", fontSize: 12 }}
-              onClick={() => setCatalogOpen(true)}
+              disabled={onlineNodes.length === 0}
+              title={
+                onlineNodes.length === 0
+                  ? "Connect a machine to add providers"
+                  : activeNode && activeNode.status === "online" && isMultiMachine
+                    ? `Add provider to ${activeNode.name}`
+                    : "Browse ACP Registry"
+              }
+              onClick={() => openCatalogForNode()}
             >
               <Plus size={13} /> Add
             </button>
           </div>
-          {onlineNodes.length > 1 && (
-            <VaelSelect
-              variant="pill"
-              ariaLabel="Target machine"
-              prefix={<Server size={12} />}
-              value={effectiveSelectedNodeId}
-              onChange={(val) => void setSelectedProviderNodeId(val || null)}
-              options={onlineNodes.map((n) => ({
-                value: n.id,
-                label: n.name,
-                description: `${n.os} · ${n.arch}`,
-                badge: n.transport === "in_process" ? "Local" : undefined,
-              }))}
-            />
+
+          {sortedNodes.length >= 6 && (
+            <div className={styles.railSearchWrap}>
+              <Search size={12} className={styles.railSearchIcon} />
+              <input
+                className={styles.railSearchInput}
+                placeholder="Filter machines or providers..."
+                value={railQuery}
+                onChange={(e) => setRailQuery(e.target.value)}
+              />
+              {railQuery && (
+                <button
+                  type="button"
+                  className={styles.railSearchClear}
+                  aria-label="Clear filter"
+                  onClick={() => setRailQuery("")}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
           )}
         </div>
 
         <div className={styles.listScroll}>
-          {configuredAgents.length === 0 && unconfiguredInFlightEntries.length === 0 ? (
+          {!isMultiMachine ? (
+            singleNodeConfigured.length === 0 && singleNodeUnconfiguredInFlight.length === 0 ? (
+              <div
+                style={{
+                  padding: "24px 12px",
+                  textAlign: "center",
+                  fontSize: 12,
+                  color: "var(--text-muted)",
+                }}
+              >
+                No providers added yet.
+              </div>
+            ) : (
+              <>
+                {singleNodeConfigured.map((agent) =>
+                  renderProviderRow(singleNode?.id ?? defaultOnlineId ?? "default", agent, false),
+                )}
+                {singleNodeUnconfiguredInFlight.map((prog) => {
+                  const catalogEntry = singleNodeAgents.find((a) => a.id === prog.agentId);
+                  return (
+                    <button
+                      key={`installing-${prog.agentId}`}
+                      type="button"
+                      className={styles.providerRow}
+                      onClick={() => openCatalogForNode(singleNode?.id)}
+                    >
+                      <div className={styles.providerRowLeft}>
+                        <span
+                          className={styles.statusDot}
+                          data-status={prog.stage === "queued" ? "queued" : "busy"}
+                        />
+                        <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                          <span className={styles.providerName}>
+                            {catalogEntry?.name ?? prog.agentId}
+                          </span>
+                          <span className={styles.providerSub}>{progressShortStatus(prog)}</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </>
+            )
+          ) : visibleNodes.length === 0 ? (
             <div
               style={{
                 padding: "24px 12px",
@@ -1934,74 +2334,174 @@ export function ProvidersView() {
                 color: "var(--text-muted)",
               }}
             >
-              No providers added yet.
+              No matching machines or providers.
             </div>
           ) : (
-            <>
-              {configuredAgents.map((agent) => {
-                const rowProg = agentProgress[agentProgressKey(activeNodeId, agent.id)] ?? null;
-                const rowBusy = isProgressInFlight(rowProg);
-                return (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    className={styles.providerRow}
-                    data-selected={selectedId === agent.id}
-                    onClick={() => {
-                      setSelectedId(agent.id);
-                      setMobileShowDetail(true);
-                    }}
-                  >
-                    <div className={styles.providerRowLeft}>
-                      <span
-                        className={styles.statusDot}
-                        data-status={rowBusy ? "busy" : (agent.lastProbeStatus ?? "unknown")}
-                      />
-                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                        <span className={styles.providerName}>{agent.name}</span>
-                        <span className={styles.providerSub}>
-                          {rowProg && rowBusy
-                            ? progressShortStatus(rowProg)
-                            : agent.enabled
-                              ? agent.defaultModel || "Provider default"
-                              : "Disabled"}
-                        </span>
-                      </div>
-                    </div>
-                    {!agent.enabled && !rowBusy && (
-                      <span className={ui.badge} data-tone="closed">
-                        Off
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            visibleNodes.map((node) => {
+              const isOnline = node.status === "online";
+              const nodeEntries = getAgentsForNode(node.id, agentsByNode, agents, defaultOnlineId);
+              const nodeConfigured = nodeEntries.filter((a) => a.configured);
+              const filteredConfigured =
+                normalizedQuery &&
+                !node.name.toLowerCase().includes(normalizedQuery) &&
+                !node.os.toLowerCase().includes(normalizedQuery) &&
+                !node.arch.toLowerCase().includes(normalizedQuery)
+                  ? nodeConfigured.filter(
+                      (a) =>
+                        a.name.toLowerCase().includes(normalizedQuery) ||
+                        a.id.toLowerCase().includes(normalizedQuery),
+                    )
+                  : nodeConfigured;
+              const nodeInFlight = Object.values(agentProgress).filter(
+                (p) =>
+                  (p.nodeId === node.id || (!p.nodeId && node.id === defaultOnlineId)) &&
+                  isProgressInFlight(p),
+              );
+              const nodeUnconfiguredInFlight = nodeInFlight.filter(
+                (p) => !nodeConfigured.some((a) => a.id === p.agentId),
+              );
+              const isLoading = Boolean(loadingAgentsByNode[node.id] && !agentsByNode[node.id]);
+              const isCollapsed = normalizedQuery ? false : (collapsedNodes[node.id] ?? !isOnline);
+              const isActiveMachine =
+                (selection.kind === "agent" || selection.kind === "machine") &&
+                selection.nodeId === node.id;
+              const isMachineRowSelected =
+                selection.kind === "machine" && selection.nodeId === node.id;
 
-              {unconfiguredInFlightEntries.map((prog) => {
-                const catalogEntry = agents.find((a) => a.id === prog.agentId);
-                return (
-                  <button
-                    key={`installing-${prog.agentId}`}
-                    type="button"
-                    className={styles.providerRow}
-                    onClick={() => setCatalogOpen(true)}
-                  >
-                    <div className={styles.providerRowLeft}>
+              return (
+                <div
+                  key={node.id}
+                  className={styles.machineGroup}
+                  data-active={isActiveMachine ? "true" : "false"}
+                  data-offline={!isOnline ? "true" : "false"}
+                >
+                  <div className={styles.machineGroupHeader} data-selected={isMachineRowSelected}>
+                    <button
+                      type="button"
+                      className={styles.machineHeaderBtn}
+                      aria-expanded={!isCollapsed}
+                      onClick={() => toggleNodeCollapsed(node)}
+                    >
+                      <span className={styles.machineChevron}>
+                        {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      </span>
                       <span
-                        className={styles.statusDot}
-                        data-status={prog.stage === "queued" ? "queued" : "busy"}
+                        className={styles.machineBeacon}
+                        data-state={getMachineBeaconState(node)}
                       />
-                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                        <span className={styles.providerName}>
-                          {catalogEntry?.name ?? prog.agentId}
+                      <span className={styles.machineName} title={node.name}>
+                        {node.name}
+                      </span>
+                      {isLocalMachine(node) && <span className={styles.machineRoleTag}>Local</span>}
+                    </button>
+
+                    <div className={styles.machineHeaderMeta}>
+                      {nodeInFlight.length > 0 ? (
+                        <span
+                          className={styles.machineBusyPill}
+                          title={`${nodeInFlight.length} provider setup in progress`}
+                        >
+                          {nodeInFlight.length}
                         </span>
-                        <span className={styles.providerSub}>{progressShortStatus(prog)}</span>
-                      </div>
+                      ) : !isOnline ? (
+                        <span className={styles.machineCount}>
+                          {node.status === "draining" ? "Draining" : "Offline"}
+                        </span>
+                      ) : (
+                        <span className={styles.machineCount}>{nodeConfigured.length}</span>
+                      )}
+                      {isOnline && (
+                        <button
+                          type="button"
+                          className={styles.machineAddBtn}
+                          data-prominent={
+                            isActiveMachine || nodeConfigured.length === 0 ? "true" : "false"
+                          }
+                          title={`Add provider to ${node.name}`}
+                          aria-label={`Add provider to ${node.name}`}
+                          onClick={() => openCatalogForNode(node.id)}
+                        >
+                          <Plus size={12} />
+                        </button>
+                      )}
                     </div>
-                  </button>
-                );
-              })}
-            </>
+                  </div>
+
+                  {!isCollapsed && (
+                    <div className={styles.machineGroupBody}>
+                      {!isOnline ? (
+                        <button
+                          type="button"
+                          className={styles.machineEmptyRow}
+                          data-selected={isMachineRowSelected}
+                          onClick={() => selectMachine(node.id)}
+                        >
+                          <span>
+                            {node.status === "draining"
+                              ? "Draining active tasks"
+                              : "Machine offline"}
+                          </span>
+                          <span className={styles.machineEmptyHint}>Status</span>
+                        </button>
+                      ) : isLoading &&
+                        filteredConfigured.length === 0 &&
+                        nodeUnconfiguredInFlight.length === 0 ? (
+                        <div className={styles.machineLoadingRow}>Loading providers...</div>
+                      ) : filteredConfigured.length === 0 &&
+                        nodeUnconfiguredInFlight.length === 0 ? (
+                        <button
+                          type="button"
+                          className={styles.machineEmptyRow}
+                          data-selected={isMachineRowSelected}
+                          onClick={() => selectMachine(node.id)}
+                        >
+                          <span>No providers yet</span>
+                        </button>
+                      ) : (
+                        <>
+                          {filteredConfigured.map((agent) =>
+                            renderProviderRow(node.id, agent, true),
+                          )}
+                          {nodeUnconfiguredInFlight.map((prog) => {
+                            const catalogEntry = nodeEntries.find((a) => a.id === prog.agentId);
+                            return (
+                              <button
+                                key={`${node.id}::installing-${prog.agentId}`}
+                                type="button"
+                                className={styles.providerRow}
+                                data-indented="true"
+                                onClick={() => openCatalogForNode(node.id)}
+                              >
+                                <div className={styles.providerRowLeft}>
+                                  <span
+                                    className={styles.statusDot}
+                                    data-status={prog.stage === "queued" ? "queued" : "busy"}
+                                  />
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    <span className={styles.providerName}>
+                                      {catalogEntry?.name ?? prog.agentId}
+                                    </span>
+                                    <span className={styles.providerSub}>
+                                      {progressShortStatus(prog)}
+                                    </span>
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
 
@@ -2009,9 +2509,10 @@ export function ProvidersView() {
           <button
             type="button"
             className={styles.providerRow}
-            data-selected={selectedId === "defaults"}
+            data-selected={selection.kind === "defaults"}
             onClick={() => {
-              setSelectedId("defaults");
+              userNavigatedRef.current = true;
+              setSelection({ kind: "defaults" });
               setMobileShowDetail(true);
             }}
           >
@@ -2019,6 +2520,7 @@ export function ProvidersView() {
               <SlidersHorizontal size={14} color="var(--text-secondary)" />
               <span className={styles.providerName}>Defaults</span>
             </div>
+            {isMultiMachine && <span className={styles.footerScopeTag}>Global</span>}
           </button>
         </div>
       </aside>
@@ -2033,6 +2535,9 @@ export function ProvidersView() {
             <ArrowLeft size={14} />
             <span>All providers</span>
           </button>
+          {isMultiMachine && activeNode && selection.kind !== "defaults" && (
+            <span className={styles.mobileBackMachine}>{activeNode.name}</span>
+          )}
         </div>
         {!catalogOpen && backgroundProgressEntries.length > 0 && (
           <div className={styles.detailInner} style={{ marginBottom: 18, gap: 10 }}>
@@ -2040,56 +2545,130 @@ export function ProvidersView() {
               <SetupProgressCard
                 key={agentProgressKey(prog.nodeId ?? activeNodeId, prog.agentId)}
                 progress={prog}
-                onCancel={() => void cancelAgentSetup(prog.agentId, activeNodeId)}
-                onRetry={() => void startAgentSetup(prog.agentId, activeNodeId)}
-                onDismiss={() => clearAgentProgress(prog.agentId, activeNodeId)}
-                onConfigureProxy={openMachineProxySettings}
+                onCancel={() => void cancelAgentSetup(prog.agentId, prog.nodeId ?? activeNodeId)}
+                onRetry={() => void startAgentSetup(prog.agentId, prog.nodeId ?? activeNodeId)}
+                onDismiss={() => clearAgentProgress(prog.agentId, prog.nodeId ?? activeNodeId)}
+                onConfigureProxy={() => openMachineSettings(prog.nodeId ?? activeNodeId)}
               />
             ))}
           </div>
         )}
-        {selectedAgent ? (
+        {selection.kind === "agent" && selectedAgent ? (
           <ProviderDetailPane
-            key={selectedAgent.id}
+            key={`${selection.nodeId}::${selection.agentId}`}
             agent={selectedAgent}
-            nodeId={activeNodeId}
+            nodeId={selection.nodeId}
+            node={activeNode}
+            showMachineContext={isMultiMachine}
             onRemoved={() => {
-              setSelectedId("defaults");
+              setSelection({ kind: "machine", nodeId: selection.nodeId });
               setMobileShowDetail(false);
             }}
-            onConfigureProxy={openMachineProxySettings}
+            onConfigureProxy={() => openMachineSettings(selection.nodeId)}
           />
-        ) : configuredAgents.length === 0 ? (
-          <div className={styles.detailInner}>
-            <div
-              className={styles.sectionCard}
-              style={{ padding: 32, alignItems: "center", textAlign: "center" }}
-            >
-              <Bot size={30} color="var(--brand-gold)" />
-              <strong style={{ fontSize: 16 }}>Add your first coding agent provider</strong>
-              <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 460 }}>
-                Connect Claude Code, Codex, Google Antigravity, Gemini CLI, OpenCode, or Cursor from
-                the official ACP Registry. {BRAND.name} discovers each agent&apos;s authentication
-                methods, models, and session options automatically.
-              </span>
-              <div className={ui.row} style={{ marginTop: 6 }}>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnPrimary}`}
-                  onClick={() => setCatalogOpen(true)}
-                >
-                  <Plus size={14} /> Browse ACP Registry
-                </button>
+        ) : selection.kind === "machine" && activeNode ? (
+          activeNode.status !== "online" ? (
+            <div className={styles.detailInner}>
+              <div className={styles.machineStateCard}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <span
+                    className={styles.machineBeacon}
+                    data-state={getMachineBeaconState(activeNode)}
+                  />
+                  <strong style={{ fontSize: 17 }}>{activeNode.name}</strong>
+                  <span
+                    className={ui.badge}
+                    data-tone={
+                      activeNode.status === "draining"
+                        ? "decision"
+                        : activeNode.lastError || activeNode.status === "incompatible"
+                          ? "failed"
+                          : "closed"
+                    }
+                  >
+                    {activeNode.status === "draining"
+                      ? "Draining"
+                      : activeNode.status === "incompatible"
+                        ? "Incompatible"
+                        : "Offline"}
+                  </span>
+                </div>
+                <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  {activeNode.os} · {activeNode.arch}
+                </span>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 480 }}>
+                  Providers are installed and authenticated directly on each machine. Reconnect{" "}
+                  <strong>{activeNode.name}</strong> to install, probe, or update its coding agents.
+                </span>
+                {activeNode.lastError && (
+                  <span style={{ fontSize: 12, color: "var(--status-failed)", maxWidth: 480 }}>
+                    {activeNode.lastError}
+                  </span>
+                )}
+                <div className={ui.row} style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    onClick={() => openMachineSettings(activeNode.id)}
+                  >
+                    <Server size={13} /> Open Machines
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          ) : (
+            <div className={styles.detailInner}>
+              <div className={styles.machineStateCard}>
+                <Bot size={28} color="var(--brand-gold)" />
+                <strong style={{ fontSize: 16.5 }}>
+                  {totalConfiguredAcrossFleet === 0
+                    ? "Add your first coding agent provider"
+                    : `No providers on ${activeNode.name}`}
+                </strong>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 460 }}>
+                  {totalConfiguredAcrossFleet === 0
+                    ? `Connect Claude Code, Codex, Google Antigravity, Gemini CLI, OpenCode, or Cursor from the official ACP Registry. ${BRAND.name} discovers each agent's authentication methods, models, and session options automatically.`
+                    : `Each machine maintains its own local agent runtimes and credentials. Add providers to ${activeNode.name} to run tasks on it.`}
+                </span>
+                {isMultiMachine && (
+                  <div className={styles.emptyMachineMeta}>
+                    <span className={styles.detailMachineLabel}>
+                      <Server size={12} />
+                      <strong>{activeNode.name}</strong>
+                      <span className={styles.detailMachineArch}>
+                        {activeNode.os} · {activeNode.arch}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className={styles.detailProxyLink}
+                      onClick={() => openMachineSettings(activeNode.id)}
+                    >
+                      <Network size={11} />
+                      <span>{nodeProxyLabel(activeNode)}</span>
+                    </button>
+                  </div>
+                )}
+                <div className={ui.row} style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    onClick={() => openCatalogForNode(activeNode.id)}
+                  >
+                    <Plus size={14} />
+                    {isMultiMachine ? `Add to ${activeNode.name}` : "Browse ACP Registry"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )
         ) : (
           <form className={styles.detailInner} onSubmit={saveDefaults}>
             <div>
               <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>Defaults</h2>
               <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                Fallback lead provider and model for new tasks. Manage Hub bearer authentication in
-                Settings &rsaquo; Preferences.
+                Global fallback lead provider and model for new tasks across all machines. Manage
+                Hub bearer authentication in Settings &rsaquo; General.
               </span>
             </div>
 
@@ -2098,13 +2677,13 @@ export function ProvidersView() {
                 <span className={styles.settingTitle}>Default Lead Provider</span>
                 <VaelSelect
                   value={leadAgent}
-                  disabled={enabledConfiguredAgents.length === 0}
+                  disabled={allEnabledConfiguredAgents.length === 0}
                   onChange={(nextId) => {
                     setLeadAgent(nextId);
-                    const entry = enabledConfiguredAgents.find((a) => a.id === nextId);
+                    const entry = allEnabledConfiguredAgents.find((a) => a.id === nextId);
                     setLeadModel(entry?.defaultModel ?? entry?.models[0] ?? "default");
                   }}
-                  options={enabledConfiguredAgents.map((a) => ({
+                  options={allEnabledConfiguredAgents.map((a) => ({
                     value: a.id,
                     label: a.name,
                     badge: a.defaultModel ?? undefined,
@@ -2134,7 +2713,7 @@ export function ProvidersView() {
                 <button
                   type="submit"
                   className={`${ui.btn} ${ui.btnPrimary}`}
-                  disabled={savingDefaults || enabledConfiguredAgents.length === 0}
+                  disabled={savingDefaults || allEnabledConfiguredAgents.length === 0}
                 >
                   <Check size={14} /> {savingDefaults ? "Saving..." : "Save Defaults"}
                 </button>
@@ -2147,14 +2726,13 @@ export function ProvidersView() {
       <RegistryCatalogDialog
         open={catalogOpen}
         onOpenChange={setCatalogOpen}
-        agents={agents}
-        nodeId={activeNodeId}
-        activeNode={activeNode}
-        onSelectConfigured={(id) => {
-          setSelectedId(id);
-          setMobileShowDetail(true);
+        onlineNodes={onlineNodes}
+        targetNodeId={catalogTargetNodeId || activeOnlineNodeId}
+        onChangeTargetNodeId={(nextId) => setCatalogTargetNodeId(nextId)}
+        onSelectConfigured={(nodeId, id) => {
+          selectAgent(nodeId, id);
         }}
-        onConfigureProxy={openMachineProxySettings}
+        onConfigureProxy={(nodeId) => openMachineSettings(nodeId)}
       />
     </div>
   );
