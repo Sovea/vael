@@ -69,6 +69,7 @@ import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
 import { VaelHttpClient } from "./client.js";
 import {
   assertPostRestartHealth,
+  classifyLiveListenerBackend,
   cleanupManagedService,
   evaluateDaemonReadiness,
   evaluateNodeServerReadiness,
@@ -1544,24 +1545,30 @@ function createProgram(): Command {
           fetchNodeServerHealth(port),
           cfg?.controlToken ? fetchNodeServerControlStatus(port, cfg.controlToken) : null,
         ]);
-        const effectiveRunning = status.running || Boolean(liveHealth?.ok);
+        const classification = classifyLiveListenerBackend({
+          status,
+          liveHealth,
+          expectedNodeId: nodeId,
+        });
+        const effectiveRunning = classification.effectiveRunning;
         const effectivePid = status.pid ?? liveHealth?.pid ?? null;
         const appVersion = liveHealth?.appVersion ?? null;
         const versionMismatch = Boolean(
           appVersion &&
             appVersion.replace(/^v/i, "") !== runtimeMeta.currentVersion.replace(/^v/i, ""),
         );
-        const orphanedListener = !status.running && Boolean(liveHealth?.ok);
+        const orphanedListener = classification.orphanedListener;
         printOutput(
           {
             running: effectiveRunning,
             mode: "serve",
-            backend: orphanedListener ? "orphaned" : status.backend,
+            backend: classification.backend,
             pid: effectivePid,
             appVersion,
             cliVersion: runtimeMeta.currentVersion,
             versionMismatch,
             orphanedListener,
+            ...(classification.ownershipUnverified ? { ownershipUnverified: true } : {}),
             autostart: status.autostart,
             configured: Boolean(cfg),
             nodeId,
@@ -1579,8 +1586,13 @@ function createProgram(): Command {
           },
           () => {
             if (effectiveRunning) {
+              const backendLabel = orphanedListener
+                ? "untracked/orphaned"
+                : classification.ownershipUnverified
+                  ? `${classification.backend}, ownership unverified`
+                  : classification.backend;
               console.log(
-                `${BRAND.nodeBin} server is running (${orphanedListener ? "untracked/orphaned" : status.backend}, pid=${effectivePid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+                `${BRAND.nodeBin} server is running (${backendLabel}, pid=${effectivePid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
               );
               if (appVersion) {
                 console.log(

@@ -14,10 +14,13 @@ import {
   getManagedStatus,
   type InstalledCliExecFn,
   launchdPlistFilePath,
+  listWindowsProcesses,
   type ManagedServiceSpec,
   matchWindowsManagedProcess,
   parseWindowsProcessListJson,
+  parseWindowsProcessListJsonStrict,
   parseWindowsTasklistCsv,
+  parseWindowsTaskStateOutput,
   renderLaunchdPlist,
   renderSystemdUserUnit,
   renderWindowsTaskLauncherScript,
@@ -1301,5 +1304,354 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       { pid: 4200, name: "node.exe", commandLine: null },
       { pid: 912, name: "svchost.exe", commandLine: null },
     ]);
+  });
+
+  it("falls back through CIM -> tasklist.exe -> .NET System.Diagnostics.Process and rejects invalid outputs", async () => {
+    const dataDir = path.join(tmpRoot, "win-enum-chain");
+    await mkdir(dataDir, { recursive: true });
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => 4200,
+      clearPid: async () => {},
+      platform: "win32",
+    };
+
+    // 1. CIM fails (Access denied) -> tasklist.exe succeeds
+    const calls1: string[] = [];
+    const snap1 = await listWindowsProcesses(spec, [4200], {
+      execProcessQuery: async (cmd, args) => {
+        calls1.push(`${cmd}:${args[args.length - 1]}`);
+        if (cmd === "powershell.exe" && args.join(" ").includes("Get-CimInstance")) {
+          throw new Error("Access denied");
+        }
+        if (cmd === "tasklist.exe") {
+          return {
+            stdout:
+              '"System","4","Services","0","120 K"\r\n"svchost.exe","912","Services","0","12,400 K"\r\n',
+            stderr: "",
+          };
+        }
+        throw new Error("unexpected call");
+      },
+    });
+    expect(snap1.available).toBe(true);
+    expect(snap1.source).toBe("tasklist");
+    expect(snap1.processes.map((p) => p.pid)).toEqual([4, 912]);
+    expect(calls1.length).toBe(2);
+
+    // 2. CIM fails AND tasklist.exe fails (Access denied) -> .NET GetProcesses() succeeds (ignoring PID 0 Idle)
+    const snap2 = await listWindowsProcesses(spec, [4200], {
+      execProcessQuery: async (cmd, args) => {
+        if (cmd === "tasklist.exe") throw new Error("ERROR: Access is denied.");
+        if (args.join(" ").includes("Get-CimInstance")) throw new Error("Access denied");
+        if (args.join(" ").includes("System.Diagnostics.Process")) {
+          return {
+            stdout: JSON.stringify([
+              { ProcessId: 0, Name: "Idle.exe" },
+              { ProcessId: 4, Name: "System.exe" },
+              { ProcessId: 1200, Name: "explorer.exe" },
+            ]),
+            stderr: "",
+          };
+        }
+        throw new Error("unexpected");
+      },
+    });
+    expect(snap2.available).toBe(true);
+    expect(snap2.source).toBe("dotnet");
+    expect(snap2.processes).toEqual([
+      { pid: 4, name: "System.exe", commandLine: null },
+      { pid: 1200, name: "explorer.exe", commandLine: null },
+    ]);
+
+    // 3. Invalid / incomplete outputs across all 3 tiers -> treated as unavailable (not empty!)
+    const snap3 = await listWindowsProcesses(spec, [4200], {
+      execProcessQuery: async (cmd, args) => {
+        if (cmd === "tasklist.exe") return { stdout: "ERROR: Access is denied.\r\n", stderr: "" };
+        if (args.join(" ").includes("Get-CimInstance")) {
+          return { stdout: "", stderr: "Get-CimInstance : Access denied" };
+        }
+        return { stdout: '{"broken": true}', stderr: "" };
+      },
+    });
+    expect(snap3).toEqual({ available: false, processes: [], source: "none" });
+
+    // Strict JSON parser rejects malformed / non-process JSON while accepting valid rows
+    expect(parseWindowsProcessListJsonStrict("null")).toBeNull();
+    expect(parseWindowsProcessListJsonStrict('{"foo":"bar"}')).toBeNull();
+    expect(parseWindowsProcessListJsonStrict("not-json")).toBeNull();
+    expect(
+      parseWindowsProcessListJsonStrict(
+        JSON.stringify([
+          { ProcessId: 0, Name: "Idle" },
+          { ProcessId: 88, Name: "svchost.exe" },
+        ]),
+      ),
+    ).toEqual([{ pid: 88, name: "svchost.exe", commandLine: null }]);
+  });
+
+  it("reconciles stale EPERM PID and unrelated PID reuse via .NET GetProcesses() when CIM and tasklist fail", async () => {
+    const dataDir = path.join(tmpRoot, "win-dotnet-reconcile");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    let clearCount = 0;
+    const terminated: number[] = [];
+    let dotnetProcesses: Array<{ ProcessId: number; Name: string }> = [
+      { ProcessId: 4, Name: "System.exe" },
+      { ProcessId: 912, Name: "svchost.exe" },
+    ];
+    let nextPid = 9000;
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        clearCount += 1;
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const execProcessQuery = async (cmd: string, args: string[]) => {
+      if (cmd === "tasklist.exe") throw new Error("Access is denied");
+      if (args.join(" ").includes("Get-CimInstance")) throw new Error("Access denied");
+      if (args.join(" ").includes("System.Diagnostics.Process")) {
+        return { stdout: JSON.stringify(dotnetProcesses), stderr: "" };
+      }
+      throw new Error(`Unexpected query: ${cmd}`);
+    };
+
+    const winDeps = {
+      execSchtasks: async (args: string[]) => {
+        if (args[0] === "/Query") return { stdout: "Status: Ready\r\n", stderr: "" };
+        if (args[0] === "/Run") {
+          nextPid += 1;
+          trackedPid = nextPid;
+          dotnetProcesses = [...dotnetProcesses, { ProcessId: nextPid, Name: "node.exe" }];
+        }
+        return { stdout: "SUCCESS", stderr: "" };
+      },
+      execProcessQuery,
+      probeLiveness: (pid: number) => {
+        if (pid === 4200 || pid === 912) return "permission_denied" as const;
+        return dotnetProcesses.some((p) => p.ProcessId === pid)
+          ? ("alive" as const)
+          : ("dead" as const);
+      },
+      sleep: async (ms: number) => {
+        fakeNow += ms;
+      },
+      now: () => fakeNow,
+      stopGracefully: async () => false,
+      probeControlStatus: async () => null,
+      terminatePid: async (pid: number) => {
+        terminated.push(pid);
+      },
+    };
+
+    // Case 1: Stale PID 4200 absent in .NET GetProcesses() -> auto-cleared and restart succeeds
+    const res1 = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => trackedPid === 9001,
+    });
+    expect(res1.ready).toBe(true);
+    expect(res1.pid).toBe(9001);
+    expect(clearCount).toBeGreaterThanOrEqual(1);
+    expect(terminated).toEqual([]);
+
+    // Case 2: Tracked PID 912 reused by unrelated svchost.exe -> cleared without killing 912
+    trackedPid = 912;
+    const res2 = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => trackedPid === 9002,
+    });
+    expect(res2.ready).toBe(true);
+    expect(res2.pid).toBe(9002);
+    expect(terminated).toEqual([]);
+  });
+
+  it("never terminates an existing node.exe based on executable name alone when CIM and IPC are unavailable", async () => {
+    const dataDir = path.join(tmpRoot, "win-dotnet-unverified-node");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    const terminated: number[] = [];
+    let runCalled = false;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const execProcessQuery = async (cmd: string, args: string[]) => {
+      if (cmd === "tasklist.exe") throw new Error("Access denied");
+      if (args.join(" ").includes("Get-CimInstance")) throw new Error("Access denied");
+      if (args.join(" ").includes("System.Diagnostics.Process")) {
+        return {
+          stdout: JSON.stringify([{ ProcessId: 4200, Name: "node.exe" }]),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected query: ${cmd}`);
+    };
+
+    // Even when probeLiveness returns "alive", .NET fallback lacks CommandLine so ownership cannot be confirmed
+    await expect(
+      restartManagedProcess(spec, {
+        windowsTaskDeps: {
+          execSchtasks: async (args) => {
+            if (args[0] === "/Run") runCalled = true;
+            return { stdout: "Status: Ready\r\n", stderr: "" };
+          },
+          execProcessQuery,
+          probeLiveness: () => "alive",
+          stopGracefully: async () => false,
+          probeControlStatus: async () => null,
+          terminatePid: async (pid) => {
+            terminated.push(pid);
+          },
+        },
+      }),
+    ).rejects.toThrow(/Unable to verify ownership of existing node process \(pid=4200\)/);
+
+    expect(terminated).toEqual([]);
+    expect(runCalled).toBe(false);
+    expect(trackedPid).toBe(4200);
+  });
+
+  it("reports windows-task backend as running when Task Scheduler confirms Running despite restricted process enumeration", async () => {
+    const dataDir = path.join(tmpRoot, "win-restricted-status");
+    await mkdir(dataDir, { recursive: true });
+
+    const trackedPid = 4200;
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {},
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    // Subcase 1: schtasks outputs localized/padded status or falls back to Get-ScheduledTask -> Running
+    expect(parseWindowsTaskStateOutput("状态：  运行中   \r\n")).toBe("running");
+    expect(parseWindowsTaskStateOutput("Status:   Running   \r\n")).toBe("running");
+    expect(parseWindowsTaskStateOutput("Status:   Ready   \r\n")).toBe("stopped");
+
+    const statusViaPsFallback = await getManagedStatus(spec, {
+      windowsTaskDeps: {
+        execSchtasks: async () => ({
+          // Simulates garbled/unrecognized OEM schtasks output
+          stdout: "????: ????\r\n",
+          stderr: "",
+        }),
+        execProcessQuery: async (_cmd, args) => {
+          const joined = args.join(" ");
+          if (joined.includes("Get-ScheduledTask")) {
+            return { stdout: "Running\r\n", stderr: "" };
+          }
+          throw new Error("Access denied");
+        },
+        probeLiveness: () => "permission_denied",
+        probeControlStatus: async () => null,
+      },
+    });
+
+    expect(statusViaPsFallback.running).toBe(true);
+    expect(statusViaPsFallback.backend).toBe("windows-task");
+    expect(statusViaPsFallback.pid).toBe(4200);
+    expect(statusViaPsFallback.taskRunning).toBe(true);
+    expect(statusViaPsFallback.ownershipUnverified).toBe(true);
+    expect(statusViaPsFallback.unverifiedPid).toBe(4200);
+
+    // Subcase 2: Both schtasks and Get-ScheduledTask are denied, and process enumeration is denied
+    const statusAllRestricted = await getManagedStatus(spec, {
+      windowsTaskDeps: {
+        execSchtasks: async () => {
+          throw new Error("Access is denied");
+        },
+        execProcessQuery: async () => {
+          throw new Error("Access is denied");
+        },
+        probeLiveness: () => "permission_denied",
+        probeControlStatus: async () => null,
+      },
+    });
+
+    expect(statusAllRestricted.running).toBe(false);
+    expect(statusAllRestricted.backend).toBe("windows-task");
+    expect(statusAllRestricted.serviceInstalled).toBe(true);
+    expect(statusAllRestricted.taskRunning).toBeNull();
+    expect(statusAllRestricted.ownershipUnverified).toBe(true);
+    expect(statusAllRestricted.unverifiedPid).toBe(4200);
   });
 });

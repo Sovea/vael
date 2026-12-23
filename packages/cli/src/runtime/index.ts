@@ -46,24 +46,30 @@ export {
 export {
   decodeWindowsTaskXml,
   encodeWindowsTaskXml,
+  listWindowsProcesses,
   matchWindowsManagedProcess,
   parseWindowsProcessListJson,
+  parseWindowsProcessListJsonStrict,
   parseWindowsTasklistCsv,
+  parseWindowsTaskStateOutput,
   renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
   resolveCurrentWindowsUserId,
   resolveWscriptExecutable,
+  type WindowsTaskQueryState,
   windowsTaskBackend,
   windowsTaskLauncherFilePath,
   windowsTaskXmlFilePath,
 } from "./backends/windows-task.js";
 export {
   assertPostRestartHealth,
+  classifyLiveListenerBackend,
   type DaemonHealthPayload,
   evaluateDaemonReadiness,
   evaluateNodeServerReadiness,
   fetchDaemonHealth,
   fetchNodeServerHealth,
+  type LiveListenerClassification,
   type NodeServerHealthPayload,
   type ReadinessEvaluation,
 } from "./health.js";
@@ -376,6 +382,11 @@ export async function getManagedStatus(
       autostart: res.autostart,
       logPath: spec.logPath,
       lingerWarning: res.lingerWarning,
+      ...(res.ownershipUnverified !== undefined
+        ? { ownershipUnverified: res.ownershipUnverified }
+        : {}),
+      ...(res.unverifiedPid !== undefined ? { unverifiedPid: res.unverifiedPid } : {}),
+      ...(res.taskRunning !== undefined ? { taskRunning: res.taskRunning } : {}),
     };
   }
 

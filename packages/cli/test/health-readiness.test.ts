@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertPostRestartHealth,
+  classifyLiveListenerBackend,
   evaluateDaemonReadiness,
   evaluateNodeServerReadiness,
   fetchNodeServerHealth,
@@ -175,6 +176,92 @@ describe("health & post-upgrade readiness verification", () => {
       appVersion: "0.1.0-beta.9",
       paired: true,
       connected: true,
+    });
+  });
+
+  it("distinguishes managed services with restricted verification from truly orphaned listeners", () => {
+    // 1. Task Scheduler confirms Running while process ownership is unverified -> windows-task, NOT orphaned
+    expect(
+      classifyLiveListenerBackend({
+        status: {
+          running: true,
+          backend: "windows-task",
+          serviceInstalled: true,
+          ownershipUnverified: true,
+          unverifiedPid: 4200,
+          taskRunning: true,
+        },
+        liveHealth: { ok: true, pid: 4200, nodeId: "node_win" },
+        expectedNodeId: "node_win",
+      }),
+    ).toEqual({
+      effectiveRunning: true,
+      backend: "windows-task",
+      orphanedListener: false,
+      ownershipUnverified: true,
+    });
+
+    // 2. Both Task Scheduler query and process enumeration restricted, but /health PID & nodeId match tracked unverified PID -> windows-task, NOT orphaned
+    expect(
+      classifyLiveListenerBackend({
+        status: {
+          running: false,
+          backend: "windows-task",
+          serviceInstalled: true,
+          ownershipUnverified: true,
+          unverifiedPid: 4200,
+          taskRunning: null,
+        },
+        liveHealth: { ok: true, pid: 4200, nodeId: "node_win" },
+        expectedNodeId: "node_win",
+      }),
+    ).toEqual({
+      effectiveRunning: true,
+      backend: "windows-task",
+      orphanedListener: false,
+      ownershipUnverified: true,
+    });
+
+    // 3. Task Scheduler explicitly confirms stopped (Ready) while an old process still answers /health -> truly orphaned
+    expect(
+      classifyLiveListenerBackend({
+        status: {
+          running: false,
+          backend: "windows-task",
+          serviceInstalled: true,
+          ownershipUnverified: true,
+          unverifiedPid: 4200,
+          taskRunning: false,
+        },
+        liveHealth: { ok: true, pid: 4200, nodeId: "node_win" },
+        expectedNodeId: "node_win",
+      }),
+    ).toEqual({
+      effectiveRunning: true,
+      backend: "orphaned",
+      orphanedListener: true,
+      ownershipUnverified: false,
+    });
+
+    // 4. Different PID responding on /health than tracked unverified PID -> truly orphaned
+    expect(
+      classifyLiveListenerBackend({
+        status: {
+          running: false,
+          backend: "windows-task",
+          serviceInstalled: true,
+          ownershipUnverified: true,
+          unverifiedPid: 4200,
+          taskRunning: null,
+        },
+        liveHealth: { ok: true, pid: 9999, nodeId: "node_win" },
+        expectedNodeId: "node_win",
+      }),
+    ).toEqual({
+      effectiveRunning: true,
+      backend: "orphaned",
+      orphanedListener: true,
+      ownershipUnverified: false,
     });
   });
 });

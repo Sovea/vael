@@ -13,6 +13,8 @@ export interface WindowsProcessSnapshot {
   /** Whether process enumeration succeeded. When `false`, callers stay conservative. */
   available: boolean;
   processes: WindowsProcessInfo[];
+  /** Which Windows enumeration backend produced this snapshot. */
+  source?: "cim" | "tasklist" | "dotnet" | "none";
 }
 
 export interface ManagedServiceSpec {
@@ -53,6 +55,12 @@ export interface ManagedStatusResult {
   autostart: boolean;
   logPath: string;
   lingerWarning: string | null;
+  /** True when a tracked PID could not be verified via process enumeration/IPC due to restricted permissions. */
+  ownershipUnverified?: boolean;
+  /** Tracked PID whose ownership could not be verified due to restricted permissions. */
+  unverifiedPid?: number | null;
+  /** Independent Task Scheduler running state on Windows (`null` when unavailable or non-Windows). */
+  taskRunning?: boolean | null;
 }
 
 export interface BackendStartOutcome {
@@ -69,6 +77,9 @@ export interface BackendStatusOutcome {
   serviceFilePath: string | null;
   autostart: boolean;
   lingerWarning: string | null;
+  ownershipUnverified?: boolean;
+  unverifiedPid?: number | null;
+  taskRunning?: boolean | null;
 }
 
 export interface LaunchdControlDeps {
@@ -99,6 +110,11 @@ export interface WindowsTaskDeps {
     spec: ManagedServiceSpec,
     pidsOfInterest: readonly number[],
   ) => Promise<WindowsProcessSnapshot>;
+  /** Optional command executor override for Windows process/task queries (CIM, tasklist, .NET, Get-ScheduledTask). */
+  execProcessQuery?: (
+    command: string,
+    args: string[],
+  ) => Promise<{ stdout: string; stderr: string }>;
   /** Legacy test hook: returns PIDs of orphaned managed Windows processes. */
   findOrphanPids?: (spec: ManagedServiceSpec) => Promise<number[]>;
   /** Terminates a surviving process tree (defaults to `terminateProcessTree`). */

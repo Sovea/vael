@@ -1,3 +1,5 @@
+import type { ManagedStatusResult, RuntimeBackend } from "./types.js";
+
 export interface NodeServerHealthPayload {
   ok: boolean;
   mode?: string;
@@ -184,4 +186,83 @@ export function assertPostRestartHealth(options: {
       `Failed to start ${options.serviceLabel}${verHint}: the replacement process is not running (possible port conflict or startup crash). Inspect logs at: ${options.logPath}`,
     );
   }
+}
+
+export interface LiveListenerClassification {
+  effectiveRunning: boolean;
+  backend: RuntimeBackend | "orphaned" | "none";
+  orphanedListener: boolean;
+  ownershipUnverified: boolean;
+}
+
+/**
+ * Distinguishes a genuinely orphaned HTTP listener from a managed service whose process
+ * ownership could not be verified due to restricted OS permissions:
+ * - When the managed backend already reports `running: true` (e.g. Task Scheduler confirms
+ *   the managed task is Running), always preserve the managed backend name.
+ * - When `status.running` is `false` while `/health` responds, check whether the installed
+ *   service only failed verification due to restricted permissions (`taskRunning !== false`
+ *   and `liveHealth.pid === status.unverifiedPid` with matching `nodeId`). Only classify as
+ *   `"orphaned"` when the service is confirmed stopped/uninstalled or the listener PID/identity
+ *   does not match the tracked managed process.
+ */
+export function classifyLiveListenerBackend(options: {
+  status: Pick<
+    ManagedStatusResult,
+    | "running"
+    | "backend"
+    | "serviceInstalled"
+    | "ownershipUnverified"
+    | "unverifiedPid"
+    | "taskRunning"
+  >;
+  liveHealth: Pick<NodeServerHealthPayload, "ok" | "pid" | "nodeId"> | null;
+  expectedNodeId?: string | null;
+}): LiveListenerClassification {
+  const { status, liveHealth, expectedNodeId } = options;
+  const healthOk = Boolean(liveHealth?.ok);
+
+  if (status.running) {
+    return {
+      effectiveRunning: true,
+      backend: status.backend,
+      orphanedListener: false,
+      ownershipUnverified: Boolean(status.ownershipUnverified),
+    };
+  }
+
+  if (healthOk && liveHealth) {
+    const matchesTrackedUnverified =
+      status.serviceInstalled &&
+      status.backend !== "none" &&
+      status.taskRunning !== false &&
+      status.ownershipUnverified === true &&
+      status.unverifiedPid !== null &&
+      status.unverifiedPid !== undefined &&
+      liveHealth.pid === status.unverifiedPid &&
+      (!expectedNodeId || !liveHealth.nodeId || liveHealth.nodeId === expectedNodeId);
+
+    if (matchesTrackedUnverified) {
+      return {
+        effectiveRunning: true,
+        backend: status.backend,
+        orphanedListener: false,
+        ownershipUnverified: true,
+      };
+    }
+
+    return {
+      effectiveRunning: true,
+      backend: "orphaned",
+      orphanedListener: true,
+      ownershipUnverified: false,
+    };
+  }
+
+  return {
+    effectiveRunning: false,
+    backend: status.backend,
+    orphanedListener: false,
+    ownershipUnverified: Boolean(status.ownershipUnverified),
+  };
 }

@@ -224,21 +224,106 @@ async function readTaskXmlAutostart(xmlPath: string): Promise<boolean> {
   }
 }
 
+export type WindowsTaskQueryState = "running" | "stopped" | "unknown";
+
+const SCHTASKS_RUNNING_REGEX =
+  /^(?:Status|状态|狀態|状態|Statut|Estado|상태|Состояние|Stato)\s*[:：]\s*(?:Running|正在运行|运行中|正在執行|執行中|実行中|Wird ausgeführt|En cours|En ejecución|In esecuzione|Em execução|실행 중|Выполняется)\s*$/im;
+
+const SCHTASKS_STOPPED_REGEX =
+  /^(?:Status|状态|狀態|状態|Statut|Estado|상태|Состояние|Stato)\s*[:：]\s*(?:Ready|Disabled|Could not start|就绪|准备就绪|已禁用|準備就緒|已停用|準備完了|無効|Bereit|Deaktiviert|Prêt|Désactivé|Listo|Deshabilitado|Pronto|Disabilitato|준비|사용 안 함|Готово|Отключено)\s*$/im;
+
+/**
+ * Parses `schtasks.exe /Query /FO LIST` or PowerShell `Get-ScheduledTask` state text
+ * into a 3-state task status (`"running" | "stopped" | "unknown"`).
+ */
+export function parseWindowsTaskStateOutput(stdout: string): WindowsTaskQueryState {
+  const trimmed = stdout.trim();
+  if (!trimmed) return "unknown";
+  if (/^Running$/i.test(trimmed) || SCHTASKS_RUNNING_REGEX.test(stdout)) {
+    return "running";
+  }
+  if (/^(?:Ready|Disabled)$/i.test(trimmed) || SCHTASKS_STOPPED_REGEX.test(stdout)) {
+    return "stopped";
+  }
+  return "unknown";
+}
+
+function defaultExecProcessQuery(
+  command: string,
+  args: string[],
+): Promise<{ stdout: string; stderr: string }> {
+  return execManaged(command, args, {
+    platform: "win32",
+    timeout: 5_000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+}
+
+async function queryWindowsTaskStateViaPowerShell(
+  taskName: string,
+  execQuery: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string }>,
+): Promise<{ exists: boolean; running: boolean; state: WindowsTaskQueryState } | null> {
+  const escapedName = taskName.replace(/'/g, "''");
+  const psScript = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; (Get-ScheduledTask -TaskName '${escapedName}' -ErrorAction Stop).State.ToString()`;
+  try {
+    const { stdout } = await execQuery("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      psScript,
+    ]);
+    const state = parseWindowsTaskStateOutput(stdout);
+    if (state === "unknown") return null;
+    return { exists: true, running: state === "running", state };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/No MSFT_ScheduledTask objects found|cannot find/i.test(message)) {
+      return { exists: false, running: false, state: "stopped" };
+    }
+    return null;
+  }
+}
+
 async function queryWindowsTaskState(
   taskName: string,
   deps?: WindowsTaskDeps,
-): Promise<{ exists: boolean; running: boolean }> {
+): Promise<{ exists: boolean; running: boolean; state: WindowsTaskQueryState }> {
   const execSchtasks = deps?.execSchtasks ?? defaultExecSchtasks;
+  let schtasksExists = false;
+
   try {
     const { stdout } = await execSchtasks(["/Query", "/TN", taskName, "/FO", "LIST"]);
-    const running =
-      /^(?:Status|状态|狀態|状態|Statut|Estado|상태|Состояние):\s*(?:Running|正在运行|正在執行|執行中|実行中|Wird ausgeführt|En cours|En ejecución|실행 중|Выполняется)$/im.test(
-        stdout,
-      );
-    return { exists: true, running };
-  } catch {
-    return { exists: false, running: false };
+    schtasksExists = true;
+    const state = parseWindowsTaskStateOutput(stdout);
+    if (state !== "unknown") {
+      return { exists: true, running: state === "running", state };
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // When schtasks explicitly reports the task does not exist, treat as cleanly stopped.
+    if (
+      /cannot find the file specified|system cannot find|找不到指定的文件|找不到指定的檔案/i.test(
+        message,
+      )
+    ) {
+      return { exists: false, running: false, state: "stopped" };
+    }
   }
+
+  // Fallback to PowerShell `Get-ScheduledTask` (invariant English state enum) when `schtasks.exe`
+  // failed (e.g. access denied / OEM encoding mismatch) or emitted an unrecognized localized status.
+  // Skip real PowerShell when a unit test mocked `execSchtasks` without injecting `execProcessQuery`.
+  if (!deps?.execSchtasks || deps.execProcessQuery) {
+    const psResult = await queryWindowsTaskStateViaPowerShell(
+      taskName,
+      deps?.execProcessQuery ?? defaultExecProcessQuery,
+    );
+    if (psResult) {
+      return psResult;
+    }
+  }
+
+  return { exists: schtasksExists, running: false, state: "unknown" };
 }
 
 function normalizeWinPath(raw: string): string {
@@ -304,30 +389,62 @@ function extractDataDirArg(commandLine: string): string | null {
 }
 
 /**
+ * Strictly parses `ConvertTo-Json` output from PowerShell process queries (`Get-CimInstance`
+ * or `[System.Diagnostics.Process]::GetProcesses()`).
+ *
+ * Returns `null` when the output is malformed JSON or does not match the expected object/array
+ * schema so callers treat invalid/incomplete snapshots as unavailable rather than empty.
+ * Skips PID 0 (Windows System Idle Process) without invalidating the snapshot.
+ */
+export function parseWindowsProcessListJsonStrict(stdout: string): WindowsProcessInfo[] | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return null;
+  }
+
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  const results: WindowsProcessInfo[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      return null;
+    }
+    const rec = row as Record<string, unknown>;
+    const rawPid = rec.ProcessId;
+    if (
+      typeof rawPid !== "number" &&
+      !(typeof rawPid === "string" && /^\d+$/.test(rawPid.trim()))
+    ) {
+      return null;
+    }
+    const pid = typeof rawPid === "number" ? rawPid : Number(rawPid.trim());
+    if (!Number.isInteger(pid) || pid < 0) {
+      return null;
+    }
+    if (typeof rec.Name !== "string") {
+      return null;
+    }
+    const name = rec.Name.trim();
+    if (pid === 0) continue; // Ignore Windows System Idle Process
+    if (!name) return null;
+    const commandLine = typeof rec.CommandLine === "string" ? rec.CommandLine : null;
+    results.push({ pid, name, commandLine });
+  }
+  return results;
+}
+
+/**
  * Parses `ConvertTo-Json` output from PowerShell `Get-CimInstance Win32_Process`.
  * PowerShell emits a single JSON object (not an array) when exactly one process matches.
  */
 export function parseWindowsProcessListJson(stdout: string): WindowsProcessInfo[] {
-  const trimmed = stdout.trim();
-  if (!trimmed) return [];
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    const rows = Array.isArray(parsed) ? parsed : [parsed];
-    const results: WindowsProcessInfo[] = [];
-    for (const row of rows) {
-      if (!row || typeof row !== "object") continue;
-      const rec = row as Record<string, unknown>;
-      const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : Number(rec.ProcessId);
-      const name = typeof rec.Name === "string" ? rec.Name : "";
-      const commandLine = typeof rec.CommandLine === "string" ? rec.CommandLine : null;
-      if (Number.isInteger(pid) && pid > 0 && name) {
-        results.push({ pid, name, commandLine });
-      }
-    }
-    return results;
-  } catch {
-    return [];
-  }
+  return parseWindowsProcessListJsonStrict(stdout) ?? [];
 }
 
 /**
@@ -385,44 +502,86 @@ function isManagedImageName(name: string): boolean {
   return lower === "node.exe" || lower === "wscript.exe";
 }
 
-async function defaultListWindowsProcesses(
+/**
+ * Enumerates Windows processes using a 3-tier fallback chain designed for restricted environments:
+ * 1. PowerShell `Get-CimInstance Win32_Process` (includes `CommandLine` for ownership matching)
+ * 2. Native `tasklist.exe /FO CSV /NH` (process existence + image name, `commandLine: null`)
+ * 3. PowerShell `.NET [System.Diagnostics.Process]::GetProcesses()` (process existence + image name, `commandLine: null`)
+ *
+ * Invalid, malformed, or unexpectedly empty unfiltered outputs are rejected and fall through
+ * to the next tier; if all three tiers fail, `{ available: false, processes: [], source: "none" }`
+ * is returned so callers preserve conservative behavior.
+ */
+export async function listWindowsProcesses(
   spec: ManagedServiceSpec,
   pidsOfInterest: readonly number[],
+  deps?: Pick<WindowsTaskDeps, "execProcessQuery">,
 ): Promise<WindowsProcessSnapshot> {
   if ((spec.platform ?? process.platform) !== "win32") {
-    return { available: false, processes: [] };
+    return { available: false, processes: [], source: "none" };
   }
+  const execQuery = deps?.execProcessQuery ?? defaultExecProcessQuery;
+
   const extraPidFilters = Array.from(
     new Set(pidsOfInterest.filter((pid) => Number.isInteger(pid) && pid > 0)),
   ).map((pid) => `ProcessId=${pid}`);
   const filter = ["Name='node.exe'", "Name='wscript.exe'", ...extraPidFilters].join(" OR ");
-  const psScript = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+  const cimScript = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $procs = @(Get-CimInstance Win32_Process -Filter "${filter}" -ErrorAction Stop | Select-Object ProcessId,Name,CommandLine); $procs | ConvertTo-Json -Compress`;
 
+  // Tier 1: CIM (full CommandLine visibility for strict ownership matching)
   try {
-    const { stdout } = await execManaged(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      { platform: "win32", timeout: 5_000, maxBuffer: 2 * 1024 * 1024 },
-    );
+    const { stdout, stderr } = await execQuery("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      cimScript,
+    ]);
     const trimmed = stdout.trim();
-    if (trimmed) {
-      // Ensure stdout is valid JSON before trusting PowerShell output; otherwise fall through to tasklist
-      JSON.parse(trimmed);
+    if (trimmed || stderr.trim().length === 0) {
+      const parsed = parseWindowsProcessListJsonStrict(stdout);
+      if (parsed !== null) {
+        return { available: true, processes: parsed, source: "cim" };
+      }
     }
-    return { available: true, processes: parseWindowsProcessListJson(stdout) };
   } catch {
-    // Fallback to native tasklist.exe when PowerShell is unavailable or restricted
-    try {
-      const { stdout } = await execManaged("tasklist.exe", ["/FO", "CSV", "/NH"], {
-        platform: "win32",
-        timeout: 5_000,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      return { available: true, processes: parseWindowsTasklistCsv(stdout) };
-    } catch {
-      return { available: false, processes: [] };
-    }
+    // Fall through to native tasklist.exe
   }
+
+  // Tier 2: Native tasklist.exe (existence + executable name only; unfiltered so empty output is invalid)
+  try {
+    const { stdout } = await execQuery("tasklist.exe", ["/FO", "CSV", "/NH"]);
+    const parsed = parseWindowsTasklistCsv(stdout);
+    if (parsed.length > 0) {
+      return { available: true, processes: parsed, source: "tasklist" };
+    }
+  } catch {
+    // Fall through to .NET System.Diagnostics.Process
+  }
+
+  // Tier 3: .NET System.Diagnostics.Process::GetProcesses() (works under restricted CIM/tasklist permissions;
+  // establishes process existence + executable name only, never CommandLine ownership).
+  const dotnetScript =
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; @([System.Diagnostics.Process]::GetProcesses() | ForEach-Object { $n = $_.ProcessName; [PSCustomObject]@{ ProcessId = $_.Id; Name = if ($n -and -not $n.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { \"$n.exe\" } else { \"$n\" } } }) | ConvertTo-Json -Compress";
+  try {
+    const { stdout } = await execQuery("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      dotnetScript,
+    ]);
+    const parsed = parseWindowsProcessListJsonStrict(stdout);
+    if (parsed !== null && parsed.length > 0) {
+      return {
+        available: true,
+        processes: parsed.map((proc) => ({ pid: proc.pid, name: proc.name, commandLine: null })),
+        source: "dotnet",
+      };
+    }
+  } catch {
+    // All enumeration methods failed
+  }
+
+  return { available: false, processes: [], source: "none" };
 }
 
 async function defaultProbeControlStatus(
@@ -458,7 +617,13 @@ interface ReconciledWindowsPids {
   trackedPid: number | null;
   /** True when `<kind>.pid` exists but is confirmed dead, absent, or reused by another process. */
   staleTrackedPid: boolean;
-  /** Tracked PIDs whose liveness returned `EPERM` and could not be verified via process table. */
+  /**
+   * Tracked PIDs confirmed to exist as a managed executable name (`node.exe` / `wscript.exe`),
+   * but whose ownership could not be verified (no `CommandLine` and no Local Control IPC match).
+   * Process name alone MUST NEVER authorize termination.
+   */
+  unverifiedExistingPids: number[];
+  /** Tracked PIDs whose liveness returned `EPERM` and could not be verified because enumeration failed. */
   unverifiedPermissionDeniedPids: number[];
 }
 
@@ -471,7 +636,7 @@ async function fetchProcessSnapshot(
     try {
       return await deps.listProcesses(spec, pidsOfInterest);
     } catch {
-      return { available: false, processes: [] };
+      return { available: false, processes: [], source: "none" };
     }
   }
   if (deps?.findOrphanPids) {
@@ -480,6 +645,7 @@ async function fetchProcessSnapshot(
       const resolvedDir = path.resolve(spec.dataDir);
       return {
         available: false,
+        source: "none",
         processes: orphanPids
           .filter((pid) => Number.isInteger(pid) && pid > 0)
           .map((pid) => ({
@@ -489,17 +655,18 @@ async function fetchProcessSnapshot(
           })),
       };
     } catch {
-      return { available: false, processes: [] };
+      return { available: false, processes: [], source: "none" };
     }
   }
-  return await defaultListWindowsProcesses(spec, pidsOfInterest);
+  return await listWindowsProcesses(spec, pidsOfInterest, deps);
 }
 
 /**
  * Reconciles `<kind>.pid`, Local Control IPC status, and the Windows process table:
  * - Treats `EPERM` from `process.kill(pid, 0)` as inconclusive and verifies existence/identity
- *   against the Windows process table.
+ *   against the Windows process table (CIM -> tasklist.exe -> .NET GetProcesses).
  * - Detects stale PID files (absent process) and PID reuse (PID owned by an unrelated process).
+ * - Never authorizes termination from executable name alone when `CommandLine` and IPC are absent.
  * - Preserves conservative behavior when process enumeration is unavailable.
  */
 async function reconcileManagedWindowsPids(
@@ -510,6 +677,7 @@ async function reconcileManagedWindowsPids(
   const probeControl = deps?.probeControlStatus ?? defaultProbeControlStatus;
 
   const managedSet = new Set<number>();
+  const unverifiedExistingSet = new Set<number>();
   const unverifiedPermissionDeniedSet = new Set<number>();
   const trackedPid = await spec.readPid();
 
@@ -568,16 +736,14 @@ async function reconcileManagedWindowsPids(
         } else if (proc.commandLine !== null) {
           // Process is node.exe/wscript.exe with inspectable CommandLine that does NOT match spec.
           staleTrackedPid = true;
-        } else if (liveness === "permission_denied") {
-          // tasklist fallback saw node.exe/wscript.exe without CommandLine and kill(0) hit EPERM.
-          unverifiedPermissionDeniedSet.add(trackedPid);
         } else {
-          // tasklist fallback saw an accessible node.exe/wscript.exe without CommandLine;
-          // treat conservatively as managed only if not proven unrelated.
-          managedSet.add(trackedPid);
+          // Process exists as node.exe/wscript.exe, but CommandLine is unavailable (tasklist / .NET
+          // fallback) and Local Control IPC did not confirm ownership. Process name alone MUST NEVER
+          // authorize termination -> preserve conservative behavior.
+          unverifiedExistingSet.add(trackedPid);
         }
       } else if (liveness === "permission_denied") {
-        // Conservative: EPERM with no available process-table verification.
+        // Conservative: EPERM with all process enumeration methods unavailable.
         unverifiedPermissionDeniedSet.add(trackedPid);
       } else {
         // Legacy fallback when process enumeration is unavailable and kill(0) succeeded.
@@ -591,6 +757,7 @@ async function reconcileManagedWindowsPids(
     ipcPid,
     trackedPid,
     staleTrackedPid,
+    unverifiedExistingPids: Array.from(unverifiedExistingSet),
     unverifiedPermissionDeniedPids: Array.from(unverifiedPermissionDeniedSet),
   };
 }
@@ -696,9 +863,14 @@ async function stopWindowsTaskProcess(
       }));
 
   const initial = await reconcileManagedWindowsPids(spec, deps);
+  if (initial.unverifiedExistingPids.length > 0 && initial.managedPids.length === 0) {
+    throw new Error(
+      `Unable to verify ownership of existing ${spec.kind} process (pid=${initial.unverifiedExistingPids.join(", ")}): process exists with a matching executable name, but command-line inspection (CIM) and Local Control IPC verification are unavailable. Verify or stop the process manually and retry.`,
+    );
+  }
   if (initial.unverifiedPermissionDeniedPids.length > 0 && initial.managedPids.length === 0) {
     throw new Error(
-      `Unable to verify whether existing ${spec.kind} process (pid=${initial.unverifiedPermissionDeniedPids.join(", ")}) is still running (received EPERM and process identity could not be confirmed). Verify the process manually or remove the stale PID file and retry.`,
+      `Unable to verify whether existing ${spec.kind} process (pid=${initial.unverifiedPermissionDeniedPids.join(", ")}) is still running (received EPERM and process identity could not be confirmed because Windows process enumeration via CIM, tasklist.exe, and .NET System.Diagnostics.Process was unavailable). Verify the process manually or remove the stale PID file and retry.`,
     );
   }
 
@@ -938,16 +1110,22 @@ export const windowsTaskBackend: ServiceBackend = {
       await spec.clearPid();
     }
 
+    const unverifiedPid =
+      reconciled.unverifiedExistingPids[0] ?? reconciled.unverifiedPermissionDeniedPids[0] ?? null;
     const livePid = reconciled.ipcPid ?? reconciled.managedPids[0] ?? null;
     const running = livePid !== null || query.running;
+    const effectivePid = livePid ?? (query.running ? unverifiedPid : null);
 
     return {
       running,
-      pid: livePid,
+      pid: effectivePid,
       serviceInstalled: fileExists || query.exists,
       serviceFilePath: fileExists ? xmlPath : null,
       autostart,
       lingerWarning: null,
+      ownershipUnverified: livePid === null && unverifiedPid !== null,
+      unverifiedPid,
+      taskRunning: query.state === "running" ? true : query.state === "stopped" ? false : null,
     };
   },
 };
