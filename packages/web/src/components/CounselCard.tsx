@@ -11,6 +11,7 @@ import {
   parseCounselAnswer,
   type RunRecord,
 } from "@vael/shared";
+import { Scale } from "lucide-react";
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import {
@@ -364,8 +365,11 @@ export function CounselCard({
       data-counsel-target={counsel.targetRunId}
     >
       <div className={styles.head}>
-        <h2 id={titleId}>Counsel</h2>
-        <span role="status">
+        <h2 id={titleId} className={styles.headTitle}>
+          <Scale size={13} className={styles.headIcon} />
+          <span>Counsel</span>
+        </h2>
+        <span className={styles.headStatus} role="status">
           {status}
           {counsel.outcome === "dismissed" && (
             <button type="button" className={styles.link} onClick={() => setReading(false)}>
@@ -375,7 +379,7 @@ export function CounselCard({
         </span>
       </div>
 
-      <div className={styles.rows}>
+      <div className={styles.rows} data-cols={Math.min(Math.max(answers.length, 1), 3)}>
         {answers.map((a) => (
           <div
             key={a.record.id}
@@ -386,8 +390,9 @@ export function CounselCard({
             data-unfold={unfold.animate ? "true" : undefined}
           >
             <div className={styles.who}>
-              <AgentIcon agent={agentById.get(a.record.agentId)} size={18} />
-              <span>{a.name}</span>
+              <AgentIcon agent={agentById.get(a.record.agentId)} size={16} />
+              <span className={styles.whoName}>{a.name}</span>
+              <span className={styles.whoFamily}>{modelFamilyLabel(a.record.family)}</span>
             </div>
             {a.state === "working" ? (
               <AdviserProgress runId={a.record.runId} />
@@ -401,7 +406,7 @@ export function CounselCard({
                   />
                 </div>
               ) : (
-                <>
+                <div className={styles.sealedWrap}>
                   <SealedLetter />
                   <div className={styles.wait}>
                     <span>Sealed until {waitingFor} answers</span>
@@ -417,7 +422,7 @@ export function CounselCard({
                       Open now
                     </button>
                   </div>
-                </>
+                </div>
               )
             ) : (
               <div>
@@ -462,10 +467,7 @@ export function CounselCard({
               return (
                 <details key={section.key} open={pending && section.key === "reasons"}>
                   <summary>{section.heading}</summary>
-                  <div
-                    className={styles.pair}
-                    data-single={views.length === 1 ? "true" : undefined}
-                  >
+                  <div className={styles.pair} data-cols={Math.min(Math.max(views.length, 1), 3)}>
                     {views.map((a) => (
                       <div key={a.record.id}>
                         <h3>{a.name}</h3>
@@ -488,11 +490,18 @@ export function CounselCard({
 
       {counsel.outcome === "weighed" ? (
         <div className={styles.lead}>
-          <div className={styles.row} data-said={counsel.position ? "true" : undefined}>
-            <LeadName
-              lead={(counsel.weighedRunId && runsById.get(counsel.weighedRunId)) || lead}
-              agentById={agentById}
-            />
+          <div className={styles.leadWeighed}>
+            <div className={styles.leadWeighedHead}>
+              <LeadName
+                lead={(counsel.weighedRunId && runsById.get(counsel.weighedRunId)) || lead}
+                agentById={agentById}
+              />
+              {counsel.position && (
+                <span className={styles.position} data-position={counsel.position}>
+                  {COUNSEL_POSITION_LABELS[counsel.position]}
+                </span>
+              )}
+            </div>
             <WeighingResult
               counsel={counsel}
               runsById={runsById}
@@ -533,10 +542,21 @@ export function CounselCard({
               </button>
             </div>
           ) : (
-            <div className={styles.row}>
+            <div className={styles.leadBar}>
               <LeadName lead={lead} agentById={agentById} />
-              <div>
+              <div className={styles.leadActionGroup}>
+                {leadBusy && (
+                  <span className={styles.note}>Available when the Lead&apos;s turn ends</span>
+                )}
                 <div className={styles.actions}>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    disabled={busy !== null}
+                    onClick={() => void act("dismiss", () => onDismiss(counsel.id))}
+                  >
+                    Dismiss
+                  </button>
                   <button
                     type="button"
                     className={`${ui.btn} ${ui.btnPrimary}`}
@@ -547,18 +567,7 @@ export function CounselCard({
                       ? "Asking…"
                       : `Ask Lead to weigh ${answered > 1 ? "these" : "this"}`}
                   </button>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    disabled={busy !== null}
-                    onClick={() => void act("dismiss", () => onDismiss(counsel.id))}
-                  >
-                    Dismiss
-                  </button>
                 </div>
-                {leadBusy && (
-                  <p className={styles.note}>The Lead can weigh these when its turn ends.</p>
-                )}
               </div>
             </div>
           )}
@@ -595,8 +604,8 @@ function AdviserProgress({ runId }: { runId: string }) {
 
 function LeadName({ lead, agentById }: { lead: { agentId: string } | null; agentById: AgentById }) {
   return (
-    <div className={styles.who}>
-      <AgentIcon agent={lead ? agentById.get(lead.agentId) : null} size={18} />
+    <div className={styles.leadWho}>
+      <AgentIcon agent={lead ? agentById.get(lead.agentId) : null} size={16} />
       <span>Lead</span>
     </div>
   );
@@ -627,10 +636,7 @@ function WeighingResult({
   );
   if (position) {
     return (
-      <div>
-        <div className={styles.position} data-position={position}>
-          {COUNSEL_POSITION_LABELS[position]}
-        </div>
+      <div className={styles.weighBody}>
         {counsel.conclusion && (
           <MarkdownView content={counsel.conclusion} className={styles.sayText} {...markdown} />
         )}
