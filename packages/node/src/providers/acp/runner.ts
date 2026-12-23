@@ -805,8 +805,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const runtime: { proc: AcpProcessHandle | null } = { proc: null };
 
     const isPackageRunner = launch.command === "npx" || launch.command === "uvx";
-    const initIdleTimeoutMs = isPackageRunner ? 45_000 : 30_000;
+    const initIdleTimeoutMs = isPackageRunner ? 120_000 : 30_000;
     const probeStallGraceMs = 5_000;
+    // Emit npm HTTP progress logs on stderr (never stdout, keeping ACP JSON-RPC clean) so
+    // cold npx downloads reset the initialize idle watchdog instead of timing out silently.
+    const packageRunnerEnv = launch.command === "npx" ? { npm_config_loglevel: "http" } : undefined;
     let lastActivityAt = Date.now();
     let lastStderrLine: string | null = null;
     let probeHeartbeat: ReturnType<typeof setInterval> | null = null;
@@ -850,7 +853,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const acp = await createAcpConnection({
         command: launch.command,
         args: launch.args,
-        envOverrides: [launch.env, overrides?.hostEnv],
+        envOverrides: [launch.env, packageRunnerEnv, overrides?.hostEnv],
         clientInfo: { name: `${BRAND.cli}-probe`, version: "0.1.0" },
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
@@ -1025,6 +1028,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
       const stderr = runtime.proc?.getStderr().trim() ?? "";
       const msg = err instanceof Error ? err.message : String(err);
+      const stderrExcerpt = stderr ? ` | stderr: ${stderr.slice(-500)}` : "";
+      const customCmdHint = isPackageRunner
+        ? " (Tip: if this CLI is already installed locally, set Advanced -> Custom Command to invoke it directly.)"
+        : "";
       return {
         agentId,
         status: "error",
@@ -1036,7 +1043,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         models: [],
         configOptions: [],
         commands: [],
-        error: stderr ? `${msg} | stderr: ${stderr.slice(0, 300)}` : msg,
+        error: `${msg}${stderrExcerpt}${customCmdHint}`,
       };
     } finally {
       await runtime.proc?.dispose(1_500);

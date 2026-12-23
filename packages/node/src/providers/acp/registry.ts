@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { access, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -11,7 +11,15 @@ import {
   type NodeProxyTestResult,
   VaelError,
 } from "@vael/shared";
-import { extractArchive, makeExecutable } from "../../platform/index.js";
+import { resolveUpdateProcessEnv } from "../../package-update.js";
+import {
+  decodeProcessOutput,
+  extractArchive,
+  makeExecutable,
+  spawnManaged,
+  terminateProcessTree,
+} from "../../platform/index.js";
+import { BoundedStderrBuffer, shouldDetachAcpChild } from "./connection.js";
 import { fetchWithProxy, resolveEffectiveProxyForUrl } from "./proxy-fetch.js";
 
 export const OFFICIAL_ACP_REGISTRY_URL =
@@ -115,28 +123,300 @@ function extractNpmPackageName(pkgSpec: string): string {
   return atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
 }
 
-async function purgeNpxCacheForPackage(pkgSpec: string): Promise<void> {
+export function resolveNpxCacheRoots(options?: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+}): string[] {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const homeDir = options?.homeDir ?? os.homedir();
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  const seen = new Set<string>();
+  const roots: string[] = [];
+
+  const add = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (!trimmed) return;
+    const key = platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(trimmed);
+  };
+
+  const explicitCache = env.npm_config_cache?.trim() || env.NPM_CONFIG_CACHE?.trim();
+  if (explicitCache) {
+    add(pathImpl.join(explicitCache, "_npx"));
+  }
+
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      add(pathImpl.join(localAppData, "npm-cache", "_npx"));
+    } else if (homeDir) {
+      add(pathImpl.join(homeDir, "AppData", "Local", "npm-cache", "_npx"));
+    }
+    if (homeDir) {
+      add(pathImpl.join(homeDir, ".npm", "_npx"));
+    }
+  } else if (homeDir) {
+    add(pathImpl.join(homeDir, ".npm", "_npx"));
+  }
+
+  return roots;
+}
+
+export async function purgeNpxCacheForPackage(
+  pkgSpec: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    homeDir?: string;
+  },
+): Promise<void> {
   const pkgName = extractNpmPackageName(pkgSpec);
   if (!pkgName) return;
-  const npxCacheRoot = path.join(os.homedir(), ".npm", "_npx");
-  let entries: string[];
-  try {
-    entries = await readdir(npxCacheRoot);
-  } catch {
-    return;
-  }
-  for (const dirName of entries) {
-    const dirPath = path.join(npxCacheRoot, dirName);
-    const pkgJsonPath = path.join(dirPath, "package.json");
+  const cacheRoots = resolveNpxCacheRoots(options);
+  for (const npxCacheRoot of cacheRoots) {
+    let entries: string[];
     try {
-      const raw = await readFile(pkgJsonPath, "utf8");
-      const parsed = JSON.parse(raw) as { dependencies?: Record<string, unknown> };
-      if (parsed.dependencies && Object.hasOwn(parsed.dependencies, pkgName)) {
-        await rm(dirPath, { recursive: true, force: true });
-      }
+      entries = await readdir(npxCacheRoot);
     } catch {
-      // Ignore unrelated or malformed _npx cache entry
+      continue;
     }
+    for (const dirName of entries) {
+      const dirPath = path.join(npxCacheRoot, dirName);
+      const pkgJsonPath = path.join(dirPath, "package.json");
+      try {
+        const raw = await readFile(pkgJsonPath, "utf8");
+        const parsed = JSON.parse(raw) as { dependencies?: Record<string, unknown> };
+        if (parsed.dependencies && Object.hasOwn(parsed.dependencies, pkgName)) {
+          await rm(dirPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore unrelated or malformed _npx cache entry
+      }
+    }
+  }
+}
+
+interface ManagedNpmInstallMarker {
+  packageSpec: string;
+  packageName: string;
+  version: string;
+  entryPath: string;
+  isNodeScript: boolean;
+}
+
+const MANAGED_NPM_MARKER_FILE = ".vael-installed.json";
+
+async function detectNodeScriptEntry(filePath: string): Promise<boolean> {
+  if (/\.(?:mjs|cjs|js)$/i.test(filePath)) return true;
+  if (/\.(?:exe|cmd|bat|com)$/i.test(filePath)) return false;
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, "r");
+    const buf = Buffer.alloc(128);
+    const { bytesRead } = await handle.read(buf, 0, 128, 0);
+    const head = buf.subarray(0, bytesRead).toString("utf8");
+    const firstLine = head.split(/\r?\n/, 1)[0] ?? "";
+    return firstLine.startsWith("#!") && /\bnode\b/i.test(firstLine);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function resolveInstalledNpmEntrypoint(
+  installDir: string,
+  pkgName: string,
+): Promise<{ entryPath: string; isNodeScript: boolean } | null> {
+  const resolvedInstallDir = path.resolve(installDir);
+  const pkgDir = path.join(resolvedInstallDir, "node_modules", ...pkgName.split("/"));
+  const pkgJsonPath = path.join(pkgDir, "package.json");
+  const unscopedName = pkgName.includes("/") ? (pkgName.split("/").pop() ?? pkgName) : pkgName;
+
+  try {
+    const raw = await readFile(pkgJsonPath, "utf8");
+    const parsed = JSON.parse(raw) as { bin?: string | Record<string, unknown> };
+    let relBin: string | null = null;
+    if (typeof parsed.bin === "string" && parsed.bin.trim()) {
+      relBin = parsed.bin.trim();
+    } else if (parsed.bin && typeof parsed.bin === "object") {
+      const preferred = parsed.bin[unscopedName];
+      if (typeof preferred === "string" && preferred.trim()) {
+        relBin = preferred.trim();
+      } else {
+        for (const candidate of Object.values(parsed.bin)) {
+          if (typeof candidate === "string" && candidate.trim()) {
+            relBin = candidate.trim();
+            break;
+          }
+        }
+      }
+    }
+
+    if (relBin) {
+      const candidatePath = path.resolve(pkgDir, relBin);
+      const isInsideInstallDir =
+        candidatePath === resolvedInstallDir ||
+        candidatePath.startsWith(`${resolvedInstallDir}${path.sep}`);
+      if (isInsideInstallDir && (await fileExists(candidatePath))) {
+        const isNodeScript = await detectNodeScriptEntry(candidatePath);
+        return { entryPath: candidatePath, isNodeScript };
+      }
+    }
+  } catch {
+    // Fall through to node_modules/.bin lookup
+  }
+
+  const dotBinCandidates =
+    process.platform === "win32"
+      ? [
+          path.join(resolvedInstallDir, "node_modules", ".bin", `${unscopedName}.cmd`),
+          path.join(resolvedInstallDir, "node_modules", ".bin", unscopedName),
+        ]
+      : [path.join(resolvedInstallDir, "node_modules", ".bin", unscopedName)];
+
+  for (const candidate of dotBinCandidates) {
+    if (await fileExists(candidate)) {
+      const isNodeScript = await detectNodeScriptEntry(candidate);
+      return { entryPath: candidate, isNodeScript };
+    }
+  }
+
+  return null;
+}
+
+export interface ManagedNpmInstallRunnerOptions {
+  agentId: string;
+  agentName: string;
+  version: string;
+  packageSpec: string;
+  installDir: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onLogLine?: (line: string) => void;
+}
+
+export type ManagedNpmInstallRunner = (options: ManagedNpmInstallRunnerOptions) => Promise<void>;
+
+async function defaultManagedNpmInstallRunner(
+  options: ManagedNpmInstallRunnerOptions,
+): Promise<void> {
+  if (options.signal?.aborted) {
+    throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${options.agentId}'`, {
+      reason: "cancelled",
+      agentId: options.agentId,
+    });
+  }
+
+  const args = [
+    "install",
+    "--prefix",
+    options.installDir,
+    "--no-audit",
+    "--no-fund",
+    "--loglevel=http",
+    options.packageSpec,
+  ];
+  const child = spawnManaged("npm", args, {
+    cwd: options.installDir,
+    env: options.env,
+    detached: shouldDetachAcpChild(),
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const stderrTail = new BoundedStderrBuffer(16 * 1024);
+
+  const handleChunk = (chunk: Buffer, isStderr: boolean) => {
+    if (isStderr) stderrTail.append(chunk);
+    const decoded = decodeProcessOutput(chunk);
+    const lines = decoded
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const latest = lines[lines.length - 1];
+    if (latest) {
+      options.onLogLine?.(latest.slice(0, 140));
+    }
+  };
+
+  child.stderr?.on("data", (chunk: Buffer) => handleChunk(chunk, true));
+  child.stdout?.on("data", (chunk: Buffer) => handleChunk(chunk, false));
+
+  let timedOut = false;
+  let cancelled = false;
+  const pid = child.pid;
+
+  const killChild = () => {
+    if (pid) {
+      void terminateProcessTree(pid, 1_500);
+    } else {
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const onAbort = () => {
+    cancelled = true;
+    killChild();
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killChild();
+  }, options.timeoutMs);
+  timer.unref();
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", (err) => reject(err));
+      child.once("close", (code) => {
+        if (cancelled || options.signal?.aborted) {
+          reject(
+            new VaelError("INTERNAL_ERROR", `Installation cancelled for '${options.agentId}'`, {
+              reason: "cancelled",
+              agentId: options.agentId,
+            }),
+          );
+          return;
+        }
+        if (timedOut) {
+          reject(
+            new VaelError(
+              "INTERNAL_ERROR",
+              `npm install timed out after ${Math.round(options.timeoutMs / 1_000)}s for '${options.packageSpec}'`,
+              { reason: "timeout", agentId: options.agentId },
+            ),
+          );
+          return;
+        }
+        if (code !== 0) {
+          const tail = stderrTail.toString().trim();
+          const detail = tail ? ` | ${tail.slice(-400)}` : "";
+          reject(
+            new VaelError(
+              "INTERNAL_ERROR",
+              `npm install failed (exit ${code ?? "unknown"}) for '${options.packageSpec}'${detail}`,
+              { agentId: options.agentId, exitCode: code },
+            ),
+          );
+          return;
+        }
+        resolve();
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -156,6 +436,8 @@ export interface AcpDownloadTimeouts {
   stallTimeoutMs?: number;
   /** Timeout for archive extraction commands (default: 120_000ms). */
   extractTimeoutMs?: number;
+  /** Timeout for managed npm package installation (default: 300_000ms). */
+  npmInstallTimeoutMs?: number;
   /** Watchdog polling interval during streaming download (default: 1_000ms). */
   stallCheckIntervalMs?: number;
 }
@@ -164,11 +446,13 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_STALL_GRACE_MS = 5_000;
 const DEFAULT_STALL_TIMEOUT_MS = 45_000;
 const DEFAULT_EXTRACT_TIMEOUT_MS = 120_000;
+const DEFAULT_NPM_INSTALL_TIMEOUT_MS = 300_000;
 const DEFAULT_STALL_CHECK_INTERVAL_MS = 1_000;
 
 export class AcpRegistryManager {
   private readonly agentsDir: string;
   private readonly binDir: string;
+  private readonly npmDir: string;
   private readonly cacheFilePath: string;
   private readonly customFilePath: string;
   private readonly registryUrl: string;
@@ -178,7 +462,9 @@ export class AcpRegistryManager {
   private readonly stallGraceMs: number;
   private readonly stallTimeoutMs: number;
   private readonly extractTimeoutMs: number;
+  private readonly npmInstallTimeoutMs: number;
   private readonly stallCheckIntervalMs: number;
+  private readonly npmInstallRunner: ManagedNpmInstallRunner;
   private memoryCache: { fetchedAt: number; doc: AcpRegistryDocument } | null = null;
   private inFlightRegistryFetch: Promise<AcpRegistryDocument> | null = null;
 
@@ -189,10 +475,12 @@ export class AcpRegistryManager {
       cacheTtlMs?: number;
       enableMockAgent?: boolean;
       downloadTimeouts?: AcpDownloadTimeouts;
+      npmInstallRunner?: ManagedNpmInstallRunner;
     } = {},
   ) {
     this.agentsDir = path.join(path.resolve(dataDir), "agents");
     this.binDir = path.join(this.agentsDir, "bin");
+    this.npmDir = path.join(this.agentsDir, "npm");
     this.cacheFilePath = path.join(this.agentsDir, "registry.json");
     this.customFilePath = path.join(this.agentsDir, "custom.json");
     this.registryUrl = options.registryUrl ?? OFFICIAL_ACP_REGISTRY_URL;
@@ -204,8 +492,11 @@ export class AcpRegistryManager {
     this.stallTimeoutMs = options.downloadTimeouts?.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
     this.extractTimeoutMs =
       options.downloadTimeouts?.extractTimeoutMs ?? DEFAULT_EXTRACT_TIMEOUT_MS;
+    this.npmInstallTimeoutMs =
+      options.downloadTimeouts?.npmInstallTimeoutMs ?? DEFAULT_NPM_INSTALL_TIMEOUT_MS;
     this.stallCheckIntervalMs =
       options.downloadTimeouts?.stallCheckIntervalMs ?? DEFAULT_STALL_CHECK_INTERVAL_MS;
+    this.npmInstallRunner = options.npmInstallRunner ?? defaultManagedNpmInstallRunner;
   }
 
   private async loadCustomAgents(): Promise<AcpRegistryAgentRecord[]> {
@@ -258,6 +549,81 @@ export class AcpRegistryManager {
       const candidate = this.getInstalledBinaryPath(agentId, ver, cmdRel);
       if (await fileExists(candidate.binaryPath)) {
         return { version: ver, binaryPath: candidate.binaryPath };
+      }
+    }
+    return null;
+  }
+
+  private getManagedNpmInstallDir(agentId: string, version: string): string {
+    return path.join(this.npmDir, agentId, version);
+  }
+
+  private async readVerifiedNpmMarker(installDir: string): Promise<ManagedNpmInstallMarker | null> {
+    const markerPath = path.join(installDir, MANAGED_NPM_MARKER_FILE);
+    try {
+      const raw = await readFile(markerPath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<ManagedNpmInstallMarker>;
+      if (
+        typeof parsed.entryPath === "string" &&
+        typeof parsed.version === "string" &&
+        typeof parsed.packageName === "string" &&
+        typeof parsed.packageSpec === "string" &&
+        typeof parsed.isNodeScript === "boolean" &&
+        (await fileExists(parsed.entryPath))
+      ) {
+        return parsed as ManagedNpmInstallMarker;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Locates a pre-installed managed npm package for an `npx`-distributed agent.
+   * Prefers the exact target version and falls back to the highest installed semver
+   * so upstream version bumps never break an already-working provider.
+   */
+  private async findInstalledNpmPackage(
+    agentId: string,
+    targetVersion: string,
+  ): Promise<{
+    version: string;
+    installDir: string;
+    entryPath: string;
+    isNodeScript: boolean;
+  } | null> {
+    const exactDir = this.getManagedNpmInstallDir(agentId, targetVersion);
+    const exactMarker = await this.readVerifiedNpmMarker(exactDir);
+    if (exactMarker) {
+      return {
+        version: targetVersion,
+        installDir: exactDir,
+        entryPath: exactMarker.entryPath,
+        isNodeScript: exactMarker.isNodeScript,
+      };
+    }
+
+    const agentNpmRoot = path.join(this.npmDir, agentId);
+    let versionDirs: string[];
+    try {
+      versionDirs = await readdir(agentNpmRoot);
+    } catch {
+      return null;
+    }
+
+    versionDirs.sort(compareVersionStringsDesc);
+    for (const ver of versionDirs) {
+      if (ver === targetVersion) continue;
+      const candidateDir = this.getManagedNpmInstallDir(agentId, ver);
+      const marker = await this.readVerifiedNpmMarker(candidateDir);
+      if (marker) {
+        return {
+          version: ver,
+          installDir: candidateDir,
+          entryPath: marker.entryPath,
+          isNodeScript: marker.isNodeScript,
+        };
       }
     }
     return null;
@@ -449,7 +815,7 @@ export class AcpRegistryManager {
     const addRecord = async (agent: AcpRegistryAgentRecord, source: "acp_registry" | "custom") => {
       const dist = agent.distribution ?? {};
       const distKinds = Object.keys(dist);
-      let installed = Boolean(dist.npx || dist.uvx || dist.command);
+      let installed = Boolean(dist.uvx || dist.command);
       let installPath: string | null = dist.command?.cmd ?? null;
 
       const binEntry = dist.binary?.[platKey];
@@ -458,6 +824,12 @@ export class AcpRegistryManager {
         if (found) {
           installed = true;
           installPath = found.binaryPath;
+        }
+      } else if (dist.npx) {
+        const foundNpm = await this.findInstalledNpmPackage(agent.id, agent.version);
+        if (foundNpm) {
+          installed = true;
+          installPath = foundNpm.entryPath;
         }
       }
 
@@ -532,33 +904,132 @@ export class AcpRegistryManager {
     const binEntry = record.distribution?.binary?.[platKey];
     if (!binEntry) {
       if (record.distribution?.npx) {
+        const pkgSpec = record.distribution.npx.package;
+        const pkgName = extractNpmPackageName(pkgSpec);
+        const installDir = this.getManagedNpmInstallDir(agentId, record.version);
+
         onProgress?.({
           agentId,
           stage: "downloading",
-          message: `Refreshing npx package cache for ${record.name}...`,
+          message: `Installing ${record.name} v${record.version} via npm`,
+          detail: `Preparing package ${pkgSpec}...`,
           downloadedBytes: 0,
           totalBytes: null,
           percent: null,
           cancellable: true,
         });
-        await purgeNpxCacheForPackage(record.distribution.npx.package);
-        onProgress?.({
-          agentId,
-          stage: "completed",
-          message: `Refreshed ${record.name} v${record.version}`,
-          downloadedBytes: 0,
-          totalBytes: null,
-          percent: 100,
-          cancellable: false,
-        });
-        return {
-          agentId,
-          version: record.version,
-          platform: platKey,
-          installDir: path.join(os.homedir(), ".npm", "_npx"),
-          binaryPath: record.distribution.npx.package,
-          sha256Verified: false,
-        };
+
+        await rm(installDir, { recursive: true, force: true });
+        await mkdir(installDir, { recursive: true });
+
+        let latestLogLine: string | null = `Installing ${pkgSpec}...`;
+        const heartbeat = setInterval(() => {
+          onProgress?.({
+            agentId,
+            stage: "downloading",
+            message: `Installing ${record.name} v${record.version} via npm`,
+            detail: latestLogLine,
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: null,
+            cancellable: true,
+          });
+        }, 3_000);
+        heartbeat.unref();
+
+        try {
+          const env = await resolveUpdateProcessEnv(process.env, options?.proxy);
+          await this.npmInstallRunner({
+            agentId,
+            agentName: record.name,
+            version: record.version,
+            packageSpec: pkgSpec,
+            installDir,
+            env,
+            timeoutMs: this.npmInstallTimeoutMs,
+            signal: externalSignal,
+            onLogLine: (line) => {
+              latestLogLine = line;
+              onProgress?.({
+                agentId,
+                stage: "downloading",
+                message: `Installing ${record.name} v${record.version} via npm`,
+                detail: line,
+                downloadedBytes: 0,
+                totalBytes: null,
+                percent: null,
+                cancellable: true,
+              });
+            },
+          });
+
+          assertNotCancelled();
+
+          onProgress?.({
+            agentId,
+            stage: "verifying",
+            message: `Verifying ${record.name} v${record.version} binary`,
+            detail: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: 100,
+            cancellable: false,
+          });
+
+          const entry = await resolveInstalledNpmEntrypoint(installDir, pkgName);
+          if (!entry) {
+            throw new VaelError(
+              "INTERNAL_ERROR",
+              `Installed npm package '${pkgSpec}' for '${agentId}' did not expose a runnable binary entrypoint`,
+              { agentId, packageSpec: pkgSpec },
+            );
+          }
+
+          await makeExecutable(entry.entryPath);
+          const marker: ManagedNpmInstallMarker = {
+            packageSpec: pkgSpec,
+            packageName: pkgName,
+            version: record.version,
+            entryPath: entry.entryPath,
+            isNodeScript: entry.isNodeScript,
+          };
+          await writeFile(
+            path.join(installDir, MANAGED_NPM_MARKER_FILE),
+            JSON.stringify(marker, null, 2),
+            "utf8",
+          );
+          await purgeNpxCacheForPackage(pkgSpec).catch(() => {});
+
+          onProgress?.({
+            agentId,
+            stage: "completed",
+            message: `Installed ${record.name} v${record.version}`,
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: 100,
+            cancellable: false,
+          });
+
+          return {
+            agentId,
+            version: record.version,
+            platform: platKey,
+            installDir,
+            binaryPath: entry.entryPath,
+            sha256Verified: false,
+          };
+        } catch (err) {
+          await rm(installDir, { recursive: true, force: true }).catch(() => {});
+          if (externalSignal?.aborted) {
+            throw new VaelError("INTERNAL_ERROR", `Installation cancelled for '${agentId}'`, {
+              reason: "cancelled",
+              agentId,
+            });
+          }
+          throw err;
+        } finally {
+          clearInterval(heartbeat);
+        }
       }
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -972,8 +1443,26 @@ export class AcpRegistryManager {
       }
     }
 
-    // 3. npx distribution
+    // 3. Managed pre-installed npm package (zero npx/cmd.exe startup overhead), falling back to npx
     if (dist.npx) {
+      const foundNpm = await this.findInstalledNpmPackage(agentId, record.version);
+      if (foundNpm) {
+        const extraArgs = overrides?.argsOverride ?? dist.npx.args ?? [];
+        if (foundNpm.isNodeScript) {
+          return {
+            agentId,
+            command: process.execPath,
+            args: [foundNpm.entryPath, ...extraArgs],
+            env: {},
+          };
+        }
+        return {
+          agentId,
+          command: foundNpm.entryPath,
+          args: extraArgs,
+          env: {},
+        };
+      }
       return {
         agentId,
         command: "npx",

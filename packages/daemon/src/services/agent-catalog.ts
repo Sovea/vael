@@ -706,7 +706,10 @@ export class AgentCatalogService extends ControlPlaneService {
       const entry = catalog.find((a) => a.id === agentId);
 
       let installedResult: AgentInstallResult | null = null;
-      if (entry?.distributionKinds.includes("binary") && !entry.installed) {
+      const supportsManagedInstall =
+        Boolean(entry?.distributionKinds.includes("binary")) ||
+        Boolean(entry?.distributionKinds.includes("npx"));
+      if (supportsManagedInstall && !entry?.installed) {
         installedResult = await this.installAgent(agentId, resolvedNodeId, {
           signal: controller.signal,
           managedBySetup: true,

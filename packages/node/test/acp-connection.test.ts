@@ -1021,4 +1021,62 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
     expect(res.status).toBe("cancelled");
     expect(res.error).toBeNull();
   });
+
+  it("probe() injects npm_config_loglevel=http for npx fallback, streams stderr progress, and includes stderr + Custom Command tip on failure", async () => {
+    const agentsDir = path.join(dataDir, "agents");
+    await mkdir(agentsDir, { recursive: true });
+    await writeFile(
+      path.join(agentsDir, "registry.json"),
+      JSON.stringify({
+        fetchedAt: Date.now(),
+        doc: {
+          agents: [
+            {
+              id: "npx-fail-agent",
+              name: "NPX Fail Agent",
+              version: "1.0.0",
+              distribution: {
+                npx: { package: "@demo/failing-acp@1.0.0", args: ["--acp"] },
+              },
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    // Place a deterministic fake `npx` executable at the front of PATH
+    const fakeBinDir = path.join(tmpDir, "fake-bin");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeNpxPath = path.join(fakeBinDir, "npx");
+    await writeFile(
+      fakeNpxPath,
+      [
+        "#!/bin/sh",
+        'echo "npm http loglevel=$npm_config_loglevel ERR_FAKE_NPX_DOWNLOAD_FAILED" >&2',
+        "exit 1",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const progressDetails: string[] = [];
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    const res = await adapter.probe(
+      "npx-fail-agent",
+      {
+        hostEnv: {
+          PATH: `${fakeBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        },
+      },
+      (progress) => {
+        if (progress.detail) progressDetails.push(progress.detail);
+      },
+    );
+
+    expect(res.status).toBe("error");
+    expect(res.error).toContain("npm http loglevel=http");
+    expect(res.error).toContain("ERR_FAKE_NPX_DOWNLOAD_FAILED");
+    expect(res.error).toContain("Custom Command");
+    expect(progressDetails.some((d) => d.includes("loglevel=http"))).toBe(true);
+  });
 });

@@ -9,6 +9,8 @@ import {
   type AcpRegistryDocument,
   AcpRegistryManager,
   currentAcpPlatformKey,
+  purgeNpxCacheForPackage,
+  resolveNpxCacheRoots,
 } from "../src/providers/acp/registry.js";
 import {
   buildAcpChildEnv,
@@ -565,6 +567,173 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     await expect(cancelPromise).rejects.toMatchObject({
       details: expect.objectContaining({ reason: "cancelled" }),
     });
+  });
+
+  it("pre-installs npx-distributed agents into managed npm prefix with proxy forwarding, progress streaming, direct node launch, and abort cleanup", async () => {
+    const fixture: AcpRegistryDocument = {
+      agents: [
+        {
+          id: "qoder",
+          name: "Qoder CLI",
+          version: "1.2.3",
+          distribution: {
+            npx: { package: "@qoder-ai/qodercli@1.2.3", args: ["--acp"] },
+          },
+        },
+      ],
+    };
+    await writeDiskRegistryCache(fixture);
+
+    let observedProxyEnv: string | undefined;
+    let observedNoProxy: string | undefined;
+    const progressStages: string[] = [];
+    const progressDetails: string[] = [];
+
+    const mgr = new AcpRegistryManager(dataDir, {
+      npmInstallRunner: async ({ installDir, env, onLogLine }) => {
+        observedProxyEnv = env.HTTPS_PROXY;
+        observedNoProxy = env.NO_PROXY;
+        onLogLine?.("npm http fetch GET 200 https://registry.npmjs.org/@qoder-ai/qodercli");
+        const pkgDir = path.join(installDir, "node_modules", "@qoder-ai", "qodercli");
+        await mkdir(path.join(pkgDir, "bin"), { recursive: true });
+        await writeFile(
+          path.join(pkgDir, "package.json"),
+          JSON.stringify({
+            name: "@qoder-ai/qodercli",
+            version: "1.2.3",
+            bin: { qodercli: "./bin/qodercli.mjs" },
+          }),
+          "utf8",
+        );
+        await writeFile(path.join(pkgDir, "bin", "qodercli.mjs"), "#!/usr/bin/env node\n", "utf8");
+      },
+    });
+
+    // Before install: catalog reports installed=false and resolveLaunchSpec falls back to npx
+    const beforeCatalog = await mgr.listCatalog();
+    expect(beforeCatalog.find((a) => a.id === "qoder")).toMatchObject({
+      installed: false,
+      installPath: null,
+    });
+    expect(await mgr.resolveLaunchSpec("qoder")).toEqual({
+      agentId: "qoder",
+      command: "npx",
+      args: ["-y", "@qoder-ai/qodercli@1.2.3", "--acp"],
+      env: {},
+    });
+
+    // Install with custom proxy -> verifies proxy env forwarding & progress streaming
+    const result = await mgr.installBinaryAgent(
+      "qoder",
+      (p) => {
+        progressStages.push(p.stage);
+        if (p.detail) progressDetails.push(p.detail);
+      },
+      {
+        proxy: { mode: "custom", url: "http://127.0.0.1:7890", noProxy: "internal.local" },
+      },
+    );
+
+    const expectedEntry = path.resolve(
+      agentsDir,
+      "npm",
+      "qoder",
+      "1.2.3",
+      "node_modules",
+      "@qoder-ai",
+      "qodercli",
+      "bin",
+      "qodercli.mjs",
+    );
+    expect(observedProxyEnv).toBe("http://127.0.0.1:7890");
+    expect(observedNoProxy).toContain("internal.local");
+    expect(progressStages).toContain("downloading");
+    expect(progressStages).toContain("verifying");
+    expect(progressStages).toContain("completed");
+    expect(progressDetails.some((d) => d.includes("npm http fetch GET 200"))).toBe(true);
+    expect(result.binaryPath).toBe(expectedEntry);
+
+    // After install: catalog reports installed=true and resolveLaunchSpec launches node directly (no npx)
+    const afterCatalog = await mgr.listCatalog();
+    expect(afterCatalog.find((a) => a.id === "qoder")).toMatchObject({
+      installed: true,
+      installPath: expectedEntry,
+    });
+    expect(await mgr.resolveLaunchSpec("qoder")).toEqual({
+      agentId: "qoder",
+      command: process.execPath,
+      args: [expectedEntry, "--acp"],
+      env: {},
+    });
+
+    // Cancellation during npm install removes partial installDir cleanly
+    const ac = new AbortController();
+    const mgrCancel = new AcpRegistryManager(dataDir, {
+      npmInstallRunner: async ({ installDir, signal }) => {
+        await writeFile(path.join(installDir, "partial.tmp"), "incomplete", "utf8");
+        ac.abort();
+        if (signal?.aborted) {
+          throw new Error("aborted");
+        }
+      },
+    });
+    await expect(
+      mgrCancel.installBinaryAgent("qoder", undefined, { signal: ac.signal }),
+    ).rejects.toMatchObject({
+      details: expect.objectContaining({ reason: "cancelled" }),
+    });
+    // Partial directory was cleaned up so catalog reflects not installed
+    expect((await mgrCancel.listCatalog()).find((a) => a.id === "qoder")?.installed).toBe(false);
+  });
+
+  it("resolves and purges cross-platform _npx cache directories (POSIX, Windows LOCALAPPDATA, and npm_config_cache)", async () => {
+    expect(
+      resolveNpxCacheRoots({
+        platform: "win32",
+        homeDir: "C:\\Users\\alice",
+        env: {
+          LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+          npm_config_cache: "D:\\npm-cache",
+        },
+      }),
+    ).toEqual([
+      "D:\\npm-cache\\_npx",
+      "C:\\Users\\alice\\AppData\\Local\\npm-cache\\_npx",
+      "C:\\Users\\alice\\.npm\\_npx",
+    ]);
+
+    expect(
+      resolveNpxCacheRoots({
+        platform: "linux",
+        homeDir: "/home/alice",
+        env: {},
+      }),
+    ).toEqual(["/home/alice/.npm/_npx"]);
+
+    // Verify purgeNpxCacheForPackage removes only the matching package entry under npm_config_cache
+    const fakeCache = path.join(tmpRoot, "custom-npm-cache");
+    const targetDir = path.join(fakeCache, "_npx", "hash-qoder");
+    const otherDir = path.join(fakeCache, "_npx", "hash-other");
+    await mkdir(targetDir, { recursive: true });
+    await mkdir(otherDir, { recursive: true });
+    await writeFile(
+      path.join(targetDir, "package.json"),
+      JSON.stringify({ dependencies: { "@qoder-ai/qodercli": "1.2.3" } }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(otherDir, "package.json"),
+      JSON.stringify({ dependencies: { "@other/tool": "1.0.0" } }),
+      "utf8",
+    );
+
+    await purgeNpxCacheForPackage("@qoder-ai/qodercli@1.2.3", {
+      env: { npm_config_cache: fakeCache },
+      homeDir: path.join(tmpRoot, "empty-home"),
+    });
+
+    await expect(stat(targetDir)).rejects.toThrow();
+    expect((await stat(otherDir)).isDirectory()).toBe(true);
   });
 });
 
