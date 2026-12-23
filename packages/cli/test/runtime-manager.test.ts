@@ -9,6 +9,7 @@ import {
   bootoutLaunchdService,
   bootstrapLaunchdService,
   cleanupManagedService,
+  decodeWindowsTaskXml,
   detectRuntimeBackend,
   getManagedStatus,
   type InstalledCliExecFn,
@@ -392,7 +393,12 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       dataDir,
       logPath,
       autostart: true,
+      userId: "DESKTOP-1\\alice",
     });
+    expect(autostartXml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
+    expect(autostartXml).toContain("<UserId>DESKTOP-1\\alice</UserId>");
+    expect(autostartXml).toContain("<LogonType>InteractiveToken</LogonType>");
+    expect(autostartXml).toContain("<RunLevel>LeastPrivilege</RunLevel>");
     expect(autostartXml).toContain("<LogonTrigger>");
     expect(autostartXml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
     expect(autostartXml).toContain("<RestartOnFailure>");
@@ -482,7 +488,11 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(startRes.autostart).toBe(true);
     expect(startRes.ready).toBe(true);
     expect(startRes.serviceFilePath).toBe(windowsTaskXmlFilePath(makeSpec("C:\\vael-v1\\bin.js")));
-    expect(await readFile(startRes.serviceFilePath ?? "", "utf8")).toContain("C:\\vael-v1\\bin.js");
+    const rawXmlV1 = await readFile(startRes.serviceFilePath ?? "");
+    // Verify UTF-16 LE BOM (required by Windows schtasks.exe /Create /XML)
+    expect(rawXmlV1[0]).toBe(0xff);
+    expect(rawXmlV1[1]).toBe(0xfe);
+    expect(decodeWindowsTaskXml(rawXmlV1)).toContain("C:\\vael-v1\\bin.js");
 
     const status = await getManagedStatus(makeSpec("C:\\vael-v1\\bin.js"), { windowsTaskDeps });
     expect(status).toMatchObject({
@@ -492,16 +502,17 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       autostart: true,
     });
 
-    // Restart with a newer entryScript rewrites XML and re-registers task
+    // Restart with a newer entryScript rewrites UTF-16 XML and re-registers task
     const restartRes = await restartManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), {
       waitReady: async () => true,
       windowsTaskDeps,
     });
     expect(restartRes.backend).toBe("windows-task");
     expect(gracefulStopCount).toBe(1);
-    expect(await readFile(restartRes.serviceFilePath ?? "", "utf8")).toContain(
-      "C:\\vael-v2\\bin.js",
-    );
+    const rawXmlV2 = await readFile(restartRes.serviceFilePath ?? "");
+    expect(rawXmlV2[0]).toBe(0xff);
+    expect(rawXmlV2[1]).toBe(0xfe);
+    expect(decodeWindowsTaskXml(rawXmlV2)).toContain("C:\\vael-v2\\bin.js");
 
     const stopRes = await stopManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), { windowsTaskDeps });
     expect(stopRes).toEqual({ stopped: true, drained: false, backend: "windows-task" });
@@ -515,6 +526,66 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     );
     expect(existsSync(cleanRes.removedServiceFile ?? "")).toBe(false);
     expect(schtasksCalls.some((c) => c[0] === "/Delete" && c.includes("Vael-vaeld"))).toBe(true);
+  });
+
+  it("falls back to on-demand Windows scheduled task with a warning when LogonTrigger creation is denied", async () => {
+    const dataDir = path.join(tmpRoot, "win-non-elevated");
+    let createCalls = 0;
+    let taskRunning = false;
+
+    const spec: ManagedServiceSpec = {
+      kind: "daemon",
+      description: "Vael Control Plane Daemon",
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      windowsTaskName: "Vael-vaeld",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\vael\\bin.js",
+      logPath: path.join(dataDir, "vaeld.log"),
+      readPid: async () => (taskRunning ? 60001 : null),
+      clearPid: async () => {},
+      platform: "win32",
+    };
+
+    const windowsTaskDeps = {
+      execSchtasks: async (args: string[]) => {
+        if (args[0] === "/Create") {
+          createCalls += 1;
+          const xmlPath = args[args.indexOf("/XML") + 1] ?? "";
+          const xml = decodeWindowsTaskXml(await readFile(xmlPath));
+          if (xml.includes("<LogonTrigger>")) {
+            throw new Error("ERROR: Access is denied.");
+          }
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/Run") {
+          taskRunning = true;
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/Query") {
+          throw new Error("not found");
+        }
+        return { stdout: "", stderr: "" };
+      },
+      isAlive: () => taskRunning,
+      sleep: async () => {},
+    };
+
+    const startRes = await startManagedProcess(spec, {
+      autostart: true,
+      waitReady: async () => true,
+      windowsTaskDeps,
+    });
+
+    expect(createCalls).toBe(2);
+    expect(startRes.backend).toBe("windows-task");
+    expect(startRes.autostart).toBe(false);
+    expect(startRes.ready).toBe(true);
+    expect(startRes.lingerWarning).toMatch(/Run as Administrator/i);
+    const savedXml = decodeWindowsTaskXml(await readFile(startRes.serviceFilePath ?? ""));
+    expect(savedXml).toContain("<Triggers />");
+    expect(savedXml).not.toContain("<LogonTrigger>");
   });
 
   it("stopManagedProcess({ drain: true }) uses Local Control IPC cross-platform without requiring SIGUSR1", async () => {

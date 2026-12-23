@@ -42,6 +42,8 @@ export {
   systemdUserBackend,
 } from "./backends/systemd-user.js";
 export {
+  decodeWindowsTaskXml,
+  encodeWindowsTaskXml,
   renderWindowsTaskXml,
   windowsTaskBackend,
   windowsTaskXmlFilePath,
