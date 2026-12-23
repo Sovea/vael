@@ -110,9 +110,13 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
     expect(imgRes.mimeType).toBe("image/png");
     expect(imgRes.content?.startsWith("data:image/png;base64,")).toBe(true);
 
-    // 5. Security invariants: reject traversal, .env.task, and outside host files
-    const outsideFile = path.join(tmpRoot, "outside-secret.txt");
-    await writeFile(outsideFile, "TOP_SECRET\n", "utf8");
+    // 5. Security invariants: allow host deliverables outside dataDir, but reject traversal, .env.task, and internal dataDir files
+    const outsideFile = path.join(tmpRoot, "deliverable.html");
+    await writeFile(outsideFile, "<h1>Deliverable</h1>\n", "utf8");
+    const outsidePreview = await cp.readTaskFile(task.id, { filePath: outsideFile });
+    expect(outsidePreview.kind).toBe("text");
+    expect(outsidePreview.mimeType).toBe("text/html");
+    expect(outsidePreview.content).toContain("Deliverable");
 
     await expect(cp.readTaskFile(task.id, { filePath: "../.env.task" })).rejects.toThrow(
       /restricted|not allowed|outside/i,
@@ -120,7 +124,9 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
     await expect(
       cp.readTaskFile(task.id, { filePath: path.join(dataDir, "tasks", task.id, ".env.task") }),
     ).rejects.toThrow(/restricted|outside/i);
-    await expect(cp.readTaskFile(task.id, { filePath: outsideFile })).rejects.toThrow(/outside/i);
+    await expect(
+      cp.readTaskFile(task.id, { filePath: path.join(dataDir, "vael.db") }),
+    ).rejects.toThrow(/restricted/i);
     await expect(
       cp.listTaskFiles(task.id, { relativeDir: "../..", showHidden: false }),
     ).rejects.toThrow(/not allowed|outside/i);

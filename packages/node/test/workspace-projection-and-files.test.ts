@@ -337,10 +337,32 @@ describe("Task Files Sandbox (listTaskFiles & readTaskFile)", () => {
     expect(bin.content).toBeNull();
   });
 
-  it("enforces sandbox boundaries against .env.task, traversal, escaping symlinks, outside absolute paths, and bad taskIds", async () => {
-    const outsideFile = path.join(tmpRoot, "secret-outside.txt");
-    await writeFile(outsideFile, "top-secret", "utf8");
-    await symlink(outsideFile, path.join(dataDir, "tasks", taskId, "workspace", "bad-symlink.txt"));
+  it("allows previewing absolute host files outside dataDir while blocking .env.task, internal dataDir files, traversal, and bad taskIds", async () => {
+    const outsideFile = path.join(tmpRoot, "deliverable-preview.html");
+    const internalTokenFile = path.join(dataDir, "auth.token");
+    await writeFile(outsideFile, "<h1>Prototype</h1>", "utf8");
+    await writeFile(internalTokenFile, "secret-hub-token", "utf8");
+    await symlink(
+      internalTokenFile,
+      path.join(dataDir, "tasks", taskId, "workspace", "bad-symlink.txt"),
+    );
+
+    // Absolute host files outside Vael's dataDir can be previewed directly (including sandbox: prefix)
+    const outsidePreview = await readTaskFile(dataDir, { taskId, filePath: outsideFile });
+    expect(outsidePreview.kind).toBe("text");
+    expect(outsidePreview.mimeType).toBe("text/html");
+    expect(outsidePreview.content).toBe("<h1>Prototype</h1>");
+
+    const sandboxPrefixPreview = await readTaskFile(dataDir, {
+      taskId,
+      filePath: `sandbox:${outsideFile}`,
+    });
+    expect(sandboxPrefixPreview.content).toBe("<h1>Prototype</h1>");
+
+    // Missing outside file returns NOT_FOUND
+    await expect(
+      readTaskFile(dataDir, { taskId, filePath: path.join(tmpRoot, "missing-outside.txt") }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
     // .env.task blocked
     await expect(readTaskFile(dataDir, { taskId, filePath: ".env.task" })).rejects.toMatchObject({
@@ -353,25 +375,23 @@ describe("Task Files Sandbox (listTaskFiles & readTaskFile)", () => {
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
 
+    // Internal control-plane files inside dataDir blocked (direct, missing, or via symlink)
+    await expect(
+      readTaskFile(dataDir, { taskId, filePath: internalTokenFile }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      readTaskFile(dataDir, { taskId, filePath: path.join(dataDir, "vael.db") }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      readTaskFile(dataDir, { taskId, filePath: "bad-symlink.txt" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
     // Path traversal blocked
     await expect(readTaskFile(dataDir, { taskId, filePath: "../spec.md" })).rejects.toMatchObject({
       code: "FORBIDDEN",
     });
     await expect(
       listTaskFiles(dataDir, { taskId, relativeDir: "../artifacts", showHidden: false }),
-    ).rejects.toMatchObject({ code: "FORBIDDEN" });
-
-    // Symlink escaping sandbox blocked
-    await expect(
-      readTaskFile(dataDir, { taskId, filePath: "bad-symlink.txt" }),
-    ).rejects.toMatchObject({ code: "FORBIDDEN" });
-
-    // Absolute path outside sandbox (both existing and non-existing) blocked
-    await expect(readTaskFile(dataDir, { taskId, filePath: outsideFile })).rejects.toMatchObject({
-      code: "FORBIDDEN",
-    });
-    await expect(
-      readTaskFile(dataDir, { taskId, filePath: path.join(tmpRoot, "missing-outside.txt") }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
 
     // Invalid taskId rejected

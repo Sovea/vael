@@ -56,6 +56,7 @@ interface MountRootInfo {
 }
 
 interface TaskSandboxContext {
+  dataDirReal: string | null;
   taskDir: string;
   workspaceDir: string;
   artifactsDir: string;
@@ -87,12 +88,14 @@ async function buildTaskSandbox(dataDir: string, taskId: string): Promise<TaskSa
   if (!taskId || taskId.includes("/") || taskId.includes("\\") || taskId.includes("..")) {
     throw new VaelError("VALIDATION_ERROR", `Invalid taskId '${taskId}'`);
   }
-  const taskDir = path.resolve(dataDir, "tasks", taskId);
+  const resolvedDataDir = path.resolve(dataDir);
+  const taskDir = path.resolve(resolvedDataDir, "tasks", taskId);
   const workspaceDir = path.join(taskDir, "workspace");
   const artifactsDir = path.join(taskDir, "artifacts");
   const specFile = path.join(taskDir, "spec.md");
 
-  const [workspaceReal, artifactsReal, specReal] = await Promise.all([
+  const [dataDirReal, workspaceReal, artifactsReal, specReal] = await Promise.all([
+    safeRealpath(resolvedDataDir),
     safeRealpath(workspaceDir),
     safeRealpath(artifactsDir),
     safeRealpath(specFile),
@@ -124,6 +127,7 @@ async function buildTaskSandbox(dataDir: string, taskId: string): Promise<TaskSa
   }
 
   return {
+    dataDirReal,
     taskDir,
     workspaceDir,
     artifactsDir,
@@ -136,23 +140,46 @@ async function buildTaskSandbox(dataDir: string, taskId: string): Promise<TaskSa
   };
 }
 
+function isInsideTaskAllowedRoots(realTarget: string, ctx: TaskSandboxContext): boolean {
+  if (ctx.specReal && realTarget === ctx.specReal) {
+    return true;
+  }
+  return ctx.allowedRealRoots.some((root) => isWithinRoot(realTarget, root));
+}
+
 function assertAllowedRealPath(realTarget: string, ctx: TaskSandboxContext): void {
   const base = path.basename(realTarget);
   if (base === ".env.task") {
     throw new VaelError("FORBIDDEN", "Access to task environment file '.env.task' is restricted.");
   }
-  if (ctx.specReal && realTarget === ctx.specReal) {
+  if (isInsideTaskAllowedRoots(realTarget, ctx)) {
     return;
-  }
-  for (const root of ctx.allowedRealRoots) {
-    if (isWithinRoot(realTarget, root)) {
-      return;
-    }
   }
   throw new VaelError(
     "FORBIDDEN",
     "Access denied: target path is outside this task's workspace and mounted repositories.",
   );
+}
+
+/**
+ * Preview access check for `readTaskFile`:
+ * - Always blocks `.env.task`.
+ * - Inside Vael's `dataDir`, restricts reads strictly to this task's workspace/artifacts/spec/mounts
+ *   so control-plane secrets (`auth.token`, `vael.db`, credentials, other tasks) are never exposed.
+ * - Outside `dataDir`, allows read-only preview of absolute host paths referenced by agents.
+ */
+function assertSafePreviewPath(realTarget: string, ctx: TaskSandboxContext): void {
+  if (path.basename(realTarget) === ".env.task") {
+    throw new VaelError("FORBIDDEN", "Access to task environment file '.env.task' is restricted.");
+  }
+  if (ctx.dataDirReal && isWithinRoot(realTarget, ctx.dataDirReal)) {
+    if (!isInsideTaskAllowedRoots(realTarget, ctx)) {
+      throw new VaelError(
+        "FORBIDDEN",
+        "Access denied: reading internal control-plane data files is restricted.",
+      );
+    }
+  }
 }
 
 function normalizeRelativeDir(raw: string): string {
@@ -167,11 +194,21 @@ function normalizeRelativeDir(raw: string): string {
 
 function normalizeInputFilePath(raw: string): string {
   let cleaned = raw.trim();
-  if (cleaned.startsWith("file://")) {
+  if (/^file:\/\//i.test(cleaned)) {
     try {
       cleaned = fileURLToPath(cleaned);
     } catch {
       cleaned = decodeURIComponent(cleaned.replace(/^file:\/\//i, ""));
+    }
+  } else if (/^sandbox:(?:\/\/)?/i.test(cleaned)) {
+    const withoutScheme = cleaned.replace(/^sandbox:(?:\/\/)?/i, "");
+    try {
+      cleaned = decodeURIComponent(withoutScheme);
+    } catch {
+      cleaned = withoutScheme;
+    }
+    if (/^\/[a-zA-Z]:[\\/]/.test(cleaned)) {
+      cleaned = cleaned.slice(1);
     }
   }
   // Strip optional hash or trailing line specifier if caller forgot to strip it
@@ -396,7 +433,7 @@ function classifyDisplayLocation(
   if (ctx.specReal && realTarget === ctx.specReal) {
     return { displayPath: "spec.md", mountSlug: null, repoRelativePath: null };
   }
-  return { displayPath: path.basename(realTarget), mountSlug: null, repoRelativePath: null };
+  return { displayPath: toPosixPath(realTarget), mountSlug: null, repoRelativePath: null };
 }
 
 export async function readTaskFile(
@@ -416,21 +453,23 @@ export async function readTaskFile(
 
   const realTarget = await resolveReadableCandidate(normalized, ctx);
   if (!realTarget) {
-    // If an absolute path outside the sandbox was requested and doesn't exist, still enforce sandbox error if it clearly isn't inside taskDir
-    if (path.isAbsolute(normalized)) {
+    // Reject non-existent absolute paths inside dataDir outside this task's roots without leaking existence.
+    if (path.isAbsolute(normalized) && ctx.dataDirReal) {
       const resolvedAbs = path.resolve(normalized);
-      const insideAny = ctx.allowedRealRoots.some((r) => isWithinRoot(resolvedAbs, r));
-      if (!insideAny) {
+      if (
+        isWithinRoot(resolvedAbs, ctx.dataDirReal) &&
+        !isInsideTaskAllowedRoots(resolvedAbs, ctx)
+      ) {
         throw new VaelError(
           "FORBIDDEN",
-          "Access denied: target path is outside this task's workspace and mounted repositories.",
+          "Access denied: reading internal control-plane data files is restricted.",
         );
       }
     }
-    throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+    throw new VaelError("NOT_FOUND", `File not found: '${input.filePath}'`);
   }
 
-  assertAllowedRealPath(realTarget, ctx);
+  assertSafePreviewPath(realTarget, ctx);
 
   const fileStat = await stat(realTarget);
   const sizeBytes = fileStat.size;
