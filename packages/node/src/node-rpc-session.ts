@@ -52,6 +52,11 @@ import {
   rewriteRunRequestForRemoteTunnel,
 } from "./mcp-bridge.js";
 import { readRuntimePackageMetadata, spawnDetachedPackageUpdater } from "./package-update.js";
+import {
+  isStrippedPosixEnv,
+  primeToolchainEnvIfStripped,
+  probeLoginShellEnv,
+} from "./platform/toolchain-env.js";
 
 const MAX_BUFFERED_EVENTS_PER_RUN = 6000;
 const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
@@ -145,6 +150,7 @@ export class NodeRpcSession {
     this.onDrainComplete = options.onDrainComplete;
     this.customSelfUpdateHandler = options.onSelfUpdate;
     this.mcpBridge = new NodeMcpTunnelBridge((req) => this.proxyMcpRequestToHub(req));
+    primeToolchainEnvIfStripped();
     this.unsubscribeTerminalEvents = this.localNode.subscribeTerminalEvents({
       onOutput: (event) => {
         this.sendNotification("node.terminalOutput", event);
@@ -413,6 +419,9 @@ export class NodeRpcSession {
       };
     }
 
+    if (isStrippedPosixEnv()) {
+      await probeLoginShellEnv();
+    }
     spawnDetachedPackageUpdater({
       kind: "node",
       packageName: meta.packageName,

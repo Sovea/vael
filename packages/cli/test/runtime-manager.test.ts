@@ -19,6 +19,7 @@ import {
   renderSystemdUserUnit,
   renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
+  resolveManagedServiceEnv,
   restartManagedProcess,
   restartServiceViaInstalledCli,
   runPostUpgradeRestarts,
@@ -82,6 +83,82 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       autostart: false,
     });
     expect(manualPlist).toContain("<key>RunAtLoad</key>\n  <false/>");
+    expect(manualPlist).not.toContain("<key>EnvironmentVariables</key>");
+  });
+
+  it("persists strictly allowlisted PATH and toolchain vars in launchd plist and systemd unit while excluding secrets", async () => {
+    const dataDir = path.join(tmpRoot, "env-service");
+    const serviceEnv = await resolveManagedServiceEnv({
+      nodeExecutable: "/Users/alice/.nvm/versions/node/v24.0.0/bin/node",
+      platform: "darwin",
+      baseEnv: {
+        PATH: "/Users/alice/.nvm/versions/node/v24.0.0/bin:/opt/homebrew/bin:/usr/bin:/bin",
+        PNPM_HOME: "/Users/alice/Library/pnpm",
+        VOLTA_HOME: "/Users/alice/.volta",
+        VAEL_AUTH_TOKEN: "vael_secret_token",
+        OPENAI_API_KEY: "sk-secret-key",
+        ANTHROPIC_API_KEY: "sk-ant-secret",
+      },
+    });
+    expect(Object.keys(serviceEnv)).toEqual(["PATH", "PNPM_HOME", "VOLTA_HOME"]);
+    expect(serviceEnv.PNPM_HOME).toBe("/Users/alice/Library/pnpm");
+    expect(serviceEnv.VOLTA_HOME).toBe("/Users/alice/.volta");
+    expect(serviceEnv.PATH).toBe(
+      "/Users/alice/.nvm/versions/node/v24.0.0/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    );
+
+    const poisonedEnv: Record<string, string> = {
+      ...serviceEnv,
+      VAEL_AUTH_TOKEN: "vael_must_never_appear",
+      OPENAI_API_KEY: "sk_must_never_appear",
+      CUSTOM_SECRET: "top_secret",
+    };
+
+    const plist = renderLaunchdPlist({
+      label: "io.vael.daemon",
+      nodeExecutable: "/Users/alice/.nvm/versions/node/v24.0.0/bin/node",
+      entryScript: "/Users/alice/Library/pnpm/global/5/node_modules/vael/dist/bin.js",
+      dataDir,
+      logPath: path.join(dataDir, "vaeld.log"),
+      autostart: true,
+      env: poisonedEnv,
+    });
+    expect(plist).toContain("<key>EnvironmentVariables</key>");
+    expect(plist).toContain("<key>PATH</key>");
+    expect(plist).toContain(`<string>${serviceEnv.PATH}</string>`);
+    expect(plist).toContain("<key>PNPM_HOME</key>");
+    expect(plist).toContain("<string>/Users/alice/Library/pnpm</string>");
+    expect(plist).not.toContain("VAEL_AUTH_TOKEN");
+    expect(plist).not.toContain("vael_must_never_appear");
+    expect(plist).not.toContain("OPENAI_API_KEY");
+    expect(plist).not.toContain("sk_must_never_appear");
+    expect(plist).not.toContain("CUSTOM_SECRET");
+
+    const unit = renderSystemdUserUnit({
+      description: "Vael Control Plane Daemon",
+      nodeExecutable: "/home/alice/.nvm/versions/node/v24.0.0/bin/node",
+      entryScript: "/home/alice/.local/share/pnpm/global/5/node_modules/vael/dist/bin.js",
+      dataDir,
+      logPath: path.join(dataDir, "vaeld.log"),
+      env: {
+        PATH: "/home/alice/.nvm/versions/node/v24.0.0/bin:/home/alice/.local/share/pnpm:/usr/bin",
+        PNPM_HOME: "/home/alice/.local/share/pnpm",
+        VAEL_AUTH_TOKEN: "vael_must_never_appear",
+        OPENAI_API_KEY: "sk_must_never_appear",
+      },
+    });
+    const pathEnvLine =
+      'Environment="PATH=/home/alice/.nvm/versions/node/v24.0.0/bin:/home/alice/.local/share/pnpm:/usr/bin"';
+    const pnpmEnvLine = 'Environment="PNPM_HOME=/home/alice/.local/share/pnpm"';
+    expect(unit).toContain(pathEnvLine);
+    expect(unit).toContain(pnpmEnvLine);
+    // Environment= lines must precede EnvironmentFile= so user overrides in <dataDir>/env win
+    expect(unit.indexOf(pathEnvLine)).toBeLessThan(unit.indexOf("EnvironmentFile="));
+    expect(unit.indexOf(pnpmEnvLine)).toBeLessThan(unit.indexOf("EnvironmentFile="));
+    expect(unit).not.toContain("VAEL_AUTH_TOKEN");
+    expect(unit).not.toContain("vael_must_never_appear");
+    expect(unit).not.toContain("OPENAI_API_KEY");
+    expect(unit).not.toContain("sk_must_never_appear");
   });
 
   it("selects OS backend for default dataDir and falls back to detached for custom dataDir or headless Linux without systemd", async () => {

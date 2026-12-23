@@ -4,7 +4,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { isProcessAlive } from "@vael/node";
+import { filterAllowlistedServiceEnv, isProcessAlive, resolveManagedServiceEnv } from "@vael/node";
 import {
   type BackendRuntimeDeps,
   type BackendStartOutcome,
@@ -24,12 +24,20 @@ function escapeSystemdArg(arg: string): string {
   return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+function formatSystemdEnvironmentLine(key: string, value: string): string {
+  // Escape backslashes, double quotes, and `%` specifiers inside quoted systemd Environment= entries.
+  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  return `Environment="${key}=${escaped}"`;
+}
+
 export function systemdUnitFilePath(unitName: string, homeDir = os.homedir()): string {
   return path.join(homeDir, ".config", "systemd", "user", unitName);
 }
 
 /**
  * Generates a systemd --user unit file pointing only to `--data-dir` (never embedding tokens).
+ * Persists strictly allowlisted non-secret path variables (`PATH`, `PNPM_HOME`) before
+ * `EnvironmentFile=-<dataDir>/env` so user overrides in `<dataDir>/env` still take precedence.
  * Uses `Restart=on-failure` so intentional stops or graceful `--drain` exits (code 0) stay stopped
  * while crashes restart automatically.
  */
@@ -39,11 +47,17 @@ export function renderSystemdUserUnit(options: {
   entryScript: string;
   dataDir: string;
   logPath?: string;
+  env?: Record<string, string>;
 }): string {
   const resolvedDataDir = path.resolve(options.dataDir);
   const execStart = [options.nodeExecutable, options.entryScript, "--data-dir", resolvedDataDir]
     .map(escapeSystemdArg)
     .join(" ");
+
+  const safeEnv = filterAllowlistedServiceEnv(options.env);
+  const envLines = Object.entries(safeEnv).map(([key, val]) =>
+    formatSystemdEnvironmentLine(key, val),
+  );
 
   const envFile = path.join(resolvedDataDir, "env");
   const lines = [
@@ -54,6 +68,7 @@ export function renderSystemdUserUnit(options: {
     "",
     "[Service]",
     "Type=simple",
+    ...envLines,
     `EnvironmentFile=-${escapeSystemdArg(envFile)}`,
     `ExecStart=${execStart}`,
     "Restart=on-failure",
@@ -182,6 +197,7 @@ export const systemdUserBackend: ServiceBackend = {
 
     const serviceFilePath = systemdUnitFilePath(spec.systemdUnit, homeDir);
     await mkdir(path.dirname(serviceFilePath), { recursive: true });
+    const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
     await writeFile(
       serviceFilePath,
       renderSystemdUserUnit({
@@ -190,6 +206,7 @@ export const systemdUserBackend: ServiceBackend = {
         entryScript: spec.entryScript,
         dataDir: resolvedDir,
         logPath: spec.logPath,
+        env: serviceEnv,
       }),
       "utf8",
     );
@@ -238,12 +255,14 @@ export const systemdUserBackend: ServiceBackend = {
     const installed = this.isInstalled(spec);
 
     if (installed.filePath && isUsingDefaultDataDir(spec)) {
+      const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
       const refreshedUnit = renderSystemdUserUnit({
         description: spec.description,
         nodeExecutable: process.execPath,
         entryScript: spec.entryScript,
         dataDir: spec.dataDir,
         logPath: spec.logPath,
+        env: serviceEnv,
       });
       await writeFile(installed.filePath, refreshedUnit, "utf8");
       await execSystemctl(["--user", "daemon-reload"]);

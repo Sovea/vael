@@ -24,6 +24,7 @@ import {
   type WindowsTaskDeps,
 } from "./types.js";
 
+export { filterAllowlistedServiceEnv, resolveManagedServiceEnv } from "@vael/node";
 export { detachedBackend, stopDetachedProcess } from "./backends/detached.js";
 export {
   bootoutLaunchdService,

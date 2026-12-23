@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  primeToolchainEnvIfStripped,
   queryLatestPackageVersion,
   type RuntimePackageMetadata,
   readRuntimePackageMetadata,
@@ -136,6 +137,7 @@ export class UpdateService {
   start(): void {
     if (this.timer) return;
     if (this.disableAutoCheck) return;
+    primeToolchainEnvIfStripped(this.env);
     const noUpdateCheck = readBrandEnv("NO_UPDATE_CHECK", this.env);
     if (noUpdateCheck === "1" || noUpdateCheck === "true") {
       return;

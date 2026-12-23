@@ -22,6 +22,11 @@ import {
   needsWindowsShell,
   resolveCommandForPlatform,
 } from "./platform/exec.js";
+import {
+  augmentRuntimeToolchainEnvSync,
+  resolveRuntimeToolchainEnv,
+} from "./platform/toolchain-env.js";
+import { fetchWithProxy } from "./providers/acp/proxy-fetch.js";
 
 export interface RuntimePackageMetadata {
   packageName: string;
@@ -171,16 +176,21 @@ export function detectNodeCapabilities(updateStrategy: UpdateStrategy): NodeCapa
 }
 
 export type PackageExecFileFn = ExecManagedFn;
+export type RegistryFetchFn = typeof fetchWithProxy;
 
-/**
- * Produces a child-process environment for npm/pnpm update checks and global installs,
- * applying the node's configured outbound proxy (or clearing inherited proxy env in direct mode).
- */
-export function buildUpdateProcessEnv(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  proxy?: NodeProxyConfig,
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+export interface BuildUpdateEnvOptions {
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  extraToolchainEnv?: Record<string, string> | null;
+}
+
+export interface ResolveUpdateEnvOptions {
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  probeLoginShell?: () => Promise<Record<string, string>>;
+}
+
+function applyProxyToEnv(env: NodeJS.ProcessEnv, proxy?: NodeProxyConfig): NodeJS.ProcessEnv {
   if (!proxy || proxy.mode === "system") {
     const hasSystemProxy = PROXY_ENV_KEYS.some((k) => Boolean(env[k]?.trim()));
     if (hasSystemProxy) {
@@ -208,8 +218,93 @@ export function buildUpdateProcessEnv(
 }
 
 /**
- * Queries the configured npm registry via the local package manager so user `.npmrc` auth
- * tokens, scoped registries, proxies, and enterprise CAs are respected automatically.
+ * Synchronously produces a child-process environment for npm/pnpm updates and CLI restarts:
+ * - Ensures `dirname(process.execPath)` and any cached/provided non-secret toolchain variables
+ *   (from `toolchain-env.ts`) are merged into `env`.
+ * - Applies the node's configured outbound proxy (`system` / `direct` / `custom` + `NO_PROXY`).
+ */
+export function buildUpdateProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  proxy?: NodeProxyConfig,
+  options?: BuildUpdateEnvOptions,
+): NodeJS.ProcessEnv {
+  const env = augmentRuntimeToolchainEnvSync(baseEnv, {
+    platform: options?.platform,
+    execPath: options?.execPath,
+    extraToolchainEnv: options?.extraToolchainEnv,
+  });
+  return applyProxyToEnv(env, proxy);
+}
+
+/**
+ * Asynchronously resolves a complete update child-process environment, running a one-shot
+ * cached POSIX login-shell probe only when running inside a stripped service environment.
+ */
+export async function resolveUpdateProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  proxy?: NodeProxyConfig,
+  options?: ResolveUpdateEnvOptions,
+): Promise<NodeJS.ProcessEnv> {
+  const env = await resolveRuntimeToolchainEnv({
+    baseEnv,
+    platform: options?.platform,
+    execPath: options?.execPath,
+    probeLoginShell: options?.probeLoginShell,
+  });
+  return applyProxyToEnv(env, proxy);
+}
+
+function encodeRegistryPackageName(packageName: string): string {
+  const trimmed = packageName.trim();
+  if (trimmed.startsWith("@")) {
+    return `@${encodeURIComponent(trimmed.slice(1))}`;
+  }
+  return encodeURIComponent(trimmed);
+}
+
+async function queryLatestVersionViaRegistryHttp(options: {
+  packageName: string;
+  registryUrl: string;
+  timeoutMs: number;
+  proxy?: NodeProxyConfig;
+  fetchFn: RegistryFetchFn;
+}): Promise<{ ok: true; version: string | null } | { ok: false; status: number | null }> {
+  const base = options.registryUrl.trim().replace(/\/+$/, "");
+  const url = `${base}/${encodeRegistryPackageName(options.packageName)}`;
+  try {
+    const res = await options.fetchFn(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.npm.install-v1+json, application/json",
+      },
+      signal: AbortSignal.timeout(options.timeoutMs),
+      proxy: options.proxy,
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, status: res.status };
+    }
+    const payload = (await res.json()) as {
+      "dist-tags"?: Record<string, unknown>;
+      version?: unknown;
+    };
+    const latest = payload["dist-tags"]?.latest ?? payload.version;
+    if (typeof latest === "string" && latest.trim()) {
+      return { ok: true, version: latest.trim() };
+    }
+    return { ok: true, version: null };
+  } catch {
+    return { ok: false, status: null };
+  }
+}
+
+/**
+ * Queries the latest published version of a package from the configured npm registry:
+ * 1. Primary (tool-agnostic, zero-subprocess): queries the npm registry HTTP API directly
+ *    via `fetchWithProxy` (abbreviated packument `dist-tags.latest`), avoiding `spawn ENOENT`
+ *    even in stripped service environments.
+ * 2. Fallback: falls back to the local package manager CLI (`pnpm`/`npm`) when direct HTTP
+ *    fails (e.g. private registry requiring `.npmrc` auth tokens or custom enterprise CAs).
  */
 export async function queryLatestPackageVersion(options: {
   packageName: string;
@@ -217,8 +312,25 @@ export async function queryLatestPackageVersion(options: {
   updateStrategy: UpdateStrategy;
   timeoutMs?: number;
   proxy?: NodeProxyConfig;
+  fetchFn?: RegistryFetchFn;
   execFileFn?: PackageExecFileFn;
+  probeLoginShell?: () => Promise<Record<string, string>>;
 }): Promise<string | null> {
+  const timeoutMs = options.timeoutMs ?? 12_000;
+
+  if (options.fetchFn || !options.execFileFn) {
+    const httpRes = await queryLatestVersionViaRegistryHttp({
+      packageName: options.packageName,
+      registryUrl: options.registryUrl,
+      timeoutMs,
+      proxy: options.proxy,
+      fetchFn: options.fetchFn ?? fetchWithProxy,
+    });
+    if (httpRes.ok) {
+      return httpRes.version;
+    }
+  }
+
   const pm: "npm" | "pnpm" = options.updateStrategy === "pnpm" ? "pnpm" : "npm";
   const args = [
     "view",
@@ -228,13 +340,16 @@ export async function queryLatestPackageVersion(options: {
     options.registryUrl,
     "--json",
   ];
+  const env = await resolveUpdateProcessEnv(process.env, options.proxy, {
+    probeLoginShell: options.probeLoginShell,
+  });
   const { stdout } = await execManaged(
     pm,
     args,
     {
-      timeout: options.timeoutMs ?? 12_000,
+      timeout: timeoutMs,
       maxBuffer: 512 * 1024,
-      env: buildUpdateProcessEnv(process.env, options.proxy),
+      env,
     },
     options.execFileFn,
   );
@@ -262,6 +377,7 @@ export async function installGlobalPackageVersion(options: {
   timeoutMs?: number;
   proxy?: NodeProxyConfig;
   execFileFn?: PackageExecFileFn;
+  probeLoginShell?: () => Promise<Record<string, string>>;
 }): Promise<void> {
   if (!isValidUpdateVersionTarget(options.targetVersion)) {
     throw new VaelError(
@@ -275,13 +391,16 @@ export async function installGlobalPackageVersion(options: {
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
 
+  const env = await resolveUpdateProcessEnv(process.env, options.proxy, {
+    probeLoginShell: options.probeLoginShell,
+  });
   await execManaged(
     options.updateStrategy,
     args,
     {
       timeout: options.timeoutMs ?? 180_000,
       maxBuffer: 4 * 1024 * 1024,
-      env: buildUpdateProcessEnv(process.env, options.proxy),
+      env,
     },
     options.execFileFn,
   );

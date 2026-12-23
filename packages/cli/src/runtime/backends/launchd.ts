@@ -4,7 +4,12 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { extractExecErrorOutput, isProcessAlive } from "@vael/node";
+import {
+  extractExecErrorOutput,
+  filterAllowlistedServiceEnv,
+  isProcessAlive,
+  resolveManagedServiceEnv,
+} from "@vael/node";
 import {
   type BackendRuntimeDeps,
   type BackendStartOutcome,
@@ -56,6 +61,7 @@ function parseLaunchctlPrintPid(output: string): number | null {
 /**
  * Generates a macOS launchd user agent plist pointing only to `--data-dir`.
  * Uses `KeepAlive -> { SuccessfulExit: false }` so clean stops/drains stay stopped while crashes recover.
+ * Persists strictly allowlisted non-secret path variables (`PATH`, `PNPM_HOME`) when provided.
  */
 export function renderLaunchdPlist(options: {
   label: string;
@@ -64,9 +70,25 @@ export function renderLaunchdPlist(options: {
   dataDir: string;
   logPath: string;
   autostart: boolean;
+  env?: Record<string, string>;
 }): string {
   const resolvedDir = path.resolve(options.dataDir);
   const resolvedLog = path.resolve(options.logPath);
+  const safeEnv = filterAllowlistedServiceEnv(options.env);
+  const envEntries = Object.entries(safeEnv);
+  const envBlock =
+    envEntries.length > 0
+      ? [
+          "  <key>EnvironmentVariables</key>",
+          "  <dict>",
+          ...envEntries.flatMap(([key, val]) => [
+            `    <key>${escapeXml(key)}</key>`,
+            `    <string>${escapeXml(val)}</string>`,
+          ]),
+          "  </dict>",
+        ]
+      : [];
+
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -81,6 +103,7 @@ export function renderLaunchdPlist(options: {
     "    <string>--data-dir</string>",
     `    <string>${escapeXml(resolvedDir)}</string>`,
     "  </array>",
+    ...envBlock,
     "  <key>RunAtLoad</key>",
     options.autostart ? "  <true/>" : "  <false/>",
     "  <key>KeepAlive</key>",
@@ -249,6 +272,7 @@ export const launchdBackend: ServiceBackend = {
 
     const serviceFilePath = launchdPlistFilePath(spec.launchdLabel, homeDir);
     await mkdir(path.dirname(serviceFilePath), { recursive: true });
+    const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
     await writeFile(
       serviceFilePath,
       renderLaunchdPlist({
@@ -258,6 +282,7 @@ export const launchdBackend: ServiceBackend = {
         dataDir: resolvedDir,
         logPath: spec.logPath,
         autostart: options.autostart,
+        env: serviceEnv,
       }),
       "utf8",
     );
@@ -304,6 +329,7 @@ export const launchdBackend: ServiceBackend = {
         readPid: spec.readPid,
         deps: ldeps,
       });
+      const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
       const refreshedPlist = renderLaunchdPlist({
         label: spec.launchdLabel,
         nodeExecutable: process.execPath,
@@ -311,6 +337,7 @@ export const launchdBackend: ServiceBackend = {
         dataDir: spec.dataDir,
         logPath: spec.logPath,
         autostart,
+        env: serviceEnv,
       });
       await writeFile(installed.filePath, refreshedPlist, "utf8");
       await bootstrapLaunchdService(domain, installed.filePath, { deps: ldeps });
