@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
+import { type LocalControlServerHandle, startLocalControlServer } from "@vael/node";
 import { BRAND, readBrandEnv } from "@vael/shared";
 import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
@@ -16,6 +17,7 @@ function parseArgs(argv: string[]): {
   host?: string;
   port?: number;
   dataDir: string;
+  logFile?: string;
   authToken?: string;
   allowInsecureNoAuth?: boolean;
   noLocalNode?: boolean;
@@ -25,6 +27,7 @@ function parseArgs(argv: string[]): {
   const portEnv = readBrandEnv("PORT");
   let port = portEnv ? Number(portEnv) : undefined;
   let dataDir = readBrandEnv("DATA_DIR") ?? path.join(os.homedir(), BRAND.dataDirName);
+  let logFile = readBrandEnv("LOG_FILE");
   let authToken = readBrandEnv("AUTH_TOKEN");
   let allowInsecureNoAuth: boolean | undefined;
   let noLocalNode = readBrandEnv("NO_LOCAL_NODE") === "1" ? true : undefined;
@@ -43,6 +46,9 @@ function parseArgs(argv: string[]): {
     } else if (arg === "--data-dir" && next) {
       dataDir = next;
       i += 1;
+    } else if (arg === "--log-file" && next) {
+      logFile = next;
+      i += 1;
     } else if (arg === "--token" && next) {
       authToken = next;
       i += 1;
@@ -56,7 +62,16 @@ function parseArgs(argv: string[]): {
     }
   }
 
-  return { host, port, dataDir, authToken, allowInsecureNoAuth, noLocalNode, reattachGraceMs };
+  return {
+    host,
+    port,
+    dataDir,
+    logFile,
+    authToken,
+    allowInsecureNoAuth,
+    noLocalNode,
+    reattachGraceMs,
+  };
 }
 
 async function main() {
@@ -70,10 +85,16 @@ async function main() {
   const reattachGraceMs = cli.reattachGraceMs ?? persisted?.reattachGraceMs;
   const requireAuth = persisted?.requireAuth ?? false;
 
-  const logger = pino({
+  const loggerOptions = {
     name: BRAND.daemonBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  });
+  };
+  const logger = cli.logFile
+    ? pino(
+        loggerOptions,
+        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
+      )
+    : pino(loggerOptions);
 
   const auth = await resolveDaemonAuthToken({
     host,
@@ -126,14 +147,33 @@ async function main() {
   }
 
   let shuttingDown = false;
+  let controlIpc: LocalControlServerHandle | null = null;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, `Shutting down ${BRAND.daemonBin}`);
+    await controlIpc?.close().catch(() => {});
     await removeDaemonPidFile(cli.dataDir, process.pid);
     await server.stop();
     process.exit(0);
   };
+
+  try {
+    controlIpc = await startLocalControlServer({
+      kind: "daemon",
+      dataDir: cli.dataDir,
+      handlers: {
+        status: () => ({
+          kind: "daemon",
+          pid: process.pid,
+          mode: noLocalNode ? "hub-only" : "embedded",
+        }),
+        shutdown: () => void shutdown("IPC_SHUTDOWN"),
+      },
+    });
+  } catch (err) {
+    logger.warn({ err }, "Failed to start local control IPC socket (continuing without IPC)");
+  }
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));

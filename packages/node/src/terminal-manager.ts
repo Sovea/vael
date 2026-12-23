@@ -11,6 +11,7 @@ import {
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import { resolveDefaultShell } from "./platform/shell.js";
 import { resolveSafeCwdScope } from "./providers/types.js";
 
 const MAX_REPLAY_BYTES = 256 * 1024;
@@ -93,27 +94,6 @@ async function loadNodePty(): Promise<NodePtyModuleLike> {
       `Interactive terminal PTY is unavailable on this node: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-}
-
-async function resolveDefaultShell(): Promise<{ shell: string; args: string[] }> {
-  if (process.platform === "win32") {
-    return { shell: process.env.COMSPEC || "powershell.exe", args: [] };
-  }
-  const candidates = [process.env.SHELL, "/bin/zsh", "/bin/bash", "/bin/sh"].filter(
-    (s): s is string => Boolean(s && s.trim().length > 0),
-  );
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return {
-        shell: candidate,
-        args: process.platform === "darwin" ? ["-l"] : [],
-      };
-    } catch {
-      // Try next shell candidate
-    }
-  }
-  return { shell: "/bin/sh", args: [] };
 }
 
 async function readTaskEnvFile(envFilePath: string): Promise<Record<string, string>> {

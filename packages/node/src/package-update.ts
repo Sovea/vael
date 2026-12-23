@@ -1,9 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
   BRAND,
   isValidUpdateVersionTarget,
@@ -17,8 +16,12 @@ import {
   type UpdateStrategy,
   VaelError,
 } from "@vael/shared";
-
-const execFileAsync = promisify(execFile);
+import {
+  type ExecManagedFn,
+  execManaged,
+  needsWindowsShell,
+  resolveCommandForPlatform,
+} from "./platform/exec.js";
 
 export interface RuntimePackageMetadata {
   packageName: string;
@@ -167,34 +170,7 @@ export function detectNodeCapabilities(updateStrategy: UpdateStrategy): NodeCapa
   return caps;
 }
 
-function packageManagerBinary(strategy: "npm" | "pnpm"): string {
-  const base = strategy === "pnpm" ? "pnpm" : "npm";
-  return process.platform === "win32" ? `${base}.cmd` : base;
-}
-
-export type PackageExecFileFn = (
-  file: string,
-  args: string[],
-  options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; shell?: boolean },
-) => Promise<{ stdout: string; stderr: string }>;
-
-function formatPackageManagerError(bin: string, args: string[], err: unknown): Error {
-  let stderr = "";
-  let stdout = "";
-  let message = String(err);
-  if (typeof err === "object" && err !== null) {
-    const rec = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
-    if (typeof rec.stderr === "string") stderr = rec.stderr.trim();
-    if (typeof rec.stdout === "string") stdout = rec.stdout.trim();
-    if (typeof rec.message === "string") message = rec.message.trim();
-  }
-  const detail = stderr || stdout;
-  const cmdSummary = `${bin} ${args.join(" ")}`;
-  if (detail) {
-    return new Error(`Command failed: ${cmdSummary}\n${detail}`, { cause: err });
-  }
-  return new Error(message || `Command failed: ${cmdSummary}`, { cause: err });
-}
+export type PackageExecFileFn = ExecManagedFn;
 
 /**
  * Produces a child-process environment for npm/pnpm update checks and global installs,
@@ -244,7 +220,6 @@ export async function queryLatestPackageVersion(options: {
   execFileFn?: PackageExecFileFn;
 }): Promise<string | null> {
   const pm: "npm" | "pnpm" = options.updateStrategy === "pnpm" ? "pnpm" : "npm";
-  const bin = packageManagerBinary(pm);
   const args = [
     "view",
     options.packageName,
@@ -253,21 +228,16 @@ export async function queryLatestPackageVersion(options: {
     options.registryUrl,
     "--json",
   ];
-  const runExec: PackageExecFileFn =
-    options.execFileFn ??
-    ((file, execArgs, execOpts) =>
-      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
-  let stdout: string;
-  try {
-    ({ stdout } = await runExec(bin, args, {
+  const { stdout } = await execManaged(
+    pm,
+    args,
+    {
       timeout: options.timeoutMs ?? 12_000,
       maxBuffer: 512 * 1024,
       env: buildUpdateProcessEnv(process.env, options.proxy),
-      ...(process.platform === "win32" ? { shell: true } : {}),
-    }));
-  } catch (err) {
-    throw formatPackageManagerError(bin, args, err);
-  }
+    },
+    options.execFileFn,
+  );
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   const parsed = JSON.parse(trimmed) as unknown;
@@ -299,32 +269,27 @@ export async function installGlobalPackageVersion(options: {
       `Invalid update target version '${options.targetVersion}'`,
     );
   }
-  const bin = packageManagerBinary(options.updateStrategy);
   const spec = `${options.packageName}@${options.targetVersion.trim()}`;
   const args =
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
-  const runExec: PackageExecFileFn =
-    options.execFileFn ??
-    ((file, execArgs, execOpts) =>
-      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
 
-  try {
-    await runExec(bin, args, {
+  await execManaged(
+    options.updateStrategy,
+    args,
+    {
       timeout: options.timeoutMs ?? 180_000,
       maxBuffer: 4 * 1024 * 1024,
       env: buildUpdateProcessEnv(process.env, options.proxy),
-      ...(process.platform === "win32" ? { shell: true } : {}),
-    });
-  } catch (err) {
-    throw formatPackageManagerError(bin, args, err);
-  }
+    },
+    options.execFileFn,
+  );
 }
 
 /**
  * Spawns a detached background helper that installs the requested version and restarts the
- * managed Vael service (refreshing systemd/launchd unit paths via the newly installed CLI).
+ * managed Vael service (refreshing systemd/launchd/Windows task paths via the newly installed CLI).
  */
 export function spawnDetachedPackageUpdater(options: {
   kind: "daemon" | "node";
@@ -342,13 +307,15 @@ export function spawnDetachedPackageUpdater(options: {
       `Invalid update target version '${options.targetVersion}'`,
     );
   }
-  const pmBin = packageManagerBinary(options.updateStrategy);
+  const pmBin = resolveCommandForPlatform(options.updateStrategy);
+  const pmUseShell = needsWindowsShell(pmBin);
   const spec = `${options.packageName}@${options.targetVersion.trim()}`;
   const installArgs =
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
-  const cliBin = process.platform === "win32" ? `${BRAND.cli}.cmd` : BRAND.cli;
+  const cliBin = resolveCommandForPlatform(BRAND.cli, { extraWinShims: [BRAND.cli] });
+  const cliUseShell = needsWindowsShell(cliBin);
   const restartArgs = [options.kind, "restart", "--data-dir", path.resolve(options.dataDir)];
   const delayMs = options.delayMs ?? 400;
 
@@ -356,8 +323,8 @@ export function spawnDetachedPackageUpdater(options: {
     const { execFileSync } = require("node:child_process");
     setTimeout(() => {
       try {
-        execFileSync(${JSON.stringify(pmBin)}, ${JSON.stringify(installArgs)}, { stdio: "ignore" });
-        execFileSync(${JSON.stringify(cliBin)}, ${JSON.stringify(restartArgs)}, { stdio: "ignore" });
+        execFileSync(${JSON.stringify(pmBin)}, ${JSON.stringify(installArgs)}, { stdio: "ignore", windowsHide: true, shell: ${JSON.stringify(pmUseShell)} });
+        execFileSync(${JSON.stringify(cliBin)}, ${JSON.stringify(restartArgs)}, { stdio: "ignore", windowsHide: true, shell: ${JSON.stringify(cliUseShell)} });
       } catch {
         process.exitCode = 1;
       }
@@ -366,6 +333,7 @@ export function spawnDetachedPackageUpdater(options: {
 
   const child = spawn(process.execPath, ["-e", helperScript], {
     detached: true,
+    windowsHide: true,
     stdio: "ignore",
     env: buildUpdateProcessEnv(process.env, options.proxy),
   });

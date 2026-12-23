@@ -1,7 +1,8 @@
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { BRAND, DEFAULT_NODE_LISTEN_PORT } from "@vael/shared";
+import { hardenSecretPath } from "./platform/fs-security.js";
 
 export type NodeRuntimeMode = "join" | "serve";
 
@@ -64,11 +65,7 @@ export async function writeNodeConfig(
     encoding: "utf8",
     mode: 0o600,
   });
-  try {
-    await chmod(filePath, 0o600);
-  } catch {
-    // Best-effort permission tightening on non-POSIX filesystems
-  }
+  await hardenSecretPath(filePath);
   return filePath;
 }
 

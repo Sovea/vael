@@ -3,20 +3,26 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { startLocalControlServer } from "@vael/node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bootoutLaunchdService,
   bootstrapLaunchdService,
+  cleanupManagedService,
   detectRuntimeBackend,
+  getManagedStatus,
   type InstalledCliExecFn,
   launchdPlistFilePath,
   type ManagedServiceSpec,
   renderLaunchdPlist,
   renderSystemdUserUnit,
+  renderWindowsTaskXml,
   restartManagedProcess,
   restartServiceViaInstalledCli,
   runPostUpgradeRestarts,
   startManagedProcess,
+  stopManagedProcess,
+  windowsTaskXmlFilePath,
 } from "../src/runtime-manager.js";
 
 describe("CLI unified RuntimeManager (daemon & node)", () => {
@@ -110,6 +116,9 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     // macOS on default dataDir -> launchd
     expect(await detectRuntimeBackend(makeSpec({ platform: "darwin" }))).toBe("launchd");
 
+    // Windows on default dataDir -> windows-task
+    expect(await detectRuntimeBackend(makeSpec({ platform: "win32" }))).toBe("windows-task");
+
     // Custom --data-dir always uses detached so isolated dev/test instances never touch global user units
     expect(
       await detectRuntimeBackend(makeSpec({ platform: "linux", dataDir: customDir }), {
@@ -117,6 +126,9 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       }),
     ).toBe("detached");
     expect(await detectRuntimeBackend(makeSpec({ platform: "darwin", dataDir: customDir }))).toBe(
+      "detached",
+    );
+    expect(await detectRuntimeBackend(makeSpec({ platform: "win32", dataDir: customDir }))).toBe(
       "detached",
     );
   });
@@ -367,5 +379,179 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
         },
       }),
     ).rejects.toThrow(/Bootstrap failed: permission denied/);
+  });
+
+  it("renders Windows Task Scheduler XML with unlimited runtime, crash recovery, and autostart toggle", () => {
+    const dataDir = path.join(tmpRoot, "win data");
+    const logPath = path.join(dataDir, "vaeld.log");
+
+    const autostartXml = renderWindowsTaskXml({
+      description: "Vael Control Plane Daemon",
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+      entryScript: "C:\\Users\\alice\\AppData\\Local\\pnpm\\vael\\dist\\bin.js",
+      dataDir,
+      logPath,
+      autostart: true,
+    });
+    expect(autostartXml).toContain("<LogonTrigger>");
+    expect(autostartXml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
+    expect(autostartXml).toContain("<RestartOnFailure>");
+    expect(autostartXml).toContain("<Hidden>true</Hidden>");
+    expect(autostartXml).toContain("--data-dir");
+    expect(autostartXml).toContain("--log-file");
+
+    const manualXml = renderWindowsTaskXml({
+      description: "Vael Control Plane Daemon",
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+      entryScript: "C:\\vael\\bin.js",
+      dataDir,
+      logPath,
+      autostart: false,
+    });
+    expect(manualXml).toContain("<Triggers />");
+    expect(manualXml).not.toContain("<LogonTrigger>");
+  });
+
+  it("runs full windows-task backend lifecycle (start, status, restart with refreshed script, stop via IPC, cleanup)", async () => {
+    const dataDir = path.join(tmpRoot, "win-default");
+    const schtasksCalls: string[][] = [];
+    let taskRunning = false;
+    let taskExists = false;
+    let gracefulStopCount = 0;
+
+    const makeSpec = (entryScript: string): ManagedServiceSpec => ({
+      kind: "daemon",
+      description: "Vael Control Plane Daemon",
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      windowsTaskName: "Vael-vaeld",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript,
+      logPath: path.join(dataDir, "vaeld.log"),
+      readPid: async () => (taskRunning ? 55555 : null),
+      clearPid: async () => {},
+      platform: "win32",
+    });
+
+    const windowsTaskDeps = {
+      execSchtasks: async (args: string[]) => {
+        schtasksCalls.push(args);
+        if (args[0] === "/Create") {
+          taskExists = true;
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/Run") {
+          taskRunning = true;
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/End") {
+          taskRunning = false;
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/Delete") {
+          taskExists = false;
+          taskRunning = false;
+          return { stdout: "SUCCESS", stderr: "" };
+        }
+        if (args[0] === "/Query") {
+          if (!taskExists) throw new Error("ERROR: The system cannot find the file specified.");
+          return {
+            stdout: `TaskName: \\Vael-vaeld\nStatus: ${taskRunning ? "Running" : "Ready"}\n`,
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      isAlive: () => taskRunning,
+      sleep: async () => {},
+      stopGracefully: async () => {
+        if (!taskRunning) return false;
+        gracefulStopCount += 1;
+        taskRunning = false;
+        return true;
+      },
+    };
+
+    const startRes = await startManagedProcess(makeSpec("C:\\vael-v1\\bin.js"), {
+      autostart: true,
+      waitReady: async () => true,
+      windowsTaskDeps,
+    });
+    expect(startRes.backend).toBe("windows-task");
+    expect(startRes.autostart).toBe(true);
+    expect(startRes.ready).toBe(true);
+    expect(startRes.serviceFilePath).toBe(windowsTaskXmlFilePath(makeSpec("C:\\vael-v1\\bin.js")));
+    expect(await readFile(startRes.serviceFilePath ?? "", "utf8")).toContain("C:\\vael-v1\\bin.js");
+
+    const status = await getManagedStatus(makeSpec("C:\\vael-v1\\bin.js"), { windowsTaskDeps });
+    expect(status).toMatchObject({
+      running: true,
+      backend: "windows-task",
+      serviceInstalled: true,
+      autostart: true,
+    });
+
+    // Restart with a newer entryScript rewrites XML and re-registers task
+    const restartRes = await restartManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), {
+      waitReady: async () => true,
+      windowsTaskDeps,
+    });
+    expect(restartRes.backend).toBe("windows-task");
+    expect(gracefulStopCount).toBe(1);
+    expect(await readFile(restartRes.serviceFilePath ?? "", "utf8")).toContain(
+      "C:\\vael-v2\\bin.js",
+    );
+
+    const stopRes = await stopManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), { windowsTaskDeps });
+    expect(stopRes).toEqual({ stopped: true, drained: false, backend: "windows-task" });
+    expect(gracefulStopCount).toBe(2);
+
+    const cleanRes = await cleanupManagedService(makeSpec("C:\\vael-v2\\bin.js"), {
+      windowsTaskDeps,
+    });
+    expect(cleanRes.removedServiceFile).toBe(
+      windowsTaskXmlFilePath(makeSpec("C:\\vael-v2\\bin.js")),
+    );
+    expect(existsSync(cleanRes.removedServiceFile ?? "")).toBe(false);
+    expect(schtasksCalls.some((c) => c[0] === "/Delete" && c.includes("Vael-vaeld"))).toBe(true);
+  });
+
+  it("stopManagedProcess({ drain: true }) uses Local Control IPC cross-platform without requiring SIGUSR1", async () => {
+    const dataDir = path.join(tmpRoot, "ipc-drain");
+    let drainCalled = false;
+    const ipc = await startLocalControlServer({
+      kind: "node",
+      dataDir,
+      handlers: {
+        status: () => ({ kind: "node", pid: process.pid, activeRuns: 1, draining: drainCalled }),
+        drain: () => {
+          drainCalled = true;
+          return { draining: true, activeRuns: 1, exiting: false };
+        },
+        shutdown: () => {},
+      },
+    });
+
+    try {
+      const spec: ManagedServiceSpec = {
+        kind: "node",
+        description: "Vael Node",
+        systemdUnit: "vael-node.service",
+        launchdLabel: "io.vael.node",
+        defaultDataDir: path.join(tmpRoot, "other-default"),
+        dataDir,
+        entryScript: "/opt/vael/node.js",
+        logPath: path.join(dataDir, "vael-node.log"),
+        readPid: async () => process.pid,
+        clearPid: async () => {},
+      };
+
+      const res = await stopManagedProcess(spec, { drain: true });
+      expect(res).toEqual({ stopped: true, drained: true, backend: "detached" });
+      expect(drainCalled).toBe(true);
+    } finally {
+      await ipc.close();
+    }
   });
 });

@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { access, chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   type AgentCatalogEntry,
   type AgentInstallResult,
@@ -13,9 +11,8 @@ import {
   type NodeProxyTestResult,
   VaelError,
 } from "@vael/shared";
+import { extractArchive, makeExecutable } from "../../platform/index.js";
 import { fetchWithProxy, resolveEffectiveProxyForUrl } from "./proxy-fetch.js";
-
-const execFileAsync = promisify(execFile);
 
 export const OFFICIAL_ACP_REGISTRY_URL =
   "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -888,17 +885,10 @@ export class AcpRegistryManager {
     extractHeartbeat.unref();
 
     try {
-      if (archiveLower.endsWith(".zip")) {
-        await execFileAsync("unzip", ["-o", tmpArchivePath, "-d", installDir], {
-          timeout: this.extractTimeoutMs,
-          signal: externalSignal,
-        });
-      } else {
-        await execFileAsync("tar", ["-xzf", tmpArchivePath, "-C", installDir], {
-          timeout: this.extractTimeoutMs,
-          signal: externalSignal,
-        });
-      }
+      await extractArchive(tmpArchivePath, installDir, {
+        timeoutMs: this.extractTimeoutMs,
+        signal: externalSignal,
+      });
     } catch (err) {
       await rm(installDir, { recursive: true, force: true }).catch(() => {});
       if (externalSignal?.aborted) {
@@ -920,7 +910,7 @@ export class AcpRegistryManager {
         `Extracted archive for '${agentId}' did not contain expected binary '${binEntry.cmd}'`,
       );
     }
-    await chmod(binaryPath, 0o755);
+    await makeExecutable(binaryPath);
 
     return {
       agentId,

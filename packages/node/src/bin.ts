@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { BRAND, DEFAULT_NODE_LISTEN_PORT, readBrandEnv, VaelError } from "@vael/shared";
 import pino from "pino";
+import { type LocalControlServerHandle, startLocalControlServer } from "./control-ipc.js";
 import {
   type NodeRuntimeMode,
   readNodeConfig,
@@ -23,6 +24,7 @@ interface NodeCliOptions {
   name?: string;
   sshHost?: string | null;
   dataDir: string;
+  logFile?: string;
   authToken?: string;
   tags?: string[];
   enableMockAgent: boolean;
@@ -50,6 +52,7 @@ function parseArgs(argv: string[]): NodeCliOptions {
     readBrandEnv("NODE_DATA_DIR") ??
     readBrandEnv("DATA_DIR") ??
     path.join(os.homedir(), BRAND.dataDirName);
+  let logFile = readBrandEnv("LOG_FILE");
   let authToken = readBrandEnv("AUTH_TOKEN");
   const tagsEnv = readBrandEnv("NODE_TAGS");
   let tags = tagsEnv
@@ -90,6 +93,9 @@ function parseArgs(argv: string[]): NodeCliOptions {
     } else if (arg === "--data-dir" && next) {
       dataDir = next;
       i += 1;
+    } else if (arg === "--log-file" && next) {
+      logFile = next;
+      i += 1;
     } else if (arg === "--token" && next) {
       authToken = next;
       i += 1;
@@ -114,6 +120,7 @@ function parseArgs(argv: string[]): NodeCliOptions {
     name,
     sshHost,
     dataDir,
+    logFile,
     authToken,
     tags,
     enableMockAgent,
@@ -138,6 +145,7 @@ async function runServeMode(
   const resolvedAdvertiseUrl = cli.advertiseUrl ?? persisted?.advertiseUrl ?? undefined;
 
   let shuttingDown = false;
+  let controlIpc: LocalControlServerHandle | null = null;
   const server = new VaelNodeServer({
     nodeId: resolvedNodeId,
     name: resolvedName,
@@ -183,7 +191,10 @@ async function runServeMode(
     },
     onDrainComplete: () => {
       logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
-      void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
+      void Promise.all([
+        controlIpc?.close().catch(() => {}),
+        removeNodePidFile(cli.dataDir, process.pid),
+      ]).finally(() => process.exit(0));
     },
   });
 
@@ -226,20 +237,42 @@ async function runServeMode(
       { signal, nodeId: resolvedNodeId, activeRuns: server.getActiveRunCount() },
       `Shutting down ${BRAND.nodeBin} server`,
     );
+    await controlIpc?.close().catch(() => {});
     await server.stop();
     await removeNodePidFile(cli.dataDir, process.pid);
     process.exit(0);
   };
 
+  try {
+    controlIpc = await startLocalControlServer({
+      kind: "node",
+      dataDir: cli.dataDir,
+      handlers: {
+        status: () => ({
+          kind: "node",
+          pid: process.pid,
+          activeRuns: server.getActiveRunCount(),
+          mode: "serve",
+        }),
+        drain: () => server.requestDrain(true),
+        shutdown: () => void shutdown("IPC_SHUTDOWN"),
+      },
+    });
+  } catch (err) {
+    logger.warn({ err }, "Failed to start local control IPC socket (continuing without IPC)");
+  }
+
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  process.on("SIGUSR1", () => {
-    const res = server.requestDrain(true);
-    logger.info(
-      { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
-      `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
-    );
-  });
+  if (process.platform !== "win32") {
+    process.on("SIGUSR1", () => {
+      const res = server.requestDrain(true);
+      logger.info(
+        { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
+        `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
+      );
+    });
+  }
 
   logger.info(
     {
@@ -257,10 +290,16 @@ async function runServeMode(
 async function main(): Promise<void> {
   const cli = parseArgs(process.argv.slice(2));
   const persisted = await readNodeConfig(cli.dataDir);
-  const logger = pino({
+  const loggerOptions = {
     name: BRAND.nodeBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  });
+  };
+  const logger = cli.logFile
+    ? pino(
+        loggerOptions,
+        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
+      )
+    : pino(loggerOptions);
 
   const effectiveMode: NodeRuntimeMode = cli.mode ?? persisted?.mode ?? "join";
   if (effectiveMode === "serve") {
@@ -290,6 +329,7 @@ async function main(): Promise<void> {
   });
 
   let shuttingDown = false;
+  let controlIpc: LocalControlServerHandle | null = null;
   const client = new VaelNodeWsClient({
     nodeId: resolvedNodeId,
     name: resolvedName,
@@ -303,7 +343,10 @@ async function main(): Promise<void> {
     keepProcessAlive: true,
     onDrainComplete: () => {
       logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
-      void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
+      void Promise.all([
+        controlIpc?.close().catch(() => {}),
+        removeNodePidFile(cli.dataDir, process.pid),
+      ]).finally(() => process.exit(0));
     },
   });
 
@@ -314,20 +357,42 @@ async function main(): Promise<void> {
       { signal, nodeId: resolvedNodeId, activeRuns: client.getActiveRunCount() },
       `Shutting down ${BRAND.nodeBin}`,
     );
+    await controlIpc?.close().catch(() => {});
     await client.disconnect();
     await removeNodePidFile(cli.dataDir, process.pid);
     process.exit(0);
   };
 
+  try {
+    controlIpc = await startLocalControlServer({
+      kind: "node",
+      dataDir: cli.dataDir,
+      handlers: {
+        status: () => ({
+          kind: "node",
+          pid: process.pid,
+          activeRuns: client.getActiveRunCount(),
+          mode: "join",
+        }),
+        drain: () => client.requestDrain(true),
+        shutdown: () => void shutdown("IPC_SHUTDOWN"),
+      },
+    });
+  } catch (err) {
+    logger.warn({ err }, "Failed to start local control IPC socket (continuing without IPC)");
+  }
+
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  process.on("SIGUSR1", () => {
-    const res = client.requestDrain(true);
-    logger.info(
-      { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
-      `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
-    );
-  });
+  if (process.platform !== "win32") {
+    process.on("SIGUSR1", () => {
+      const res = client.requestDrain(true);
+      logger.info(
+        { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
+        `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
+      );
+    });
+  }
 
   logger.info(
     {

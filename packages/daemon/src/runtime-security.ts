@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { hardenSecretPath } from "@vael/node";
 import { BRAND } from "@vael/shared";
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -48,11 +49,7 @@ export async function resolveDaemonAuthToken(input: {
 
   const generated = `${BRAND.tokenPrefix}${crypto.randomBytes(24).toString("hex")}`;
   await writeFile(tokenFilePath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
-  try {
-    await chmod(tokenFilePath, 0o600);
-  } catch {
-    // Best-effort permission tightening on non-POSIX filesystems
-  }
+  await hardenSecretPath(tokenFilePath);
   return { token: generated, source: "generated", tokenFilePath };
 }
 
@@ -120,11 +117,7 @@ export async function writePersistedDaemonAuthToken(
   await mkdir(dir, { recursive: true });
   const tokenFilePath = daemonAuthTokenFilePath(dir);
   await writeFile(tokenFilePath, `${token.trim()}\n`, { encoding: "utf8", mode: 0o600 });
-  try {
-    await chmod(tokenFilePath, 0o600);
-  } catch {
-    // Best-effort permission tightening on non-POSIX filesystems
-  }
+  await hardenSecretPath(tokenFilePath);
   return tokenFilePath;
 }
 

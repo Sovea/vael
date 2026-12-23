@@ -309,6 +309,18 @@ export function nodeLaunchdLabel(brand: BrandConfig = BRAND): string {
   return `${brand.reverseDomain}.node`;
 }
 
+function sanitizeTaskSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "vael";
+}
+
+export function daemonWindowsTaskName(brand: BrandConfig = BRAND): string {
+  return `${sanitizeTaskSegment(brand.name)}-${sanitizeTaskSegment(brand.daemonBin)}`;
+}
+
+export function nodeWindowsTaskName(brand: BrandConfig = BRAND): string {
+  return `${sanitizeTaskSegment(brand.name)}-${sanitizeTaskSegment(brand.nodeBin)}`;
+}
+
 export function defaultHubUrl(brand: BrandConfig = BRAND): string {
   return `http://127.0.0.1:${brand.defaultHubPort}`;
 }

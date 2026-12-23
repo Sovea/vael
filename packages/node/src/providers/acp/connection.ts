@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acpV1 from "@agentclientprotocol/sdk";
@@ -14,7 +14,7 @@ import {
   PROXY_ENV_KEYS,
   VaelError,
 } from "@vael/shared";
-import { terminateProcessGroup } from "../../process-groups.js";
+import { spawnManaged, terminateProcessTree } from "../../platform/index.js";
 import { readSessionUpdateParams, type SessionUpdateParams } from "./session-updates.js";
 
 /** Maximum number of trailing stderr bytes retained per ACP child process (64 KiB). */
@@ -608,9 +608,10 @@ function extractNegotiatedCapabilities(initRes: AcpInitializeResponse): AcpNegot
 export async function createAcpConnection(
   options: CreateAcpConnectionOptions,
 ): Promise<AcpConnection> {
-  const child = spawn(options.command, options.args, {
+  const child = spawnManaged(options.command, options.args, {
     cwd: options.cwd,
     detached: true,
+    windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
     env: buildAcpChildEnv(...(options.envOverrides ?? [])),
   });
@@ -679,7 +680,7 @@ export async function createAcpConnection(
       disposePromise = (async () => {
         try {
           connection.close();
-          await terminateProcessGroup(pgid, graceMs);
+          await terminateProcessTree(pgid, graceMs);
         } finally {
           child.stderr?.off("data", onStderrData);
           child.off("error", onChildError);

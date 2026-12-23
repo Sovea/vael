@@ -1,0 +1,300 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { isProcessAlive } from "@vael/node";
+import {
+  type BackendRuntimeDeps,
+  type BackendStartOutcome,
+  type BackendStatusOutcome,
+  defaultSleep,
+  isUsingDefaultDataDir,
+  type ManagedServiceSpec,
+  type ServiceBackend,
+  type SystemdDeps,
+} from "../types.js";
+import { stopDetachedProcess } from "./detached.js";
+
+const execFileAsync = promisify(execFile);
+
+function escapeSystemdArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
+  return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+export function systemdUnitFilePath(unitName: string, homeDir = os.homedir()): string {
+  return path.join(homeDir, ".config", "systemd", "user", unitName);
+}
+
+/**
+ * Generates a systemd --user unit file pointing only to `--data-dir` (never embedding tokens).
+ * Uses `Restart=on-failure` so intentional stops or graceful `--drain` exits (code 0) stay stopped
+ * while crashes restart automatically.
+ */
+export function renderSystemdUserUnit(options: {
+  description: string;
+  nodeExecutable: string;
+  entryScript: string;
+  dataDir: string;
+  logPath?: string;
+}): string {
+  const resolvedDataDir = path.resolve(options.dataDir);
+  const execStart = [options.nodeExecutable, options.entryScript, "--data-dir", resolvedDataDir]
+    .map(escapeSystemdArg)
+    .join(" ");
+
+  const envFile = path.join(resolvedDataDir, "env");
+  const lines = [
+    "[Unit]",
+    `Description=${options.description}`,
+    "After=network-online.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    `EnvironmentFile=-${escapeSystemdArg(envFile)}`,
+    `ExecStart=${execStart}`,
+    "Restart=on-failure",
+    "RestartSec=3",
+    "KillMode=process",
+  ];
+  if (options.logPath) {
+    lines.push(`StandardOutput=append:${path.resolve(options.logPath)}`);
+    lines.push(`StandardError=append:${path.resolve(options.logPath)}`);
+  }
+  lines.push("", "[Install]", "WantedBy=default.target", "");
+  return lines.join("\n");
+}
+
+function defaultExecSystemctl(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync("systemctl", args, { encoding: "utf8" });
+}
+
+export async function isSystemdUserAvailable(deps?: SystemdDeps): Promise<boolean> {
+  const execSystemctl = deps?.execSystemctl ?? defaultExecSystemctl;
+  try {
+    await execSystemctl(["--user", "show-environment"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkLinuxLingerWarning(): Promise<string | null> {
+  try {
+    const user = os.userInfo().username;
+    const { stdout } = await execFileAsync(
+      "loginctl",
+      ["show-user", user, "--property=Linger", "--value"],
+      { timeout: 2_000, encoding: "utf8" },
+    );
+    if (stdout.trim().toLowerCase() === "yes") {
+      return null;
+    }
+    return `Linux user linger is off — SSH logout may stop user services until you run: sudo loginctl enable-linger ${user}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function getSystemdUnitStatus(
+  unit: string,
+  deps?: SystemdDeps,
+): Promise<{
+  active: boolean;
+  pid: number | null;
+  enabled: boolean;
+}> {
+  const execSystemctl = deps?.execSystemctl ?? defaultExecSystemctl;
+  let active = false;
+  let pid: number | null = null;
+  let enabled = false;
+  try {
+    const { stdout } = await execSystemctl([
+      "--user",
+      "show",
+      unit,
+      "--property=ActiveState,MainPID,UnitFileState",
+    ]);
+    for (const line of stdout.split(/\r?\n/)) {
+      const [key, val] = line.split("=", 2);
+      if (key === "ActiveState") {
+        active = val === "active" || val === "activating";
+      } else if (key === "MainPID") {
+        const parsed = Number(val);
+        if (Number.isInteger(parsed) && parsed > 0) pid = parsed;
+      } else if (key === "UnitFileState") {
+        enabled = val === "enabled";
+      }
+    }
+  } catch {
+    // Service not loaded or systemd unreachable
+  }
+  return { active, pid, enabled };
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return true;
+    await defaultSleep(100);
+  }
+  return !isProcessAlive(pid);
+}
+
+export const systemdUserBackend: ServiceBackend = {
+  name: "systemd-user",
+
+  async isAvailable(spec: ManagedServiceSpec, deps?: BackendRuntimeDeps): Promise<boolean> {
+    if (!isUsingDefaultDataDir(spec)) return false;
+    const platform = spec.platform ?? process.platform;
+    if (platform !== "linux") return false;
+    return await isSystemdUserAvailable(deps?.systemdDeps);
+  },
+
+  isInstalled(spec: ManagedServiceSpec): { installed: boolean; filePath: string | null } {
+    if (!isUsingDefaultDataDir(spec)) return { installed: false, filePath: null };
+    const platform = spec.platform ?? process.platform;
+    if (platform !== "linux") return { installed: false, filePath: null };
+    const filePath = systemdUnitFilePath(spec.systemdUnit, spec.homeDir ?? os.homedir());
+    return existsSync(filePath)
+      ? { installed: true, filePath }
+      : { installed: false, filePath: null };
+  },
+
+  async start(
+    spec: ManagedServiceSpec,
+    options: { autostart: boolean; deps?: BackendRuntimeDeps },
+  ): Promise<BackendStartOutcome> {
+    const sdeps = options.deps?.systemdDeps;
+    const execSystemctl = sdeps?.execSystemctl ?? defaultExecSystemctl;
+    const checkLinger = sdeps?.checkLinger ?? checkLinuxLingerWarning;
+    const resolvedDir = path.resolve(spec.dataDir);
+    const homeDir = spec.homeDir ?? os.homedir();
+
+    // Stop any legacy detached process before handing off to systemd so no duplicate binds occur.
+    const unitState = await getSystemdUnitStatus(spec.systemdUnit, sdeps);
+    if (!unitState.active) {
+      await stopDetachedProcess(spec);
+    }
+
+    const serviceFilePath = systemdUnitFilePath(spec.systemdUnit, homeDir);
+    await mkdir(path.dirname(serviceFilePath), { recursive: true });
+    await writeFile(
+      serviceFilePath,
+      renderSystemdUserUnit({
+        description: spec.description,
+        nodeExecutable: process.execPath,
+        entryScript: spec.entryScript,
+        dataDir: resolvedDir,
+        logPath: spec.logPath,
+      }),
+      "utf8",
+    );
+    await execSystemctl(["--user", "daemon-reload"]);
+    if (options.autostart) {
+      await execSystemctl(["--user", "enable", spec.systemdUnit]);
+    } else {
+      await execSystemctl(["--user", "disable", spec.systemdUnit]).catch(() => {});
+    }
+    await execSystemctl(["--user", "restart", spec.systemdUnit]);
+
+    const after = await getSystemdUnitStatus(spec.systemdUnit, sdeps);
+    return {
+      pid: after.pid,
+      autostart: options.autostart,
+      serviceFilePath,
+      lingerWarning: await checkLinger(),
+    };
+  },
+
+  async stop(
+    spec: ManagedServiceSpec,
+    options?: { deps?: BackendRuntimeDeps },
+  ): Promise<{ stopped: boolean }> {
+    const sdeps = options?.deps?.systemdDeps;
+    const execSystemctl = sdeps?.execSystemctl ?? defaultExecSystemctl;
+    const state = await getSystemdUnitStatus(spec.systemdUnit, sdeps);
+    if (state.active) {
+      await execSystemctl(["--user", "stop", spec.systemdUnit]);
+      if (state.pid) {
+        await waitForPidExit(state.pid, 5_000);
+      }
+      await spec.clearPid();
+      return { stopped: true };
+    }
+    return { stopped: false };
+  },
+
+  async restart(
+    spec: ManagedServiceSpec,
+    options?: { deps?: BackendRuntimeDeps },
+  ): Promise<BackendStartOutcome> {
+    const sdeps = options?.deps?.systemdDeps;
+    const execSystemctl = sdeps?.execSystemctl ?? defaultExecSystemctl;
+    const checkLinger = sdeps?.checkLinger ?? checkLinuxLingerWarning;
+    const installed = this.isInstalled(spec);
+
+    if (installed.filePath && isUsingDefaultDataDir(spec)) {
+      const refreshedUnit = renderSystemdUserUnit({
+        description: spec.description,
+        nodeExecutable: process.execPath,
+        entryScript: spec.entryScript,
+        dataDir: spec.dataDir,
+        logPath: spec.logPath,
+      });
+      await writeFile(installed.filePath, refreshedUnit, "utf8");
+      await execSystemctl(["--user", "daemon-reload"]);
+    }
+    await execSystemctl(["--user", "restart", spec.systemdUnit]);
+    const after = await getSystemdUnitStatus(spec.systemdUnit, sdeps);
+    return {
+      pid: after.pid,
+      autostart: after.enabled,
+      serviceFilePath: installed.filePath,
+      lingerWarning: await checkLinger(),
+    };
+  },
+
+  async cleanup(
+    spec: ManagedServiceSpec,
+    options?: { deps?: BackendRuntimeDeps },
+  ): Promise<{ stopped: boolean; removedServiceFile: string | null }> {
+    const sdeps = options?.deps?.systemdDeps;
+    const execSystemctl = sdeps?.execSystemctl ?? defaultExecSystemctl;
+    const stopRes = await this.stop(spec, options);
+    const installed = this.isInstalled(spec);
+    let removedServiceFile: string | null = null;
+    if (installed.filePath) {
+      await execSystemctl(["--user", "disable", "--now", spec.systemdUnit]).catch(() => {});
+      await rm(installed.filePath, { force: true });
+      await execSystemctl(["--user", "daemon-reload"]).catch(() => {});
+      removedServiceFile = installed.filePath;
+    }
+    return { stopped: stopRes.stopped, removedServiceFile };
+  },
+
+  async status(
+    spec: ManagedServiceSpec,
+    options?: { deps?: BackendRuntimeDeps },
+  ): Promise<BackendStatusOutcome> {
+    const sdeps = options?.deps?.systemdDeps;
+    const checkLinger = sdeps?.checkLinger ?? checkLinuxLingerWarning;
+    const installed = this.isInstalled(spec);
+    const trackedPid = await spec.readPid();
+    const pidAlive = trackedPid ? isProcessAlive(trackedPid) : false;
+    const unitState = await getSystemdUnitStatus(spec.systemdUnit, sdeps);
+    const pid = unitState.pid ?? (pidAlive ? trackedPid : null);
+    const running = unitState.active || pidAlive;
+    return {
+      running,
+      pid,
+      serviceInstalled: installed.installed,
+      serviceFilePath: installed.filePath,
+      autostart: unitState.enabled,
+      lingerWarning: running ? await checkLinger() : null,
+    };
+  },
+};

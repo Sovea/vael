@@ -1,14 +1,4 @@
-import {
-  access,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -19,6 +9,7 @@ import {
   shortTaskId,
 } from "@vael/shared";
 import { tryExecGit } from "./git.js";
+import { linkDirectory } from "./platform/fs-security.js";
 
 const INSTRUCTION_CANDIDATES = [
   "AGENTS.md",
@@ -274,7 +265,7 @@ export async function projectWorkspaceContext(input: {
       for (const projRoot of projectionRoots) {
         const linkPath = path.join(projRoot, skill.namespacedName);
         await safeRemoveSymlinkOrPath(linkPath);
-        await symlink(skill.sourceDir, linkPath, "dir");
+        await linkDirectory(skill.sourceDir, linkPath);
       }
       skill.projectedPath = primaryLink;
     }
