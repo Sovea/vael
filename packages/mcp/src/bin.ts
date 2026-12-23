@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { BRAND, defaultHubUrl, readBrandEnv } from "@vael/shared";
 import { runVaelMcpStdio } from "./server.js";
 
 function parseArgs(argv: string[]): { hubUrl: string; runToken: string } {
-  let hubUrl = process.env.VAEL_HUB_URL ?? "http://127.0.0.1:7420";
-  let runToken = process.env.VAEL_RUN_TOKEN ?? "";
+  let hubUrl = readBrandEnv("HUB_URL") ?? defaultHubUrl();
+  let runToken = readBrandEnv("RUN_TOKEN") ?? "";
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -18,7 +19,7 @@ function parseArgs(argv: string[]): { hubUrl: string; runToken: string } {
   }
 
   if (!runToken) {
-    throw new Error("VAEL_RUN_TOKEN or --run-token is required for vael-mcp");
+    throw new Error(`${BRAND.envPrefix}RUN_TOKEN or --run-token is required for ${BRAND.cli}-mcp`);
   }
   return { hubUrl, runToken };
 }
@@ -29,6 +30,8 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(`vael-mcp error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(
+    `${BRAND.cli}-mcp error: ${err instanceof Error ? err.message : String(err)}\n`,
+  );
   process.exit(1);
 });

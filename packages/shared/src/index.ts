@@ -1,3 +1,4 @@
+export * from "./brand.js";
 export * from "./counsel.js";
 export * from "./domain.js";
 export * from "./errors.js";

@@ -5,9 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
+  BRAND,
   isValidUpdateVersionTarget,
   NODE_CAPABILITIES,
   type NodeCapability,
+  readBrandEnv,
   resolveEffectiveRegistry,
   type UpdateStrategy,
   VaelError,
@@ -39,7 +41,7 @@ function detectInstallStrategy(
   isPrivate: boolean,
   env: NodeJS.ProcessEnv,
 ): UpdateStrategy {
-  const envOverride = env.VAEL_UPDATE_STRATEGY?.trim().toLowerCase();
+  const envOverride = readBrandEnv("UPDATE_STRATEGY", env)?.trim().toLowerCase();
   if (envOverride === "npm" || envOverride === "pnpm" || envOverride === "manual") {
     return envOverride;
   }
@@ -107,18 +109,19 @@ export function readRuntimePackageMetadata(options?: {
     : fileURLToPath(import.meta.url);
   const found = findRuntimePackageJson(path.dirname(startFile));
 
-  const packageName = found && typeof found.data.name === "string" ? found.data.name : "vael";
+  const packageName =
+    found && typeof found.data.name === "string" ? found.data.name : BRAND.packageName;
   const currentVersion =
     found && typeof found.data.version === "string" ? found.data.version : "0.1.0";
   const publishRegistry =
     found && typeof found.data.publishConfig?.registry === "string"
       ? found.data.publishConfig.registry
-      : null;
+      : BRAND.publishRegistry;
   const isPrivate = found ? found.data.private === true : true;
   const packageDir = found ? path.dirname(found.path) : process.cwd();
 
   const registryUrl = resolveEffectiveRegistry({
-    envRegistry: env.VAEL_UPDATE_REGISTRY,
+    envRegistry: readBrandEnv("UPDATE_REGISTRY", env),
     publishConfigRegistry: publishRegistry,
   });
 
@@ -257,7 +260,7 @@ export function spawnDetachedPackageUpdater(options: {
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
-  const vaelBin = process.platform === "win32" ? "vael.cmd" : "vael";
+  const cliBin = process.platform === "win32" ? `${BRAND.cli}.cmd` : BRAND.cli;
   const restartArgs = [options.kind, "restart", "--data-dir", path.resolve(options.dataDir)];
   const delayMs = options.delayMs ?? 400;
 
@@ -266,7 +269,7 @@ export function spawnDetachedPackageUpdater(options: {
     setTimeout(() => {
       try {
         execFileSync(${JSON.stringify(pmBin)}, ${JSON.stringify(installArgs)}, { stdio: "ignore" });
-        execFileSync(${JSON.stringify(vaelBin)}, ${JSON.stringify(restartArgs)}, { stdio: "ignore" });
+        execFileSync(${JSON.stringify(cliBin)}, ${JSON.stringify(restartArgs)}, { stdio: "ignore" });
       } catch {
         process.exitCode = 1;
       }

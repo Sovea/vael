@@ -1,0 +1,8 @@
+{
+  "name": "Acme Forge",
+  "cli": "forge",
+  "packageName": "@acme/forge",
+  "publishRegistry": "https://npm.internal.acme.example/",
+  "defaultHubPort": 7520,
+  "defaultNodePort": 7521
+}

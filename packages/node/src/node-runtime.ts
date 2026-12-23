@@ -1,7 +1,7 @@
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_NODE_LISTEN_PORT } from "@vael/shared";
+import { BRAND, DEFAULT_NODE_LISTEN_PORT } from "@vael/shared";
 
 export type NodeRuntimeMode = "join" | "serve";
 
@@ -46,11 +46,11 @@ export function nodeConfigFilePath(dataDir: string): string {
 }
 
 export function nodePidFilePath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "vael-node.pid");
+  return path.join(path.resolve(dataDir), `${BRAND.nodeBin}.pid`);
 }
 
 export function nodeLogFilePath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "vael-node.log");
+  return path.join(path.resolve(dataDir), `${BRAND.nodeBin}.log`);
 }
 
 export async function writeNodeConfig(

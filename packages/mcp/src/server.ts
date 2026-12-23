@@ -3,7 +3,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import {
   ArtifactKindSchema,
   ArtifactStatusSchema,
+  BRAND,
   DecisionOptionSchema,
+  mcpToolName,
   PermissionModeSchema,
 } from "@vael/shared";
 import { z } from "zod";
@@ -115,16 +117,17 @@ function asTextResult(data: unknown) {
 }
 
 export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
+  const t = (suffix: string) => mcpToolName(suffix);
   const server = new McpServer({
-    name: "vael-orchestrator",
+    name: `${BRAND.cli}-orchestrator`,
     version: "0.1.0",
   });
 
-  // 1. vael_list_nodes
+  // 1. list_nodes
   server.registerTool(
-    "vael_list_nodes",
+    t("list_nodes"),
     {
-      title: "List Vael Execution Nodes",
+      title: `List ${BRAND.name} Execution Nodes`,
       description:
         "List all registered execution nodes across devices (OS, arch, tags, available agents, online status).",
       inputSchema: {},
@@ -135,9 +138,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 1b. vael_list_profiles
+  // 1b. list_profiles
   server.registerTool(
-    "vael_list_profiles",
+    t("list_profiles"),
     {
       title: "List Orchestrator Presets & Ready Models",
       description:
@@ -150,9 +153,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 2. vael_search_repos
+  // 2. search_repos
   server.registerTool(
-    "vael_search_repos",
+    t("search_repos"),
     {
       title: "Search Registered Repositories & Topology",
       description:
@@ -168,15 +171,17 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 2c. vael_list_repo_refs
+  // 2c. list_repo_refs
   server.registerTool(
-    "vael_list_repo_refs",
+    t("list_repo_refs"),
     {
       title: "List Repository Branches & Active Task Refs",
-      description:
-        "Inspect available Git branches (default branch, local HEAD, active Vael task branches, local and remote branches) for a registered repository before calling vael_mount_repo with a specific baseRef.",
+      description: `Inspect available Git branches (default branch, local HEAD, active ${BRAND.name} task branches, local and remote branches) for a registered repository before calling ${t("mount_repo")} with a specific baseRef.`,
       inputSchema: {
-        repoRef: z.string().min(1).describe("Repository ID or slug from vael_search_repos"),
+        repoRef: z
+          .string()
+          .min(1)
+          .describe(`Repository ID or slug from ${t("search_repos")}`),
         fetchRemote: z
           .boolean()
           .optional()
@@ -197,9 +202,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 3. vael_mount_repo
+  // 3. mount_repo
   server.registerTool(
-    "vael_mount_repo",
+    t("mount_repo"),
     {
       title: "Mount Repository Worktree",
       description:
@@ -224,20 +229,19 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 4. vael_spawn_run
+  // 4. spawn_run
   server.registerTool(
-    "vael_spawn_run",
+    t("spawn_run"),
     {
       title: "Spawn Child Agent Run",
-      description:
-        "Delegate a subtask to an isolated child run. Omit profileId/agentId/model to inherit your current model, or target an Execution Preset (profileId) or explicit agent/model/options. Use cwdScope='repos/<slug>' for single-repo native context, readOnly=true for hard read-only exploration/review, and vael_wait_runs to suspend until parallel children finish.",
+      description: `Delegate a subtask to an isolated child run. Omit profileId/agentId/model to inherit your current model, or target an Execution Preset (profileId) or explicit agent/model/options. Use cwdScope='repos/<slug>' for single-repo native context, readOnly=true for hard read-only exploration/review, and ${t("wait_runs")} to suspend until parallel children finish.`,
       inputSchema: {
         prompt: z.string().min(1).describe("Clear task brief for the child run"),
         profileId: z
           .string()
           .optional()
           .describe(
-            "Optional Execution Preset ID from vael_list_profiles (resolves agent, model, reasoning options, permissions, and nodeTags)",
+            `Optional Execution Preset ID from ${t("list_profiles")} (resolves agent, model, reasoning options, permissions, and nodeTags)`,
           ),
         agentId: z
           .string()
@@ -262,7 +266,7 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
           .boolean()
           .optional()
           .describe(
-            "When true, Vael enforces hard read-only permission denial (blocks file edits and mutating commands)",
+            `When true, ${BRAND.name} enforces hard read-only permission denial (blocks file edits and mutating commands)`,
           ),
         permissionMode: PermissionModeSchema.optional().describe(
           "Optional permission override: ask | auto_edits | full_auto",
@@ -283,18 +287,17 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 4b. vael_wait_runs
+  // 4b. wait_runs
   server.registerTool(
-    "vael_wait_runs",
+    t("wait_runs"),
     {
       title: "Suspend Until Child Runs Settle",
-      description:
-        "Register a set of spawned child run IDs and suspend this run cleanly (releasing your process without polling). Once all waited runs finish, Vael automatically resumes your session with their summaries via Delta Sync.",
+      description: `Register a set of spawned child run IDs and suspend this run cleanly (releasing your process without polling). Once all waited runs finish, ${BRAND.name} automatically resumes your session with their summaries via Delta Sync.`,
       inputSchema: {
         runIds: z
           .array(z.string().min(1))
           .min(1)
-          .describe("Child run IDs returned by vael_spawn_run"),
+          .describe(`Child run IDs returned by ${t("spawn_run")}`),
         note: z
           .string()
           .optional()
@@ -307,14 +310,17 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 5. vael_get_run
+  // 5. get_run
   server.registerTool(
-    "vael_get_run",
+    t("get_run"),
     {
       title: "Get Run Status & Summary",
       description: "Inspect status, output summary, and metadata of a run in this task.",
       inputSchema: {
-        runId: z.string().min(1).describe("Run ID returned by vael_spawn_run"),
+        runId: z
+          .string()
+          .min(1)
+          .describe(`Run ID returned by ${t("spawn_run")}`),
       },
     },
     async ({ runId }) => {
@@ -327,9 +333,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 6. vael_get_task_events
+  // 6. get_task_events
   server.registerTool(
-    "vael_get_task_events",
+    t("get_task_events"),
     {
       title: "Read Task Event Log Slice",
       description:
@@ -349,13 +355,12 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 7. vael_request_decision
+  // 7. request_decision
   server.registerTool(
-    "vael_request_decision",
+    t("request_decision"),
     {
       title: "Request Human Decision (Async Suspend)",
-      description:
-        "Submit a structured Decision Card to the human Decision Inbox and suspend this run cleanly. After calling this tool, stop your turn; Vael will automatically resume your session with the user's answer.",
+      description: `Submit a structured Decision Card to the human Decision Inbox and suspend this run cleanly. After calling this tool, stop your turn; ${BRAND.name} will automatically resume your session with the user's answer.`,
       inputSchema: {
         title: z.string().min(1).describe("Concise decision title"),
         contextMd: z.string().describe("Background, trade-offs, and impact in Markdown"),
@@ -372,9 +377,9 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 8. vael_publish_artifact
+  // 8. publish_artifact
   server.registerTool(
-    "vael_publish_artifact",
+    t("publish_artifact"),
     {
       title: "Publish Evidence Artifact",
       description:
@@ -393,19 +398,21 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 9. vael_list_tasks
+  // 9. list_tasks
   server.registerTool(
-    "vael_list_tasks",
+    t("list_tasks"),
     {
-      title: "Search & List Vael Tasks (Read-Only)",
-      description:
-        "Search or list Vael tasks (open or closed) by keyword, repo slug, or status. Returns lightweight summaries and clickable in-app markdown links. Use vael_read_task_history(taskId=...) to read a task's turns.",
+      title: `Search & List ${BRAND.name} Tasks (Read-Only)`,
+      description: `Search or list ${BRAND.name} tasks (open or closed) by keyword, repo slug, or status. Returns lightweight summaries and clickable in-app markdown links. Use ${t("read_task_history")}(taskId=...) to read a task's turns.`,
       inputSchema: {
         query: z
           .string()
           .optional()
           .describe("Optional keyword filter across task ID, title, spec, and repo slugs"),
-        repo: z.string().optional().describe("Optional mounted repo slug filter (e.g. 'vael')"),
+        repo: z
+          .string()
+          .optional()
+          .describe(`Optional mounted repo slug filter (e.g. '${BRAND.cli}')`),
         status: z
           .enum(["active", "needs_decision", "failed", "completed", "killed"])
           .optional()
@@ -431,20 +438,19 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
     },
   );
 
-  // 10. vael_read_task_history
+  // 10. read_task_history
   server.registerTool(
-    "vael_read_task_history",
+    t("read_task_history"),
     {
       title: "Read Task Turns (Current or Cross-Task Read-Only)",
-      description:
-        "List turns in the current task or another Vael task (pass optional taskId) when runId is omitted, or recover the full prompt, assistant reply, and optional tool inputs/outputs of a specific runId. Paginate long responses with textOffset=nextTextOffset until null. When referencing another task in your reply, cite it using its returned markdown `link` verbatim.",
+      description: `List turns in the current task or another ${BRAND.name} task (pass optional taskId) when runId is omitted, or recover the full prompt, assistant reply, and optional tool inputs/outputs of a specific runId. Paginate long responses with textOffset=nextTextOffset until null. When referencing another task in your reply, cite it using its returned markdown \`link\` verbatim.`,
       inputSchema: {
         taskId: z
           .string()
           .min(1)
           .optional()
           .describe(
-            "Optional Vael taskId (e.g. 'tsk_20261213_gnudpbtl') to inspect another task read-only; omit for the current task",
+            `Optional ${BRAND.name} taskId (e.g. 'tsk_20261213_gnudpbtl') to inspect another task read-only; omit for the current task`,
           ),
         runId: z
           .string()

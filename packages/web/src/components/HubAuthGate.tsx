@@ -1,3 +1,4 @@
+import { BRAND, defaultHubUrl } from "@vael/shared";
 import { Check, Copy, Eye, EyeOff, Moon, Sun } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
@@ -20,9 +21,9 @@ export function HubAuthGate() {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const isMismatch = hubAuthStatus === "mismatch";
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
-  const catCmd = "cat ~/.vael/auth.token";
-  const cliCmd = "vael daemon token";
+  const origin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
+  const catCmd = `cat ~/${BRAND.dataDirName}/auth.token`;
+  const cliCmd = `${BRAND.cli} daemon token`;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -65,7 +66,7 @@ export function HubAuthGate() {
             width={22}
             height={22}
           />
-          <span>Vael</span>
+          <span>{BRAND.name}</span>
         </div>
         <button
           type="button"
@@ -90,7 +91,7 @@ export function HubAuthGate() {
               </h1>
               <p className={styles.lead}>
                 {isMismatch
-                  ? "The token stored in this browser does not match this Vael hub. Paste the current bearer token from the server to reconnect."
+                  ? `The token stored in this browser does not match this ${BRAND.name} hub. Paste the current bearer token from the server to reconnect.`
                   : "This hub is bound to a non-loopback address and requires a bearer token. The token stays in this browser only and is never placed in URLs."}
               </p>
             </div>
@@ -107,7 +108,7 @@ export function HubAuthGate() {
                   type={revealed ? "text" : "password"}
                   autoComplete="off"
                   spellCheck={false}
-                  placeholder="vael_tok_..."
+                  placeholder={`${BRAND.tokenPrefix}...`}
                   value={token}
                   onChange={(e) => {
                     setToken(e.target.value);

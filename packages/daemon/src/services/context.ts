@@ -1,5 +1,5 @@
 import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/shared";
-import { VaelError } from "@vael/shared";
+import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
@@ -66,7 +66,7 @@ export class ControlPlaneContext {
 
   constructor(options: ControlPlaneContextOptions) {
     this.dataDir = options.dataDir;
-    this.dbHandle = openVaelDatabase(options.dbPath ?? `${options.dataDir}/vael.db`);
+    this.dbHandle = openVaelDatabase(options.dbPath ?? `${options.dataDir}/${BRAND.cli}.db`);
     this.sqlite = this.dbHandle.sqlite;
     this.db = this.dbHandle.db;
     this.outboxPollIntervalMs = options.outboxPollIntervalMs ?? 2_000;
@@ -78,8 +78,8 @@ export class ControlPlaneContext {
     this.logger =
       options.logger ??
       pino({
-        name: "vaeld",
-        level: process.env.VAEL_LOG_LEVEL ?? "silent",
+        name: BRAND.daemonBin,
+        level: readBrandEnv("LOG_LEVEL") ?? "silent",
       });
     this.uow = new UnitOfWork(this.sqlite, {
       logger: this.logger,

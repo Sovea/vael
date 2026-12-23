@@ -2,6 +2,7 @@ import { Switch } from "@base-ui/react/switch";
 import {
   type AgentProfile,
   type DelegationPolicy,
+  mcpToolName,
   modelFamilyLabel,
   modelFamilyOf,
   type OrchestratorPreview,
@@ -597,8 +598,8 @@ export function ProfilesView() {
 
                 <div className={ui.field}>
                   <span className={ui.fieldLabel}>
-                    Use for (routing hint the lead agent reads through vael_list_profiles — never
-                    injected as a persona)
+                    Use for (routing hint the lead agent reads through{" "}
+                    {mcpToolName("list_profiles")} — never injected as a persona)
                   </span>
                   <input
                     className={ui.input}

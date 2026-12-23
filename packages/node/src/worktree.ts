@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import {
+  BRAND,
   type LegacyDirectMount,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
@@ -114,7 +115,7 @@ export class WorktreeManager {
       `VAEL_PORT_END=${input.portSlot.portEnd}`,
       `PORT=${input.portSlot.portBase}`,
       `API_PORT=${input.portSlot.portBase + 1}`,
-      `COMPOSE_PROJECT_NAME=vael_${shortId}`,
+      `COMPOSE_PROJECT_NAME=${BRAND.cli.replace(/[^a-z0-9]/gi, "_") || "vael"}_${shortId}`,
       `TMPDIR=${tmpDir}`,
       "",
     ];
@@ -204,7 +205,7 @@ export class WorktreeManager {
         input.baseStrategy,
       );
 
-      const baseBranchName = `vael/${shortTaskId(input.taskId)}/${input.mountSlug}`;
+      const baseBranchName = `${BRAND.branchPrefix}/${shortTaskId(input.taskId)}/${input.mountSlug}`;
       let branchName = baseBranchName;
       let suffix = 2;
       while (await hasGitRef(sourceGitDir, `refs/heads/${branchName}`)) {
@@ -673,7 +674,10 @@ export class WorktreeManager {
           const taskId = rel.split(path.sep)[0];
           if (taskId && !activeSet.has(taskId)) {
             await tryExecGit(["worktree", "remove", "--force", resolvedEntry], repo.sourceGitDir);
-            if (entry.branch?.startsWith("vael/")) {
+            if (
+              entry.branch?.startsWith(`${BRAND.branchPrefix}/`) ||
+              entry.branch?.startsWith("vael/")
+            ) {
               await tryExecGit(["branch", "-D", entry.branch], repo.sourceGitDir);
             }
             prunedWorktrees.push(resolvedEntry);

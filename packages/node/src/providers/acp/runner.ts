@@ -9,6 +9,7 @@ import {
   type AuthLoopbackTarget,
   type AuthSessionState,
   createPrefixedId,
+  isReadOnlyMcpToolTitle,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   type ProviderSessionContinuity,
@@ -429,7 +430,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         toolKind === "search" ||
         toolKind === "think" ||
         toolKind === "fetch" ||
-        /^vael_(list|get|search)_/i.test(toolTitle.trim());
+        isReadOnlyMcpToolTitle(toolTitle);
       if (isSafeReadOnlyTool) {
         const chosen = pickAllow(false);
         if (chosen?.optionId) {

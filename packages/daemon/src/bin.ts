@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
+import { BRAND, readBrandEnv } from "@vael/shared";
 import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
 import {
@@ -20,15 +21,15 @@ function parseArgs(argv: string[]): {
   noLocalNode?: boolean;
   reattachGraceMs?: number;
 } {
-  let host = process.env.VAEL_HOST;
-  let port = process.env.VAEL_PORT ? Number(process.env.VAEL_PORT) : undefined;
-  let dataDir = process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael");
-  let authToken = process.env.VAEL_AUTH_TOKEN;
+  let host = readBrandEnv("HOST");
+  const portEnv = readBrandEnv("PORT");
+  let port = portEnv ? Number(portEnv) : undefined;
+  let dataDir = readBrandEnv("DATA_DIR") ?? path.join(os.homedir(), BRAND.dataDirName);
+  let authToken = readBrandEnv("AUTH_TOKEN");
   let allowInsecureNoAuth: boolean | undefined;
-  let noLocalNode = process.env.VAEL_NO_LOCAL_NODE === "1" ? true : undefined;
-  let reattachGraceMs = process.env.VAEL_REATTACH_GRACE_MS
-    ? Number(process.env.VAEL_REATTACH_GRACE_MS)
-    : undefined;
+  let noLocalNode = readBrandEnv("NO_LOCAL_NODE") === "1" ? true : undefined;
+  const graceEnv = readBrandEnv("REATTACH_GRACE_MS");
+  let reattachGraceMs = graceEnv ? Number(graceEnv) : undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -63,15 +64,15 @@ async function main() {
   const persisted = await readDaemonConfig(cli.dataDir);
 
   const host = cli.host ?? persisted?.host ?? "127.0.0.1";
-  const port = cli.port ?? persisted?.port ?? 7420;
+  const port = cli.port ?? persisted?.port ?? BRAND.defaultHubPort;
   const allowInsecureNoAuth = cli.allowInsecureNoAuth ?? persisted?.allowInsecureNoAuth ?? false;
   const noLocalNode = cli.noLocalNode ?? persisted?.noLocalNode ?? false;
   const reattachGraceMs = cli.reattachGraceMs ?? persisted?.reattachGraceMs;
   const requireAuth = persisted?.requireAuth ?? false;
 
   const logger = pino({
-    name: "vaeld",
-    level: process.env.VAEL_LOG_LEVEL ?? "info",
+    name: BRAND.daemonBin,
+    level: readBrandEnv("LOG_LEVEL") ?? "info",
   });
 
   const auth = await resolveDaemonAuthToken({
@@ -117,10 +118,10 @@ async function main() {
   );
   if (auth.source === "generated" || auth.source === "persisted") {
     console.log(
-      `[vaeld security] Non-loopback host (${host}) protected with bearer token (${auth.source}): ${auth.token}`,
+      `[${BRAND.daemonBin} security] Non-loopback host (${host}) protected with bearer token (${auth.source}): ${auth.token}`,
     );
     if (auth.tokenFilePath) {
-      console.log(`[vaeld security] Token file: ${auth.tokenFilePath}`);
+      console.log(`[${BRAND.daemonBin} security] Token file: ${auth.tokenFilePath}`);
     }
   }
 

@@ -3,6 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import {
+  BRAND,
   buildPairingUri,
   DEFAULT_NODE_LISTEN_PORT,
   DEFAULT_PAIRING_TTL_MS,
@@ -458,8 +459,7 @@ export class VaelNodeServer {
         sendJson(res, 409, {
           error: {
             code: "CONFLICT",
-            message:
-              "This machine is already paired with another Vael hub. Run 'vael node pair --rebind' on the machine to transfer pairing.",
+            message: `This machine is already paired with another ${BRAND.name} hub. Run '${BRAND.cli} node pair --rebind' on the machine to transfer pairing.`,
           },
         });
         return;

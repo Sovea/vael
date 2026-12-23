@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(repoRoot, "dist-pkg");
@@ -12,13 +12,31 @@ function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
 }
 
-function main() {
+async function loadBrandConfig() {
+  const sharedBrandEntry = path.join(repoRoot, "packages/shared/dist/brand.js");
+  if (!existsSync(sharedBrandEntry)) {
+    throw new Error(`Missing build output at ${sharedBrandEntry}. Run 'pnpm build' first.`);
+  }
+  const { resolveBrandConfig } = await import(pathToFileURL(sharedBrandEntry).href);
+
+  const envFile = (process.env.VAEL_BRAND_FILE || "").trim();
+  const candidates = [
+    ...(envFile ? [path.resolve(envFile)] : []),
+    path.join(repoRoot, "brand.json"),
+  ];
+  let rawBrand = null;
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      rawBrand = readJson(candidate);
+      break;
+    }
+  }
+  return resolveBrandConfig(rawBrand);
+}
+
+async function main() {
   const cliPkg = readJson(path.join(repoRoot, "packages/cli/package.json"));
   const rootPkg = readJson(path.join(repoRoot, "package.json"));
-
-  const pkgName = (process.env.VAEL_PKG_NAME || "vael").trim();
-  const version = (process.env.VAEL_PKG_VERSION || cliPkg.version || "0.1.0").trim();
-  const publishRegistry = (process.env.VAEL_PUBLISH_REGISTRY || "").trim() || null;
 
   // Verify required build outputs exist
   for (const name of [...INTERNAL_PACKAGES, "web"]) {
@@ -27,6 +45,13 @@ function main() {
       throw new Error(`Missing build output at ${distPath}. Run 'pnpm build' first.`);
     }
   }
+
+  const brand = await loadBrandConfig();
+
+  const pkgName = (process.env.VAEL_PKG_NAME || brand.packageName || "vael").trim();
+  const version = (process.env.VAEL_PKG_VERSION || cliPkg.version || "0.1.0").trim();
+  const publishRegistry =
+    (process.env.VAEL_PUBLISH_REGISTRY || brand.publishRegistry || "").trim() || null;
 
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(path.join(outDir, "bin"), { recursive: true });
@@ -70,18 +95,32 @@ function main() {
   mkdirSync(path.dirname(webTargetDir), { recursive: true });
   cpSync(path.join(repoRoot, "packages/web/dist"), webTargetDir, { recursive: true });
 
-  // Thin ESM bin launchers
-  const bins = {
-    vael: "../node_modules/@vael/cli/dist/bin.js",
-    vaeld: "../node_modules/@vael/daemon/dist/bin.js",
-    "vael-node": "../node_modules/@vael/node/dist/bin.js",
+  // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime
+  const stagedBrand = {
+    ...brand,
+    packageName: pkgName,
+    publishRegistry,
   };
+  writeFileSync(
+    path.join(outDir, "brand.json"),
+    `${JSON.stringify(stagedBrand, null, 2)}\n`,
+    "utf8",
+  );
+
+  // Thin ESM bin launchers matching brand binary names
+  const bins = {
+    [brand.cli]: "../node_modules/@vael/cli/dist/bin.js",
+    [brand.daemonBin]: "../node_modules/@vael/daemon/dist/bin.js",
+    [brand.nodeBin]: "../node_modules/@vael/node/dist/bin.js",
+  };
+  const binManifest = {};
   for (const [binName, target] of Object.entries(bins)) {
     const binPath = path.join(outDir, "bin", `${binName}.js`);
     writeFileSync(binPath, `#!/usr/bin/env node\nimport "${target}";\n`, {
       encoding: "utf8",
       mode: 0o755,
     });
+    binManifest[binName] = `./bin/${binName}.js`;
   }
 
   // Copy README if present
@@ -93,15 +132,11 @@ function main() {
   const outPkg = {
     name: pkgName,
     version,
-    description: "Vael — Task-Centric Multi-Agent & Multi-Device Orchestrator",
+    description: brand.description,
     type: "module",
     engines: rootPkg.engines ?? { node: ">=22.0.0" },
-    bin: {
-      vael: "./bin/vael.js",
-      vaeld: "./bin/vaeld.js",
-      "vael-node": "./bin/vael-node.js",
-    },
-    files: ["bin", "node_modules/@vael", "README.md"],
+    bin: binManifest,
+    files: ["bin", "brand.json", "node_modules/@vael", "README.md"],
     bundleDependencies: INTERNAL_PACKAGES.map((n) => `@vael/${n}`).concat(["@vael/web"]),
     dependencies: Object.fromEntries(
       Object.entries(mergedDeps).sort(([a], [b]) => a.localeCompare(b)),
@@ -125,9 +160,13 @@ function main() {
   writeFileSync(path.join(outDir, "package.json"), `${JSON.stringify(outPkg, null, 2)}\n`, "utf8");
 
   console.log(`[pack:npm] Staged publishable package in ${outDir}`);
+  console.log(
+    `  Brand:    ${brand.name} (cli=${brand.cli}, mcp=${brand.mcpServerName}/${brand.mcpToolPrefix}*)`,
+  );
   console.log(`  Name:     ${pkgName}@${version}`);
+  console.log(`  Bins:     ${Object.keys(binManifest).join(", ")}`);
   console.log(`  Registry: ${publishRegistry ?? "https://registry.npmjs.org (default)"}`);
   console.log(`  Next:     cd dist-pkg && npm publish`);
 }
 
-main();
+await main();

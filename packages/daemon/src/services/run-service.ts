@@ -25,6 +25,7 @@ import type {
 } from "@vael/shared";
 import {
   appendDeltaOp,
+  BRAND,
   createPrefixedId,
   isSideRunTrigger,
   portRangeForSlot,
@@ -1171,7 +1172,7 @@ export class RunService extends ControlPlaneService {
       this.ctx.hubUrl && !isAdviser
         ? [
             {
-              name: "vael",
+              name: BRAND.mcpServerName,
               command: process.execPath, // Absolute path required by ACP v2
               args: [this.ctx.mcpBinPath, "--hub-url", this.ctx.hubUrl, "--run-token", runToken],
               env: {},
@@ -1196,7 +1197,7 @@ export class RunService extends ControlPlaneService {
     if (!resumeProviderSessionId) {
       if (effectiveReadOnly) {
         prefixBlocks.push(
-          "[Vael Read-Only Mode] Non-mutating run: Vael hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.",
+          `[${BRAND.name} Read-Only Mode] Non-mutating run: ${BRAND.name} hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.`,
         );
       }
       if (!input.parentRunId && settings.delegationPolicy !== "manual") {
@@ -1854,10 +1855,10 @@ export class RunService extends ControlPlaneService {
     this.pendingPermissions.set(req.requestId, req);
     this.ctx.emitTransient("vael.permissionRequest", req);
     this.ctx.dispatchPushAsync({
-      title: "Vael — Permission requested",
+      title: `${BRAND.name} — Permission requested`,
       body: req.toolTitle || req.toolKind || "An agent requested approval to run an action.",
       taskId: req.taskId,
-      tag: `vael-perm-${req.taskId}`,
+      tag: `${BRAND.cli}-perm-${req.taskId}`,
     });
   }
 

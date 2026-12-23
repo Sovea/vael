@@ -95,6 +95,7 @@ import type {
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
+import { BRAND } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
 import type { VaelDrizzleDb } from "./db/index.js";
@@ -272,9 +273,9 @@ export class VaelControlPlane {
 
   sendTestPush(): Promise<PushTestResult> {
     return this.pushService.sendNotification({
-      title: "Vael — Push notifications active",
-      body: "Background alerts are connected. Tap to return to Vael.",
-      tag: "vael-test",
+      title: `${BRAND.name} — Push notifications active`,
+      body: `Background alerts are connected. Tap to return to ${BRAND.name}.`,
+      tag: `${BRAND.cli}-test`,
       badgeCount: this.ctx.computeAttentionBadgeCount(),
       url: "/",
     });

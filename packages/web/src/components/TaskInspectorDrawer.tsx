@@ -1,5 +1,5 @@
 import { Popover } from "@base-ui/react/popover";
-import type { TaskDetail, TaskRepoDiff } from "@vael/shared";
+import { mcpToolName, type TaskDetail, type TaskRepoDiff } from "@vael/shared";
 import {
   Activity,
   ArrowLeft,
@@ -480,7 +480,7 @@ export function TaskInspectorDrawer({
             {task.mounts.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
                 Repo-less workspace. Mount a repository manually or let the Lead Agent mount one via{" "}
-                <code className="mono">vael_mount_repo</code>.
+                <code className="mono">{mcpToolName("mount_repo")}</code>.
               </span>
             ) : (
               task.mounts.map((m) => {

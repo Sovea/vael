@@ -30,6 +30,9 @@ This file defines engineering standards, architectural invariants, and workflow 
 6. **Multi-Repo `cwd` & Skills Isolation**:
    - Never merge full `CLAUDE.md`/`AGENTS.md` files from different repos into one blob.
    - Project an index + namespaced skill symlinks (`<repoSlug>--<skillName>`) in `workspace/`, and guide deep repo-specific work into repo-scoped worker runs (`cwdScope: "repos/<slug>"`).
+7. **Centralized Product Branding (`BRAND`)**:
+   - Read user-facing product names, CLI binary names, default data directories/ports, service names, pairing URI schemes, token prefixes, environment variable lookups (`readBrandEnv`), and internal MCP server/tool names (`mcpToolName`) from `packages/shared/src/brand.ts` instead of scattering hardcoded `"Vael"` / `"vael_*"` literals.
+   - Keep internal monorepo scopes (`@vael/*`), TypeScript symbols, wire event names (`vael.*`), and SQLite schema names stable across branded builds.
 
 ---
 

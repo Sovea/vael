@@ -6,7 +6,7 @@ import type {
   OrchestratorReadyAgent,
   RunTranscript,
 } from "@vael/shared";
-import { VaelError } from "@vael/shared";
+import { BRAND, mcpToolName, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
@@ -44,21 +44,25 @@ export class PromptComposer extends ControlPlaneService {
       return "";
     }
     const sameModel = caps.delegationPolicy === "same_model";
-    const lines = ["[Vael Orchestrator]", "Use Vael only for what your own session cannot do:"];
+    const t = (suffix: string) => mcpToolName(suffix);
+    const lines = [
+      `[${BRAND.name} Orchestrator]`,
+      `Use ${BRAND.name} only for what your own session cannot do:`,
+    ];
     if (!sameModel) {
       lines.push(
-        "- A second opinion from another model family: `vael_spawn_run` with a preset (`profileId`) or `agentId`/`model`; `vael_list_profiles` lists what is ready.",
+        `- A second opinion from another model family: \`${t("spawn_run")}\` with a preset (\`profileId\`) or \`agentId\`/\`model\`; \`${t("list_profiles")}\` lists what is ready.`,
       );
     }
     lines.push(
-      '- Another repository\'s own instructions and skills: `vael_mount_repo`, then `vael_spawn_run({ cwdScope: "repos/<slug>" })`.',
+      `- Another repository's own instructions and skills: \`${t("mount_repo")}\`, then \`${t("spawn_run")}({ cwdScope: "repos/<slug>" })\`.`,
     );
     if (caps.onlineNodeCount > 1) {
       lines.push(
-        "- Another machine: `vael_spawn_run` with `nodeId`, or a preset bound to that machine's tags.",
+        `- Another machine: \`${t("spawn_run")}\` with \`nodeId\`, or a preset bound to that machine's tags.`,
       );
     }
-    lines.push("- A decision only the user can make: `vael_request_decision`.");
+    lines.push(`- A decision only the user can make: \`${t("request_decision")}\`.`);
     lines.push(
       "Searching, reading, and parallel work inside this workspace: use your own tools and subagents.",
     );
@@ -67,7 +71,7 @@ export class PromptComposer extends ControlPlaneService {
     }
     if (caps.autoReview) {
       lines.push(
-        "When your turn ends with new commits, Vael has them reviewed by a different model family; do not arrange that review yourself.",
+        `When your turn ends with new commits, ${BRAND.name} has them reviewed by a different model family; do not arrange that review yourself.`,
       );
     }
     lines.push("Follow explicit user requests for a specific model, preset, or machine.");
@@ -381,15 +385,16 @@ export class PromptComposer extends ControlPlaneService {
     const rows = this.ctx.db.select().from(tasks).where(inArray(tasks.id, uniqueIds)).all();
     if (rows.length === 0) return null;
 
+    const readHistoryTool = mcpToolName("read_task_history");
     const lines = [
-      "[Vael Referenced Tasks]",
-      "The user referenced the following other Vael tasks. Inspect them on demand via MCP tool `vael_read_task_history`:",
+      `[${BRAND.name} Referenced Tasks]`,
+      `The user referenced the following other ${BRAND.name} tasks. Inspect them on demand via MCP tool \`${readHistoryTool}\`:`,
     ];
     for (const row of rows) {
       const urlPath = `/?task=${encodeURIComponent(row.id)}`;
       const safeTitle = row.title.replace(/[[\]]/g, "");
       lines.push(
-        `- \`${row.id}\` ("${row.title}", status=${row.status}) — call \`vael_read_task_history(taskId="${row.id}")\`; cite in replies as \`[${safeTitle || row.id}](${urlPath})\``,
+        `- \`${row.id}\` ("${row.title}", status=${row.status}) — call \`${readHistoryTool}(taskId="${row.id}")\`; cite in replies as \`[${safeTitle || row.id}](${urlPath})\``,
       );
     }
     return lines.join("\n");
@@ -508,7 +513,7 @@ export class PromptComposer extends ControlPlaneService {
     if (resolvedLines.length === 0) return null;
 
     return [
-      "[Vael Referenced Skills]",
+      `[${BRAND.name} Referenced Skills]`,
       "The user explicitly referenced the following skill(s). Read each `SKILL.md` file before proceeding:",
       ...resolvedLines,
     ].join("\n");

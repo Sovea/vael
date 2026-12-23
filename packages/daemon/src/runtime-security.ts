@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { BRAND } from "@vael/shared";
 
 const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -45,7 +46,7 @@ export async function resolveDaemonAuthToken(input: {
     // Token file does not exist yet
   }
 
-  const generated = `vael_tok_${crypto.randomBytes(24).toString("hex")}`;
+  const generated = `${BRAND.tokenPrefix}${crypto.randomBytes(24).toString("hex")}`;
   await writeFile(tokenFilePath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
   try {
     await chmod(tokenFilePath, 0o600);
@@ -161,7 +162,7 @@ export function daemonConfigFilePath(dataDir: string): string {
 }
 
 export function daemonLogFilePath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "vaeld.log");
+  return path.join(path.resolve(dataDir), `${BRAND.daemonBin}.log`);
 }
 
 export async function writeDaemonConfig(
@@ -206,7 +207,7 @@ export interface DaemonPidInfo {
 }
 
 export function daemonPidFilePath(dataDir: string): string {
-  return path.join(dataDir, "vaeld.pid");
+  return path.join(dataDir, `${BRAND.daemonBin}.pid`);
 }
 
 export async function writeDaemonPidFile(dataDir: string, info: DaemonPidInfo): Promise<void> {
@@ -222,7 +223,7 @@ export async function readDaemonPidFile(dataDir: string): Promise<DaemonPidInfo 
     return {
       pid: parsed.pid,
       host: typeof parsed.host === "string" ? parsed.host : "127.0.0.1",
-      port: typeof parsed.port === "number" ? parsed.port : 7420,
+      port: typeof parsed.port === "number" ? parsed.port : BRAND.defaultHubPort,
       url: parsed.url,
       startedAt: typeof parsed.startedAt === "number" ? parsed.startedAt : 0,
     };

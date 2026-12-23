@@ -12,6 +12,7 @@ import {
   isValidUpdateVersionTarget,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
+  readBrandEnv,
   type SystemUpdateStatus,
   VaelError,
 } from "@vael/shared";
@@ -129,7 +130,8 @@ export class UpdateService {
   start(): void {
     if (this.timer) return;
     if (this.disableAutoCheck) return;
-    if (this.env.VAEL_NO_UPDATE_CHECK === "1" || this.env.VAEL_NO_UPDATE_CHECK === "true") {
+    const noUpdateCheck = readBrandEnv("NO_UPDATE_CHECK", this.env);
+    if (noUpdateCheck === "1" || noUpdateCheck === "true") {
       return;
     }
     // Never make unsolicited registry requests when running from a private/source checkout
@@ -173,7 +175,11 @@ export class UpdateService {
   }
 
   async checkNow(): Promise<SystemUpdateStatus> {
-    if (this.meta.isPrivate && !this.env.VAEL_UPDATE_REGISTRY && !this.meta.publishRegistry) {
+    if (
+      this.meta.isPrivate &&
+      !readBrandEnv("UPDATE_REGISTRY", this.env) &&
+      !this.meta.publishRegistry
+    ) {
       this.lastError = null;
       this.checkedAt = Date.now();
       return this.getStatus();

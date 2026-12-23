@@ -5,6 +5,7 @@ import {
   type AgentCatalogEntry,
   type AgentSetupProgress,
   type AuthSessionState,
+  BRAND,
   type PermissionMode,
   parseShellArgs,
 } from "@vael/shared";
@@ -1481,7 +1482,9 @@ function ProviderDetailPane({
         <div className={styles.settingRow}>
           <div className={styles.settingHeader}>
             <span className={styles.settingTitle}>Tool approval</span>
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Vael · approval</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {BRAND.name} · approval
+            </span>
           </div>
           <PermissionModeSegmented
             value={agent.permissionMode}
@@ -1913,8 +1916,8 @@ export function ProvidersView() {
               <strong style={{ fontSize: 16 }}>Add your first coding agent provider</strong>
               <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 460 }}>
                 Connect Claude Code, Codex, Google Antigravity, Gemini CLI, OpenCode, or Cursor from
-                the official ACP Registry. Vael discovers each agent&apos;s authentication methods,
-                models, and session options automatically.
+                the official ACP Registry. {BRAND.name} discovers each agent&apos;s authentication
+                methods, models, and session options automatically.
               </span>
               <div className={ui.row} style={{ marginTop: 6 }}>
                 <button

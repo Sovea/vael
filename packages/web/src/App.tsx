@@ -1,5 +1,5 @@
 import { Popover } from "@base-ui/react/popover";
-import type { TaskDetail } from "@vael/shared";
+import { BRAND, type TaskDetail } from "@vael/shared";
 import {
   Check,
   ChevronDown,
@@ -779,7 +779,7 @@ export function App() {
                 width={22}
                 height={22}
               />
-              <span>Vael</span>
+              <span>{BRAND.name}</span>
             </div>
             <div className={layout.brandActions}>
               <button
@@ -1560,7 +1560,9 @@ export function App() {
                   background: "var(--brand-gold)",
                 }}
               />
-              <strong>Vael updated{serverVersion ? ` to v${serverVersion}` : ""}</strong>
+              <strong>
+                {BRAND.name} updated{serverVersion ? ` to v${serverVersion}` : ""}
+              </strong>
               <span style={{ color: "var(--text-secondary)" }}>
                 Reload to switch to the latest interface.
               </span>

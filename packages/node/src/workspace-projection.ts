@@ -11,7 +11,13 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { type DiscoveredSkill, type GlobalSkillRecord, shortTaskId } from "@vael/shared";
+import {
+  BRAND,
+  type DiscoveredSkill,
+  type GlobalSkillRecord,
+  mcpToolName,
+  shortTaskId,
+} from "@vael/shared";
 import { tryExecGit } from "./git.js";
 
 const INSTRUCTION_CANDIDATES = [
@@ -275,10 +281,11 @@ export async function projectWorkspaceContext(input: {
   }
 
   // Build root workspace index (written to .vael-context.md, AGENTS.md, CLAUDE.md)
+  const composePrefix = BRAND.cli.replace(/[^a-z0-9]/gi, "_") || "vael";
   const repoLines: string[] = [];
   if (discoveries.length === 0) {
     repoLines.push(
-      "_No repositories mounted yet. Use `vael_search_repos`, `vael_list_repo_refs`, and `vael_mount_repo` to discover and mount repos on demand._",
+      `_No repositories mounted yet. Use \`${mcpToolName("search_repos")}\`, \`${mcpToolName("list_repo_refs")}\`, and \`${mcpToolName("mount_repo")}\` to discover and mount repos on demand._`,
     );
   } else {
     for (const d of discoveries) {
@@ -312,15 +319,15 @@ export async function projectWorkspaceContext(input: {
   }
 
   const contextDoc = [
-    `# Vael Task Workspace: ${input.taskId}`,
+    `# ${BRAND.name} Task Workspace: ${input.taskId}`,
     "",
     `- **Port Slot**: #${input.portSlot.slotId} (\`${input.portSlot.portBase}-${input.portSlot.portEnd}\`)`,
-    `- **Compose Project**: \`vael_${shortTaskId(input.taskId)}\``,
+    `- **Compose Project**: \`${composePrefix}_${shortTaskId(input.taskId)}\``,
     "",
     "## Working in This Workspace",
     "",
-    "- Each mounted repository lives under `repos/<slug>/` on its own isolated `vael/*` git branch. Read a repository's instruction files (listed below) before changing it.",
-    '- For deep work that needs one repository\'s own instructions and skills, delegate with `vael_spawn_run({ cwdScope: "repos/<slug>", prompt })`. Searching and reading across this workspace needs no delegation.',
+    `- Each mounted repository lives under \`repos/<slug>/\` on its own isolated \`${BRAND.branchPrefix}/*\` git branch. Read a repository's instruction files (listed below) before changing it.`,
+    `- For deep work that needs one repository's own instructions and skills, delegate with \`${mcpToolName("spawn_run")}({ cwdScope: "repos/<slug>", prompt })\`. Searching and reading across this workspace needs no delegation.`,
     "",
     "## Mounted Repositories & Discovered Context",
     "",

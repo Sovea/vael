@@ -1,27 +1,28 @@
-import type {
-  AgentCatalogEntry,
-  AgentProbeResult,
-  AgentProfile,
-  AgentSetupProgress,
-  AuthSessionState,
-  GlobalSettings,
-  GlobalSkillRecord,
-  NodeRecord,
-  PendingPermissionRequest,
-  RelayAuthCallbackResult,
-  RepoEdgeRecord,
-  RepoWithLocations,
-  RespondAuthElicitationInput,
-  RespondPermissionInput,
-  RunRecord,
-  RunStreamMessage,
-  RunTranscript,
-  StartAgentAuthInput,
-  SystemUpdateStatus,
-  TaskDetail,
-  TerminalSessionRecord,
-  UpsertAgentProfileInput,
-  VaelEvent,
+import {
+  type AgentCatalogEntry,
+  type AgentProbeResult,
+  type AgentProfile,
+  type AgentSetupProgress,
+  type AuthSessionState,
+  BRAND,
+  type GlobalSettings,
+  type GlobalSkillRecord,
+  type NodeRecord,
+  type PendingPermissionRequest,
+  type RelayAuthCallbackResult,
+  type RepoEdgeRecord,
+  type RepoWithLocations,
+  type RespondAuthElicitationInput,
+  type RespondPermissionInput,
+  type RunRecord,
+  type RunStreamMessage,
+  type RunTranscript,
+  type StartAgentAuthInput,
+  type SystemUpdateStatus,
+  type TaskDetail,
+  type TerminalSessionRecord,
+  type UpsertAgentProfileInput,
+  type VaelEvent,
 } from "@vael/shared";
 import { create } from "zustand";
 import {
@@ -651,10 +652,10 @@ function maybeNotifyUser(ev: VaelEvent): void {
   let body = "";
 
   if (ev.type === "decision.requested") {
-    title = "Vael — Decision Needed";
+    title = `${BRAND.name} — Decision Needed`;
     body = String(ev.payload.title ?? "An agent needs your decision");
   } else if (ev.type === "run.failed") {
-    title = "Vael — Run Failed";
+    title = `${BRAND.name} — Run Failed`;
     body = String(ev.payload.error ?? "An agent run encountered an error");
   }
   if (!title) return;

@@ -2,6 +2,8 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
 import {
   assessTransportSecurity,
+  BRAND,
+  defaultHubUrl,
   formatPairingCodeInput,
   type HubPairingCodeRecord,
   type NodeRecord,
@@ -85,11 +87,10 @@ export function ConnectMachineDialog({
     return assessTransportSecurity(machineUrl);
   }, [machineUrl]);
 
-  const hubOrigin =
-    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
+  const hubOrigin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
 
   const natJoinCommand = issuedCode
-    ? `vael node join ${hubOrigin} --code ${issuedCode.code}`
+    ? `${BRAND.cli} node join ${hubOrigin} --code ${issuedCode.code}`
     : null;
 
   const isIssuedExpired = issuedCode ? issuedCode.expiresAt <= nowTick : false;
@@ -133,7 +134,7 @@ export function ConnectMachineDialog({
     const effectiveCode = (pairingCode || parsedCombined.code || "").trim();
 
     if (!effectiveUrl) {
-      setDirectError("Enter the machine URL printed by vael node serve.");
+      setDirectError(`Enter the machine URL printed by ${BRAND.cli} node serve.`);
       return;
     }
     if (!effectiveCode) {
@@ -222,14 +223,14 @@ export function ConnectMachineDialog({
               <div className={styles.prepStrip}>
                 <span className={styles.prepLabel}>
                   On the remote machine, start the node service to print its URL and one-time code.
-                  If it is already running, run <span className="mono">vael node pair</span>.
+                  If it is already running, run <span className="mono">{BRAND.cli} node pair</span>.
                 </span>
                 <div className={styles.commandRow}>
-                  <pre className={styles.commandCode}>vael node serve</pre>
+                  <pre className={styles.commandCode}>{BRAND.cli} node serve</pre>
                   <button
                     type="button"
                     className={ui.btn}
-                    onClick={() => void copyText("serve", "vael node serve")}
+                    onClick={() => void copyText("serve", `${BRAND.cli} node serve`)}
                   >
                     {copiedKey === "serve" ? <Check size={13} /> : <Copy size={13} />}
                     {copiedKey === "serve" ? "Copied" : "Copy"}
@@ -249,15 +250,15 @@ export function ConnectMachineDialog({
                     id="vael-machine-url"
                     type="text"
                     className={ui.input}
-                    placeholder="http://gpu-box.ts.net:7421 or vael-pair://..."
+                    placeholder={`http://gpu-box.ts.net:${BRAND.defaultNodePort} or ${BRAND.pairScheme}://...`}
                     value={machineUrl}
                     autoComplete="off"
                     spellCheck={false}
                     onChange={(e) => applySmartInput(e.target.value, "url")}
                   />
                   <span className={styles.fieldHint}>
-                    Paste the full <span className="mono">vael-pair://</span> string into either
-                    field to fill both automatically.
+                    Paste the full <span className="mono">{BRAND.pairScheme}://</span> string into
+                    either field to fill both automatically.
                   </span>
                 </div>
 
@@ -428,8 +429,9 @@ export function ConnectMachineDialog({
 
                   <div className={ui.rowBetween}>
                     <span className={styles.hintText}>
-                      Saves a per-machine credential in <span className="mono">~/.vael-node</span>{" "}
-                      and starts persistently in the background.
+                      Saves a per-machine credential in{" "}
+                      <span className="mono">~/{BRAND.nodeDataDirName}</span> and starts
+                      persistently in the background.
                     </span>
                     <button
                       type="button"

@@ -2,17 +2,19 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-  NodeExecuteRunRequest,
-  NodeMcpProxyRequest,
-  NodeMcpProxyResponse,
-  NodeMcpServerSpec,
+import {
+  BRAND,
+  type NodeExecuteRunRequest,
+  type NodeMcpProxyRequest,
+  type NodeMcpProxyResponse,
+  type NodeMcpServerSpec,
+  readBrandEnv,
 } from "@vael/shared";
 
 const MAX_BRIDGE_BODY_BYTES = 10 * 1024 * 1024;
 
 export function defaultNodeMcpBinPath(): string {
-  const override = process.env.VAEL_MCP_BIN?.trim();
+  const override = readBrandEnv("MCP_BIN")?.trim();
   if (override) return path.resolve(override);
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, "../../mcp/dist/bin.js");
@@ -194,16 +196,17 @@ export function rewriteRunRequestForRemoteTunnel(
   mcpBinPath = defaultNodeMcpBinPath(),
 ): NodeExecuteRunRequest {
   const runToken = input.env.VAEL_RUN_TOKEN;
-  const hasExistingVaelMcp = input.mcpServers.some((s) => s.name === "vael");
+  const isInternalMcp = (name: string) => name === BRAND.mcpServerName || name === "vael";
+  const hasExistingVaelMcp = input.mcpServers.some((s) => isInternalMcp(s.name));
   const shouldEnableVaelMcp =
     input.enableVaelMcp === true || (input.enableVaelMcp === undefined && hasExistingVaelMcp);
 
-  const nonVaelServers = input.mcpServers.filter((s) => s.name !== "vael");
+  const nonVaelServers = input.mcpServers.filter((s) => !isInternalMcp(s.name));
   const mcpServers: NodeMcpServerSpec[] =
     shouldEnableVaelMcp && runToken
       ? [
           {
-            name: "vael",
+            name: BRAND.mcpServerName,
             command: process.execPath,
             args: [mcpBinPath, "--hub-url", tunnelBaseUrl, "--run-token", runToken],
             env: {},

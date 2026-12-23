@@ -10,6 +10,7 @@ import {
   type AgentSetupProgress,
   AttachmentSourceSchema,
   type AuthSessionState,
+  BRAND,
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
   CloseTaskInputSchema,
@@ -162,7 +163,7 @@ export class VaelServer {
       helloGraceMs: options.helloGraceMs,
     });
     this.host = options.host ?? "127.0.0.1";
-    this.port = options.port ?? 7420;
+    this.port = options.port ?? BRAND.defaultHubPort;
     this.authToken = options.authToken;
     this.webDistDir = options.webDistDir === undefined ? defaultWebDistDir() : options.webDistDir;
     this.wsPingIntervalMs = options.wsPingIntervalMs;
@@ -223,7 +224,7 @@ export class VaelServer {
     // An adviser's token only fetches its attachments: every other endpoint could show it the
     // answer it must not see, or let it act on the task.
     if (!options?.allowAdviser && this.controlPlane.isAdviserRun(claims.runId)) {
-      throw new VaelError("UNAUTHORIZED", "Advisers cannot use Vael tools");
+      throw new VaelError("UNAUTHORIZED", `Advisers cannot use ${BRAND.name} tools`);
     }
     return claims;
   }
@@ -1187,7 +1188,7 @@ export class VaelServer {
         return c.json({ error: { code: "NOT_FOUND", message: "Endpoint not found" } }, 404);
       }
       if (!this.webDistDir || !existsSync(this.webDistDir)) {
-        return c.text("Vael Web UI not built yet. Run `pnpm build:web`.", 404);
+        return c.text(`${BRAND.name} Web UI not built yet. Run \`pnpm build:web\`.`, 404);
       }
 
       const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");

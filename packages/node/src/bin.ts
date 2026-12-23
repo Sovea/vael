@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_NODE_LISTEN_PORT, VaelError } from "@vael/shared";
+import { BRAND, DEFAULT_NODE_LISTEN_PORT, readBrandEnv, VaelError } from "@vael/shared";
 import pino from "pino";
 import {
   type NodeRuntimeMode,
@@ -35,28 +35,30 @@ function normalizeHubWsUrl(raw: string): string {
 }
 
 function parseArgs(argv: string[]): NodeCliOptions {
+  const modeEnv = readBrandEnv("NODE_MODE");
   let mode: NodeRuntimeMode | undefined =
-    process.env.VAEL_NODE_MODE === "serve"
-      ? "serve"
-      : process.env.VAEL_NODE_MODE === "join"
-        ? "join"
-        : undefined;
-  let hubWsUrl = process.env.VAEL_HUB_WS_URL;
-  let listenHost = process.env.VAEL_NODE_HOST;
-  let listenPort = process.env.VAEL_NODE_PORT ? Number(process.env.VAEL_NODE_PORT) : undefined;
-  let advertiseUrl = process.env.VAEL_NODE_ADVERTISE_URL;
-  let nodeId = process.env.VAEL_NODE_ID;
-  let name = process.env.VAEL_NODE_NAME;
-  let sshHost: string | null | undefined = process.env.VAEL_NODE_SSH_HOST;
+    modeEnv === "serve" ? "serve" : modeEnv === "join" ? "join" : undefined;
+  let hubWsUrl = readBrandEnv("HUB_WS_URL");
+  let listenHost = readBrandEnv("NODE_HOST");
+  const portEnv = readBrandEnv("NODE_PORT");
+  let listenPort = portEnv ? Number(portEnv) : undefined;
+  let advertiseUrl = readBrandEnv("NODE_ADVERTISE_URL");
+  let nodeId = readBrandEnv("NODE_ID");
+  let name = readBrandEnv("NODE_NAME");
+  let sshHost: string | null | undefined = readBrandEnv("NODE_SSH_HOST");
   let dataDir =
-    process.env.VAEL_NODE_DATA_DIR ?? process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael");
-  let authToken = process.env.VAEL_AUTH_TOKEN;
-  let tags = process.env.VAEL_NODE_TAGS
-    ? process.env.VAEL_NODE_TAGS.split(",")
+    readBrandEnv("NODE_DATA_DIR") ??
+    readBrandEnv("DATA_DIR") ??
+    path.join(os.homedir(), BRAND.dataDirName);
+  let authToken = readBrandEnv("AUTH_TOKEN");
+  const tagsEnv = readBrandEnv("NODE_TAGS");
+  let tags = tagsEnv
+    ? tagsEnv
+        .split(",")
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
-  let enableMockAgent = process.env.VAEL_ENABLE_MOCK_AGENT === "1";
+  let enableMockAgent = readBrandEnv("ENABLE_MOCK_AGENT") === "1";
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -256,8 +258,8 @@ async function main(): Promise<void> {
   const cli = parseArgs(process.argv.slice(2));
   const persisted = await readNodeConfig(cli.dataDir);
   const logger = pino({
-    name: "vael-node",
-    level: process.env.VAEL_LOG_LEVEL ?? "info",
+    name: BRAND.nodeBin,
+    level: readBrandEnv("LOG_LEVEL") ?? "info",
   });
 
   const effectiveMode: NodeRuntimeMode = cli.mode ?? persisted?.mode ?? "join";
@@ -266,8 +268,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  const defaultHost = process.env.VAEL_HOST ?? "127.0.0.1";
-  const defaultPort = process.env.VAEL_PORT ?? "7420";
+  const defaultHost = readBrandEnv("HOST") ?? "127.0.0.1";
+  const defaultPort = readBrandEnv("PORT") ?? String(BRAND.defaultHubPort);
 
   const resolvedHubWsUrl =
     cli.hubWsUrl ?? persisted?.hubWsUrl ?? `ws://${defaultHost}:${defaultPort}/ws/node`;
@@ -359,7 +361,7 @@ async function main(): Promise<void> {
           error: err instanceof Error ? err.message : String(err),
           ...(isAuthErr
             ? {
-                hint: "Run 'vael node join <hubUrl> --code <code>' to update saved credentials.",
+                hint: `Run '${BRAND.cli} node join <hubUrl> --code <code>' to update saved credentials.`,
               }
             : {}),
         },

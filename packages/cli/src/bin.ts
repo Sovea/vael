@@ -46,10 +46,17 @@ import type {
   TaskRepoRecord,
 } from "@vael/shared";
 import {
+  BRAND,
   DEFAULT_NODE_LISTEN_PORT,
+  daemonLaunchdLabel,
+  daemonServiceName,
+  defaultHubUrl,
   isNewerVersion,
   isValidUpdateVersionTarget,
+  nodeLaunchdLabel,
+  nodeServiceName,
   parsePairingInput,
+  readBrandEnv,
   resolveEffectiveRegistry,
   slugify,
 } from "@vael/shared";
@@ -66,8 +73,8 @@ import {
 } from "./runtime-manager.js";
 
 const require = createRequire(import.meta.url);
-const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), ".vael");
-const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), ".vael-node");
+const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), BRAND.dataDirName);
+const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), BRAND.nodeDataDirName);
 
 function resolvePackageBinScript(pkgName: "@vael/daemon" | "@vael/node"): string {
   let binPath: string;
@@ -89,9 +96,9 @@ function buildDaemonServiceSpec(dataDir: string): ManagedServiceSpec {
   const resolved = path.resolve(dataDir);
   return {
     kind: "daemon",
-    description: "Vael Control Plane Daemon",
-    systemdUnit: "vaeld.service",
-    launchdLabel: "io.vael.daemon",
+    description: `${BRAND.name} Control Plane Daemon`,
+    systemdUnit: daemonServiceName(),
+    launchdLabel: daemonLaunchdLabel(),
     defaultDataDir: DEFAULT_DAEMON_DATA_DIR,
     dataDir: resolved,
     entryScript: resolvePackageBinScript("@vael/daemon"),
@@ -105,9 +112,9 @@ function buildNodeServiceSpec(dataDir: string): ManagedServiceSpec {
   const resolved = path.resolve(dataDir);
   return {
     kind: "node",
-    description: "Vael Remote Execution Node",
-    systemdUnit: "vael-node.service",
-    launchdLabel: "io.vael.node",
+    description: `${BRAND.name} Remote Execution Node`,
+    systemdUnit: nodeServiceName(),
+    launchdLabel: nodeLaunchdLabel(),
     defaultDataDir: DEFAULT_NODE_DATA_DIR,
     dataDir: resolved,
     entryScript: resolvePackageBinScript("@vael/node"),
@@ -304,15 +311,15 @@ async function preflightHubAuth(hubHttpBase: string, token?: string): Promise<vo
       throw new Error(
         [
           `Hub ${hubHttpBase} requires a bearer token (HTTP 401).`,
-          "Pass --token <token> (or set VAEL_AUTH_TOKEN).",
-          "On the hub machine, retrieve it with: vael daemon token  (or: cat ~/.vael/auth.token)",
+          `Pass --token <token> (or set ${BRAND.envPrefix}AUTH_TOKEN).`,
+          `On the hub machine, retrieve it with: ${BRAND.cli} daemon token  (or: cat ~/${BRAND.dataDirName}/auth.token)`,
         ].join("\n"),
       );
     }
     throw new Error(
       [
         `Authentication failed (HTTP 401): the provided bearer token does not match ${hubHttpBase}.`,
-        "Verify the current token on the hub machine with: vael daemon token  (or: cat ~/.vael/auth.token)",
+        `Verify the current token on the hub machine with: ${BRAND.cli} daemon token  (or: cat ~/${BRAND.dataDirName}/auth.token)`,
       ].join("\n"),
     );
   }
@@ -336,11 +343,11 @@ function createProgram(): Command {
   const runtimeMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
   const program = new Command();
   program
-    .name("vael")
-    .description("Vael — Task-Centric Multi-Agent & Multi-Device Orchestrator CLI")
+    .name(BRAND.cli)
+    .description(`${BRAND.description} CLI`)
     .version(runtimeMeta.currentVersion)
-    .option("--url <url>", "vaeld HTTP URL", process.env.VAEL_URL ?? "http://127.0.0.1:7420")
-    .option("--token <token>", "Auth bearer token", process.env.VAEL_AUTH_TOKEN)
+    .option("--url <url>", `${BRAND.daemonBin} HTTP URL`, readBrandEnv("URL") ?? defaultHubUrl())
+    .option("--token <token>", "Auth bearer token", readBrandEnv("AUTH_TOKEN"))
     .option("--json", "Output raw JSON", false);
 
   const getClient = () => {
@@ -358,25 +365,27 @@ function createProgram(): Command {
   };
 
   // --- daemon ---
-  const daemonCmd = program.command("daemon").description("Manage the local vaeld control plane");
+  const daemonCmd = program
+    .command("daemon")
+    .description(`Manage the local ${BRAND.daemonBin} control plane`);
   daemonCmd
     .command("start")
     .description(
-      "Start vaeld persistently in the background (uses systemd --user / launchd when available, or detached daemon)",
+      `Start ${BRAND.daemonBin} persistently in the background (uses systemd --user / launchd when available, or detached daemon)`,
     )
-    .option("--host <host>", "Bind host", process.env.VAEL_HOST)
-    .option("--port <port>", "Bind port", process.env.VAEL_PORT)
+    .option("--host <host>", "Bind host", readBrandEnv("HOST"))
+    .option("--port <port>", "Bind port", readBrandEnv("PORT"))
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .option("--token <token>", "Explicit bearer token (persisted to auth.token 0600)")
     .option("--no-local-node", "Run hub-only without an embedded local execution node")
     .option(
       "--reattach-grace-ms <ms>",
       "Grace window for remote node reattach after hub restart",
-      process.env.VAEL_REATTACH_GRACE_MS,
+      readBrandEnv("REATTACH_GRACE_MS"),
     )
     .option(
       "--allow-insecure-no-auth",
@@ -407,11 +416,11 @@ function createProgram(): Command {
         const globalOpts = program.opts<{ token?: string }>();
         const prev = await readDaemonConfig(opts.dataDir);
         const host = opts.host ?? prev?.host ?? "127.0.0.1";
-        const port = opts.port ? Number(opts.port) : (prev?.port ?? 7420);
+        const port = opts.port ? Number(opts.port) : (prev?.port ?? BRAND.defaultHubPort);
         const localNodeFromCli = cmd.getOptionValueSource("localNode") === "cli";
         const noLocalNode = localNodeFromCli
           ? !opts.localNode
-          : (prev?.noLocalNode ?? process.env.VAEL_NO_LOCAL_NODE === "1");
+          : (prev?.noLocalNode ?? readBrandEnv("NO_LOCAL_NODE") === "1");
         const allowInsecureFromCli = cmd.getOptionValueSource("allowInsecureNoAuth") === "cli";
         const allowInsecureNoAuth = allowInsecureFromCli
           ? opts.allowInsecureNoAuth
@@ -536,7 +545,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
@@ -549,7 +558,7 @@ function createProgram(): Command {
         ? daemonProbeUrl(pidInfo.host, pidInfo.port)
         : cfg
           ? daemonProbeUrl(cfg.host, cfg.port)
-          : "http://127.0.0.1:7420";
+          : defaultHubUrl();
       const [health, authStatus] = status.running
         ? await Promise.all([fetchDaemonHealth(probeBase), fetchDaemonAuthStatus(probeBase)])
         : [null, null];
@@ -604,7 +613,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
@@ -620,12 +629,12 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
       const cfg = await readDaemonConfig(opts.dataDir);
-      const probeBase = cfg ? daemonProbeUrl(cfg.host, cfg.port) : "http://127.0.0.1:7420";
+      const probeBase = cfg ? daemonProbeUrl(cfg.host, cfg.port) : defaultHubUrl();
       const res = await restartManagedProcess(spec, {
         waitReady: async () => Boolean((await fetchDaemonHealth(probeBase))?.ok),
       });
@@ -644,7 +653,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
@@ -657,10 +666,10 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
-      const envToken = process.env.VAEL_AUTH_TOKEN?.trim();
+      const envToken = readBrandEnv("AUTH_TOKEN")?.trim();
       const persisted = await readPersistedDaemonAuthToken(opts.dataDir);
       if (envToken) {
         printOutput({ token: envToken, source: "env", tokenFilePath: null }, () => {
@@ -699,7 +708,7 @@ function createProgram(): Command {
   // --- health ---
   program
     .command("health")
-    .description("Check vaeld health")
+    .description(`Check ${BRAND.daemonBin} health`)
     .action(async () => {
       const res = await getClient().request<{
         ok: boolean;
@@ -865,7 +874,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
       async (opts: {
@@ -1062,7 +1071,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
       async (opts: { ttl: string; rebind: boolean; advertiseUrl?: string; dataDir: string }) => {
@@ -1166,7 +1175,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
       async (
@@ -1308,7 +1317,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { foreground: boolean; autostart: boolean; dataDir: string }) => {
       const cfg = await readNodeConfig(opts.dataDir);
@@ -1458,7 +1467,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1585,7 +1594,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { drain: boolean; dataDir: string }) => {
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1609,7 +1618,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const cfg = await readNodeConfig(opts.dataDir);
@@ -1642,7 +1651,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1655,7 +1664,7 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1990,7 +1999,9 @@ function createProgram(): Command {
   // --- update ---
   program
     .command("update")
-    .description("Check for or install Vael updates via npm/pnpm (respects publishConfig.registry)")
+    .description(
+      `Check for or install ${BRAND.name} updates via npm/pnpm (respects publishConfig.registry)`,
+    )
     .option("--check", "Only check for available updates without installing", false)
     .option("--version <target>", "Target semver or dist-tag (default: latest)")
     .option("--registry <url>", "Override npm registry URL (defaults to publishConfig.registry)")
@@ -1999,12 +2010,12 @@ function createProgram(): Command {
     .option(
       "--data-dir <dir>",
       "Local daemon data directory",
-      process.env.VAEL_DATA_DIR ?? DEFAULT_DAEMON_DATA_DIR,
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
     .option(
       "--node-data-dir <dir>",
       "Local node data directory",
-      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+      readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
       async (opts: {
@@ -2018,7 +2029,7 @@ function createProgram(): Command {
       }) => {
         const meta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
         const registryUrl = resolveEffectiveRegistry({
-          envRegistry: opts.registry ?? process.env.VAEL_UPDATE_REGISTRY,
+          envRegistry: opts.registry ?? readBrandEnv("UPDATE_REGISTRY"),
           publishConfigRegistry: meta.publishRegistry,
         });
 
@@ -2064,7 +2075,7 @@ function createProgram(): Command {
             console.log(`Registry: ${registryUrl}`);
             console.log(`Strategy: ${meta.updateStrategy}`);
             if (updateAvailable && latestVersion) {
-              console.log(`Run 'vael update' to upgrade to v${latestVersion}.`);
+              console.log(`Run '${BRAND.cli} update' to upgrade to v${latestVersion}.`);
             } else if (latestVersion) {
               console.log("Already up to date.");
             }
@@ -2079,7 +2090,7 @@ function createProgram(): Command {
 
         if (meta.updateStrategy === "manual") {
           throw new Error(
-            `This Vael installation (${meta.packageName}@${meta.currentVersion}) is running from a local source checkout rather than a global npm/pnpm package.\n` +
+            `This ${BRAND.name} installation (${meta.packageName}@${meta.currentVersion}) is running from a local source checkout rather than a global npm/pnpm package.\n` +
               "Update from source with 'pnpm upgrade:local', or install globally with:\n" +
               `  npm install -g ${meta.packageName}@${targetVersion} --registry ${registryUrl}`,
           );
@@ -2092,11 +2103,11 @@ function createProgram(): Command {
 
         if (daemonStatus.running && !nodeStatus.running && !opts.force) {
           const cfg = await readDaemonConfig(opts.dataDir);
-          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? 7420);
+          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? BRAND.defaultHubPort);
           const health = await fetchDaemonHealth(probe);
           if (health && (health.activeRuns ?? 0) > 0) {
             throw new Error(
-              `Refusing to restart embedded vaeld while ${health.activeRuns} run(s) are active. Re-run with --force to override.`,
+              `Refusing to restart embedded ${BRAND.daemonBin} while ${health.activeRuns} run(s) are active. Re-run with --force to override.`,
             );
           }
         }
@@ -2114,15 +2125,15 @@ function createProgram(): Command {
         const restarted: string[] = [];
         if (daemonStatus.running) {
           const cfg = await readDaemonConfig(opts.dataDir);
-          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? 7420);
+          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? BRAND.defaultHubPort);
           await restartManagedProcess(daemonSpec, {
             waitReady: async () => Boolean((await fetchDaemonHealth(probe))?.ok),
           });
-          restarted.push("vaeld");
+          restarted.push(BRAND.daemonBin);
         }
         if (nodeStatus.running) {
           await restartManagedProcess(nodeSpec);
-          restarted.push("vael-node");
+          restarted.push(BRAND.nodeBin);
         }
 
         printOutput(

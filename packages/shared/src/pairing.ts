@@ -1,11 +1,13 @@
+import { BRAND } from "./brand.js";
+
 /**
- * Browser- and Node-safe helpers for Vael machine pairing codes, pairing URIs,
+ * Browser- and Node-safe helpers for machine pairing codes, pairing URIs,
  * and transport security hints.
  */
 
 export const PAIRING_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const PAIRING_CODE_LENGTH = 12;
-export const DEFAULT_NODE_LISTEN_PORT = 7421;
+export const DEFAULT_NODE_LISTEN_PORT = BRAND.defaultNodePort;
 export const DEFAULT_PAIRING_TTL_MS = 10 * 60 * 1000;
 
 /**
@@ -72,10 +74,17 @@ export function normalizeNodeHttpUrl(raw: string): string {
     throw new Error("Machine URL is required");
   }
   let candidate = trimmed;
+  const pairPrefix = `${BRAND.pairScheme}://`;
+  const pairSecurePrefix = `${BRAND.pairScheme}s://`;
+  const lower = candidate.toLowerCase();
   if (/^ws:\/\//i.test(candidate)) {
     candidate = `http://${candidate.slice(5)}`;
   } else if (/^wss:\/\//i.test(candidate)) {
     candidate = `https://${candidate.slice(6)}`;
+  } else if (lower.startsWith(pairPrefix)) {
+    candidate = `http://${candidate.slice(pairPrefix.length)}`;
+  } else if (lower.startsWith(pairSecurePrefix)) {
+    candidate = `https://${candidate.slice(pairSecurePrefix.length)}`;
   } else if (/^vael-pair:\/\//i.test(candidate)) {
     candidate = `http://${candidate.slice("vael-pair://".length)}`;
   } else if (/^vael-pairs:\/\//i.test(candidate)) {
@@ -116,7 +125,7 @@ export function buildPairingUri(httpBaseUrl: string, code: string): string {
   const normalizedCode = normalizePairingCode(code) ?? code.trim().toUpperCase();
   const isHttps = normalizedUrl.startsWith("https://");
   const rest = normalizedUrl.replace(/^https?:\/\//i, "");
-  return `${isHttps ? "vael-pairs" : "vael-pair"}://${rest}#${normalizedCode}`;
+  return `${isHttps ? `${BRAND.pairScheme}s` : BRAND.pairScheme}://${rest}#${normalizedCode}`;
 }
 
 export interface ParsedPairingInput {

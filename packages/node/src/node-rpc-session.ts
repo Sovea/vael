@@ -1,4 +1,5 @@
 import {
+  BRAND,
   isVaelError,
   isValidUpdateVersionTarget,
   type JsonRpcErrorResponse,
@@ -556,7 +557,7 @@ export class NodeRpcSession {
     const needsTunnel =
       Boolean(input.env.VAEL_RUN_TOKEN) &&
       (input.enableVaelMcp === true ||
-        input.mcpServers.some((s) => s.name === "vael") ||
+        input.mcpServers.some((s) => s.name === BRAND.mcpServerName || s.name === "vael") ||
         (input.attachments?.length ?? 0) > 0);
     if (!needsTunnel) return input;
     const tunnelUrl = await this.mcpBridge.ensureStarted();

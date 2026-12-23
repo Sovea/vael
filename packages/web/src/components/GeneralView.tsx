@@ -1,4 +1,10 @@
-import { type DefaultBaseStrategy, isNewerVersion, type PushStatus } from "@vael/shared";
+import {
+  BRAND,
+  type DefaultBaseStrategy,
+  defaultHubUrl,
+  isNewerVersion,
+  type PushStatus,
+} from "@vael/shared";
 import {
   ArrowRight,
   ArrowUpCircle,
@@ -384,8 +390,7 @@ export function GeneralView() {
     setSavingHubToken(false);
   }
 
-  const hubOrigin =
-    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
+  const hubOrigin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
   const hasSavedToken = Boolean(getSavedAuthToken());
   const displayVersion = systemUpdate?.currentVersion ?? serverVersion ?? "0.1.0";
   const canSelfUpdateServer = Boolean(
@@ -421,7 +426,7 @@ export function GeneralView() {
                   <div className={styles.versionHeadline}>
                     <Server size={15} color="var(--brand-gold)" />
                     <span className={styles.versionPrimary}>
-                      Vael Server <span className="mono">v{displayVersion}</span>
+                      {BRAND.name} Server <span className="mono">v{displayVersion}</span>
                     </span>
                     <span className={`${styles.protocolTag} mono`}>
                       Protocol v{systemUpdate?.protocolVersion ?? 1}
@@ -537,7 +542,7 @@ export function GeneralView() {
                       <>
                         {fleetVersionSummary.outdated} remote{" "}
                         {fleetVersionSummary.outdated === 1 ? "machine is" : "machines are"} running
-                        an older Vael version.
+                        an older {BRAND.name} version.
                       </>
                     )}
                   </span>
@@ -611,7 +616,7 @@ export function GeneralView() {
                         className={`${ui.input} mono`}
                         style={{ paddingRight: 34 }}
                         type={hubTokenRevealed ? "text" : "password"}
-                        placeholder="Paste new bearer token (vael_tok_...)"
+                        placeholder={`Paste new bearer token (${BRAND.tokenPrefix}...)`}
                         value={hubTokenDraft}
                         onChange={(e) => setHubTokenDraft(e.target.value)}
                       />
@@ -713,15 +718,15 @@ export function GeneralView() {
 
                 {!pushEnv.isSecureContext && (
                   <span className={styles.noticeLine} data-kind="warn">
-                    Web Push requires HTTPS. Open Vael via your HTTPS URL (such as Cloudflare Tunnel
-                    or Tailscale Serve) to enable notifications.
+                    Web Push requires HTTPS. Open {BRAND.name} via your HTTPS URL (such as
+                    Cloudflare Tunnel or Tailscale Serve) to enable notifications.
                   </span>
                 )}
 
                 {pushEnv.isSecureContext && pushEnv.isIos && !pushEnv.isStandalone && (
                   <span className={styles.noticeLine} data-kind="warn">
-                    On iOS, tap Share → Add to Home Screen first, then open Vael from your Home
-                    Screen to enable push notifications.
+                    On iOS, tap Share → Add to Home Screen first, then open {BRAND.name} from your
+                    Home Screen to enable push notifications.
                   </span>
                 )}
 
