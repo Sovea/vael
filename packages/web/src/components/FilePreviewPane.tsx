@@ -6,7 +6,10 @@ import {
   FileCode2,
   FileDiff,
   FileText,
+  Globe,
   Image as ImageIcon,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   Wrench,
 } from "lucide-react";
@@ -23,9 +26,17 @@ function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function isMarkdownPath(p: string): boolean {
+type RichPreviewKind = "markdown" | "html";
+
+function getRichPreviewKind(p: string): RichPreviewKind | null {
   const lower = p.toLowerCase();
-  return lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx");
+  if (lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx")) {
+    return "markdown";
+  }
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return "html";
+  }
+  return null;
 }
 
 export function FilePreviewPane({
@@ -45,7 +56,8 @@ export function FilePreviewPane({
   const [fileData, setFileData] = useState<NodeReadTaskFileResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [mdViewMode, setMdViewMode] = useState<"preview" | "source">("preview");
+  const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
+  const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrolledLineRef = useRef<string | null>(null);
@@ -71,17 +83,31 @@ export function FilePreviewPane({
 
   useEffect(() => {
     if (filePayload) {
-      // If user explicitly jumped to a line in a markdown file, open in source mode so the line highlight is visible
-      if (isMarkdownPath(filePayload.filePath)) {
-        setMdViewMode(filePayload.startLine ? "source" : "preview");
+      // If user explicitly jumped to a line in a rich-previewable file, open in source mode so the line highlight is visible
+      if (getRichPreviewKind(filePayload.filePath)) {
+        setViewMode(filePayload.startLine ? "source" : "preview");
       }
+      setExpanded(false);
       scrolledLineRef.current = null;
       void loadFile();
     } else {
       setFileData(null);
       setError(null);
+      setExpanded(false);
     }
   }, [filePayload, loadFile]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [expanded]);
 
   const matchingDiff = useMemo(() => {
     if (!fileData?.repoRelativePath) return null;
@@ -220,9 +246,10 @@ export function FilePreviewPane({
   }
 
   // --- File Preview ---
-  const showMarkdownToggle = Boolean(
-    fileData && fileData.kind === "text" && isMarkdownPath(fileData.displayPath),
-  );
+  const richPreviewKind =
+    fileData && fileData.kind === "text" ? getRichPreviewKind(fileData.displayPath) : null;
+  const showRichToggle = richPreviewKind !== null;
+  const isHtmlPreviewActive = richPreviewKind === "html" && viewMode === "preview";
   const selectedLines =
     filePayload?.startLine !== undefined
       ? {
@@ -239,12 +266,14 @@ export function FilePreviewPane({
       : null;
 
   return (
-    <div className={styles.pane}>
+    <div className={styles.pane} data-expanded={expanded ? "true" : undefined}>
       <div className={styles.header}>
         <div className={styles.pathMeta}>
           {fileData?.kind === "image" ? (
             <ImageIcon size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
-          ) : showMarkdownToggle ? (
+          ) : richPreviewKind === "html" ? (
+            <Globe size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+          ) : richPreviewKind === "markdown" ? (
             <FileText size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
           ) : (
             <FileCode2 size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
@@ -272,25 +301,38 @@ export function FilePreviewPane({
             </button>
           )}
 
-          {showMarkdownToggle && (
+          {showRichToggle && (
             <div className={styles.segmented}>
               <button
                 type="button"
                 className={styles.segBtn}
-                data-active={mdViewMode === "preview" ? "true" : "false"}
-                onClick={() => setMdViewMode("preview")}
+                data-active={viewMode === "preview" ? "true" : "false"}
+                onClick={() => setViewMode("preview")}
               >
                 Preview
               </button>
               <button
                 type="button"
                 className={styles.segBtn}
-                data-active={mdViewMode === "source" ? "true" : "false"}
-                onClick={() => setMdViewMode("source")}
+                data-active={viewMode === "source" ? "true" : "false"}
+                onClick={() => setViewMode("source")}
               >
                 Source
               </button>
             </div>
+          )}
+
+          {isHtmlPreviewActive && (
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost}`}
+              style={{ padding: "4px 6px" }}
+              title={expanded ? "Exit full screen (Esc)" : "Expand preview"}
+              aria-label={expanded ? "Exit full screen" : "Expand preview"}
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            </button>
           )}
 
           {fileData?.kind === "text" && fileData.content !== null && (
@@ -325,7 +367,11 @@ export function FilePreviewPane({
         </div>
       )}
 
-      <div ref={scrollRef} className={styles.scroll}>
+      <div
+        ref={scrollRef}
+        className={styles.scroll}
+        data-fill={isHtmlPreviewActive ? "true" : undefined}
+      >
         {loading && !fileData ? (
           <div className={ui.emptyState}>Loading file...</div>
         ) : error ? (
@@ -349,9 +395,19 @@ export function FilePreviewPane({
               previewed as text.
             </span>
           </div>
-        ) : showMarkdownToggle && mdViewMode === "preview" ? (
+        ) : richPreviewKind === "markdown" && viewMode === "preview" ? (
           <div className={styles.markdownFrame}>
             <MarkdownView content={fileData.content ?? ""} onOpenFile={onOpenFile} />
+          </div>
+        ) : richPreviewKind === "html" && viewMode === "preview" ? (
+          <div className={styles.htmlFrame}>
+            <iframe
+              key={fileData.displayPath}
+              title={`Preview: ${fileData.displayPath}`}
+              className={styles.htmlIframe}
+              sandbox="allow-scripts allow-forms"
+              srcDoc={fileData.content ?? ""}
+            />
           </div>
         ) : pierreFile ? (
           <div className={styles.codeFrame}>

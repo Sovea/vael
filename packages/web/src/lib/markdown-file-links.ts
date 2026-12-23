@@ -94,9 +94,9 @@ function isDangerousScheme(raw: string): boolean {
 
 function hasNonFileUriScheme(raw: string): boolean {
   const trimmed = raw.trim();
-  if (/^file:\/\//i.test(trimmed)) return false;
+  if (/^(?:file:\/\/|sandbox:(?:\/\/)?)/i.test(trimmed)) return false;
   if (trimmed.startsWith("//")) return true;
-  // Explicit scheme://... other than file:// (e.g. vscode://, slack://, obsidian://)
+  // Explicit scheme://... other than file:// or sandbox:// (e.g. vscode://, slack://, obsidian://)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return true;
   // Windows drive letter path like C:/... or C:\...
   if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return false;
@@ -162,14 +162,14 @@ export function parseFileReference(rawInput: string): ParsedFileReference | null
     }
   }
 
-  if (/^file:\/\//i.test(raw)) {
-    const withoutScheme = raw.replace(/^file:\/\//i, "");
+  if (/^(?:file:\/\/|sandbox:(?:\/\/)?)/i.test(raw)) {
+    const withoutScheme = raw.replace(/^(?:file:\/\/|sandbox:(?:\/\/)?)/i, "");
     try {
       raw = decodeURIComponent(withoutScheme);
     } catch {
       raw = withoutScheme;
     }
-    // Normalize Windows file:///C:/... -> C:/...
+    // Normalize Windows file:///C:/... or sandbox:/C:/... -> C:/...
     if (/^\/[a-zA-Z]:[\\/]/.test(raw)) {
       raw = raw.slice(1);
     }
@@ -207,7 +207,7 @@ export function safeMarkdownUrlTransform(
     return null;
   }
   if (key === "src") {
-    if (/^file:/i.test(trimmed)) {
+    if (/^(?:file|sandbox):/i.test(trimmed)) {
       return null;
     }
     return trimmed;

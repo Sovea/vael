@@ -77,10 +77,60 @@ describe("markdown file link encoding and @pierre/words compatibility", () => {
 
   it("does not rewrite file links when onOpenFile is unavailable", () => {
     expect(safeMarkdownUrlTransform("file:///tmp/AGENTS.md", "href", false)).toBeNull();
+    expect(safeMarkdownUrlTransform("sandbox:/mnt/data/demo.html", "href", false)).toBeNull();
     expect(safeMarkdownUrlTransform("https://example.com", "href", false)).toBe(
       "https://example.com",
     );
     expect(safeMarkdownUrlTransform("#heading", "href", false)).toBe("#heading");
+  });
+
+  it("normalizes sandbox: and sandbox:// file links through @pierre/words while blocking sandbox: src", () => {
+    const renderer = createHtmlRenderer({
+      urlTransform: (url, key) => safeMarkdownUrlTransform(url, key, true),
+    });
+    try {
+      const md = [
+        "Try [Prototype](sandbox:/mnt/data/vael-bot.html) or [Spec](sandbox:vael-bot/design.md#L12).",
+        "Windows [Win](sandbox:///C:/demo/index.html) and [Double](sandbox://vael-bot/app.html).",
+      ].join("\n");
+
+      const { html } = renderer.render(md, false, false);
+      const hrefs = [...html.matchAll(/<a data-markdown="a"(?: href="([^"]*)")?/g)].map(
+        (m) => m[1] ?? null,
+      );
+
+      expect(hrefs[0]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[0] ?? "")).toEqual({
+        path: "/mnt/data/vael-bot.html",
+        startLine: undefined,
+        endLine: undefined,
+      });
+
+      expect(hrefs[1]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[1] ?? "")).toEqual({
+        path: "vael-bot/design.md",
+        startLine: 12,
+        endLine: undefined,
+      });
+
+      expect(hrefs[2]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[2] ?? "")).toEqual({
+        path: "C:/demo/index.html",
+        startLine: undefined,
+        endLine: undefined,
+      });
+
+      expect(hrefs[3]?.startsWith(VAEL_FILE_HASH_PREFIX)).toBe(true);
+      expect(parseFileReference(hrefs[3] ?? "")).toEqual({
+        path: "vael-bot/app.html",
+        startLine: undefined,
+        endLine: undefined,
+      });
+
+      expect(safeMarkdownUrlTransform("sandbox:/mnt/data/pic.png", "src", true)).toBeNull();
+    } finally {
+      renderer.dispose();
+    }
   });
 
   it("prefixes relative links with run cwdScope without touching absolute or workspace-qualified paths", () => {

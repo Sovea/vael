@@ -319,6 +319,7 @@ export async function projectWorkspaceContext(input: {
     "",
     `- Each mounted repository lives under \`repos/<slug>/\` on its own isolated \`${BRAND.branchPrefix}/*\` git branch. Read a repository's instruction files (listed below) before changing it.`,
     `- For deep work that needs one repository's own instructions and skills, delegate with \`${mcpToolName("spawn_run")}({ cwdScope: "repos/<slug>", prompt })\`. Searching and reading across this workspace needs no delegation.`,
+    `- Save deliverables for the user (reports, diagrams, HTML prototypes, images) inside this task workspace and link to them in Markdown with workspace-relative paths (e.g. \`[Prototype](demo/index.html)\`). ${BRAND.name} previews Markdown, images, code, and interactive HTML directly in the side panel; do not copy deliverables to \`/mnt/data\` or emit \`sandbox:\` links.`,
     "",
     "## Mounted Repositories & Discovered Context",
     "",
