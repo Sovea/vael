@@ -239,6 +239,7 @@
 
 .railSearchBox:focus-within {
   border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--border-strong) 18%, transparent);
 }
 
 .railSearchInput {
@@ -801,11 +802,66 @@
   font-size: 12.5px;
 }
 
+@keyframes skelShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes bootstrapSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
 .sidebarSkeleton {
   display: flex;
   flex-direction: column;
+  gap: 2px;
+  padding: 6px 2px;
+}
+
+.skelGroupLabel {
+  width: 44px;
+  height: 9px;
+  margin: 4px 8px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface-hover);
+}
+
+.skelTaskRow {
+  height: 30px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
   gap: 8px;
-  padding: 6px 4px;
+}
+
+.skelDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--border-subtle);
+}
+
+.skelBar {
+  height: 10px;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface-hover) 25%,
+    var(--bg-surface-raised) 50%,
+    var(--bg-surface-hover) 75%
+  );
+  background-size: 200% 100%;
+  animation: skelShimmer 1.8s ease-in-out infinite;
 }
 
 .stageSkeleton {
@@ -815,31 +871,72 @@
   flex-direction: column;
 }
 
-.stageSkeletonInner {
-  width: min(740px, 100%);
-  margin: 0 auto;
-  padding: 26px 28px;
+.stageBootstrapCenter {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px 24px 10vh;
 }
 
-.skelLine {
-  border-radius: 5px;
-  background: var(--bg-surface);
-}
-
-.skelRow {
-  height: 36px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-}
-
-.skelBlock {
-  width: 100%;
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
+.stageBootstrapMark {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   border: 1px solid var(--border-hairline);
+  background: var(--bg-rail);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-subtle);
+}
+
+.stageBootstrapMark img {
+  display: block;
+  border-radius: 5px;
+}
+
+.stageBootstrapStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+}
+
+.stageBootstrapTrack {
+  width: 112px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--border-hairline);
+  overflow: hidden;
+  position: relative;
+}
+
+.stageBootstrapBar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--brand-gold) 78%, transparent);
+  animation: bootstrapSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skelBar,
+  .stageBootstrapBar {
+    animation: none;
+  }
+
+  .stageBootstrapBar {
+    width: 100%;
+    opacity: 0.45;
+  }
 }
 
 @media (max-width: 900px) {

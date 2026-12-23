@@ -184,7 +184,7 @@ export function syncBrowserAppBadge(count: number): void {
 
 export function syncThemeColorMeta(theme: "dark" | "light"): void {
   if (typeof document === "undefined") return;
-  const color = theme === "dark" ? "#111110" : "#f7f4ee";
+  const color = theme === "dark" ? "#111110" : "#ffffff";
   let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
   if (!meta) {
     meta = document.createElement("meta");

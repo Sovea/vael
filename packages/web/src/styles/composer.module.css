@@ -658,6 +658,21 @@
   border-color: var(--border-strong);
 }
 
+:global([data-theme="light"]) .agentCapsule {
+  background: transparent;
+  border-color: transparent;
+}
+
+:global([data-theme="light"]) .agentCapsule:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+}
+
+:global([data-theme="light"]) .agentCapsule[data-popup-open] {
+  background: var(--bg-surface-hover);
+  border-color: color-mix(in srgb, var(--brand-gold) 52%, var(--border-subtle));
+}
+
 .capsuleIdentity {
   display: inline-flex;
   align-items: center;
@@ -760,7 +775,7 @@
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popup);
-  width: min(616px, calc(100vw - 24px));
+  width: min(640px, calc(100vw - 24px));
   overflow: hidden;
   z-index: 60;
   display: flex;
@@ -1022,9 +1037,9 @@
   padding-top: 8px;
 }
 
-/* Right Controls Column: Thinking Slider + Session Mode */
+/* Right Controls Column: Thinking Level + Session Mode */
 .inspectorColumn {
-  width: 244px;
+  width: 268px;
   flex-shrink: 0;
   border-left: 1px solid var(--border-hairline);
   padding: 12px 14px;
@@ -1065,9 +1080,8 @@
 }
 
 .modeSegmented {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: flex;
+  align-items: stretch;
   gap: 2px;
   padding: 3px;
   border-radius: var(--radius-sm);
@@ -1076,16 +1090,20 @@
 }
 
 .modeSegmentBtn {
+  flex: 1 0 auto;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  border-radius: 4px;
-  padding: 5px 6px;
+  border-radius: 5px;
+  padding: 5px 8px;
   font-size: 11.5px;
-  font-weight: 530;
+  font-weight: 520;
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: center;
   cursor: pointer;
   transition:
     background-color 130ms var(--ease-out),
@@ -1103,6 +1121,18 @@
   font-weight: 600;
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.24),
+    0 0 0 1px var(--border-subtle);
+}
+
+:global([data-theme="light"]) .modeSegmented {
+  background: var(--bg-surface-hover);
+}
+
+:global([data-theme="light"]) .modeSegmentBtn[data-active="true"] {
+  background: #ffffff;
+  color: var(--text-primary);
+  box-shadow:
+    0 1px 2px rgba(24, 25, 27, 0.08),
     0 0 0 1px var(--border-subtle);
 }
 
@@ -1402,6 +1432,12 @@
 
 .sendBtn:hover:not(:disabled) {
   background: var(--accent-hover);
+}
+
+:global([data-theme="light"]) .sendBtn:disabled {
+  opacity: 1;
+  background: #efefed;
+  color: #a3a6ae;
 }
 
 .stopBtn {
@@ -1780,6 +1816,11 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+:global([data-theme="light"]) .userTurn {
+  background: #f5f5f4;
+  border-color: var(--border-hairline);
 }
 
 .userTurnFooter {

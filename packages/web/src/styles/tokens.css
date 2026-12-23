@@ -20,6 +20,7 @@
   --bg-surface-hover: #22221f;
   --bg-surface-raised: #272724;
   --bg-input: #141412;
+  --bg-code: #141412;
 
   --border-hairline: rgba(242, 239, 233, 0.06);
   --border-subtle: rgba(242, 239, 233, 0.1);
@@ -88,66 +89,71 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --vael-parchment: #f7f4ee;
-  --vael-iron: #181816;
-  --vael-moss: #233d32;
-  --vael-amber: #b87a14;
+  --vael-parchment: #f7f7f6;
+  --vael-iron: #18191b;
+  --vael-moss: #1e5a43;
+  --vael-amber: #c48212;
 
-  --bg-canvas: #f7f4ee;
-  --bg-rail: #efece4;
+  --bg-canvas: #ffffff;
+  --bg-rail: #f7f7f6;
   --bg-surface: #ffffff;
-  --bg-surface-hover: #f2eee6;
-  --bg-surface-raised: #eae5da;
+  --bg-surface-hover: #f3f3f2;
+  --bg-surface-raised: #ececeb;
   --bg-input: #ffffff;
+  --bg-code: #f9f9f8;
 
-  --border-hairline: rgba(24, 24, 22, 0.06);
-  --border-subtle: rgba(24, 24, 22, 0.11);
-  --border-strong: rgba(24, 24, 22, 0.2);
+  --border-hairline: rgba(24, 25, 27, 0.06);
+  --border-subtle: rgba(24, 25, 27, 0.09);
+  --border-strong: rgba(24, 25, 27, 0.16);
 
-  --text-primary: #181816;
-  --text-secondary: #57554f;
-  --text-muted: #848178;
+  --text-primary: #18191b;
+  --text-secondary: #5c6068;
+  --text-muted: #8e939d;
 
-  /* Crisp india ink CTA on archival paper */
-  --accent: #181816;
-  --accent-hover: #2d2d29;
-  --accent-soft: rgba(24, 24, 22, 0.06);
-  --accent-fg: #f7f4ee;
-  --brand-gold: #b87a14;
+  /* Crisp Forged Iron CTA on pure white */
+  --accent: #18191b;
+  --accent-hover: #2d3035;
+  --accent-soft: rgba(24, 25, 27, 0.055);
+  --accent-fg: #ffffff;
+  --brand-gold: #c48212;
 
-  --status-decision: #9c650b;
-  --status-decision-bg: rgba(184, 122, 20, 0.07);
-  --status-review: #235340;
-  --status-review-bg: rgba(35, 83, 64, 0.1);
-  --status-active: #2e6952;
-  --status-active-bg: rgba(35, 83, 64, 0.08);
-  --status-failed: #b03e31;
-  --status-failed-bg: rgba(176, 62, 49, 0.08);
-  --status-closed: #75726a;
-  --status-closed-bg: rgba(117, 114, 106, 0.1);
+  --status-decision: #a46a08;
+  --status-decision-bg: rgba(196, 130, 18, 0.08);
+  --status-review: #1e5a43;
+  --status-review-bg: rgba(30, 90, 67, 0.085);
+  --status-active: #256f53;
+  --status-active-bg: rgba(30, 90, 67, 0.075);
+  --status-failed: #c23b2b;
+  --status-failed-bg: rgba(194, 59, 43, 0.075);
+  --status-closed: #6c707a;
+  --status-closed-bg: rgba(108, 112, 122, 0.09);
 
   /* Inline reference tokens ($skill, @repo, @task, /command) */
-  --ref-skill-fg: #9c6208;
-  --ref-skill-hover: rgba(156, 98, 8, 0.09);
+  --ref-skill-fg: #9f6506;
+  --ref-skill-hover: rgba(196, 130, 18, 0.09);
 
-  --ref-repo-fg: #1c6044;
-  --ref-repo-hover: rgba(28, 96, 68, 0.09);
+  --ref-repo-fg: #1b5e43;
+  --ref-repo-hover: rgba(30, 90, 67, 0.09);
 
-  --ref-task-fg: #25548a;
-  --ref-task-hover: rgba(37, 84, 138, 0.09);
+  --ref-task-fg: #21548e;
+  --ref-task-hover: rgba(33, 84, 142, 0.09);
 
-  --ref-cmd-fg: #3e3a33;
-  --ref-cmd-bg: rgba(24, 24, 22, 0.06);
-  --ref-cmd-border: rgba(24, 24, 22, 0.13);
+  --ref-cmd-fg: #34373e;
+  --ref-cmd-bg: rgba(24, 25, 27, 0.055);
+  --ref-cmd-border: rgba(24, 25, 27, 0.11);
 
-  --ref-file-fg: #8c590a;
+  --ref-file-fg: #8c5908;
   --ref-file-fg-hover: #6b4204;
-  --ref-file-glyph: #b87a14;
-  --ref-file-bg: rgba(184, 122, 20, 0.06);
-  --ref-file-hover: rgba(184, 122, 20, 0.14);
-  --ref-file-underline: rgba(184, 122, 20, 0.45);
+  --ref-file-glyph: #c48212;
+  --ref-file-bg: rgba(196, 130, 18, 0.06);
+  --ref-file-hover: rgba(196, 130, 18, 0.13);
+  --ref-file-underline: rgba(196, 130, 18, 0.42);
 
-  --shadow-card: 0 1px 2px rgba(24, 24, 22, 0.05), 0 0 0 1px var(--border-subtle);
-  --shadow-composer: 0 8px 24px rgba(24, 24, 22, 0.07), 0 0 0 1px var(--border-subtle);
-  --shadow-popup: 0 18px 44px rgba(24, 24, 22, 0.14), 0 0 0 1px var(--border-subtle);
+  --shadow-card: 0 1px 2px rgba(24, 25, 27, 0.04), 0 0 0 1px var(--border-subtle);
+  --shadow-composer:
+    0 2px 6px rgba(24, 25, 27, 0.03), 0 8px 24px rgba(24, 25, 27, 0.05),
+    0 0 0 1px rgba(24, 25, 27, 0.1);
+  --shadow-popup:
+    0 4px 12px rgba(24, 25, 27, 0.06), 0 16px 40px rgba(24, 25, 27, 0.1),
+    0 0 0 1px rgba(24, 25, 27, 0.09);
 }

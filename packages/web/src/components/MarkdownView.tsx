@@ -1,5 +1,5 @@
 import "@pierre/words/styles.css";
-import { everforestDark, everforestLight } from "@pierre/highlights/themes";
+import { everforestDark, githubLight } from "@pierre/highlights/themes";
 import { createHighlightsPlugin } from "@pierre/words/highlights";
 import { Markdown } from "@pierre/words/react";
 import { useEffect, useMemo, useRef } from "react";
@@ -74,7 +74,7 @@ export function MarkdownView({
   const plugins = useMemo(
     () => ({
       code: createHighlightsPlugin({
-        theme: theme === "dark" ? everforestDark : everforestLight,
+        theme: theme === "dark" ? everforestDark : githubLight,
       }),
     }),
     [theme],

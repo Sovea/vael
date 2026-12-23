@@ -252,27 +252,27 @@
   --vael-term-c15: #f5f2ec;
 }
 
-/* Flush Archival Paper (light) ANSI palette */
+/* Crisp Studio Light ANSI palette */
 :global([data-theme="light"]) {
-  --vael-term-bg: #f6f3ec;
-  --vael-term-fg: #1c1c19;
-  --vael-term-cursor: #b87a14;
-  --vael-term-c0: #292925;
-  --vael-term-c1: #b03e31;
-  --vael-term-c2: #236146;
-  --vael-term-c3: #9c650b;
-  --vael-term-c4: #25548a;
+  --vael-term-bg: #fafafa;
+  --vael-term-fg: #18191b;
+  --vael-term-cursor: #c48212;
+  --vael-term-c0: #24262b;
+  --vael-term-c1: #c23b2b;
+  --vael-term-c2: #1e5a43;
+  --vael-term-c3: #a46a08;
+  --vael-term-c4: #21548e;
   --vael-term-c5: #7c3f8a;
-  --vael-term-c6: #1c6a66;
-  --vael-term-c7: #57554f;
-  --vael-term-c8: #848178;
-  --vael-term-c9: #c74f41;
-  --vael-term-c10: #2e7c5a;
-  --vael-term-c11: #b87a14;
-  --vael-term-c12: #336aa8;
+  --vael-term-c6: #1a6b67;
+  --vael-term-c7: #5c6068;
+  --vael-term-c8: #8e939d;
+  --vael-term-c9: #d94c3c;
+  --vael-term-c10: #256f53;
+  --vael-term-c11: #c48212;
+  --vael-term-c12: #2f6ab0;
   --vael-term-c13: #9652a6;
-  --vael-term-c14: #24827d;
-  --vael-term-c15: #141412;
+  --vael-term-c14: #22837e;
+  --vael-term-c15: #111214;
 }
 
 .surfaceHost .wtermSurface {

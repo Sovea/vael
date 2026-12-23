@@ -66,7 +66,7 @@
 }
 
 .plateLight {
-  background: #f7f4ee;
+  background: #ffffff;
 }
 
 .plateSplit {
@@ -86,8 +86,8 @@
 }
 
 .plateHalfLight {
-  background: #f7f4ee;
-  border-left: 1px solid rgba(128, 124, 114, 0.35);
+  background: #ffffff;
+  border-left: 1px solid rgba(128, 128, 132, 0.3);
 }
 
 .miniRailDark {
@@ -104,8 +104,8 @@
 .miniRailLight {
   width: 26%;
   min-width: 18px;
-  background: #efece4;
-  border-right: 1px solid rgba(24, 24, 22, 0.09);
+  background: #f7f7f6;
+  border-right: 1px solid rgba(24, 25, 27, 0.08);
   padding: 7px 5px;
   display: flex;
   flex-direction: column;
@@ -138,8 +138,8 @@
 
 .miniCardLight {
   border-radius: 3px;
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 22, 0.1);
+  background: #f9f9f8;
+  border: 1px solid rgba(24, 25, 27, 0.09);
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -199,7 +199,7 @@
   height: 3px;
   width: 42%;
   border-radius: 2px;
-  background: #b87a14;
+  background: #c48212;
 }
 
 .specimenMeta {

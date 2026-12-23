@@ -51,6 +51,12 @@
   border-color: transparent;
 }
 
+:global([data-theme="light"]) .btnPrimary:disabled {
+  opacity: 1;
+  background: #efefed;
+  color: #a3a6ae;
+}
+
 .btnDanger {
   color: var(--status-failed);
   border-color: transparent;

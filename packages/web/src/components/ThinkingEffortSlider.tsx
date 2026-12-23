@@ -105,6 +105,7 @@ export function ThinkingEffortSlider({
   const activeIndex = Math.max(rawIdx, 0);
   const activeChoice = choices[activeIndex];
   const intensity = maxIndex > 0 ? activeIndex / maxIndex : 0.5;
+  const useSegmented = choices.length <= 4;
 
   function handleIndexChange(nextIdx: number) {
     const clamped = Math.max(0, Math.min(choices.length - 1, Math.round(nextIdx)));
@@ -127,59 +128,39 @@ export function ThinkingEffortSlider({
         </span>
       </div>
 
-      <Slider.Root
-        className={styles.sliderRoot}
-        min={0}
-        max={maxIndex}
-        step={1}
-        value={activeIndex}
-        thumbAlignment="center"
-        onValueChange={(nextVal) => {
-          if (typeof nextVal === "number") {
-            handleIndexChange(nextVal);
-          }
-        }}
-      >
-        <Slider.Control className={styles.sliderControl}>
-          <Slider.Track className={styles.sliderTrack}>
-            <Slider.Indicator className={styles.sliderIndicator} />
-            <div className={styles.tickLayer} aria-hidden="true">
-              {choices.map((ch, idx) => {
-                const pct = maxIndex > 0 ? (idx / maxIndex) * 100 : 0;
-                return (
-                  <span
-                    key={ch.value}
-                    className={styles.tickMark}
-                    data-passed={idx <= activeIndex ? "true" : "false"}
-                    data-current={idx === activeIndex ? "true" : "false"}
-                    style={{ left: `${pct}%` }}
-                  />
-                );
-              })}
-            </div>
-            <Slider.Thumb
-              className={styles.sliderThumb}
-              getAriaLabel={() => option.name}
-              getAriaValueText={(_formatted, val) => {
-                const choice = choices[val];
-                return choice?.name || choice?.value || String(val);
-              }}
-            />
-          </Slider.Track>
-        </Slider.Control>
-
-        <div
-          className={styles.stopLabels}
-          style={{ gridTemplateColumns: `repeat(${choices.length}, minmax(0, 1fr))` }}
+      {useSegmented ? (
+        <fieldset
+          className={styles.segmentedControl}
+          aria-label={option.name}
+          onKeyDown={(event) => {
+            let targetIdx: number | null = null;
+            if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+              targetIdx = Math.min(choices.length - 1, activeIndex + 1);
+            } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+              targetIdx = Math.max(0, activeIndex - 1);
+            } else if (event.key === "Home") {
+              targetIdx = 0;
+            } else if (event.key === "End") {
+              targetIdx = choices.length - 1;
+            }
+            if (targetIdx !== null) {
+              event.preventDefault();
+              handleIndexChange(targetIdx);
+              const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button");
+              buttons[targetIdx]?.focus();
+            }
+          }}
         >
           {choices.map((ch, idx) => {
             const fullName = ch.name || ch.value;
+            const active = idx === activeIndex;
             return (
               <button
                 key={ch.value}
                 type="button"
-                className={styles.stopLabelBtn}
-                data-active={idx === activeIndex ? "true" : "false"}
+                aria-pressed={active}
+                className={styles.segmentBtn}
+                data-active={active ? "true" : "false"}
                 title={ch.description ? `${fullName} — ${ch.description}` : fullName}
                 onClick={() => handleIndexChange(idx)}
               >
@@ -187,8 +168,71 @@ export function ThinkingEffortSlider({
               </button>
             );
           })}
-        </div>
-      </Slider.Root>
+        </fieldset>
+      ) : (
+        <Slider.Root
+          className={styles.sliderRoot}
+          min={0}
+          max={maxIndex}
+          step={1}
+          value={activeIndex}
+          thumbAlignment="center"
+          onValueChange={(nextVal) => {
+            if (typeof nextVal === "number") {
+              handleIndexChange(nextVal);
+            }
+          }}
+        >
+          <Slider.Control className={styles.sliderControl}>
+            <Slider.Track className={styles.sliderTrack}>
+              <Slider.Indicator className={styles.sliderIndicator} />
+              <div className={styles.tickLayer} aria-hidden="true">
+                {choices.map((ch, idx) => {
+                  const pct = maxIndex > 0 ? (idx / maxIndex) * 100 : 0;
+                  return (
+                    <span
+                      key={ch.value}
+                      className={styles.tickMark}
+                      data-passed={idx <= activeIndex ? "true" : "false"}
+                      data-current={idx === activeIndex ? "true" : "false"}
+                      style={{ left: `${pct}%` }}
+                    />
+                  );
+                })}
+              </div>
+              <Slider.Thumb
+                className={styles.sliderThumb}
+                getAriaLabel={() => option.name}
+                getAriaValueText={(_formatted, val) => {
+                  const choice = choices[val];
+                  return choice?.name || choice?.value || String(val);
+                }}
+              />
+            </Slider.Track>
+          </Slider.Control>
+
+          <div
+            className={styles.stopLabels}
+            style={{ gridTemplateColumns: `repeat(${choices.length}, minmax(0, 1fr))` }}
+          >
+            {choices.map((ch, idx) => {
+              const fullName = ch.name || ch.value;
+              return (
+                <button
+                  key={ch.value}
+                  type="button"
+                  className={styles.stopLabelBtn}
+                  data-active={idx === activeIndex ? "true" : "false"}
+                  title={ch.description ? `${fullName} — ${ch.description}` : fullName}
+                  onClick={() => handleIndexChange(idx)}
+                >
+                  {formatShortStopLabel(fullName, choices.length)}
+                </button>
+              );
+            })}
+          </div>
+        </Slider.Root>
+      )}
 
       {activeChoice?.description && (
         <p className={styles.sliderDescription}>{activeChoice.description}</p>

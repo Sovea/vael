@@ -27,7 +27,7 @@
   margin: 0;
 }
 
-.card :is(button, summary, input):focus-visible {
+.card :is(button, summary, input[type="checkbox"], input[type="radio"]):focus-visible {
   outline: 1.5px solid var(--brand-gold);
   outline-offset: 2px;
 }

@@ -188,7 +188,7 @@ export function CommandPalette({
         id: "act:theme-light",
         group: "Actions",
         title: "Theme: Light",
-        hint: themePreference === "light" ? "Active" : "Archival Paper",
+        hint: themePreference === "light" ? "Active" : "Studio Light",
         icon: <Sun size={14} />,
         run: () => setThemePreference("light"),
       },

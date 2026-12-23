@@ -108,7 +108,7 @@ export function ThemeSpecimenPicker({
     {
       value: "light",
       title: "Light",
-      subtitle: "Archival Paper",
+      subtitle: "Studio Light",
     },
   ];
 

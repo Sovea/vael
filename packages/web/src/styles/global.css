@@ -62,9 +62,37 @@ button {
   cursor: pointer;
 }
 
-:focus-visible {
+/* Global keyboard focus ring applies only to interactive non-text controls.
+   Wrapped in :where() (0,0,0 specificity) so component rules always win cleanly. */
+:where(
+  button,
+  a[href],
+  summary,
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"],
+  [tabindex]:not([tabindex="-1"]):not(input):not(textarea):not(select):not([contenteditable]),
+  [role="button"],
+  [role="radio"],
+  [role="tab"],
+  [role="option"],
+  [role="menuitem"],
+  [role="slider"],
+  [role="switch"]
+):focus-visible {
   outline: 1.5px solid var(--border-strong);
   outline-offset: 1px;
+}
+
+/* Native text-entry controls signal focus via their caret and outer container
+   (:focus / :focus-within), never via a rogue inner outline ring. */
+:where(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select,
+  [contenteditable]
+):is(:focus, :focus-visible) {
+  outline: none;
 }
 
 code,

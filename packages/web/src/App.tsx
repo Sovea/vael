@@ -1119,10 +1119,19 @@ export function App() {
           <div className={layout.sidebarScroll}>
             {!bootstrapped ? (
               <div className={layout.sidebarSkeleton} aria-hidden="true">
-                <div className={layout.skelLine} style={{ width: "36%", height: 10 }} />
-                <div className={layout.skelRow} />
-                <div className={layout.skelRow} style={{ opacity: 0.7 }} />
-                <div className={layout.skelRow} style={{ opacity: 0.45 }} />
+                <div className={layout.skelGroupLabel} />
+                <div className={layout.skelTaskRow}>
+                  <span className={layout.skelDot} />
+                  <span className={layout.skelBar} style={{ width: "74%" }} />
+                </div>
+                <div className={layout.skelTaskRow} style={{ opacity: 0.72 }}>
+                  <span className={layout.skelDot} />
+                  <span className={layout.skelBar} style={{ width: "56%" }} />
+                </div>
+                <div className={layout.skelTaskRow} style={{ opacity: 0.44 }}>
+                  <span className={layout.skelDot} />
+                  <span className={layout.skelBar} style={{ width: "64%" }} />
+                </div>
               </div>
             ) : hasActiveFilter && filteredTasks.length === 0 ? (
               <div className={layout.emptyFilterState}>
@@ -1688,7 +1697,7 @@ export function App() {
                   )}
                 </>
               ) : !bootstrapped ? (
-                <div className={layout.stageSkeleton} aria-hidden="true">
+                <div className={layout.stageSkeleton} role="status" aria-live="polite">
                   {effectiveSidebarCollapsed && (
                     <div className={layout.draftTopBar}>
                       <button
@@ -1702,17 +1711,23 @@ export function App() {
                       </button>
                     </div>
                   )}
-                  <div className={layout.stageSkeletonInner}>
-                    <div className={layout.skelLine} style={{ width: "42%", height: 18 }} />
-                    <div
-                      className={layout.skelLine}
-                      style={{ width: "26%", height: 12, opacity: 0.65 }}
-                    />
-                    <div className={layout.skelBlock} style={{ height: 120, marginTop: 18 }} />
-                    <div
-                      className={layout.skelBlock}
-                      style={{ height: 84, opacity: 0.65, marginTop: 10 }}
-                    />
+                  <div className={layout.stageBootstrapCenter}>
+                    <div className={layout.stageBootstrapMark}>
+                      <img src="/icons/icon.svg?v=3" alt="" width={22} height={22} />
+                    </div>
+                    <div className={layout.stageBootstrapStatus}>
+                      <span className={layout.connDot} data-state={connection} />
+                      <span>
+                        {connection === "reconnecting"
+                          ? `Reconnecting to ${BRAND.name}…`
+                          : connection === "connecting"
+                            ? `Connecting to ${BRAND.name}…`
+                            : "Loading workspace…"}
+                      </span>
+                    </div>
+                    <div className={layout.stageBootstrapTrack} aria-hidden="true">
+                      <span className={layout.stageBootstrapBar} />
+                    </div>
                   </div>
                 </div>
               ) : (
