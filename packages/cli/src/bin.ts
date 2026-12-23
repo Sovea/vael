@@ -64,6 +64,7 @@ import {
   slugify,
 } from "@vael/shared";
 import { Command } from "commander";
+import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
 import { VaelHttpClient } from "./client.js";
 import {
   cleanupManagedService,
@@ -2037,8 +2038,10 @@ function createProgram(): Command {
     .description(
       `Check for or install ${BRAND.name} updates via npm/pnpm (respects publishConfig.registry)`,
     )
+    .argument("[target]", "Target semver or dist-tag (default: latest)")
     .option("--check", "Only check for available updates without installing", false)
-    .option("--version <target>", "Target semver or dist-tag (default: latest)")
+    .option("--target <target>", "Target semver or dist-tag (alias: --version, default: latest)")
+    .option("--version <target>", "Alias for --target <target>")
     .option("--registry <url>", "Override npm registry URL (defaults to publishConfig.registry)")
     .option("--node <nodeId>", "Trigger self-update on a remote connected machine via the hub")
     .option("--force", "Restart embedded hub even if runs are currently active", false)
@@ -2053,15 +2056,19 @@ function createProgram(): Command {
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
-      async (opts: {
-        check: boolean;
-        version?: string;
-        registry?: string;
-        node?: string;
-        force: boolean;
-        dataDir: string;
-        nodeDataDir: string;
-      }) => {
+      async (
+        targetArg: string | undefined,
+        opts: {
+          check: boolean;
+          target?: string;
+          version?: string;
+          registry?: string;
+          node?: string;
+          force: boolean;
+          dataDir: string;
+          nodeDataDir: string;
+        },
+      ) => {
         const meta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
         const registryUrl = resolveEffectiveRegistry({
           envRegistry: opts.registry ?? readBrandEnv("UPDATE_REGISTRY"),
@@ -2069,7 +2076,7 @@ function createProgram(): Command {
         });
 
         if (opts.node) {
-          const targetVersion = opts.version?.trim() || "latest";
+          const targetVersion = resolveUpdateTargetVersion(targetArg, opts.target, opts.version);
           if (!isValidUpdateVersionTarget(targetVersion)) {
             throw new Error(`Invalid target version '${targetVersion}'`);
           }
@@ -2118,7 +2125,7 @@ function createProgram(): Command {
           return;
         }
 
-        const targetVersion = opts.version?.trim() || "latest";
+        const targetVersion = resolveUpdateTargetVersion(targetArg, opts.target, opts.version);
         if (!isValidUpdateVersionTarget(targetVersion)) {
           throw new Error(`Invalid target version '${targetVersion}'`);
         }
@@ -2215,7 +2222,7 @@ function createProgram(): Command {
 
 async function main() {
   const program = createProgram();
-  await program.parseAsync(process.argv);
+  await program.parseAsync(normalizeCliArgv(process.argv));
 }
 
 main().catch((err) => {
