@@ -1532,6 +1532,9 @@ const RunTurn = memo(function RunTurn({
   promptCatalog,
   canRetry,
   canEditFromHere,
+  canSeekCounsel,
+  seekingCounsel,
+  onToggleSeekCounsel,
   onRetryRun,
   onEditFromHere,
   onUndoRewind,
@@ -1570,6 +1573,9 @@ const RunTurn = memo(function RunTurn({
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   canEditFromHere: boolean;
+  canSeekCounsel?: boolean;
+  seekingCounsel?: boolean;
+  onToggleSeekCounsel?: () => void;
   onRetryRun: (runId: string) => Promise<void>;
   onEditFromHere: (run: RunRecord) => void;
   onUndoRewind: (rewindId: string) => Promise<void>;
@@ -1586,6 +1592,7 @@ const RunTurn = memo(function RunTurn({
   const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedRunLink, setCopiedRunLink] = useState(false);
+  const [copiedAnswer, setCopiedAnswer] = useState(false);
 
   useEffect(() => {
     setSelectedAttemptIdx(latestIndex);
@@ -1680,6 +1687,22 @@ const RunTurn = memo(function RunTurn({
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
   const isStreaming = run.status === "running" || run.status === "starting";
+  const assistantTextForCopy = useMemo(
+    () =>
+      blocks
+        .filter((b): b is Extract<(typeof blocks)[number], { kind: "text" }> => b.kind === "text")
+        .map((b) => b.text.trim())
+        .filter(Boolean)
+        .join("\n\n"),
+    [blocks],
+  );
+  const handleCopyAnswer = useCallback(() => {
+    if (!navigator.clipboard || !assistantTextForCopy) return;
+    void navigator.clipboard.writeText(assistantTextForCopy).then(() => {
+      setCopiedAnswer(true);
+      window.setTimeout(() => setCopiedAnswer(false), 1500);
+    });
+  }, [assistantTextForCopy]);
   const isDelegatedChild = Boolean(run.parentRunId);
   const crossMachineName =
     taskPrimaryNodeId && run.nodeId && run.nodeId !== taskPrimaryNodeId
@@ -2182,6 +2205,41 @@ const RunTurn = memo(function RunTurn({
             onRetryRun={onRetryRun}
             onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
           />
+        )}
+
+        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) && (
+          <div className={styles.agentTurnFooter}>
+            <div
+              className={styles.agentTurnActions}
+              data-visible={copiedAnswer || canSeekCounsel || seekingCounsel ? "true" : undefined}
+            >
+              {canSeekCounsel && onToggleSeekCounsel && (
+                <button
+                  type="button"
+                  className={styles.userTurnIconBtn}
+                  data-active={seekingCounsel ? "true" : undefined}
+                  title="Seek counsel from other models"
+                  aria-label="Seek counsel"
+                  aria-expanded={Boolean(seekingCounsel)}
+                  onClick={onToggleSeekCounsel}
+                >
+                  <Scale size={13} />
+                </button>
+              )}
+              {assistantTextForCopy.length > 0 && (
+                <button
+                  type="button"
+                  className={styles.userTurnIconBtn}
+                  data-copied={copiedAnswer ? "true" : undefined}
+                  title={copiedAnswer ? "Copied" : "Copy response"}
+                  aria-label="Copy response"
+                  onClick={handleCopyAnswer}
+                >
+                  {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
+                </button>
+              )}
+            </div>
+          </div>
         )}
       </div>
 
@@ -3769,6 +3827,11 @@ export function TaskDetailView({
             promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
             canEditFromHere={!isClosed}
+            canSeekCounsel={counselableRunId === run.id}
+            seekingCounsel={seekingOnRunId === run.id}
+            onToggleSeekCounsel={() =>
+              setSeekingOnRunId((curr) => (curr === run.id ? null : run.id))
+            }
             onRetryRun={handleRetryRun}
             onEditFromHere={handleStartEditFromHere}
             onUndoRewind={handleUndoRewind}

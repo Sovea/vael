@@ -42,7 +42,7 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Entry under the latest Lead answer: a quiet action that opens into the request form. */
+/** Request form for seeking counsel under the latest Lead answer. */
 export function SeekCounsel({
   taskId,
   targetRunId,
@@ -58,40 +58,14 @@ export function SeekCounsel({
   onRequested: () => Promise<void>;
   agentById: AgentById;
 }) {
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocus = useRef(false);
-
-  useEffect(() => {
-    if (open || !restoreFocus.current) return;
-    restoreFocus.current = false;
-    triggerRef.current?.focus({ preventScroll: true });
-  }, [open]);
-
-  if (!open) {
-    return (
-      <div className={styles.entry}>
-        <button
-          ref={triggerRef}
-          type="button"
-          className={`${ui.btn} ${ui.btnGhost}`}
-          title="Ask models from other families the same question, without showing them this answer"
-          onClick={() => onOpenChange(true)}
-        >
-          Seek counsel
-        </button>
-      </div>
-    );
-  }
+  if (!open) return null;
   return (
     <SeekCounselForm
       taskId={taskId}
       targetRunId={targetRunId}
       agentById={agentById}
       onRequested={onRequested}
-      onCancel={() => {
-        restoreFocus.current = true;
-        onOpenChange(false);
-      }}
+      onCancel={() => onOpenChange(false)}
     />
   );
 }
@@ -479,30 +453,34 @@ export function CounselCard({
         ))}
       </div>
 
-      {open && (structured.length > 0 || activityRuns.length > 0) && (
+      {((open && structured.length > 0) || (working === 0 && activityRuns.length > 0)) && (
         <div className={styles.points}>
-          {COUNSEL_SECTIONS.filter((s) => s.key !== "recommendation").map((section) => {
-            const views = structured.filter((a) => a.sections?.[section.key]);
-            if (views.length === 0) return null;
-            return (
-              <details key={section.key} open={pending && section.key === "reasons"}>
-                <summary>{section.heading}</summary>
-                <div className={styles.pair} data-single={views.length === 1 ? "true" : undefined}>
-                  {views.map((a) => (
-                    <div key={a.record.id}>
-                      <h3>{a.name}</h3>
-                      <MarkdownView
-                        content={a.sections?.[section.key] ?? ""}
-                        className={styles.pointText}
-                        {...markdown}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </details>
-            );
-          })}
-          {activityRuns.length > 0 && (
+          {open &&
+            COUNSEL_SECTIONS.filter((s) => s.key !== "recommendation").map((section) => {
+              const views = structured.filter((a) => a.sections?.[section.key]);
+              if (views.length === 0) return null;
+              return (
+                <details key={section.key} open={pending && section.key === "reasons"}>
+                  <summary>{section.heading}</summary>
+                  <div
+                    className={styles.pair}
+                    data-single={views.length === 1 ? "true" : undefined}
+                  >
+                    {views.map((a) => (
+                      <div key={a.record.id}>
+                        <h3>{a.name}</h3>
+                        <MarkdownView
+                          content={a.sections?.[section.key] ?? ""}
+                          className={styles.pointText}
+                          {...markdown}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              );
+            })}
+          {working === 0 && activityRuns.length > 0 && (
             <Activity runs={activityRuns} renderActivity={renderActivity} />
           )}
         </div>
@@ -524,7 +502,10 @@ export function CounselCard({
           </div>
         </div>
       ) : pending && canAct ? (
-        <div className={styles.lead} data-quiet={working > 0 ? "true" : undefined}>
+        <div
+          className={styles.lead}
+          data-quiet={working > 0 || answered === 0 ? "true" : undefined}
+        >
           {working > 0 ? (
             <div className={styles.actions}>
               <button
@@ -540,23 +521,32 @@ export function CounselCard({
                 {busy === "stop" ? "Stopping…" : answered > 0 ? "Stop waiting" : "Stop"}
               </button>
             </div>
+          ) : answered === 0 ? (
+            <div className={styles.actions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                disabled={busy !== null}
+                onClick={() => void act("dismiss", () => onDismiss(counsel.id))}
+              >
+                Dismiss
+              </button>
+            </div>
           ) : (
             <div className={styles.row}>
               <LeadName lead={lead} agentById={agentById} />
               <div>
                 <div className={styles.actions}>
-                  {answered > 0 && (
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnPrimary}`}
-                      disabled={busy !== null || leadBusy}
-                      onClick={() => void act("weigh", () => onWeigh(counsel.id))}
-                    >
-                      {busy === "weigh"
-                        ? "Asking…"
-                        : `Ask Lead to weigh ${answered > 1 ? "these" : "this"}`}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnPrimary}`}
+                    disabled={busy !== null || leadBusy}
+                    onClick={() => void act("weigh", () => onWeigh(counsel.id))}
+                  >
+                    {busy === "weigh"
+                      ? "Asking…"
+                      : `Ask Lead to weigh ${answered > 1 ? "these" : "this"}`}
+                  </button>
                   <button
                     type="button"
                     className={`${ui.btn} ${ui.btnGhost}`}
@@ -566,7 +556,7 @@ export function CounselCard({
                     Dismiss
                   </button>
                 </div>
-                {leadBusy && answered > 0 && (
+                {leadBusy && (
                   <p className={styles.note}>The Lead can weigh these when its turn ends.</p>
                 )}
               </div>

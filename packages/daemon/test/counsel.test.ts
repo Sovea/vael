@@ -190,7 +190,8 @@ describe("Counsel", () => {
       expect(seen).not.toContain("says table");
       expect(request.deltaContextMd).toContain("Drafts live in the composer today.");
       expect(request.prompt).toContain(`> ${QUESTION}`);
-      expect(request.readOnly).toBe(true);
+      expect(request.readOnly).toBe(false);
+      expect(request.permissionMode).toBe("full_auto");
       expect(request.mcpServers).toEqual([]);
       expect(request.resumeProviderSessionId).toBeNull();
     }
@@ -290,6 +291,43 @@ describe("Counsel", () => {
     expect(counsel.answers[0]?.answer).toContain("claude-opus-5 says table.");
     expect(requests[0]?.prompt).toContain("> Reworded: table or log?");
     expect(JSON.stringify(requests[0])).not.toContain("LEAD-SECRET");
+  });
+
+  it("marks an empty adviser reply as failed so it cannot be weighed and can be asked again", async () => {
+    const { taskId, targetRunId } = await answeredTask();
+    let silent = true;
+    onAdviser = async (ctx) => {
+      if (silent) {
+        await ctx.onEvent({
+          kind: "finished",
+          stopReason: "end_turn",
+          providerSessionId: `sess_${ctx.request.runId}`,
+        });
+        return;
+      }
+      await say(ctx, adviserReply("Use a table."));
+    };
+
+    await cp.seekCounsel(taskId, { targetRunId, question: QUESTION, families: ["google"] });
+    await waitUntil(() => settled(taskId));
+
+    const first = counselOf(taskId);
+    expect(first.answers[0]).toMatchObject({
+      status: "failed",
+      answer: null,
+      errorMessage: "The adviser finished without a reply.",
+    });
+    await expect(cp.weighCounsel(first.id)).rejects.toThrow("No adviser has answered yet");
+
+    silent = false;
+    const retry = await cp.retryRun(first.answers[0]?.runId ?? "");
+    expect(retry.triggerKind).toBe("counsel");
+    await waitUntil(() => settled(taskId));
+    expect(counselOf(taskId).answers[0]).toMatchObject({
+      runId: retry.id,
+      status: "completed",
+    });
+    expect(counselOf(taskId).answers[0]?.answer).toContain("Use a table.");
   });
 
   it("follows retries and rewinds of the turn that weighs", async () => {

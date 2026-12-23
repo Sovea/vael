@@ -675,6 +675,7 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     const progressDetails: string[] = [];
 
     const mgr = new AcpRegistryManager(dataDir, {
+      registryUrl: "http://127.0.0.1:1/unreachable",
       npmInstallRunner: async ({ installDir, env, onLogLine }) => {
         observedProxyEnv = env.HTTPS_PROXY;
         observedNoProxy = env.NO_PROXY;
@@ -754,6 +755,7 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     // Cancellation during npm install removes partial installDir cleanly
     const ac = new AbortController();
     const mgrCancel = new AcpRegistryManager(dataDir, {
+      registryUrl: "http://127.0.0.1:1/unreachable",
       npmInstallRunner: async ({ installDir, signal }) => {
         await writeFile(path.join(installDir, "partial.tmp"), "incomplete", "utf8");
         ac.abort();

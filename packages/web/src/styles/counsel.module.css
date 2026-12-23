@@ -3,10 +3,6 @@
  * so advisers sit side by side and stack when the column is narrow. Brass marks the seal only.
  */
 
-.entry {
-  margin: 4px 0 0 -9px;
-}
-
 .card {
   container-type: inline-size;
   margin-top: 14px;

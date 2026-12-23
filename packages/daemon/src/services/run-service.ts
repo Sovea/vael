@@ -1709,7 +1709,21 @@ export class RunService extends ControlPlaneService {
           );
           const hasPendingChildWait = parseJsonArray(fresh.waitingForRunIdsJson).length > 0;
 
-          // Transition to waiting_decision / waiting_children only once the ACP turn has actually exited
+          const finalTranscript = ctx.transcript.toTranscript(summary);
+          const counselAnswer =
+            fresh.triggerKind === "counsel"
+              ? this.services.counsel.extractAnswer(finalTranscript)
+              : null;
+          const emptyCounselReply =
+            fresh.triggerKind === "counsel" &&
+            ev.stopReason !== "cancelled" &&
+            !hasPendingDecision &&
+            !hasPendingChildWait &&
+            !counselAnswer;
+
+          // Transition to waiting_decision / waiting_children only once the ACP turn has actually exited.
+          // A counsel adviser that exits without producing any reply is treated as failed so it is
+          // never offered to the Lead for weighing and can be asked again.
           const nextStatus: RunStatus =
             ev.stopReason === "cancelled"
               ? "cancelled"
@@ -1717,14 +1731,25 @@ export class RunService extends ControlPlaneService {
                 ? "waiting_decision"
                 : hasPendingChildWait
                   ? "waiting_children"
-                  : "completed";
+                  : emptyCounselReply
+                    ? "failed"
+                    : "completed";
 
           const isSuspended =
             nextStatus === "waiting_decision" || nextStatus === "waiting_children";
+          const emptyCounselError = "The adviser finished without a reply.";
           this.ctx.transitionRunInTx(fresh, nextStatus, {
             ...(isSuspended
               ? { runTokenHash: null, endedAt: null }
-              : terminalRunPatch(nextStatus === "cancelled" ? "cancelled" : "completed", now)),
+              : terminalRunPatch(
+                  nextStatus === "cancelled"
+                    ? "cancelled"
+                    : nextStatus === "failed"
+                      ? "failed"
+                      : "completed",
+                  now,
+                )),
+            ...(emptyCounselReply ? { errorMessage: emptyCounselError } : {}),
             summary: summary || fresh.summary,
             transcriptJson,
             providerSessionId: ev.providerSessionId ?? fresh.providerSessionId,
@@ -1738,43 +1763,42 @@ export class RunService extends ControlPlaneService {
             type:
               nextStatus === "waiting_decision" || nextStatus === "waiting_children"
                 ? "run.suspended"
-                : "run.completed",
-            payload: {
-              runId,
-              alias: current.alias,
-              agentId: current.agentId,
-              model: current.model,
-              stopReason: ev.stopReason,
-              waitingReason:
-                nextStatus === "waiting_decision"
-                  ? "decision"
-                  : nextStatus === "waiting_children"
-                    ? "children"
-                    : null,
-              summary,
-            },
+                : nextStatus === "failed"
+                  ? "run.failed"
+                  : "run.completed",
+            payload:
+              nextStatus === "failed"
+                ? {
+                    runId,
+                    alias: current.alias,
+                    agentId: current.agentId,
+                    model: current.model,
+                    error: emptyCounselError,
+                  }
+                : {
+                    runId,
+                    alias: current.alias,
+                    agentId: current.agentId,
+                    model: current.model,
+                    stopReason: ev.stopReason,
+                    waitingReason:
+                      nextStatus === "waiting_decision"
+                        ? "decision"
+                        : nextStatus === "waiting_children"
+                          ? "children"
+                          : null,
+                    summary,
+                  },
             now,
           });
 
           if (nextStatus === "completed") {
             if (fresh.triggerKind === "review") {
-              this.services.reviews.recordReviewResultInTx(
-                runId,
-                ctx.transcript.toTranscript(summary),
-                now,
-              );
-            } else if (fresh.triggerKind === "counsel") {
-              this.services.counsel.recordAnswerInTx(
-                runId,
-                ctx.transcript.toTranscript(summary),
-                now,
-              );
+              this.services.reviews.recordReviewResultInTx(runId, finalTranscript, now);
+            } else if (fresh.triggerKind === "counsel" && counselAnswer) {
+              this.services.counsel.recordAnswerInTx(runId, counselAnswer, now);
             } else if (!fresh.parentRunId) {
-              this.services.counsel.recordWeighingInTx(
-                runId,
-                ctx.transcript.toTranscript(summary),
-                now,
-              );
+              this.services.counsel.recordWeighingInTx(runId, finalTranscript, now);
               if (fresh.readOnly === 0) {
                 this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
                 autoReviewRunId = runId;

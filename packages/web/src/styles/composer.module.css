@@ -1894,6 +1894,45 @@
   color: var(--status-active);
 }
 
+.userTurnIconBtn[data-active="true"] {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.agentTurnFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-height: 22px;
+  margin-top: 2px;
+  padding: 0 2px;
+}
+
+.agentTurnActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-out);
+}
+
+.agentTurn:hover .agentTurnActions,
+.agentTurn:focus-within .agentTurnActions,
+.agentTurnActions[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .agentTurnActions {
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+}
+
 /* Borderless hairline rewind divider (shown only for multi-turn or code-restoring rewinds) */
 .rewindDivider {
   display: flex;

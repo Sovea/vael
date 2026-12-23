@@ -47,8 +47,8 @@ function describeAdviser(family: string, agentId: string, model: string): string
 
 /**
  * Counsel: after the Lead answered, the user can put the same question to other model families.
- * Advisers run read-only and blind to the Lead's answer, and nothing reaches the Lead until the
- * user asks it to weigh the answers.
+ * Advisers run blind to the Lead's answer in fresh sessions without Vael's orchestration MCP
+ * tools, and nothing reaches the Lead until the user asks it to weigh the answers.
  */
 export class CounselService extends ControlPlaneService {
   listCounsels(taskId: string): CounselRecord[] {
@@ -240,18 +240,24 @@ export class CounselService extends ControlPlaneService {
     return this.getCounsel(counselId);
   }
 
-  /** Records an adviser's reply, inside its run's completion transaction. */
-  recordAnswerInTx(runId: string, transcript: RunTranscript | null, now: number): void {
-    const found = this.answerOfRun(runId);
-    if (!found) return;
+  /** Extracts an adviser's trimmed answer text from its transcript, or "" if empty. */
+  extractAnswer(transcript: RunTranscript | null): string {
     // The reply is usually the text after the last tool call; look further back only when the
     // requested headings are there instead.
-    const tail = extractFinalAssistantText(transcript);
+    const tail = extractFinalAssistantText(transcript).trim();
     const whole = transcript?.assistantText.trim() ?? "";
-    const answer = !parseCounselAnswer(tail) && parseCounselAnswer(whole) ? whole : tail;
+    return !parseCounselAnswer(tail) && parseCounselAnswer(whole) ? whole : tail;
+  }
+
+  /** Records an adviser's non-empty reply inside its run's completion transaction. */
+  recordAnswerInTx(runId: string, answer: string, now: number): void {
+    const found = this.answerOfRun(runId);
+    if (!found) return;
+    const trimmed = answer.trim();
+    if (!trimmed) return;
     this.ctx.db
       .update(counselAnswers)
-      .set({ answer: answer || "(The adviser finished without a reply.)", completedAt: now })
+      .set({ answer: trimmed, completedAt: now })
       .where(eq(counselAnswers.id, found.answer.id))
       .run();
     this.ctx.insertEventInTx({
@@ -338,7 +344,8 @@ export class CounselService extends ControlPlaneService {
         cwdScope: target.cwdScope,
         prompt: buildAdviserPrompt(brief.question),
         attachmentIds: brief.attachmentIds,
-        readOnly: true,
+        readOnly: false,
+        permissionMode: "full_auto",
         providerOptions: {},
         // A fresh session every time: an earlier one would already know the conversation.
         reuseSession: false,
