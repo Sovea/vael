@@ -1,5 +1,5 @@
 import { Popover } from "@base-ui/react/popover";
-import type { PermissionMode } from "@vael/shared";
+import { BRAND, type PermissionMode } from "@vael/shared";
 import { Check, ChevronDown, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import styles from "../styles/primitives.module.css";
@@ -133,20 +133,17 @@ export const PERMISSION_MODE_META: Record<
   ask: {
     label: "Ask every tool",
     shortLabel: "Ask",
-    description:
-      "Vael prompts for your approval whenever the agent requests permission to run a tool.",
+    description: `${BRAND.name} prompts for your approval whenever the agent requests permission to run a tool.`,
   },
   auto_edits: {
     label: "Auto-approve edits",
     shortLabel: "Auto-Edits",
-    description:
-      "Vael auto-approves reads and file edits, and prompts you before shell or privileged commands.",
+    description: `${BRAND.name} auto-approves reads and file edits, and prompts you before shell or privileged commands.`,
   },
   full_auto: {
     label: "Auto-approve all",
     shortLabel: "Auto-All",
-    description:
-      "Vael auto-approves every tool permission request from the agent inside isolated worktrees.",
+    description: `${BRAND.name} auto-approves every tool permission request from the agent inside isolated worktrees.`,
   },
 };
 

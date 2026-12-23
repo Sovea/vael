@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { NodeExecuteRunRequest } from "@vael/shared";
+import { BRAND, type NodeExecuteRunRequest, resolveBrandConfig } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatAttachedFilesPromptBlock, materializeRunAttachments } from "../src/attachments.js";
 import { collectWorktreeDiff } from "../src/diff.js";
@@ -26,6 +26,7 @@ import {
 } from "../src/process-groups.js";
 import { resolveSafeCwdScope } from "../src/providers/types.js";
 import { deriveFolderNameFromUrl, expandHomePath, isGitDirectory } from "../src/repo-fs.js";
+import { buildSanitizedTerminalEnv, shouldStripTerminalEnvKey } from "../src/terminal-manager.js";
 import { initTempGitRepo, pathExists } from "./helpers.js";
 
 describe("git helpers", () => {
@@ -585,7 +586,7 @@ describe("attachments helpers", () => {
       },
     ]);
 
-    expect(block).toContain("[Vael Attached Files]");
+    expect(block).toContain(`[${BRAND.name} Attached Files]`);
     expect(block).toContain("`log.txt` (text/plain, 512 B, 14 lines, pasted text)");
     expect(block).toContain(
       "`shot.png` (image/png, 2.0 KB) — `../../.vael/attachments/shot.png` (workspace: `.vael/attachments/shot.png`, abs: `/tmp/ws/.vael/attachments/shot.png`)",
@@ -666,5 +667,40 @@ describe("process-groups, cwdScope, and repo-fs pure helpers", () => {
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("sanitizes terminal env vars for both custom brand envPrefix and legacy VAEL_ prefixes", () => {
+    const custom = resolveBrandConfig({ name: "Acme Forge", cli: "forge" });
+    expect(shouldStripTerminalEnvKey("FORGE_AUTH_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_NODE_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_CUSTOM_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_DATA_DIR", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_DB_PATH", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("VAEL_AUTH_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("VAEL_RUN_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_PORT_BASE", custom)).toBe(false);
+
+    const env = buildSanitizedTerminalEnv(
+      { PORT: "4100", FORGE_RUN_TOKEN: "leaked", VAEL_NODE_TOKEN: "leaked2" },
+      {
+        PATH: "/usr/bin",
+        FORGE_AUTH_TOKEN: "secret1",
+        FORGE_HUB_TOKEN: "secret2",
+        FORGE_DATA_DIR: "/secret/dir",
+        VAEL_AUTH_TOKEN: "secret3",
+        SAFE_VAR: "ok",
+      },
+      custom,
+    );
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.PORT).toBe("4100");
+    expect(env.SAFE_VAR).toBe("ok");
+    expect(env.TERM_PROGRAM).toBe("Acme Forge");
+    expect(env.FORGE_AUTH_TOKEN).toBeUndefined();
+    expect(env.FORGE_HUB_TOKEN).toBeUndefined();
+    expect(env.FORGE_DATA_DIR).toBeUndefined();
+    expect(env.FORGE_RUN_TOKEN).toBeUndefined();
+    expect(env.VAEL_AUTH_TOKEN).toBeUndefined();
+    expect(env.VAEL_NODE_TOKEN).toBeUndefined();
   });
 });

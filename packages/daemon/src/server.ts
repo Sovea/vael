@@ -114,6 +114,10 @@ const MIME_TYPES: Record<string, string> = {
 
 function defaultWebDistDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundledWebDir = path.resolve(here, "../web");
+  if (existsSync(path.join(bundledWebDir, "index.html"))) {
+    return bundledWebDir;
+  }
   return path.resolve(here, "../../web/dist");
 }
 

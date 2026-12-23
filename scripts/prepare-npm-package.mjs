@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { build as rolldownBuild } from "rolldown";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(repoRoot, "dist-pkg");
 
 const INTERNAL_PACKAGES = ["shared", "node", "mcp", "daemon", "cli"];
+const NODE_BUILTINS = new Set(builtinModules);
 
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
@@ -55,6 +58,7 @@ async function main() {
 
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(path.join(outDir, "bin"), { recursive: true });
+  mkdirSync(path.join(outDir, "dist"), { recursive: true });
 
   const mergedDeps = {};
   const mergedOptionalDeps = {};
@@ -62,23 +66,6 @@ async function main() {
   for (const name of INTERNAL_PACKAGES) {
     const srcPkgDir = path.join(repoRoot, "packages", name);
     const srcPkg = readJson(path.join(srcPkgDir, "package.json"));
-    const targetPkgDir = path.join(outDir, "node_modules", "@vael", name);
-    mkdirSync(targetPkgDir, { recursive: true });
-
-    cpSync(path.join(srcPkgDir, "dist"), path.join(targetPkgDir, "dist"), { recursive: true });
-
-    const stagedSubPkg = {
-      name: srcPkg.name,
-      version,
-      type: "module",
-      exports: srcPkg.exports,
-      bin: srcPkg.bin,
-    };
-    writeFileSync(
-      path.join(targetPkgDir, "package.json"),
-      `${JSON.stringify(stagedSubPkg, null, 2)}\n`,
-      "utf8",
-    );
 
     for (const [dep, range] of Object.entries(srcPkg.dependencies ?? {})) {
       if (dep.startsWith("@vael/")) continue;
@@ -90,10 +77,36 @@ async function main() {
     }
   }
 
-  // Stage packages/web/dist under node_modules/@vael/web/dist so daemon's defaultWebDistDir() resolves identically
-  const webTargetDir = path.join(outDir, "node_modules", "@vael", "web", "dist");
-  mkdirSync(path.dirname(webTargetDir), { recursive: true });
-  cpSync(path.join(repoRoot, "packages/web/dist"), webTargetDir, { recursive: true });
+  const thirdPartyExternals = [
+    ...new Set([...Object.keys(mergedDeps), ...Object.keys(mergedOptionalDeps)]),
+  ];
+
+  // Bundle all internal @vael/* workspace code into flat ESM entrypoints + shared chunks under dist-pkg/dist/
+  await rolldownBuild({
+    input: {
+      cli: path.join(repoRoot, "packages/cli/dist/bin.js"),
+      daemon: path.join(repoRoot, "packages/daemon/dist/bin.js"),
+      node: path.join(repoRoot, "packages/node/dist/bin.js"),
+      mcp: path.join(repoRoot, "packages/mcp/dist/bin.js"),
+    },
+    platform: "node",
+    external: (id) => {
+      if (id.startsWith("node:") || NODE_BUILTINS.has(id)) return true;
+      for (const pkg of thirdPartyExternals) {
+        if (id === pkg || id.startsWith(`${pkg}/`)) return true;
+      }
+      return false;
+    },
+    output: {
+      dir: path.join(outDir, "dist"),
+      format: "esm",
+      entryFileNames: "[name].js",
+      chunkFileNames: "chunk-[hash].js",
+    },
+  });
+
+  // Stage packages/web/dist under dist-pkg/web so daemon's defaultWebDistDir() resolves ../web/index.html
+  cpSync(path.join(repoRoot, "packages/web/dist"), path.join(outDir, "web"), { recursive: true });
 
   // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime
   const stagedBrand = {
@@ -109,9 +122,9 @@ async function main() {
 
   // Thin ESM bin launchers matching brand binary names
   const bins = {
-    [brand.cli]: "../node_modules/@vael/cli/dist/bin.js",
-    [brand.daemonBin]: "../node_modules/@vael/daemon/dist/bin.js",
-    [brand.nodeBin]: "../node_modules/@vael/node/dist/bin.js",
+    [brand.cli]: "../dist/cli.js",
+    [brand.daemonBin]: "../dist/daemon.js",
+    [brand.nodeBin]: "../dist/node.js",
   };
   const binManifest = {};
   for (const [binName, target] of Object.entries(bins)) {
@@ -136,8 +149,7 @@ async function main() {
     type: "module",
     engines: rootPkg.engines ?? { node: ">=22.0.0" },
     bin: binManifest,
-    files: ["bin", "brand.json", "node_modules/@vael", "README.md"],
-    bundleDependencies: INTERNAL_PACKAGES.map((n) => `@vael/${n}`).concat(["@vael/web"]),
+    files: ["bin", "brand.json", "dist", "web", "README.md"],
     dependencies: Object.fromEntries(
       Object.entries(mergedDeps).sort(([a], [b]) => a.localeCompare(b)),
     ),

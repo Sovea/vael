@@ -489,7 +489,7 @@ export class NodeRpcSession {
   ): Promise<unknown> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("Not connected to vaeld hub"));
+      return Promise.reject(new Error(`Not connected to ${BRAND.daemonBin} hub`));
     }
     const id = this.rpcSeq++;
     return new Promise((resolve, reject) => {

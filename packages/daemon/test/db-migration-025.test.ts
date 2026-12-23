@@ -2,6 +2,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import os from "node:os";
 import path from "node:path";
 import { execGit } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { openVaelDatabase } from "../src/db/index.js";
@@ -74,7 +75,7 @@ describe("Migration 025: remove direct mounts", () => {
     await writeFile(path.join(repo, "notes.txt"), "Original contents");
     await mkdir(path.dirname(mountPath), { recursive: true });
     await symlink(repo, mountPath, process.platform === "win32" ? "junction" : "dir");
-    const handle = openVaelDatabase(path.join(dataDir, "vael.db"));
+    const handle = openVaelDatabase(path.join(dataDir, `${BRAND.cli}.db`));
     try {
       const { sqlite } = handle;
       sqlite.exec(`

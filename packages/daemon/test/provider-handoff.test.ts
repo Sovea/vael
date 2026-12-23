@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
+import { mcpToolName } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -78,7 +79,7 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
       );
       expect(betaTrace?.deltaContextMd).toContain("Design the session handoff protocol for Vael.");
       expect(betaTrace?.deltaContextMd).toContain("Architecture Spec v1");
-      expect(betaTrace?.deltaContextMd).toContain("vael_read_task_history");
+      expect(betaTrace?.deltaContextMd).toContain(mcpToolName("read_task_history"));
       expect(betaTrace?.deltaContextMd).toContain("not a new request");
 
       const r2Started = cp
@@ -228,7 +229,7 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
       expect(betaTrace?.deltaContextMd).toContain("Turn 1 objective");
       expect(betaTrace?.deltaContextMd).toContain("Turn 4 objective");
       expect(betaTrace?.deltaContextMd).toContain("Omitted");
-      expect(betaTrace?.deltaContextMd).toContain("vael_read_task_history");
+      expect(betaTrace?.deltaContextMd).toContain(mcpToolName("read_task_history"));
 
       const betaStarted = cp
         .listEvents({ taskId: taskA.id, limit: 200 })

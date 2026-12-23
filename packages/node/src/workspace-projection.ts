@@ -340,7 +340,7 @@ export async function projectWorkspaceContext(input: {
   ].join("\n");
 
   await Promise.all([
-    writeFile(path.join(input.workspaceDir, ".vael-context.md"), contextDoc, "utf8"),
+    writeFile(path.join(input.workspaceDir, `.${BRAND.cli}-context.md`), contextDoc, "utf8"),
     writeFile(path.join(input.workspaceDir, "AGENTS.md"), contextDoc, "utf8"),
     writeFile(path.join(input.workspaceDir, "CLAUDE.md"), contextDoc, "utf8"),
     writeFile(path.join(input.workspaceDir, "GEMINI.md"), contextDoc, "utf8"),

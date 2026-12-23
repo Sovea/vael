@@ -1,13 +1,14 @@
 import { Popover } from "@base-ui/react/popover";
-import type {
-  AgentCatalogEntry,
-  AgentProfile,
-  AttachmentRecord,
-  AttachmentSource,
-  InitialRepoMountSpec,
-  PermissionMode,
-  RunRole,
-  TaskRepoRecord,
+import {
+  type AgentCatalogEntry,
+  type AgentProfile,
+  type AttachmentRecord,
+  type AttachmentSource,
+  BRAND,
+  type InitialRepoMountSpec,
+  type PermissionMode,
+  type RunRole,
+  type TaskRepoRecord,
 } from "@vael/shared";
 import {
   AlertCircle,
@@ -1185,13 +1186,13 @@ export function ChatComposer({
       .filter((cmd) => cmd.available)
       .filter((cmd) => !q || cmd.name.includes(q) || cmd.subtitle.toLowerCase().includes(q))
       .map((cmd) => ({
-        section: "Vael commands",
+        section: `${BRAND.name} commands`,
         kind: "vael_cmd",
         key: `vcmd:${cmd.name}`,
         token: `/${cmd.name}`,
         title: `/${cmd.name}`,
         subtitle: cmd.subtitle,
-        badge: "vael",
+        badge: BRAND.cli,
         vaelAction: cmd.action,
       }));
 

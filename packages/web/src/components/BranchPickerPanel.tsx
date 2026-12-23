@@ -1,4 +1,4 @@
-import type { RepoRefEntry, RepoRefsResult } from "@vael/shared";
+import { BRAND, type RepoRefEntry, type RepoRefsResult } from "@vael/shared";
 import {
   ArrowLeft,
   Check,
@@ -18,7 +18,7 @@ import styles from "../styles/branch-picker.module.css";
 export function formatShortBaseRef(baseRef: string, defaultBranch?: string): string {
   const trimmed = baseRef.trim();
   if (!trimmed) return defaultBranch || "main";
-  if (trimmed.startsWith("vael/")) {
+  if (trimmed.startsWith(`${BRAND.branchPrefix}/`) || trimmed.startsWith("vael/")) {
     const parts = trimmed.split("/");
     if (parts[1]) return `task/${parts[1]}`;
   }

@@ -1038,15 +1038,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async verifyAndSaveHubToken(token) {
     const trimmed = token.trim();
     if (!trimmed) {
-      return { ok: false, error: "Enter a bearer token from the vaeld host." };
+      return { ok: false, error: `Enter a bearer token from the ${BRAND.daemonBin} host.` };
     }
     try {
       const status = await vaelApi.getAuthStatus(trimmed);
       if (status.authRequired && !status.authenticated) {
         return {
           ok: false,
-          error:
-            "Token rejected by hub (HTTP 401). Check for trailing spaces or verify ~/.vael/auth.token on the host.",
+          error: `Token rejected by hub (HTTP 401). Check for trailing spaces or verify ~/${BRAND.dataDirName}/auth.token on the host.`,
         };
       }
       setSavedAuthToken(trimmed);
@@ -1063,7 +1062,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         error:
           err instanceof Error
             ? `Cannot reach hub: ${err.message}`
-            : "Cannot reach hub — confirm vaeld is running.",
+            : `Cannot reach hub — confirm ${BRAND.daemonBin} is running.`,
       };
     }
   },

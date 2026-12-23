@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import {
+  BRAND,
   CreateTaskInputSchema,
   type OrchestratorReadyAgent,
   StartRunInputSchema,
@@ -224,7 +225,7 @@ describe("Automatic cross-family review", () => {
       expect(reviewRequests[0]?.prompt).toContain("Add feature flag");
       expect(reviewRequests[0]?.prompt).toContain("+export const ok = 1;");
       expect(reviewRequests[0]?.prompt).toContain("> Add a feature flag");
-      expect(reviewRequests[0]?.prompt).not.toContain("[Vael Orchestrator");
+      expect(reviewRequests[0]?.prompt).not.toContain(`[${BRAND.name} Orchestrator`);
 
       const reviewRun = detail.runs.find((r) => r.id === review?.runId);
       expect(reviewRun).toMatchObject({

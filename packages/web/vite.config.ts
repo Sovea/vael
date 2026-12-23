@@ -51,6 +51,10 @@ function renderBrandedServiceWorker(raw: string, brand: BrandConfig): string {
     .replace(/payload\.title \|\| "Vael"/g, `payload.title || ${JSON.stringify(brand.name)}`);
 }
 
+function renderBrandedIconSvg(raw: string, brand: BrandConfig): string {
+  return raw.replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(brand.name)}</title>`);
+}
+
 function brandAssetsPlugin(brand: BrandConfig): Plugin {
   const outDir = path.join(webDir, "dist");
   const publicDir = path.join(webDir, "public");
@@ -85,6 +89,14 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
             return;
           }
         }
+        if (reqPath === "/icons/icon.svg") {
+          const src = path.join(publicDir, "icons/icon.svg");
+          if (existsSync(src)) {
+            res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+            res.end(renderBrandedIconSvg(readFileSync(src, "utf8"), brand));
+            return;
+          }
+        }
         next();
       });
     },
@@ -102,6 +114,14 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
         writeFileSync(
           swOut,
           renderBrandedServiceWorker(readFileSync(swOut, "utf8"), brand),
+          "utf8",
+        );
+      }
+      const iconSvgOut = path.join(outDir, "icons/icon.svg");
+      if (existsSync(iconSvgOut)) {
+        writeFileSync(
+          iconSvgOut,
+          renderBrandedIconSvg(readFileSync(iconSvgOut, "utf8"), brand),
           "utf8",
         );
       }

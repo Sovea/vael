@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter, VaelNodeWsClient } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -249,7 +250,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       );
 
       // Lead1 received the policy-driven orchestrator routing block with presets (without persona bloat)
-      expect(lead1?.prompt).toContain("[Vael Orchestrator]");
+      expect(lead1?.prompt).toContain(`[${BRAND.name} Orchestrator]`);
       expect(lead1?.prompt).toContain("`sidekick`");
       expect(lead1?.prompt).toContain("`oracle`");
 
@@ -261,7 +262,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       // Oracle resolved hard read-only constraint + forced permissionMode="ask"
       expect(oracleRun?.model).toBe("claude-opus-4-6");
       expect(oracleRun?.permissionMode).toBe("ask");
-      expect(oracleRun?.prompt).toContain("[Vael Read-Only Mode]");
+      expect(oracleRun?.prompt).toContain(`[${BRAND.name} Read-Only Mode]`);
 
       // Lead2 automatically resumed its exact original ACP session with Delta Sync + both child summaries!
       expect(lead2?.resumeProviderSessionId).toBe("sess_lead");
@@ -643,9 +644,9 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       expect(previewAuto.preview.delegationPolicy).toBe("auto");
       expect(previewAuto.preview.presets).toHaveLength(0);
       const autoGuidance = previewAuto.preview.promptPreview;
-      expect(autoGuidance).toContain("[Vael Orchestrator]");
+      expect(autoGuidance).toContain(`[${BRAND.name} Orchestrator]`);
       expect(autoGuidance).toContain("A second opinion from another model family");
-      expect(autoGuidance).toContain("Vael has them reviewed by a different model family");
+      expect(autoGuidance).toContain(`${BRAND.name} has them reviewed by a different model family`);
       expect(autoGuidance).not.toContain("Routing rules");
       expect(autoGuidance).not.toContain("Ready Providers");
       expect(autoGuidance.split("\n").length).toBeLessThanOrEqual(10);
@@ -695,7 +696,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       const scanReq = capturedRequests.find((r) => r.alias === "scan-1");
       expect(scanReq?.readOnly).toBe(true);
       expect(scanReq?.providerOptions.reasoning_effort).toBe("low");
-      expect(scanReq?.prompt).toContain("[Vael Read-Only Mode]");
+      expect(scanReq?.prompt).toContain(`[${BRAND.name} Read-Only Mode]`);
 
       await expect(
         cp.startRun(task.id, {
@@ -736,7 +737,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       });
       await cp.waitForRun(manualLead.id);
       const manualReq = capturedRequests.at(-1);
-      expect(manualReq?.prompt).not.toContain("[Vael Orchestrator");
+      expect(manualReq?.prompt).not.toContain(`[${BRAND.name} Orchestrator`);
     } finally {
       await server.stop();
       cp.stop();

@@ -34,7 +34,9 @@ describe("brand configuration", () => {
       envPrefix: "VAEL_",
       branchPrefix: "vael",
     });
-    expect(BRAND.name).toBe("Vael");
+    expect(BRAND.name.length).toBeGreaterThan(0);
+    expect(BRAND.cli).toMatch(/^[a-z][a-z0-9-]{0,31}$/);
+    expect(BRAND.mcpToolPrefix).toMatch(/^[a-z][a-z0-9_]{0,24}_$/);
     expect(daemonServiceName(DEFAULT_BRAND)).toBe("vaeld.service");
     expect(nodeServiceName(DEFAULT_BRAND)).toBe("vael-node.service");
     expect(daemonLaunchdLabel(DEFAULT_BRAND)).toBe("io.vael.daemon");

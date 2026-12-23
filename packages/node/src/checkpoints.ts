@@ -12,16 +12,16 @@ import type {
   RewindRepoPreview,
   RunCheckpointRepoSnapshot,
 } from "@vael/shared";
-import { VaelError } from "@vael/shared";
+import { BRAND, VaelError } from "@vael/shared";
 import type { KeyedAsyncLock } from "@vael/shared/locks";
 import { detectPrimaryRemote, execGit, execGitRaw, tryExecGit } from "./git.js";
 import { isGitDirectory } from "./repo-fs.js";
 
 const CHECKPOINT_GIT_IDENTITY_ENV: Record<string, string> = {
-  GIT_AUTHOR_NAME: "Vael Checkpoint",
-  GIT_AUTHOR_EMAIL: "checkpoint@vael.local",
-  GIT_COMMITTER_NAME: "Vael Checkpoint",
-  GIT_COMMITTER_EMAIL: "checkpoint@vael.local",
+  GIT_AUTHOR_NAME: `${BRAND.name} Checkpoint`,
+  GIT_AUTHOR_EMAIL: `checkpoint@${BRAND.cli}.local`,
+  GIT_COMMITTER_NAME: `${BRAND.name} Checkpoint`,
+  GIT_COMMITTER_EMAIL: `checkpoint@${BRAND.cli}.local`,
 };
 
 function sanitizeRefSegment(value: string): string {
@@ -97,7 +97,7 @@ async function captureGitState(dir: string, checkpointId: string, refName: strin
   const treeSha = await writeWorkingTreeSha(dir);
   const commitArgs = ["commit-tree", treeSha];
   if (headSha) commitArgs.push("-p", headSha);
-  commitArgs.push("-m", `vael checkpoint ${checkpointId}`);
+  commitArgs.push("-m", `${BRAND.cli} checkpoint ${checkpointId}`);
   const { stdout: snapshotCommitSha } = await execGit(
     commitArgs,
     dir,

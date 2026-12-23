@@ -1,4 +1,5 @@
 import {
+  BRAND,
   createPrefixedId,
   type PushStatus,
   type PushSubscribeInput,
@@ -94,7 +95,7 @@ export class VaelPushService {
             subject:
               typeof parsed.subject === "string" && parsed.subject.length > 0
                 ? parsed.subject
-                : "mailto:vael@localhost",
+                : `mailto:${BRAND.cli}@localhost`,
           };
           return this.cachedVapid;
         }
@@ -107,7 +108,7 @@ export class VaelPushService {
     const pair: VapidKeyPair = {
       publicKey: generated.publicKey,
       privateKey: generated.privateKey,
-      subject: "mailto:vael@localhost",
+      subject: `mailto:${BRAND.cli}@localhost`,
     };
     const now = Date.now();
     this.sqlite.transaction(() => {
@@ -251,7 +252,8 @@ export class VaelPushService {
       title: payload.title,
       body: payload.body,
       taskId: payload.taskId ?? null,
-      tag: payload.tag ?? (payload.taskId ? `vael-${payload.taskId}` : "vael-general"),
+      tag:
+        payload.tag ?? (payload.taskId ? `${BRAND.cli}-${payload.taskId}` : `${BRAND.cli}-general`),
       badgeCount: typeof payload.badgeCount === "number" ? payload.badgeCount : undefined,
       url: payload.url ?? (payload.taskId ? `/?task=${encodeURIComponent(payload.taskId)}` : "/"),
     });

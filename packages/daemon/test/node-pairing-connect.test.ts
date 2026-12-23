@@ -9,7 +9,12 @@ import {
   VaelNodeServer,
   VaelNodeWsClient,
 } from "@vael/node";
-import type { ExchangeHubPairingCodeResult, HubPairingCodeRecord, NodeRecord } from "@vael/shared";
+import {
+  BRAND,
+  type ExchangeHubPairingCodeResult,
+  type HubPairingCodeRecord,
+  type NodeRecord,
+} from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -82,7 +87,7 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
     let observedMcpCommand = "";
 
     mockAdapter.setHandler(async (ctx) => {
-      const vaelMcp = ctx.request.mcpServers.find((s) => s.name === "vael");
+      const vaelMcp = ctx.request.mcpServers.find((s) => s.name === BRAND.mcpServerName);
       observedMcpCommand = vaelMcp?.command ?? "";
       const tunnelHubUrl = ctx.request.env.VAEL_HUB_URL ?? "";
       const runToken = ctx.request.env.VAEL_RUN_TOKEN ?? "";

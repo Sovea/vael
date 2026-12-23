@@ -34,15 +34,23 @@ export function formatCanonicalPairingCode(rawAlphaNum: string): string {
   return parts.join("-");
 }
 
+function pairingCodePrefixes(): string[] {
+  const brandPrefix = BRAND.envPrefix.replace(/_+$/, "").toUpperCase();
+  return brandPrefix && brandPrefix !== "VAEL" ? [brandPrefix, "VAEL"] : ["VAEL"];
+}
+
 /**
- * Normalizes a user-supplied pairing code (accepts optional `VAEL-` prefix,
+ * Normalizes a user-supplied pairing code (accepts optional `<BRAND>-` or `VAEL-` prefix,
  * spaces, hyphens, and lowercase). Returns canonical `XXXX-XXXX-XXXX` or `null`
  * if the code does not match the expected 12-character format.
  */
 export function normalizePairingCode(input: string): string | null {
   let clean = input.trim().toUpperCase();
-  if (clean.startsWith("VAEL-")) {
-    clean = clean.slice(5);
+  for (const prefix of pairingCodePrefixes()) {
+    if (clean.startsWith(`${prefix}-`)) {
+      clean = clean.slice(prefix.length + 1);
+      break;
+    }
   }
   clean = clean.replace(/[\s-]+/g, "");
   if (clean.length !== PAIRING_CODE_LENGTH) return null;
@@ -56,9 +64,19 @@ export function normalizePairingCode(input: string): string | null {
  * Progressive formatter for interactive text inputs while typing or pasting a code.
  */
 export function formatPairingCodeInput(input: string): string {
-  let clean = input.toUpperCase().replace(/[\s-]+/g, "");
-  if (clean.startsWith("VAEL") && clean.length > PAIRING_CODE_LENGTH) {
-    clean = clean.slice(4);
+  let clean = input.trim().toUpperCase();
+  for (const prefix of pairingCodePrefixes()) {
+    if (clean.startsWith(`${prefix}-`)) {
+      clean = clean.slice(prefix.length + 1);
+      break;
+    }
+  }
+  clean = clean.replace(/[\s-]+/g, "");
+  for (const prefix of pairingCodePrefixes()) {
+    if (clean.startsWith(prefix) && clean.length > PAIRING_CODE_LENGTH) {
+      clean = clean.slice(prefix.length);
+      break;
+    }
   }
   clean = clean.replace(/[^23456789ABCDEFGHJKLMNPQRSTUVWXYZ]/g, "").slice(0, PAIRING_CODE_LENGTH);
   return formatCanonicalPairingCode(clean);

@@ -8,6 +8,7 @@ import {
   MockProviderAdapter,
   projectWorkspaceContext,
 } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 
@@ -178,7 +179,7 @@ describe("Universal $skill Discovery, Projection, and Prompt Resolution", () => 
       // Saved run.prompt stays clean for UI display
       expect(cp.getRun(run1.id).prompt).toBe(rawPrompt1);
       // Prompt delivered to ACP agent contains exact SKILL.md pointers
-      expect(observedPrompts[0]).toContain("[Vael Referenced Skills]");
+      expect(observedPrompts[0]).toContain(`[${BRAND.name} Referenced Skills]`);
       expect(observedPrompts[0]).toContain(`\`$apple-design\`: \`${customGlobalSkillPath}\``);
       expect(observedPrompts[0]).toContain(
         "`$zustron--release`: `repos/zustron/.agents/skills/release/SKILL.md`",
@@ -196,7 +197,7 @@ describe("Universal $skill Discovery, Projection, and Prompt Resolution", () => 
       });
       await cp.waitForRun(run2.id);
 
-      expect(observedPrompts[1]).toContain("[Vael Referenced Skills]");
+      expect(observedPrompts[1]).toContain(`[${BRAND.name} Referenced Skills]`);
       expect(observedPrompts[1]).toContain("`$release`: `.agents/skills/release/SKILL.md`");
 
       // Turn 3 (no matching skills): no header injected at all

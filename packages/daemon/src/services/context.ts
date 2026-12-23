@@ -252,13 +252,13 @@ export class ControlPlaneContext {
     let tag: string | undefined;
 
     if (ev.type === "decision.requested") {
-      title = "Vael — Decision needed";
+      title = `${BRAND.name} — Decision needed`;
       body = String(ev.payload.title ?? "An agent is waiting for your decision.");
-      tag = `vael-decision-${ev.taskId ?? ev.seq}`;
+      tag = `${BRAND.cli}-decision-${ev.taskId ?? ev.seq}`;
     } else if (ev.type === "run.failed") {
-      title = "Vael — Run failed";
+      title = `${BRAND.name} — Run failed`;
       body = String(ev.payload.error ?? "An agent run encountered an error.");
-      tag = `vael-failed-${ev.taskId ?? ev.seq}`;
+      tag = `${BRAND.cli}-failed-${ev.taskId ?? ev.seq}`;
     }
 
     if (!title) return;

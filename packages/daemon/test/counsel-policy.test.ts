@@ -1,3 +1,4 @@
+import { BRAND } from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import {
   buildAdviserPrompt,
@@ -113,5 +114,6 @@ describe("counsel prompts", () => {
     expect(context).toContain("Scope: small");
     expect(context).toContain("truncated (5000 chars total)]");
     expect(context).not.toContain("vael_");
+    expect(context).not.toContain(BRAND.mcpToolPrefix);
   });
 });

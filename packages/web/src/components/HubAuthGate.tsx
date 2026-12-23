@@ -167,8 +167,8 @@ export function HubAuthGate() {
           <section className={styles.guide}>
             <h2 className={styles.guideTitle}>Where to find the token</h2>
             <p className={styles.guideText}>
-              On the machine running <span className={styles.inlineCode}>vaeld</span>, read the
-              generated token file or run the CLI helper:
+              On the machine running <span className={styles.inlineCode}>{BRAND.daemonBin}</span>,
+              read the generated token file or run the CLI helper:
             </p>
             <div className={styles.cmdRow}>
               <pre className={styles.cmdCode}>{catCmd}</pre>
@@ -193,15 +193,18 @@ export function HubAuthGate() {
               </button>
             </div>
             <p className={styles.guideText}>
-              You can also check the <span className={styles.inlineCode}>vaeld</span> startup log
-              for <span className={styles.inlineCode}>[vaeld security]</span>.
+              You can also check the <span className={styles.inlineCode}>{BRAND.daemonBin}</span>{" "}
+              startup log for{" "}
+              <span className={styles.inlineCode}>[{BRAND.daemonBin} security]</span>.
             </p>
 
             <details className={styles.disclosure}>
-              <summary>Started with VAEL_AUTH_TOKEN, --token, or a custom data directory?</summary>
+              <summary>
+                Started with {BRAND.envPrefix}AUTH_TOKEN, --token, or a custom data directory?
+              </summary>
               <div className={styles.disclosureBody}>
                 <span>
-                  When <span className={styles.inlineCode}>VAEL_AUTH_TOKEN</span> or{" "}
+                  When <span className={styles.inlineCode}>{BRAND.envPrefix}AUTH_TOKEN</span> or{" "}
                   <span className={styles.inlineCode}>--token</span> was passed on startup, paste
                   that exact value above.
                 </span>

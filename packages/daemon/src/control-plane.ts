@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LocalInProcessNode } from "@vael/node";
@@ -95,7 +96,7 @@ import type {
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
-import { BRAND } from "@vael/shared";
+import { BRAND, readBrandEnv } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
 import type { VaelDrizzleDb } from "./db/index.js";
@@ -126,7 +127,13 @@ export type {
 } from "./services/support.js";
 
 function defaultMcpBinPath(): string {
+  const override = readBrandEnv("MCP_BIN")?.trim();
+  if (override) return path.resolve(override);
   const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundledCandidate = path.join(here, "mcp.js");
+  if (existsSync(bundledCandidate)) {
+    return bundledCandidate;
+  }
   return path.resolve(here, "../../mcp/dist/bin.js");
 }
 
@@ -167,7 +174,7 @@ export class VaelControlPlane {
     if (this.ctx.disableLocalNode) {
       this.ctx.localNodeId = "node_local";
       this.ctx.enableMockAgent =
-        options.enableMockAgent ?? process.env.VAEL_ENABLE_MOCK_AGENT === "1";
+        options.enableMockAgent ?? readBrandEnv("ENABLE_MOCK_AGENT") === "1";
     } else {
       const localExecutor =
         options.localNode ??
@@ -178,7 +185,7 @@ export class VaelControlPlane {
       this.ctx.enableMockAgent =
         options.enableMockAgent ??
         (localExecutor.descriptor.agents.includes("mock") ||
-          process.env.VAEL_ENABLE_MOCK_AGENT === "1");
+          readBrandEnv("ENABLE_MOCK_AGENT") === "1");
       this.ctx.localNodeId = localExecutor.descriptor.id;
       this.services.nodes.registerNodeExecutor(localExecutor);
     }

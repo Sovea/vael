@@ -6,6 +6,7 @@ import {
   type AgentProbeResult,
   type AgentSetupProgress,
   type AuthSessionState,
+  BRAND,
   type BrowseDirectoryResult,
   type GlobalSkillRecord,
   type InspectedLocalRepo,
@@ -51,6 +52,7 @@ import {
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  readBrandEnv,
   type TaskRepoDiff,
   type TerminalSessionRecord,
   type UpdateStrategy,
@@ -119,7 +121,7 @@ export class LocalInProcessNode implements NodeExecutor {
   constructor(options: LocalNodeOptions) {
     this.enableMockAgent =
       options.enableMockAgent ??
-      (Boolean(options.mockAdapter) || process.env.VAEL_ENABLE_MOCK_AGENT === "1");
+      (Boolean(options.mockAdapter) || readBrandEnv("ENABLE_MOCK_AGENT") === "1");
     this.selfUpdateHandler = options.onSelfUpdate;
     const pkgMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
     const updateStrategy = options.updateStrategy ?? pkgMeta.updateStrategy;
@@ -298,7 +300,7 @@ export class LocalInProcessNode implements NodeExecutor {
         agentId,
         status: "ready",
         protocolVersion: "mock-v2",
-        agentName: "Vael Mock Agent",
+        agentName: `${BRAND.name} Mock Agent`,
         agentVersion: "0.1.0",
         authMethods: [],
         supportsLogout: false,

@@ -1,9 +1,10 @@
-import type {
-  AgentSlashCommand,
-  DiscoveredSkill,
-  GlobalSkillRecord,
-  RepoWithLocations,
-  TaskRepoRecord,
+import {
+  type AgentSlashCommand,
+  BRAND,
+  type DiscoveredSkill,
+  type GlobalSkillRecord,
+  type RepoWithLocations,
+  type TaskRepoRecord,
 } from "@vael/shared";
 
 export type PromptReferenceKind = "skill" | "repo" | "command" | "task";
@@ -47,7 +48,7 @@ const DEFAULT_BUILTIN_COMMANDS: Array<{ name: string; description: string }> = [
   { name: "repos", description: "Open Repositories & Topology" },
   { name: "diff", description: "Open Changes & Diff Inspector" },
   { name: "review", description: "Switch to Diff & Review" },
-  { name: "settings", description: "Open Vael Settings" },
+  { name: "settings", description: `Open ${BRAND.name} Settings` },
 ];
 
 /**

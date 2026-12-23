@@ -1,6 +1,6 @@
 import { copyFile, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { type NodeExecuteRunRequest, VaelError } from "@vael/shared";
+import { BRAND, type NodeExecuteRunRequest, VaelError } from "@vael/shared";
 import type { MaterializedRunAttachment } from "./providers/types.js";
 
 function formatSize(bytes: number): string {
@@ -120,7 +120,7 @@ export function formatAttachedFilesPromptBlock(
 ): string | null {
   if (attachments.length === 0) return null;
   const lines: string[] = [
-    "[Vael Attached Files]",
+    `[${BRAND.name} Attached Files]`,
     "The user attached the following files for this turn, stored in the task workspace (outside Git repository worktrees):",
   ];
   for (const att of attachments) {

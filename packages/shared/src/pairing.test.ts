@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { BRAND } from "./brand.js";
 import {
   assessTransportSecurity,
   buildPairingUri,
@@ -16,16 +17,20 @@ describe("pairing helpers", () => {
     expect(code).toMatch(
       /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/,
     );
+    const brandPrefix = BRAND.envPrefix.replace(/_+$/, "").toLowerCase();
     expect(normalizePairingCode(code.toLowerCase())).toBe(code);
     expect(normalizePairingCode(`vael-${code.replace(/-/g, " ")}`)).toBe(code);
+    expect(normalizePairingCode(`${brandPrefix}-${code.replace(/-/g, " ")}`)).toBe(code);
     expect(normalizePairingCode("too-short")).toBeNull();
     // Ambiguous characters (0, O, 1, I) are rejected
     expect(normalizePairingCode("0000-1111-OOOO")).toBeNull();
   });
 
   it("formats progressive pairing code input cleanly", () => {
+    const brandPrefix = BRAND.envPrefix.replace(/_+$/, "").toLowerCase();
     expect(formatPairingCodeInput("ab23cd45ef67")).toBe("AB23-CD45-EF67");
     expect(formatPairingCodeInput("vael-ab23-cd45-ef67")).toBe("AB23-CD45-EF67");
+    expect(formatPairingCodeInput(`${brandPrefix}-ab23-cd45-ef67`)).toBe("AB23-CD45-EF67");
     expect(formatPairingCodeInput("ab23-0o1i-cd45")).toBe("AB23-CD45");
   });
 
@@ -43,7 +48,7 @@ describe("pairing helpers", () => {
   it("builds and parses combined pairing URIs and URL+code pairs", () => {
     const code = "ABCD-EFGH-JKLM";
     const httpUri = buildPairingUri("http://100.64.12.3:7421", code);
-    expect(httpUri).toBe("vael-pair://100.64.12.3:7421#ABCD-EFGH-JKLM");
+    expect(httpUri).toBe(`${BRAND.pairScheme}://100.64.12.3:7421#ABCD-EFGH-JKLM`);
     expect(parsePairingInput(httpUri)).toEqual({
       url: "http://100.64.12.3:7421",
       code,
@@ -51,7 +56,7 @@ describe("pairing helpers", () => {
     });
 
     const httpsUri = buildPairingUri("https://gpu.example.com:7421", code);
-    expect(httpsUri).toBe("vael-pairs://gpu.example.com:7421#ABCD-EFGH-JKLM");
+    expect(httpsUri).toBe(`${BRAND.pairScheme}s://gpu.example.com:7421#ABCD-EFGH-JKLM`);
     expect(parsePairingInput(httpsUri)).toEqual({
       url: "https://gpu.example.com:7421",
       code,

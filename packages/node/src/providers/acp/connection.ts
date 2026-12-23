@@ -9,6 +9,7 @@ import {
   type AgentConfigOption,
   type AgentConfigOptionChoice,
   type AgentSlashCommand,
+  BRAND,
   VaelError,
 } from "@vael/shared";
 import { terminateProcessGroup } from "../../process-groups.js";
@@ -63,6 +64,20 @@ function isHarnessRedirectedGeminiHome(env: NodeJS.ProcessEnv): boolean {
  * Antigravity, or T3 Code host session bindings) without stripping genuine user-configured
  * provider settings (e.g. CLAUDE_CODE_USE_BEDROCK or a user's own GEMINI_HOME).
  */
+const STRIPPED_HOST_CREDENTIAL_SUFFIXES = ["AUTH_TOKEN", "HUB_TOKEN", "NODE_TOKEN"] as const;
+
+function isHostCredentialEnvKey(key: string): boolean {
+  const prefixes = BRAND.envPrefix === "VAEL_" ? ["VAEL_"] : [BRAND.envPrefix, "VAEL_"];
+  for (const prefix of prefixes) {
+    if (!key.startsWith(prefix)) continue;
+    const suffix = key.slice(prefix.length);
+    if ((STRIPPED_HOST_CREDENTIAL_SUFFIXES as readonly string[]).includes(suffix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildAcpChildEnv(
   ...overrides: Array<Record<string, string> | undefined>
 ): Record<string, string> {
@@ -71,6 +86,7 @@ export function buildAcpChildEnv(
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
     if (NESTED_HARNESS_ENV_KEYS.has(key)) continue;
+    if (isHostCredentialEnvKey(key)) continue;
     if (key === "GEMINI_HOME" && stripHarnessGeminiHome) continue;
     clean[key] = value;
   }

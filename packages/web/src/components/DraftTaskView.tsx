@@ -1,3 +1,4 @@
+import { BRAND } from "@vael/shared";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
@@ -38,8 +39,8 @@ export function DraftTaskView() {
         <div className={styles.draftHero}>
           <h1 className={styles.draftTitle}>What should we ship next?</h1>
           <p className={styles.draftSubtitle}>
-            Start with plain intent. Vael provisions an isolated workspace and mounts repositories
-            only when the task needs them.
+            Start with plain intent. {BRAND.name} provisions an isolated workspace and mounts
+            repositories only when the task needs them.
           </p>
         </div>
 

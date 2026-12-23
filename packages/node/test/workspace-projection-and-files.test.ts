@@ -11,6 +11,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { listTaskFiles, readTaskFile } from "../src/task-files.js";
 import {
@@ -126,7 +127,7 @@ describe("Workspace Projection & Skills Discovery", () => {
     expect(first.repos.map((r) => r.repoSlug)).toEqual(["backend", "frontend"]);
 
     // Verify root index files exist and NEVER contain the merged body of either repo's CLAUDE.md/AGENTS.md
-    for (const rootFile of [".vael-context.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"]) {
+    for (const rootFile of [`.${BRAND.cli}-context.md`, "AGENTS.md", "CLAUDE.md", "GEMINI.md"]) {
       const content = await readFile(path.join(workspaceDir, rootFile), "utf8");
       expect(content).toContain("`repos/frontend/CLAUDE.md`");
       expect(content).toContain("`repos/backend/AGENTS.md`");

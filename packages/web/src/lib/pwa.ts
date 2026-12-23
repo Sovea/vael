@@ -1,3 +1,5 @@
+import { BRAND } from "@vael/shared";
+
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
  * dynamic theme-color sync, and App Badging API.
@@ -118,14 +120,14 @@ export async function subscribeBrowserWebPush(vapidPublicKey: string): Promise<{
   }
   if (permission !== "granted") {
     throw new Error(
-      "Notification permission was denied. Enable notifications for Vael in your device or browser settings.",
+      `Notification permission was denied. Enable notifications for ${BRAND.name} in your device or browser settings.`,
     );
   }
 
   const reg = await registerVaelServiceWorker();
   if (!reg?.pushManager) {
     throw new Error(
-      "Service Worker PushManager is unavailable. Ensure Vael is opened over HTTPS (and installed to Home Screen on iOS).",
+      `Service Worker PushManager is unavailable. Ensure ${BRAND.name} is opened over HTTPS (and installed to Home Screen on iOS).`,
     );
   }
 

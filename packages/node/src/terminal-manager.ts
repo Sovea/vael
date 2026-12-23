@@ -1,6 +1,8 @@
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  BRAND,
+  type BrandConfig,
   type NodeOpenTerminalRequest,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
@@ -49,15 +51,30 @@ interface ManagedTerminalSession {
   flushTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const STRIPPED_ENV_KEYS = new Set([
-  "VAEL_AUTH_TOKEN",
-  "VAEL_HUB_TOKEN",
-  "VAEL_NODE_TOKEN",
-  "VAEL_RUN_TOKEN",
-  "VAEL_DB_PATH",
-  "VAEL_DATA_DIR",
-  "ELECTRON_RUN_AS_NODE",
-]);
+const STRIPPED_BRAND_ENV_SUFFIXES = [
+  "AUTH_TOKEN",
+  "HUB_TOKEN",
+  "NODE_TOKEN",
+  "RUN_TOKEN",
+  "DB_PATH",
+  "DATA_DIR",
+] as const;
+
+export function shouldStripTerminalEnvKey(key: string, brand: BrandConfig = BRAND): boolean {
+  if (key === "ELECTRON_RUN_AS_NODE") return true;
+  const prefixes = brand.envPrefix === "VAEL_" ? ["VAEL_"] : [brand.envPrefix, "VAEL_"];
+  for (const prefix of prefixes) {
+    if (!key.startsWith(prefix)) continue;
+    const suffix = key.slice(prefix.length);
+    if (
+      (STRIPPED_BRAND_ENV_SUFFIXES as readonly string[]).includes(suffix) ||
+      key.includes("TOKEN")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 async function loadNodePty(): Promise<NodePtyModuleLike> {
   try {
@@ -109,7 +126,7 @@ async function readTaskEnvFile(envFilePath: string): Promise<Record<string, stri
       const eq = trimmed.indexOf("=");
       if (eq <= 0) continue;
       const key = trimmed.slice(0, eq).trim();
-      if (!key || STRIPPED_ENV_KEYS.has(key)) continue;
+      if (!key || shouldStripTerminalEnvKey(key)) continue;
       let val = trimmed.slice(eq + 1).trim();
       if (
         (val.startsWith('"') && val.endsWith('"')) ||
@@ -125,18 +142,24 @@ async function readTaskEnvFile(envFilePath: string): Promise<Record<string, stri
   return parsed;
 }
 
-function buildSanitizedTerminalEnv(taskEnv: Record<string, string>): Record<string, string> {
+export function buildSanitizedTerminalEnv(
+  taskEnv: Record<string, string>,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  brand: BrandConfig = BRAND,
+): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(sourceEnv)) {
     if (v === undefined) continue;
-    if (STRIPPED_ENV_KEYS.has(k)) continue;
-    if (k.startsWith("VAEL_") && k.includes("TOKEN")) continue;
+    if (shouldStripTerminalEnvKey(k, brand)) continue;
     env[k] = v;
   }
-  Object.assign(env, taskEnv);
+  for (const [k, v] of Object.entries(taskEnv)) {
+    if (shouldStripTerminalEnvKey(k, brand)) continue;
+    env[k] = v;
+  }
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
-  env.TERM_PROGRAM = "Vael";
+  env.TERM_PROGRAM = brand.name;
   return env;
 }
 

@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter, VaelNodeWsClient } from "@vael/node";
-import type { AttachmentRecord } from "@vael/shared";
+import { type AttachmentRecord, BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -189,7 +189,7 @@ describe("Two-stage attachments, workspace materialization, remote WS pull, and 
       // Verify files materialized on disk inside workspace/.vael/attachments/ with exact bytes
       const firstTrace = mock.traces[0];
       expect(firstTrace?.attachments).toHaveLength(2);
-      expect(firstTrace?.effectivePrompt).toContain("[Vael Attached Files]");
+      expect(firstTrace?.effectivePrompt).toContain(`[${BRAND.name} Attached Files]`);
       expect(firstTrace?.effectivePrompt).toContain("bug-shot.png");
       expect(firstTrace?.effectivePrompt).toContain("pasted-text.txt");
       expect(firstTrace?.effectivePrompt).toContain("180 lines");

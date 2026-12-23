@@ -4,12 +4,36 @@ import crypto from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const dataDir = process.env.VAEL_DATA_DIR ?? path.join(os.homedir(), ".vael");
-const hubUrl = (process.env.VAEL_HUB_URL ?? "http://127.0.0.1:7420").replace(/\/+$/, "");
-const stateFile = path.join(dataDir, ".deployed-hashes.json");
+
+async function loadBrand() {
+  const sharedBrandEntry = path.join(repoRoot, "packages/shared/dist/brand.js");
+  if (existsSync(sharedBrandEntry)) {
+    const mod = await import(pathToFileURL(sharedBrandEntry).href);
+    return {
+      brand: mod.BRAND,
+      readBrandEnv: mod.readBrandEnv,
+      daemonService: mod.daemonServiceName(),
+      nodeService: mod.nodeServiceName(),
+      defaultHubUrl: mod.defaultHubUrl(),
+    };
+  }
+  return {
+    brand: {
+      cli: "vael",
+      daemonBin: "vaeld",
+      nodeBin: "vael-node",
+      dataDirName: ".vael",
+      envPrefix: "VAEL_",
+    },
+    readBrandEnv: (suffix) => process.env[`VAEL_${suffix}`],
+    daemonService: "vaeld.service",
+    nodeService: "vael-node.service",
+    defaultHubUrl: "http://127.0.0.1:7420",
+  };
+}
 
 const args = new Set(process.argv.slice(2));
 const skipBuild = args.has("--no-build");
@@ -38,7 +62,7 @@ function hashDir(dirPath) {
   return hash.digest("hex");
 }
 
-function readPrevHashes() {
+function readPrevHashes(stateFile) {
   if (!existsSync(stateFile)) return {};
   try {
     return JSON.parse(readFileSync(stateFile, "utf8"));
@@ -47,11 +71,11 @@ function readPrevHashes() {
   }
 }
 
-function writeHashes(hashes) {
+function writeHashes(stateFile, hashes) {
   writeFileSync(stateFile, `${JSON.stringify(hashes, null, 2)}\n`, "utf8");
 }
 
-async function fetchHealth() {
+async function fetchHealth(hubUrl) {
   try {
     const res = await fetch(`${hubUrl}/health`, { headers: { Accept: "application/json" } });
     if (!res.ok) return null;
@@ -61,14 +85,14 @@ async function fetchHealth() {
   }
 }
 
-async function waitForHubReady(timeoutMs = 15_000) {
+async function waitForHubReady(hubUrl, daemonBin, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const health = await fetchHealth();
+    const health = await fetchHealth(hubUrl);
     if (health?.ok) return health;
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error(`Timed out waiting for vaeld health at ${hubUrl}/health`);
+  throw new Error(`Timed out waiting for ${daemonBin} health at ${hubUrl}/health`);
 }
 
 function systemctl(action, unit) {
@@ -89,11 +113,17 @@ function isUnitEnabledOrActive(unit) {
 
 async function main() {
   if (!skipBuild) {
-    console.log("[vael-upgrade] Building workspace...");
+    console.log("[upgrade] Building workspace...");
     execFileSync("pnpm", ["build"], { cwd: repoRoot, stdio: "inherit" });
   }
 
-  const prev = readPrevHashes();
+  const { brand, readBrandEnv, daemonService, nodeService, defaultHubUrl } = await loadBrand();
+  const tag = `[${brand.cli}-upgrade]`;
+  const dataDir = readBrandEnv("DATA_DIR") ?? path.join(os.homedir(), brand.dataDirName);
+  const hubUrl = (readBrandEnv("HUB_URL") ?? defaultHubUrl).replace(/\/+$/, "");
+  const stateFile = path.join(dataDir, ".deployed-hashes.json");
+
+  const prev = readPrevHashes(stateFile);
   const next = {
     shared: hashDir(path.join(repoRoot, "packages/shared/dist")),
     daemon: hashDir(path.join(repoRoot, "packages/daemon/dist")),
@@ -116,47 +146,47 @@ async function main() {
   if (!needDaemonRestart && !needNodeRestart) {
     if (changed.web || changed.mcp) {
       console.log(
-        "[vael-upgrade] Only Web UI / MCP changed — served dynamically on disk. Zero daemon restarts needed.",
+        `${tag} Only Web UI / MCP changed — served dynamically on disk. Zero daemon restarts needed.`,
       );
     } else {
-      console.log("[vael-upgrade] Already up to date. Nothing to restart.");
+      console.log(`${tag} Already up to date. Nothing to restart.`);
     }
-    writeHashes(next);
+    writeHashes(stateFile, next);
     return;
   }
 
-  const hasSeparateNodeService = isUnitEnabledOrActive("vael-node.service");
+  const hasSeparateNodeService = isUnitEnabledOrActive(nodeService);
 
   if (needDaemonRestart) {
     if (!hasSeparateNodeService) {
-      const health = await fetchHealth();
+      const health = await fetchHealth(hubUrl);
       if (health && health.activeRuns > 0 && !forceNodeRestart) {
         console.error(
-          `[vael-upgrade] Refusing to restart embedded vaeld while ${health.activeRuns} run(s) are active. ` +
-            "Switch to decoupled vaeld + vael-node services or pass --force.",
+          `${tag} Refusing to restart embedded ${brand.daemonBin} while ${health.activeRuns} run(s) are active. ` +
+            `Switch to decoupled ${brand.daemonBin} + ${brand.nodeBin} services or pass --force.`,
         );
         process.exit(2);
       }
     }
-    console.log("[vael-upgrade] Restarting vaeld.service (active node runs remain alive)...");
-    systemctl("restart", "vaeld.service");
-    const health = await waitForHubReady();
+    console.log(`${tag} Restarting ${daemonService} (active node runs remain alive)...`);
+    systemctl("restart", daemonService);
+    const health = await waitForHubReady(hubUrl, brand.daemonBin);
     console.log(
-      `[vael-upgrade] vaeld is healthy (mode=${health.mode}, onlineNodes=${health.onlineNodes}, activeRuns=${health.activeRuns}).`,
+      `${tag} ${brand.daemonBin} is healthy (mode=${health.mode}, onlineNodes=${health.onlineNodes}, activeRuns=${health.activeRuns}).`,
     );
   }
 
   if (needNodeRestart && hasSeparateNodeService) {
-    const health = await fetchHealth();
+    const health = await fetchHealth(hubUrl);
     const activeRuns = health?.activeRuns ?? 0;
     if (activeRuns === 0 || forceNodeRestart) {
       console.log(
-        `[vael-upgrade] Restarting vael-node.service (activeRuns=${activeRuns}${forceNodeRestart ? ", forced" : ""})...`,
+        `${tag} Restarting ${nodeService} (activeRuns=${activeRuns}${forceNodeRestart ? ", forced" : ""})...`,
       );
-      systemctl("restart", "vael-node.service");
+      systemctl("restart", nodeService);
     } else {
       console.log(
-        `[vael-upgrade] ${activeRuns} active run(s) in flight on node_local — initiating graceful drain (exitWhenIdle=true).`,
+        `${tag} ${activeRuns} active run(s) in flight on node_local — initiating graceful drain (exitWhenIdle=true).`,
       );
       const res = await fetch(`${hubUrl}/api/nodes/node_local/drain`, {
         method: "POST",
@@ -168,17 +198,17 @@ async function main() {
       }
       const payload = await res.json();
       console.log(
-        `[vael-upgrade] node_local is draining (activeRuns=${payload.result?.activeRuns ?? activeRuns}). ` +
-          "systemd will automatically start the updated vael-node as soon as active runs complete.",
+        `${tag} node_local is draining (activeRuns=${payload.result?.activeRuns ?? activeRuns}). ` +
+          `systemd will automatically start the updated ${brand.nodeBin} as soon as active runs complete.`,
       );
       if (waitForDrain) {
-        console.log("[vael-upgrade] Waiting for node_local to drain and reconnect...");
+        console.log(`${tag} Waiting for node_local to drain and reconnect...`);
         const deadline = Date.now() + 10 * 60 * 1000;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 1_500));
-          const h = await fetchHealth();
+          const h = await fetchHealth(hubUrl);
           if (h && h.activeRuns === 0 && h.onlineNodes > 0) {
-            console.log("[vael-upgrade] Updated vael-node is online and ready.");
+            console.log(`${tag} Updated ${brand.nodeBin} is online and ready.`);
             break;
           }
         }
@@ -186,10 +216,10 @@ async function main() {
     }
   }
 
-  writeHashes(next);
+  writeHashes(stateFile, next);
 }
 
 main().catch((err) => {
-  console.error("[vael-upgrade] Error:", err instanceof Error ? err.message : String(err));
+  console.error("[upgrade] Error:", err instanceof Error ? err.message : String(err));
   process.exit(1);
 });

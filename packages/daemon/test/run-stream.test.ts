@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import type { NodeAckRunEventsRequest, NodeExecutor, RunStreamMessage } from "@vael/shared";
-import { CreateTaskInputSchema, TranscriptAccumulator } from "@vael/shared";
+import { BRAND, CreateTaskInputSchema, TranscriptAccumulator } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -339,7 +339,7 @@ describe("Live run stream + run journal", () => {
     insertLegacyDelta(cp, task.id, run.id);
     cp.sqlite.prepare("DELETE FROM _vael_migrations WHERE version = 21").run();
     cp.stop();
-    const reopened = openVaelDatabase(path.join(dataDir, "vael.db"));
+    const reopened = openVaelDatabase(path.join(dataDir, `${BRAND.cli}.db`));
     try {
       expect(countDeltaEvents(reopened.sqlite, run.id)).toBe(0);
     } finally {

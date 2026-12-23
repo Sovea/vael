@@ -182,7 +182,7 @@ async function runServeMode(
       });
     },
     onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, "vael-node drain complete; exiting cleanly");
+      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
       void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
     },
   });
@@ -224,7 +224,7 @@ async function runServeMode(
     shuttingDown = true;
     logger.info(
       { signal, nodeId: resolvedNodeId, activeRuns: server.getActiveRunCount() },
-      "Shutting down vael-node server",
+      `Shutting down ${BRAND.nodeBin} server`,
     );
     await server.stop();
     await removeNodePidFile(cli.dataDir, process.pid);
@@ -237,7 +237,7 @@ async function runServeMode(
     const res = server.requestDrain(true);
     logger.info(
       { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
-      "vael-node entered drain mode via SIGUSR1",
+      `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
     );
   });
 
@@ -250,7 +250,7 @@ async function runServeMode(
       paired: Boolean(server.getPairingState()),
       dataDir: cli.dataDir,
     },
-    "vael-node listening for hub connection",
+    `${BRAND.nodeBin} listening for hub connection`,
   );
 }
 
@@ -302,7 +302,7 @@ async function main(): Promise<void> {
     autoReconnect: true,
     keepProcessAlive: true,
     onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, "vael-node drain complete; exiting cleanly");
+      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
       void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
     },
   });
@@ -312,7 +312,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     logger.info(
       { signal, nodeId: resolvedNodeId, activeRuns: client.getActiveRunCount() },
-      "Shutting down vael-node",
+      `Shutting down ${BRAND.nodeBin}`,
     );
     await client.disconnect();
     await removeNodePidFile(cli.dataDir, process.pid);
@@ -325,7 +325,7 @@ async function main(): Promise<void> {
     const res = client.requestDrain(true);
     logger.info(
       { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
-      "vael-node entered drain mode via SIGUSR1",
+      `${BRAND.nodeBin} entered drain mode via SIGUSR1`,
     );
   });
 
@@ -337,7 +337,7 @@ async function main(): Promise<void> {
       dataDir: cli.dataDir,
       configSource: persisted ? "node.json" : "cli/env",
     },
-    "vael-node starting",
+    `${BRAND.nodeBin} starting`,
   );
 
   // Initial connect retry loop (handles concurrent systemd boot with vaeld)
@@ -348,7 +348,7 @@ async function main(): Promise<void> {
       await client.connect();
       logger.info(
         { nodeId: resolvedNodeId, hubWsUrl: resolvedHubWsUrl },
-        "vael-node connected to hub",
+        `${BRAND.nodeBin} connected to hub`,
       );
       return;
     } catch (err) {
@@ -367,7 +367,7 @@ async function main(): Promise<void> {
         },
         isAuthErr
           ? "Hub rejected bearer token (HTTP 401); retrying"
-          : "Failed to connect to vaeld hub; retrying",
+          : `Failed to connect to ${BRAND.daemonBin} hub; retrying`,
       );
       await sleep(delayMs);
     }

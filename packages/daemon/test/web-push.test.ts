@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type PushSender, VaelControlPlane, VaelServer } from "../src/index.js";
 
@@ -129,7 +130,7 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
     await new Promise((r) => setTimeout(r, 30));
 
     expect(delivered).toHaveLength(1);
-    expect(delivered[0]?.payload.title).toBe("Vael — Decision needed");
+    expect(delivered[0]?.payload.title).toBe(`${BRAND.name} — Decision needed`);
     expect(delivered[0]?.payload.body).toContain("Pick a caching strategy");
     expect(delivered[0]?.payload.taskId).toBe(task.id);
     expect(delivered[0]?.payload.url).toBe(`/?task=${encodeURIComponent(task.id)}`);

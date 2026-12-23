@@ -5,6 +5,7 @@ import {
   mkdir,
   readdir,
   readlink,
+  realpath,
   rm,
   unlink,
   writeFile,
@@ -59,6 +60,15 @@ async function lstatOrNull(p: string): Promise<import("node:fs").Stats | null> {
     return await lstat(p);
   } catch {
     return null;
+  }
+}
+
+async function canonicalPath(p: string): Promise<string> {
+  const resolved = path.resolve(p);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
   }
 }
 
@@ -629,7 +639,11 @@ export class WorktreeManager {
     if (!(await lstatOrNull(link))?.isSymbolicLink()) return;
     try {
       const target = path.resolve(reposDir, await readlink(link));
-      if (path.relative(sourceDir, target) === "") await unlink(link);
+      const [canonSource, canonTarget] = await Promise.all([
+        canonicalPath(sourceDir),
+        canonicalPath(target),
+      ]);
+      if (path.relative(canonSource, canonTarget) === "") await unlink(link);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
@@ -655,7 +669,10 @@ export class WorktreeManager {
     }
 
     // 2. Reconcile orphan worktrees inside our tasksDir for known repos
-    const tasksPrefix = `${this.tasksDir}${path.sep}`;
+    const canonicalTasksDir = await canonicalPath(this.tasksDir);
+    const tasksPrefixes = Array.from(
+      new Set([`${canonicalTasksDir}${path.sep}`, `${this.tasksDir}${path.sep}`]),
+    );
     for (const repo of input.knownRepos) {
       await this.repoLock.withLock(repo.repoId, async () => {
         for (const mount of repo.legacyDirectMounts ?? []) {
@@ -668,9 +685,10 @@ export class WorktreeManager {
         const entries = await listWorktrees(repo.sourceGitDir);
         for (const entry of entries) {
           if (entry.bare) continue;
-          const resolvedEntry = path.resolve(entry.path);
-          if (!resolvedEntry.startsWith(tasksPrefix)) continue;
-          const rel = resolvedEntry.slice(tasksPrefix.length);
+          const resolvedEntry = await canonicalPath(entry.path);
+          const matchedPrefix = tasksPrefixes.find((prefix) => resolvedEntry.startsWith(prefix));
+          if (!matchedPrefix) continue;
+          const rel = resolvedEntry.slice(matchedPrefix.length);
           const taskId = rel.split(path.sep)[0];
           if (taskId && !activeSet.has(taskId)) {
             await tryExecGit(["worktree", "remove", "--force", resolvedEntry], repo.sourceGitDir);

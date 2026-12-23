@@ -4,13 +4,14 @@ import {
   mkdtemp,
   readFile,
   readlink,
+  realpath,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { shortTaskId, VaelError } from "@vael/shared";
+import { BRAND, shortTaskId, VaelError } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execGit, hasGitRef, listWorktrees } from "../src/git.js";
 import { isProcessGroupAlive, spawnDetachedProcess } from "../src/process-groups.js";
@@ -61,12 +62,13 @@ describe("WorktreeManager", () => {
     expect(envContent).toContain("VAEL_PORT_BASE=4100");
     expect(envContent).toContain("PORT=4100");
     expect(envContent).toContain("API_PORT=4101");
-    expect(envContent).toContain(`COMPOSE_PROJECT_NAME=vael_${shortTaskId(taskId)}`);
+    const composePrefix = BRAND.cli.replace(/[^a-z0-9]/gi, "_") || "vael";
+    expect(envContent).toContain(`COMPOSE_PROJECT_NAME=${composePrefix}_${shortTaskId(taskId)}`);
 
     expect(await readFile(path.join(res.taskDir, "spec.md"), "utf8")).toBe(
       "# Task Alpha\nBuild widget",
     );
-    expect(await pathExists(path.join(res.workspaceDir, ".vael-context.md"))).toBe(true);
+    expect(await pathExists(path.join(res.workspaceDir, `.${BRAND.cli}-context.md`))).toBe(true);
     expect(await pathExists(path.join(res.workspaceDir, "AGENTS.md"))).toBe(true);
   });
 
@@ -98,7 +100,7 @@ describe("WorktreeManager", () => {
       portSlot: defaultPortSlot,
     });
 
-    const expectedBaseBranch = `vael/${shortTaskId(taskId)}/api`;
+    const expectedBaseBranch = `${BRAND.branchPrefix}/${shortTaskId(taskId)}/api`;
     expect(first.branchName).toBe(expectedBaseBranch);
     expect(first.baseRef).toBe("main");
     expect(first.headSha).toBeTruthy();
@@ -826,6 +828,7 @@ describe("WorktreeManager", () => {
       "dir",
     );
 
+    const canonicalOrphanWorktree = await realpath(orphanMount.worktreePath);
     const res = await manager.reconcile({
       activeTaskIds: ["task_active"],
       trackedPgids: [{ id: "pg_dead", taskId: "task_orphan", pgid: 999_999_999 }],
@@ -833,7 +836,7 @@ describe("WorktreeManager", () => {
     });
 
     expect(res.deadProcessGroupIds).toContain("pg_dead");
-    expect(res.prunedWorktrees).toContain(path.resolve(orphanMount.worktreePath));
+    expect(res.prunedWorktrees).toContain(canonicalOrphanWorktree);
     expect(res.removedOrphanTaskDirs).toContain("task_orphan");
     expect(await pathExists(activeMount.worktreePath)).toBe(true);
     expect(await pathExists(orphanMount.worktreePath)).toBe(false);
@@ -841,8 +844,46 @@ describe("WorktreeManager", () => {
     expect(await hasGitRef(repoDir, `refs/heads/${activeMount.branchName}`)).toBe(true);
     expect(await readFile(path.join(linkTarget, "safe.txt"), "utf8")).toBe("intact");
     const wts = await listWorktrees(repoDir);
-    expect(wts.some((w) => path.resolve(w.path) === path.resolve(orphanMount.worktreePath))).toBe(
-      false,
-    );
+    expect(wts.some((w) => path.resolve(w.path) === canonicalOrphanWorktree)).toBe(false);
+  });
+
+  it("reconciles orphan worktrees even when dataDir traverses a symlinked path (e.g. macOS /var -> /private/var)", async () => {
+    const repoDir = path.join(tmpRoot, "repo-sym");
+    await initTempGitRepo(repoDir, { "README.md": "sym" });
+
+    const realDataDir = path.join(tmpRoot, "real-data-dir");
+    const linkedDataDir = path.join(tmpRoot, "linked-data-dir");
+    await mkdir(realDataDir, { recursive: true });
+    await symlink(realDataDir, linkedDataDir, "dir");
+
+    const symlinkManager = new WorktreeManager(linkedDataDir);
+    const orphanMount = await symlinkManager.mountRepo({
+      taskId: "task_sym_orphan",
+      repoId: "r_sym",
+      repoSlug: "sym",
+      mountSlug: "sym",
+      sourceMode: "local",
+      baseStrategy: "remote_default",
+      localPath: repoDir,
+      remoteUrl: null,
+      barePath: null,
+      defaultBranch: "main",
+      fetchRemote: false,
+      envCopyPatterns: [],
+      specMd: "Symlink Orphan",
+      portSlot: defaultPortSlot,
+    });
+    const canonicalOrphan = await realpath(orphanMount.worktreePath);
+
+    const res = await symlinkManager.reconcile({
+      activeTaskIds: [],
+      trackedPgids: [],
+      knownRepos: [{ repoId: "r_sym", sourceGitDir: repoDir }],
+    });
+
+    expect(res.prunedWorktrees).toContain(canonicalOrphan);
+    expect(res.removedOrphanTaskDirs).toContain("task_sym_orphan");
+    expect(await pathExists(orphanMount.worktreePath)).toBe(false);
+    expect(await hasGitRef(repoDir, `refs/heads/${orphanMount.branchName}`)).toBe(false);
   });
 });

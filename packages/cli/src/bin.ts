@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   daemonConfigFilePath,
   daemonLogFilePath,
@@ -77,6 +78,12 @@ const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), BRAND.dataDirName);
 const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), BRAND.nodeDataDirName);
 
 function resolvePackageBinScript(pkgName: "@vael/daemon" | "@vael/node"): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundledName = pkgName === "@vael/daemon" ? "daemon.js" : "node.js";
+  const bundledCandidate = path.join(here, bundledName);
+  if (existsSync(bundledCandidate)) {
+    return bundledCandidate;
+  }
   let binPath: string;
   try {
     binPath = require.resolve(`${pkgName}/bin`);
@@ -298,7 +305,7 @@ async function preflightHubAuth(hubHttpBase: string, token?: string): Promise<vo
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Cannot reach Vael hub at ${hubHttpBase} (${detail}). Confirm vaeld is running and reachable from this machine.`,
+      `Cannot reach ${BRAND.name} hub at ${hubHttpBase} (${detail}). Confirm ${BRAND.daemonBin} is running and reachable from this machine.`,
     );
   }
   if (!res.ok) {
@@ -478,7 +485,9 @@ function createProgram(): Command {
             url: bound.url,
             startedAt: Date.now(),
           });
-          console.log(`vaeld listening on ${bound.url} (ws: ${bound.wsUrl}) [foreground]`);
+          console.log(
+            `${BRAND.daemonBin} listening on ${bound.url} (ws: ${bound.wsUrl}) [foreground]`,
+          );
           console.log(`dataDir: ${opts.dataDir}`);
           if (auth.token) {
             console.log(`Auth token (${auth.source}): ${auth.token}`);
@@ -523,11 +532,11 @@ function createProgram(): Command {
           },
           () => {
             console.log(
-              `vaeld started on ${displayUrl} (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — healthy" : " — starting..."}`,
+              `${BRAND.daemonBin} started on ${displayUrl} (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — healthy" : " — starting..."}`,
             );
             if (auth.token) {
               console.log(
-                `Auth protected (${auth.source}): run 'vael daemon token' or read ${auth.tokenFilePath ?? path.join(opts.dataDir, "auth.token")}`,
+                `Auth protected (${auth.source}): run '${BRAND.cli} daemon token' or read ${auth.tokenFilePath ?? path.join(opts.dataDir, "auth.token")}`,
               );
             }
             console.log(`Logs: ${started.logPath}`);
@@ -541,7 +550,7 @@ function createProgram(): Command {
 
   daemonCmd
     .command("status")
-    .description("Check local vaeld daemon status, supervisor backend, and health")
+    .description(`Check local ${BRAND.daemonBin} daemon status, supervisor backend, and health`)
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -590,7 +599,7 @@ function createProgram(): Command {
               ? `healthy (${health.onlineNodes ?? 0} online node(s), ${health.activeRuns ?? 0} active run(s))`
               : "not responding to /health";
             console.log(
-              `vaeld is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+              `${BRAND.daemonBin} is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
             );
             if (url) console.log(`URL:    ${url} (${authLabel})`);
             console.log(`Health: ${healthLabel}`);
@@ -600,7 +609,7 @@ function createProgram(): Command {
             }
           } else {
             console.log(
-              `vaeld is stopped${status.serviceInstalled ? ` (${status.backend} service installed)` : ""}. Run 'vael daemon start' to launch.`,
+              `${BRAND.daemonBin} is stopped${status.serviceInstalled ? ` (${status.backend} service installed)` : ""}. Run '${BRAND.cli} daemon start' to launch.`,
             );
           }
         },
@@ -609,7 +618,9 @@ function createProgram(): Command {
 
   daemonCmd
     .command("stop")
-    .description("Stop the local vaeld daemon cleanly (handles OS service or background process)")
+    .description(
+      `Stop the local ${BRAND.daemonBin} daemon cleanly (handles OS service or background process)`,
+    )
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -619,13 +630,17 @@ function createProgram(): Command {
       const spec = buildDaemonServiceSpec(opts.dataDir);
       const res = await stopManagedProcess(spec);
       printOutput(res, () => {
-        console.log(res.stopped ? `Stopped vaeld (${res.backend}).` : "vaeld is not running.");
+        console.log(
+          res.stopped
+            ? `Stopped ${BRAND.daemonBin} (${res.backend}).`
+            : `${BRAND.daemonBin} is not running.`,
+        );
       });
     });
 
   daemonCmd
     .command("restart")
-    .description("Restart the local vaeld daemon using its saved configuration")
+    .description(`Restart the local ${BRAND.daemonBin} daemon using its saved configuration`)
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -640,14 +655,14 @@ function createProgram(): Command {
       });
       printOutput({ restarted: true, ...res }, () => {
         console.log(
-          `Restarted vaeld (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
+          `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
         );
       });
     });
 
   daemonCmd
     .command("logs")
-    .description("Show or follow local vaeld daemon logs")
+    .description(`Show or follow local ${BRAND.daemonBin} daemon logs`)
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
     .option(
@@ -662,7 +677,9 @@ function createProgram(): Command {
 
   daemonCmd
     .command("token")
-    .description("Print the bearer token used by this vaeld hub for remote browser & node access")
+    .description(
+      `Print the bearer token used by this ${BRAND.daemonBin} hub for remote browser & node access`,
+    )
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -698,8 +715,8 @@ function createProgram(): Command {
           console.log(
             `No auth token file found at ${path.join(opts.dataDir, "auth.token")}.` +
               (info
-                ? ` vaeld is currently bound to ${info.host}:${info.port}.`
-                : " A token is generated automatically when vaeld binds to a non-loopback host (e.g. --host 0.0.0.0)."),
+                ? ` ${BRAND.daemonBin} is currently bound to ${info.host}:${info.port}.`
+                : ` A token is generated automatically when ${BRAND.daemonBin} binds to a non-loopback host (e.g. --host 0.0.0.0).`),
           );
         },
       );
@@ -851,7 +868,7 @@ function createProgram(): Command {
   nodeCmd
     .command("serve")
     .description(
-      "Run this machine as a pairable Vael execution node (add it directly from Hub UI via URL + pairing code)",
+      `Run this machine as a pairable ${BRAND.name} execution node (add it directly from Hub UI via URL + pairing code)`,
     )
     .option("--host <host>", "Bind interface", "0.0.0.0")
     .option("--port <port>", "Listening port", String(DEFAULT_NODE_LISTEN_PORT))
@@ -983,7 +1000,9 @@ function createProgram(): Command {
             rebind: opts.rebind,
             advertiseUrl: opts.advertiseUrl?.trim() || undefined,
           });
-          console.log(`vael-node listening on ${bound.url} (${nodeId}, ${opts.name}) (foreground)`);
+          console.log(
+            `${BRAND.nodeBin} listening on ${bound.url} (${nodeId}, ${opts.name}) (foreground)`,
+          );
           console.log(`Machine URL:  ${issued.url}`);
           console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
           console.log(`Quick paste:  ${issued.pairingUri}`);
@@ -1036,7 +1055,7 @@ function createProgram(): Command {
           },
           () => {
             console.log(
-              `Started vael-node server (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — listening" : " — starting..."}`,
+              `Started ${BRAND.nodeBin} server (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — listening" : " — starting..."}`,
             );
             if (issued) {
               console.log("");
@@ -1047,10 +1066,12 @@ function createProgram(): Command {
               console.log(`Quick paste:  ${issued.pairingUri}`);
               console.log("");
               console.log(
-                "Add this machine in Vael Hub -> Settings -> Machines -> Connect machine.",
+                `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
               );
             } else {
-              console.log("Run 'vael node pair' once ready to print a one-time pairing code.");
+              console.log(
+                `Run '${BRAND.cli} node pair' once ready to print a one-time pairing code.`,
+              );
             }
             console.log(`Config: ${configPath} (0600)`);
             console.log(`Logs:   ${started.logPath}`);
@@ -1064,9 +1085,9 @@ function createProgram(): Command {
 
   nodeCmd
     .command("pair")
-    .description("Generate a fresh one-time pairing code for the local vael-node server")
+    .description(`Generate a fresh one-time pairing code for the local ${BRAND.nodeBin} server`)
     .option("--ttl <seconds>", "Code lifetime in seconds", "600")
-    .option("--rebind", "Allow pairing with a different Vael hub", false)
+    .option("--rebind", `Allow pairing with a different ${BRAND.name} hub`, false)
     .option("--advertise-url <url>", "Override the advertised machine URL")
     .option(
       "--data-dir <dir>",
@@ -1078,7 +1099,7 @@ function createProgram(): Command {
         const cfg = await readNodeConfig(opts.dataDir);
         if (cfg?.mode !== "serve" || !cfg.controlToken) {
           throw new Error(
-            `No local vael-node server config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' first.`,
+            `No local ${BRAND.nodeBin} server config found at ${nodeConfigFilePath(opts.dataDir)}. Run '${BRAND.cli} node serve' first.`,
           );
         }
         const port = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
@@ -1099,9 +1120,12 @@ function createProgram(): Command {
   nodeCmd
     .command("connect <urlOrPairingUri>")
     .description(
-      "Connect this Vael hub to a remote listening vael-node using its URL and pairing code",
+      `Connect this ${BRAND.name} hub to a remote listening ${BRAND.nodeBin} using its URL and pairing code`,
     )
-    .option("--code <pairingCode>", "One-time pairing code printed by 'vael node serve' / 'pair'")
+    .option(
+      "--code <pairingCode>",
+      `One-time pairing code printed by '${BRAND.cli} node serve' / 'pair'`,
+    )
     .option("--name <name>", "Optional friendly alias for this machine")
     .option("--tags <csv>", "Optional comma-separated capability tags")
     .option("--ssh-host <host>", "Optional SSH host alias")
@@ -1115,7 +1139,7 @@ function createProgram(): Command {
         const pairingCode = opts.code?.trim() || parsed.code;
         if (!pairingCode) {
           throw new Error(
-            "Pairing code is required. Pass --code <XXXX-XXXX-XXXX> or a full vael-pair:// URI.",
+            `Pairing code is required. Pass --code <XXXX-XXXX-XXXX> or a full ${BRAND.pairScheme}:// URI.`,
           );
         }
         const tags = opts.tags
@@ -1141,7 +1165,7 @@ function createProgram(): Command {
 
   nodeCmd
     .command("remove <nodeId>")
-    .description("Unpair and remove a remote machine from this Vael hub")
+    .description(`Unpair and remove a remote machine from this ${BRAND.name} hub`)
     .action(async (nodeId: string) => {
       const res = await getClient().request<{ removed: boolean; id: string }>(
         "DELETE",
@@ -1155,7 +1179,7 @@ function createProgram(): Command {
   nodeCmd
     .command("join <hubUrl>")
     .description(
-      "Pair this machine outbound to a Vael hub (for machines behind NAT) and run persistently",
+      `Pair this machine outbound to a ${BRAND.name} hub (for machines behind NAT) and run persistently`,
     )
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
@@ -1256,7 +1280,7 @@ function createProgram(): Command {
 
           await client.connect();
           console.log(
-            `Joined vaeld hub at ${hubWsUrl} as ${nodeId} (${opts.name}) [tags: ${tags.join(",")}] (foreground)`,
+            `Joined ${BRAND.daemonBin} hub at ${hubWsUrl} as ${nodeId} (${opts.name}) [tags: ${tags.join(",")}] (foreground)`,
           );
           console.log(`Config saved: ${configPath} (0600)`);
 
@@ -1302,7 +1326,7 @@ function createProgram(): Command {
               console.log(`Note:   ${started.lingerWarning}`);
             }
             console.log(
-              "Manage with: vael node status | vael node logs | vael node stop | vael node leave",
+              `Manage with: ${BRAND.cli} node status | ${BRAND.cli} node logs | ${BRAND.cli} node stop | ${BRAND.cli} node leave`,
             );
           },
         );
@@ -1311,7 +1335,7 @@ function createProgram(): Command {
 
   nodeCmd
     .command("start")
-    .description("Start the local execution node from saved ~/.vael-node/node.json")
+    .description(`Start the local execution node from saved ~/${BRAND.nodeDataDirName}/node.json`)
     .option("--foreground", "Run in foreground instead of background", false)
     .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
     .option(
@@ -1323,7 +1347,7 @@ function createProgram(): Command {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
-          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' or 'vael node join <hubUrl>' first.`,
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run '${BRAND.cli} node serve' or '${BRAND.cli} node join <hubUrl>' first.`,
         );
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1358,7 +1382,9 @@ function createProgram(): Command {
             dataDir: path.resolve(opts.dataDir),
             startedAt: Date.now(),
           });
-          console.log(`vael-node server listening in foreground on ${bound.url} (${cfg.nodeId})`);
+          console.log(
+            `${BRAND.nodeBin} server listening in foreground on ${bound.url} (${cfg.nodeId})`,
+          );
           const shutdown = async () => {
             await server.stop();
             await removeNodePidFile(opts.dataDir, process.pid);
@@ -1386,7 +1412,7 @@ function createProgram(): Command {
           },
           () => {
             console.log(
-              `Started vael-node server (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, port=${port})${started.ready ? " — listening" : " — starting..."}`,
+              `Started ${BRAND.nodeBin} server (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, port=${port})${started.ready ? " — listening" : " — starting..."}`,
             );
             console.log(`Logs: ${started.logPath}`);
           },
@@ -1420,7 +1446,7 @@ function createProgram(): Command {
           keepProcessAlive: true,
         });
         await client.connect();
-        console.log(`vael-node running in foreground (${cfg.nodeId} -> ${hubWsUrl})`);
+        console.log(`${BRAND.nodeBin} running in foreground (${cfg.nodeId} -> ${hubWsUrl})`);
         const shutdown = async () => {
           await client.disconnect();
           await removeNodePidFile(opts.dataDir, process.pid);
@@ -1451,7 +1477,7 @@ function createProgram(): Command {
         },
         () => {
           console.log(
-            `Started vael-node (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, hub=${hubWsUrl})${started.ready ? " — online" : " — connecting..."}`,
+            `Started ${BRAND.nodeBin} (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, hub=${hubWsUrl})${started.ready ? " — online" : " — connecting..."}`,
           );
           console.log(`Logs: ${started.logPath}`);
           if (started.lingerWarning) {
@@ -1463,7 +1489,7 @@ function createProgram(): Command {
 
   nodeCmd
     .command("status")
-    .description("Show local vael-node status, supervisor backend, and saved pairing")
+    .description(`Show local ${BRAND.nodeBin} status, supervisor backend, and saved pairing`)
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -1510,13 +1536,13 @@ function createProgram(): Command {
           () => {
             if (status.running) {
               console.log(
-                `vael-node server is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+                `${BRAND.nodeBin} server is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
               );
               console.log(
                 `Listen: ${liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? `port ${port}`}`,
               );
               console.log(
-                `Hub:    ${liveStatus?.connected ? "connected" : liveStatus?.paired || cfg?.pairing ? "paired (waiting for hub)" : "unpaired — run 'vael node pair'"}`,
+                `Hub:    ${liveStatus?.connected ? "connected" : liveStatus?.paired || cfg?.pairing ? "paired (waiting for hub)" : `unpaired — run '${BRAND.cli} node pair'`}`,
               );
               console.log(`Logs:   ${status.logPath}`);
               if (status.lingerWarning) {
@@ -1524,11 +1550,11 @@ function createProgram(): Command {
               }
             } else if (cfg) {
               console.log(
-                `vael-node server is stopped (${cfg.nodeId}, port ${port}). Run 'vael node start' to resume.`,
+                `${BRAND.nodeBin} server is stopped (${cfg.nodeId}, port ${port}). Run '${BRAND.cli} node start' to resume.`,
               );
             } else {
               console.log(
-                "vael-node is not configured. Run 'vael node serve' or 'vael node join <hubUrl>'.",
+                `${BRAND.nodeBin} is not configured. Run '${BRAND.cli} node serve' or '${BRAND.cli} node join <hubUrl>'.`,
               );
             }
           },
@@ -1563,7 +1589,7 @@ function createProgram(): Command {
         () => {
           if (status.running) {
             console.log(
-              `vael-node is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+              `${BRAND.nodeBin} is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
             );
             if (nodeId && hubWsUrl) {
               console.log(
@@ -1576,7 +1602,7 @@ function createProgram(): Command {
             }
           } else if (cfg) {
             console.log(
-              `vael-node is stopped (configured for ${cfg.nodeId} -> ${cfg.hubWsUrl}). Run 'vael node start' to reconnect.`,
+              `${BRAND.nodeBin} is stopped (configured for ${cfg.nodeId} -> ${cfg.hubWsUrl}). Run '${BRAND.cli} node start' to reconnect.`,
             );
           } else {
             console.log(
@@ -1602,11 +1628,13 @@ function createProgram(): Command {
       printOutput(res, () => {
         if (res.drained) {
           console.log(
-            `Sent drain signal (SIGUSR1) to vael-node (${res.backend}); it will exit once active runs finish.`,
+            `Sent drain signal (SIGUSR1) to ${BRAND.nodeBin} (${res.backend}); it will exit once active runs finish.`,
           );
         } else {
           console.log(
-            res.stopped ? `Stopped vael-node (${res.backend}).` : "vael-node is not running.",
+            res.stopped
+              ? `Stopped ${BRAND.nodeBin} (${res.backend}).`
+              : `${BRAND.nodeBin} is not running.`,
           );
         }
       });
@@ -1624,7 +1652,7 @@ function createProgram(): Command {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
-          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' or 'vael node join <hubUrl>' first.`,
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run '${BRAND.cli} node serve' or '${BRAND.cli} node join <hubUrl>' first.`,
         );
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
@@ -1638,14 +1666,14 @@ function createProgram(): Command {
       const res = await restartManagedProcess(spec, { waitReady });
       printOutput({ restarted: true, ...res }, () => {
         console.log(
-          `Restarted vael-node (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — ready" : " — starting..."}`,
+          `Restarted ${BRAND.nodeBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — ready" : " — starting..."}`,
         );
       });
     });
 
   nodeCmd
     .command("logs")
-    .description("Show or follow local vael-node logs")
+    .description(`Show or follow local ${BRAND.nodeBin} logs`)
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
     .option(
@@ -1660,7 +1688,9 @@ function createProgram(): Command {
 
   nodeCmd
     .command("leave")
-    .description("Stop local vael-node, remove any managed OS service, and delete saved pairing")
+    .description(
+      `Stop local ${BRAND.nodeBin}, remove any managed OS service, and delete saved pairing`,
+    )
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -1678,7 +1708,7 @@ function createProgram(): Command {
         },
         () => {
           console.log(
-            `Removed local node pairing (${nodeConfigFilePath(opts.dataDir)})${cleaned.stopped ? " and stopped vael-node" : ""}.`,
+            `Removed local node pairing (${nodeConfigFilePath(opts.dataDir)})${cleaned.stopped ? ` and stopped ${BRAND.nodeBin}` : ""}.`,
           );
           if (cleaned.removedServiceFile) {
             console.log(`Removed OS service unit: ${cleaned.removedServiceFile}`);
@@ -1774,7 +1804,7 @@ function createProgram(): Command {
       printOutput(res, () => {
         if (res.repos.length === 0) {
           console.log(
-            "No repositories registered. Run `vael repo add --path <dir>` or `vael repo clone <url>`.",
+            `No repositories registered. Run \`${BRAND.cli} repo add --path <dir>\` or \`${BRAND.cli} repo clone <url>\`.`,
           );
           return;
         }
@@ -1931,7 +1961,7 @@ function createProgram(): Command {
     .command("kill <taskId>")
     .description("Kill task and trigger burn-after-use GC")
     .option("--reason <text>", "Kill reason")
-    .option("--keep-branches", "Keep temporary vael/* git branches", false)
+    .option("--keep-branches", `Keep temporary ${BRAND.branchPrefix}/* git branches`, false)
     .action(async (taskId: string, opts: { reason?: string; keepBranches: boolean }) => {
       const res = await getClient().request<{ task: TaskDetail }>(
         "POST",

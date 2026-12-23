@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildAcpChildEnv, LocalInProcessNode } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -203,7 +204,9 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
     // Non-loopback bind generates and persists a 0600 token file
     const firstRemote = await resolveDaemonAuthToken({ host: "0.0.0.0", dataDir });
     expect(firstRemote.source).toBe("generated");
-    expect(firstRemote.token).toMatch(/^vael_tok_[0-9a-f]{48}$/);
+    expect(firstRemote.token).toMatch(
+      new RegExp(`^${BRAND.tokenPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[0-9a-f]{48}$`),
+    );
     expect(firstRemote.tokenFilePath).toBeTruthy();
 
     const fileStat = await stat(firstRemote.tokenFilePath ?? "");

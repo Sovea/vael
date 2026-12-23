@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -17,6 +18,10 @@ export function defaultNodeMcpBinPath(): string {
   const override = readBrandEnv("MCP_BIN")?.trim();
   if (override) return path.resolve(override);
   const here = path.dirname(fileURLToPath(import.meta.url));
+  const bundledCandidate = path.join(here, "mcp.js");
+  if (existsSync(bundledCandidate)) {
+    return bundledCandidate;
+  }
   return path.resolve(here, "../../mcp/dist/bin.js");
 }
 

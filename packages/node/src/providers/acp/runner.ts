@@ -8,6 +8,7 @@ import {
   type AuthElicitationField,
   type AuthLoopbackTarget,
   type AuthSessionState,
+  BRAND,
   createPrefixedId,
   isReadOnlyMcpToolTitle,
   type NormalizedRunEvent,
@@ -327,7 +328,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         cwd: ctx.resolvedCwd,
         envOverrides: [launch.env, ctx.request.hostEnv, ctx.request.env],
         clientInfo: {
-          name: "vael-node",
+          name: BRAND.nodeBin,
           version: "0.1.0",
         },
         clientCapabilities: {
@@ -850,7 +851,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         command: launch.command,
         args: launch.args,
         envOverrides: [launch.env, overrides?.hostEnv],
-        clientInfo: { name: "vael-probe", version: "0.1.0" },
+        clientInfo: { name: `${BRAND.cli}-probe`, version: "0.1.0" },
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
         },
@@ -1088,7 +1089,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         command: launch.command,
         args: launch.args,
         envOverrides: [launch.env, input.hostEnv],
-        clientInfo: { name: "vael-auth", version: "0.1.0" },
+        clientInfo: { name: `${BRAND.cli}-auth`, version: "0.1.0" },
         clientCapabilities: {
           elicitation: { form: {}, url: {} },
         },
@@ -1358,7 +1359,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       command: launch.command,
       args: launch.args,
       envOverrides: [launch.env, overrides?.hostEnv],
-      clientInfo: { name: "vael-auth", version: "0.1.0" },
+      clientInfo: { name: `${BRAND.cli}-auth`, version: "0.1.0" },
       clientCapabilities: {},
       spawnErrorMessage: `Failed to spawn '${launch.command}' for logout`,
       disposeGraceMs: 1_500,

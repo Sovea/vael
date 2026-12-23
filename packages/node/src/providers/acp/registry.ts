@@ -8,6 +8,7 @@ import {
   type AgentCatalogEntry,
   type AgentInstallResult,
   type AgentSetupProgress,
+  BRAND,
   VaelError,
 } from "@vael/shared";
 
@@ -331,7 +332,7 @@ export class AcpRegistryManager {
     if (this.enableMockAgent) {
       entries.set("mock", {
         id: "mock",
-        name: "Vael Mock Agent",
+        name: `${BRAND.name} Mock Agent`,
         version: "0.1.0",
         description: "Zero-token deterministic agent runtime for testing & offline development",
         source: "builtin",

@@ -114,7 +114,7 @@ async function main() {
       authSource: auth.source,
       configSource: persisted ? "daemon.json" : "cli/env",
     },
-    "vaeld started",
+    `${BRAND.daemonBin} started`,
   );
   if (auth.source === "generated" || auth.source === "persisted") {
     console.log(
@@ -129,7 +129,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logger.info({ signal }, "Shutting down vaeld");
+    logger.info({ signal }, `Shutting down ${BRAND.daemonBin}`);
     await removeDaemonPidFile(cli.dataDir, process.pid);
     await server.stop();
     process.exit(0);

@@ -2,6 +2,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/index.js";
 
@@ -96,7 +97,7 @@ describe("Repository onboarding: browse, clone, create, and Git-only registratio
 
     const task = await cp.createTask({ title: "Work on cloned repo", specMd: "" });
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "demo-lib", fetchRemote: false });
-    expect(mount.branchName).toContain("vael/");
+    expect(mount.branchName).toContain(`${BRAND.branchPrefix}/`);
     expect(await exists(path.join(mount.worktreePath, "README.md"))).toBe(true);
   });
 

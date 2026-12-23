@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
+import { BRAND, mcpToolName } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -174,11 +175,11 @@ describe("Cross-task read-only MCP APIs & referenced-task prompt injection", () 
       const doneC = await cp.waitForRun(runC.id);
       expect(doneC.status, doneC.errorMessage ?? undefined).toBe("completed");
 
-      // Prompt injection check: [Vael Referenced Tasks] block includes Task A metadata & MCP pointer
-      expect(observedPrompt).toContain("[Vael Referenced Tasks]");
+      // Prompt injection check: Referenced Tasks block includes Task A metadata & MCP pointer
+      expect(observedPrompt).toContain(`[${BRAND.name} Referenced Tasks]`);
       expect(observedPrompt).toContain(taskA.id);
       expect(observedPrompt).toContain("Stripe webhook idempotency audit");
-      expect(observedPrompt).toContain("vael_read_task_history");
+      expect(observedPrompt).toContain(mcpToolName("read_task_history"));
 
       // /api/mcp/tasks keyword filter check
       expect(listByQueryStatus).toBe(200);
