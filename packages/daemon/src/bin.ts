@@ -166,6 +166,7 @@ async function main() {
         status: () => ({
           kind: "daemon",
           pid: process.pid,
+          appVersion: server.appVersion,
           mode: noLocalNode ? "hub-only" : "embedded",
         }),
         shutdown: () => void shutdown("IPC_SHUTDOWN"),

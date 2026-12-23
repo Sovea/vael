@@ -22,6 +22,7 @@ import {
 import {
   type IssuedNodePairingCode,
   installGlobalPackageVersion,
+  isProcessAlive,
   nodeConfigFilePath,
   nodeLogFilePath,
   queryLatestPackageVersion,
@@ -67,7 +68,12 @@ import { Command } from "commander";
 import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
 import { VaelHttpClient } from "./client.js";
 import {
+  assertPostRestartHealth,
   cleanupManagedService,
+  evaluateDaemonReadiness,
+  evaluateNodeServerReadiness,
+  fetchDaemonHealth,
+  fetchNodeServerHealth,
   getManagedStatus,
   type ManagedServiceSpec,
   restartManagedProcess,
@@ -157,16 +163,16 @@ function nodeServerLocalBase(port: number): string {
   return `http://127.0.0.1:${port}`;
 }
 
-async function isNodeServerHealthy(port: number): Promise<boolean> {
-  try {
-    const res = await fetch(`${nodeServerLocalBase(port)}/health`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(1_500),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+async function isNodeServerHealthy(
+  port: number,
+  expected?: {
+    expectedNodeId?: string;
+    expectedVersion?: string;
+    previousPid?: number | null;
+  },
+): Promise<boolean> {
+  const health = await fetchNodeServerHealth(port);
+  return evaluateNodeServerReadiness(health, { port, ...expected }).status === "ready";
 }
 
 async function requestNodeServerPairCode(
@@ -259,29 +265,6 @@ function daemonProbeUrl(host: string, port: number): string {
   return `http://${probeHost}:${port}`;
 }
 
-async function fetchDaemonHealth(baseUrl: string): Promise<{
-  ok: boolean;
-  mode?: string;
-  onlineNodes?: number;
-  activeRuns?: number;
-} | null> {
-  try {
-    const res = await fetch(`${baseUrl}/health`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(2_500),
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as {
-      ok: boolean;
-      mode?: string;
-      onlineNodes?: number;
-      activeRuns?: number;
-    };
-  } catch {
-    return null;
-  }
-}
-
 async function fetchDaemonAuthStatus(
   baseUrl: string,
 ): Promise<{ authRequired: boolean; authenticated: boolean } | null> {
@@ -342,11 +325,21 @@ async function isNodeOnlineOnHub(
   hubHttpBase: string,
   nodeId: string,
   token?: string,
+  options?: { expectedVersion?: string },
 ): Promise<boolean> {
   try {
     const client = new VaelHttpClient({ baseUrl: hubHttpBase, authToken: token });
     const { nodes } = await client.request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
-    return nodes.some((n) => n.id === nodeId && n.status === "online");
+    const matched = nodes.find((n) => n.id === nodeId && n.status === "online");
+    if (!matched) return false;
+    if (
+      options?.expectedVersion &&
+      matched.appVersion &&
+      matched.appVersion.replace(/^v/i, "") !== options.expectedVersion.replace(/^v/i, "")
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -654,11 +647,32 @@ function createProgram(): Command {
     )
     .action(async (opts: { dataDir: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
-      const cfg = await readDaemonConfig(opts.dataDir);
+      const [cfg, prevStatus] = await Promise.all([
+        readDaemonConfig(opts.dataDir),
+        getManagedStatus(spec),
+      ]);
       const probeBase = cfg ? daemonProbeUrl(cfg.host, cfg.port) : defaultHubUrl();
+      const expectedVersion = runtimeMeta.currentVersion;
+      const previousPid = prevStatus.pid;
       const res = await restartManagedProcess(spec, {
-        waitReady: async () => Boolean((await fetchDaemonHealth(probeBase))?.ok),
+        waitReady: async () =>
+          evaluateDaemonReadiness(await fetchDaemonHealth(probeBase), {
+            expectedVersion,
+            previousPid,
+          }).status === "ready",
       });
+      if (!res.ready) {
+        const finalHealth = await fetchDaemonHealth(probeBase);
+        assertPostRestartHealth({
+          serviceLabel: BRAND.daemonBin,
+          ready: res.ready,
+          evaluation: evaluateDaemonReadiness(finalHealth, { expectedVersion, previousPid }),
+          newPid: res.pid,
+          isNewPidAlive: Boolean(res.pid && isProcessAlive(res.pid)),
+          logPath: res.logPath,
+          expectedVersion,
+        });
+      }
       printOutput({ restarted: true, ...res }, () => {
         console.log(
           `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
@@ -1026,7 +1040,11 @@ function createProgram(): Command {
 
         const started = await startManagedProcess(spec, {
           autostart: opts.autostart,
-          waitReady: () => isNodeServerHealthy(port),
+          waitReady: () =>
+            isNodeServerHealthy(port, {
+              expectedNodeId: nodeId,
+              expectedVersion: runtimeMeta.currentVersion,
+            }),
         });
 
         let issued: IssuedNodePairingCode | null = null;
@@ -1402,7 +1420,11 @@ function createProgram(): Command {
         }
         const started = await startManagedProcess(spec, {
           autostart: opts.autostart,
-          waitReady: () => isNodeServerHealthy(port),
+          waitReady: () =>
+            isNodeServerHealthy(port, {
+              expectedNodeId: cfg.nodeId,
+              expectedVersion: runtimeMeta.currentVersion,
+            }),
         });
         printOutput(
           {
@@ -1514,16 +1536,28 @@ function createProgram(): Command {
 
       if (mode === "serve") {
         const port = cfg?.listenPort ?? pidInfo?.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
-        const liveStatus =
-          status.running && cfg?.controlToken
-            ? await fetchNodeServerControlStatus(port, cfg.controlToken)
-            : null;
+        const [liveHealth, liveStatus] = await Promise.all([
+          fetchNodeServerHealth(port),
+          cfg?.controlToken ? fetchNodeServerControlStatus(port, cfg.controlToken) : null,
+        ]);
+        const effectiveRunning = status.running || Boolean(liveHealth?.ok);
+        const effectivePid = status.pid ?? liveHealth?.pid ?? null;
+        const appVersion = liveHealth?.appVersion ?? null;
+        const versionMismatch = Boolean(
+          appVersion &&
+            appVersion.replace(/^v/i, "") !== runtimeMeta.currentVersion.replace(/^v/i, ""),
+        );
+        const orphanedListener = !status.running && Boolean(liveHealth?.ok);
         printOutput(
           {
-            running: status.running,
+            running: effectiveRunning,
             mode: "serve",
-            backend: status.backend,
-            pid: status.pid,
+            backend: orphanedListener ? "orphaned" : status.backend,
+            pid: effectivePid,
+            appVersion,
+            cliVersion: runtimeMeta.currentVersion,
+            versionMismatch,
+            orphanedListener,
             autostart: status.autostart,
             configured: Boolean(cfg),
             nodeId,
@@ -1532,27 +1566,32 @@ function createProgram(): Command {
             listenPort: port,
             advertiseUrl:
               liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? pidInfo?.advertiseUrl ?? null,
-            paired: liveStatus?.paired ?? Boolean(cfg?.pairing),
-            connected: liveStatus?.connected ?? false,
+            paired: liveStatus?.paired ?? liveHealth?.paired ?? Boolean(cfg?.pairing),
+            connected: liveStatus?.connected ?? liveHealth?.connected ?? false,
             configPath,
             logPath: status.logPath,
             serviceFilePath: status.serviceFilePath,
             lingerWarning: status.lingerWarning,
           },
           () => {
-            if (status.running) {
+            if (effectiveRunning) {
               console.log(
-                `${BRAND.nodeBin} server is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+                `${BRAND.nodeBin} server is running (${orphanedListener ? "untracked/orphaned" : status.backend}, pid=${effectivePid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+              );
+              if (appVersion) {
+                console.log(
+                  `Version: v${appVersion}${versionMismatch ? ` (installed CLI is v${runtimeMeta.currentVersion} — run '${BRAND.cli} node restart')` : ""}`,
+                );
+              }
+              console.log(
+                `Listen:  ${liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? `port ${port}`}`,
               );
               console.log(
-                `Listen: ${liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? `port ${port}`}`,
+                `Hub:     ${liveStatus?.connected || liveHealth?.connected ? "connected" : liveStatus?.paired || liveHealth?.paired || cfg?.pairing ? "paired (waiting for hub)" : `unpaired — run '${BRAND.cli} node pair'`}`,
               );
-              console.log(
-                `Hub:    ${liveStatus?.connected ? "connected" : liveStatus?.paired || cfg?.pairing ? "paired (waiting for hub)" : `unpaired — run '${BRAND.cli} node pair'`}`,
-              );
-              console.log(`Logs:   ${status.logPath}`);
+              console.log(`Logs:    ${status.logPath}`);
               if (status.lingerWarning) {
-                console.log(`Note:   ${status.lingerWarning}`);
+                console.log(`Note:    ${status.lingerWarning}`);
               }
             } else if (cfg) {
               console.log(
@@ -1662,17 +1701,45 @@ function createProgram(): Command {
         );
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
+      const prevStatus = await getManagedStatus(spec);
+      const expectedVersion = runtimeMeta.currentVersion;
+      const previousPid = prevStatus.pid;
+      const servePort = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
       const waitReady =
         cfg.mode === "serve"
-          ? () => isNodeServerHealthy(cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT)
+          ? () =>
+              isNodeServerHealthy(servePort, {
+                expectedNodeId: cfg.nodeId,
+                expectedVersion,
+                previousPid,
+              })
           : cfg.hubWsUrl
             ? () =>
-                isNodeOnlineOnHub(wsUrlToHttpBase(cfg.hubWsUrl ?? ""), cfg.nodeId, cfg.authToken)
+                isNodeOnlineOnHub(wsUrlToHttpBase(cfg.hubWsUrl ?? ""), cfg.nodeId, cfg.authToken, {
+                  expectedVersion,
+                })
             : undefined;
       const res = await restartManagedProcess(spec, { waitReady });
-      printOutput({ restarted: true, ...res }, () => {
+      if (cfg.mode === "serve" && !res.ready) {
+        const finalHealth = await fetchNodeServerHealth(servePort);
+        assertPostRestartHealth({
+          serviceLabel: BRAND.nodeBin,
+          ready: res.ready,
+          evaluation: evaluateNodeServerReadiness(finalHealth, {
+            port: servePort,
+            expectedNodeId: cfg.nodeId,
+            expectedVersion,
+            previousPid,
+          }),
+          newPid: res.pid,
+          isNewPidAlive: Boolean(res.pid && isProcessAlive(res.pid)),
+          logPath: res.logPath,
+          expectedVersion,
+        });
+      }
+      printOutput({ restarted: true, appVersion: expectedVersion, ...res }, () => {
         console.log(
-          `Restarted ${BRAND.nodeBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — ready" : " — starting..."}`,
+          `Restarted ${BRAND.nodeBin} (${res.backend}, pid=${res.pid ?? "?"}, v${expectedVersion})${res.ready ? " — ready" : " — starting..."}`,
         );
       });
     });

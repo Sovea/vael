@@ -251,6 +251,8 @@ async function runServeMode(
         status: () => ({
           kind: "node",
           pid: process.pid,
+          nodeId: resolvedNodeId,
+          appVersion: server.descriptor.appVersion ?? null,
           activeRuns: server.getActiveRunCount(),
           mode: "serve",
         }),
@@ -371,6 +373,8 @@ async function main(): Promise<void> {
         status: () => ({
           kind: "node",
           pid: process.pid,
+          nodeId: resolvedNodeId,
+          appVersion: client.descriptor.appVersion ?? null,
           activeRuns: client.getActiveRunCount(),
           mode: "join",
         }),

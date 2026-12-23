@@ -15,6 +15,8 @@ import {
   type InstalledCliExecFn,
   launchdPlistFilePath,
   type ManagedServiceSpec,
+  matchWindowsManagedProcess,
+  parseWindowsProcessListJson,
   renderLaunchdPlist,
   renderSystemdUserUnit,
   renderWindowsTaskLauncherScript,
@@ -721,5 +723,224 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     } finally {
       await ipc.close();
     }
+  });
+
+  it("matches Windows managed processes strictly by exact --data-dir or launcher path without prefix collisions", () => {
+    const dataDir = path.join(tmpRoot, ".vael");
+    const nodeDataDir = path.join(tmpRoot, ".vael-node");
+    const nodeSpec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: nodeDataDir,
+      dataDir: nodeDataDir,
+      entryScript:
+        "C:\\pnpm\\global\\5\\.pnpm\\vael@0.1.0-beta.9\\node_modules\\vael\\dist\\node.js",
+      logPath: path.join(nodeDataDir, "vael-node.log"),
+      readPid: async () => null,
+      clearPid: async () => {},
+      platform: "win32",
+    };
+
+    // Matches old version node.exe serving the same --data-dir
+    expect(
+      matchWindowsManagedProcess(
+        {
+          pid: 4100,
+          name: "node.exe",
+          commandLine: `"C:\\Program Files\\nodejs\\node.exe" "C:\\pnpm\\global\\5\\.pnpm\\vael@0.1.0-beta.5\\node_modules\\vael\\dist\\node.js" --data-dir "${nodeDataDir}" --log-file "${path.join(nodeDataDir, "vael-node.log")}"`,
+        },
+        nodeSpec,
+      ),
+    ).toBe(true);
+
+    // Matches wscript.exe executing the generated node.launcher.js
+    expect(
+      matchWindowsManagedProcess(
+        {
+          pid: 4101,
+          name: "wscript.exe",
+          commandLine: `C:\\Windows\\System32\\wscript.exe //B //NoLogo //E:JScript "${windowsTaskLauncherFilePath(nodeSpec)}"`,
+        },
+        nodeSpec,
+      ),
+    ).toBe(true);
+
+    // Rejects daemon process whose --data-dir is a prefix (`.vael` vs `.vael-node`)
+    expect(
+      matchWindowsManagedProcess(
+        {
+          pid: 4102,
+          name: "node.exe",
+          commandLine: `node.exe "C:\\pnpm\\dist\\daemon.js" --data-dir "${dataDir}"`,
+        },
+        nodeSpec,
+      ),
+    ).toBe(false);
+
+    // Rejects unrelated node.exe processes
+    expect(
+      matchWindowsManagedProcess(
+        {
+          pid: 4103,
+          name: "node.exe",
+          commandLine: `node.exe "C:\\projects\\app\\server.js" --port 3000`,
+        },
+        nodeSpec,
+      ),
+    ).toBe(false);
+
+    // Parses single-object and array ConvertTo-Json outputs from PowerShell
+    expect(
+      parseWindowsProcessListJson(
+        JSON.stringify({ ProcessId: 4100, Name: "node.exe", CommandLine: "node.exe --data-dir x" }),
+      ),
+    ).toEqual([{ pid: 4100, name: "node.exe", commandLine: "node.exe --data-dir x" }]);
+  });
+
+  it("reconciles and terminates orphaned Windows node processes when node.pid is missing or stale", async () => {
+    const dataDir = path.join(tmpRoot, "win-orphan-node");
+    await mkdir(dataDir, { recursive: true });
+
+    const alivePids = new Set<number>([4200]); // Orphaned 0.1.0-beta.5 process
+    let trackedPid: number | null = 99999; // Stale PID in node.pid
+    let clearPidCalled = false;
+    const terminated: number[] = [];
+    const schtasksCalls: string[][] = [];
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        clearPidCalled = true;
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    // Pre-create XML so windows-task backend is recognized as installed
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    let fakeNow = 0;
+    const winDeps = {
+      execSchtasks: async (args: string[]) => {
+        schtasksCalls.push(args);
+        if (args[0] === "/Query") {
+          // Task Scheduler reports Ready because wscript.exe already exited, leaving orphan node.exe
+          return { stdout: "Status: Ready\r\n", stderr: "" };
+        }
+        if (args[0] === "/Run") {
+          // Replacement 0.1.0-beta.9 process starts cleanly once orphan 4200 is terminated
+          expect(alivePids.has(4200)).toBe(false);
+          alivePids.add(5300);
+          trackedPid = 5300;
+        }
+        return { stdout: "SUCCESS", stderr: "" };
+      },
+      isAlive: (pid: number) => alivePids.has(pid),
+      sleep: async (ms: number) => {
+        fakeNow += ms;
+      },
+      now: () => fakeNow,
+      stopGracefully: async () => false, // Simulates older beta.5 without reachable IPC
+      probeControlStatus: async () => null,
+      findOrphanPids: async () => Array.from(alivePids),
+      terminatePid: async (pid: number) => {
+        terminated.push(pid);
+        alivePids.delete(pid);
+      },
+    };
+
+    // Before restart: status() must report running=true with reconciled orphan PID 4200 (not stopped!)
+    const beforeStatus = await getManagedStatus(spec, { windowsTaskDeps: winDeps });
+    expect(beforeStatus.running).toBe(true);
+    expect(beforeStatus.pid).toBe(4200);
+
+    // During restart: orphan 4200 is terminated BEFORE /Run launches 5300
+    const restartRes = await restartManagedProcess(spec, {
+      windowsTaskDeps: winDeps,
+      waitReady: async () => alivePids.has(5300) && !alivePids.has(4200),
+    });
+    expect(terminated).toEqual([4200]);
+    expect(clearPidCalled).toBe(true);
+    expect(restartRes.ready).toBe(true);
+    expect(restartRes.pid).toBe(5300);
+    expect(schtasksCalls.some((c) => c[0] === "/Run")).toBe(true);
+  });
+
+  it("throws explicitly on Windows restart when an existing process refuses to terminate", async () => {
+    const dataDir = path.join(tmpRoot, "win-stubborn-node");
+    await mkdir(dataDir, { recursive: true });
+    let runInvoked = false;
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => null,
+      clearPid: async () => {},
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    await expect(
+      restartManagedProcess(spec, {
+        windowsTaskDeps: {
+          execSchtasks: async (args) => {
+            if (args[0] === "/Run") runInvoked = true;
+            return { stdout: "Status: Ready\r\n", stderr: "" };
+          },
+          isAlive: (pid) => pid === 4200, // Refuses to exit
+          sleep: async (ms) => {
+            fakeNow += ms;
+          },
+          now: () => fakeNow,
+          stopGracefully: async () => false,
+          probeControlStatus: async () => ({ pid: 4200, appVersion: "0.1.0-beta.5" }),
+          findOrphanPids: async () => [4200],
+          terminatePid: async () => {
+            // Termination fails to kill PID 4200
+          },
+        },
+      }),
+    ).rejects.toThrow(/Failed to terminate existing node process \(pid=4200\)/);
+
+    expect(runInvoked).toBe(false);
   });
 });

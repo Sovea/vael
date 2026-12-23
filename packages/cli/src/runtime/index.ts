@@ -45,14 +45,27 @@ export {
 export {
   decodeWindowsTaskXml,
   encodeWindowsTaskXml,
+  matchWindowsManagedProcess,
+  parseWindowsProcessListJson,
   renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
   resolveCurrentWindowsUserId,
   resolveWscriptExecutable,
+  type WindowsProcessInfo,
   windowsTaskBackend,
   windowsTaskLauncherFilePath,
   windowsTaskXmlFilePath,
 } from "./backends/windows-task.js";
+export {
+  assertPostRestartHealth,
+  type DaemonHealthPayload,
+  evaluateDaemonReadiness,
+  evaluateNodeServerReadiness,
+  fetchDaemonHealth,
+  fetchNodeServerHealth,
+  type NodeServerHealthPayload,
+  type ReadinessEvaluation,
+} from "./health.js";
 export { viewManagedLogs } from "./logs.js";
 export * from "./types.js";
 

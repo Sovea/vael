@@ -160,6 +160,10 @@ export class VaelServer {
   private readonly clientSync: ClientEventSync;
   private readonly outboundNodes: HubOutboundNodeManager;
   private readonly updateService: UpdateService;
+
+  get appVersion(): string {
+    return this.updateService.appVersion;
+  }
   private readonly pairExchangeAttempts: number[] = [];
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
@@ -297,6 +301,7 @@ export class VaelServer {
     app.get("/health", (c) => {
       return c.json({
         ok: true,
+        pid: process.pid,
         appVersion: this.updateService.appVersion,
         protocolVersion: PROTOCOL_VERSION,
         minProtocolVersion: MIN_PROTOCOL_VERSION,

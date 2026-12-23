@@ -237,6 +237,219 @@ async function queryWindowsTaskState(
   }
 }
 
+export interface WindowsProcessInfo {
+  pid: number;
+  name: string;
+  commandLine: string | null;
+}
+
+function normalizeWinPath(raw: string): string {
+  const unquoted = raw.trim().replace(/^["']|["']$/g, "");
+  return unquoted.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function splitWindowsCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let hasToken = false;
+
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i];
+    if (ch === undefined) break;
+
+    if (ch === '"') {
+      hasToken = true;
+      if (inQuotes && commandLine[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+
+    current += ch;
+    hasToken = true;
+  }
+
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function extractDataDirArg(commandLine: string): string | null {
+  const tokens = splitWindowsCommandLine(commandLine);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === undefined) continue;
+    if (tok === "--data-dir") {
+      const next = tokens[i + 1];
+      return next ? next : null;
+    }
+    if (tok.startsWith("--data-dir=")) {
+      const val = tok.slice("--data-dir=".length);
+      return val ? val : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses `ConvertTo-Json` output from PowerShell `Get-CimInstance Win32_Process`.
+ * PowerShell emits a single JSON object (not an array) when exactly one process matches.
+ */
+export function parseWindowsProcessListJson(stdout: string): WindowsProcessInfo[] {
+  const trimmed = stdout.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const results: WindowsProcessInfo[] = [];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const rec = row as Record<string, unknown>;
+      const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : Number(rec.ProcessId);
+      const name = typeof rec.Name === "string" ? rec.Name : "";
+      const commandLine = typeof rec.CommandLine === "string" ? rec.CommandLine : null;
+      if (Number.isInteger(pid) && pid > 0 && name) {
+        results.push({ pid, name, commandLine });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Strictly identifies whether a Windows process belongs to `spec`:
+ * - `wscript.exe` executing this service's generated `<kind>.launcher.js`, OR
+ * - `node.exe` launched with `--data-dir` matching `path.resolve(spec.dataDir)`.
+ *
+ * Uses exact normalized path equality to avoid prefix collisions (e.g. `.vael` vs `.vael-node`)
+ * and never touches unrelated `node.exe` processes.
+ */
+export function matchWindowsManagedProcess(
+  proc: WindowsProcessInfo,
+  spec: ManagedServiceSpec,
+): boolean {
+  if (!proc.commandLine || proc.pid === process.pid) return false;
+  const lowerName = proc.name.trim().toLowerCase();
+
+  if (lowerName === "wscript.exe") {
+    const targetLauncher = normalizeWinPath(windowsTaskLauncherFilePath(spec));
+    const tokens = splitWindowsCommandLine(proc.commandLine);
+    return tokens.some((tok) => normalizeWinPath(tok) === targetLauncher);
+  }
+
+  if (lowerName === "node.exe") {
+    const dataDirArg = extractDataDirArg(proc.commandLine);
+    if (!dataDirArg) return false;
+    return normalizeWinPath(dataDirArg) === normalizeWinPath(path.resolve(spec.dataDir));
+  }
+
+  return false;
+}
+
+async function defaultFindOrphanWindowsPids(spec: ManagedServiceSpec): Promise<number[]> {
+  if ((spec.platform ?? process.platform) !== "win32") return [];
+  const psScript =
+    "Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='wscript.exe'\" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress";
+  try {
+    const { stdout } = await execManaged(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { platform: "win32", timeout: 5_000, maxBuffer: 2 * 1024 * 1024 },
+    );
+    const procs = parseWindowsProcessListJson(stdout);
+    return procs.filter((p) => matchWindowsManagedProcess(p, spec)).map((p) => p.pid);
+  } catch {
+    return [];
+  }
+}
+
+async function defaultProbeControlStatus(
+  spec: ManagedServiceSpec,
+): Promise<{ pid: number; appVersion?: string | null } | null> {
+  const res = await sendLocalControlCommand(spec.kind, spec.dataDir, "status", {
+    timeoutMs: 1_500,
+    platform: spec.platform ?? process.platform,
+  });
+  if (!res.reachable || !res.response.ok || !res.response.data) return null;
+  const pid = res.response.data.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+  const appVersion =
+    typeof res.response.data.appVersion === "string" ? res.response.data.appVersion : null;
+  return { pid, appVersion };
+}
+
+async function discoverManagedWindowsPids(
+  spec: ManagedServiceSpec,
+  deps?: WindowsTaskDeps,
+): Promise<{ pids: number[]; ipcPid: number | null; trackedPid: number | null }> {
+  const isAlive = deps?.isAlive ?? isProcessAlive;
+  const probeControl = deps?.probeControlStatus ?? defaultProbeControlStatus;
+  const findOrphans = deps?.findOrphanPids ?? defaultFindOrphanWindowsPids;
+
+  const pidSet = new Set<number>();
+  const trackedPid = await spec.readPid();
+  if (trackedPid && trackedPid !== process.pid && isAlive(trackedPid)) {
+    pidSet.add(trackedPid);
+  }
+
+  let ipcPid: number | null = null;
+  try {
+    const ipcStatus = await probeControl(spec);
+    if (ipcStatus && ipcStatus.pid !== process.pid && isAlive(ipcStatus.pid)) {
+      ipcPid = ipcStatus.pid;
+      pidSet.add(ipcStatus.pid);
+    }
+  } catch {
+    // Ignore IPC probe errors
+  }
+
+  try {
+    const orphanPids = await findOrphans(spec);
+    for (const pid of orphanPids) {
+      if (pid > 0 && pid !== process.pid && isAlive(pid)) {
+        pidSet.add(pid);
+      }
+    }
+  } catch {
+    // Ignore process-table scan errors
+  }
+
+  return { pids: Array.from(pidSet), ipcPid, trackedPid };
+}
+
+async function waitForPidsExit(
+  pids: readonly number[],
+  timeoutMs: number,
+  isAlive: (pid: number) => boolean,
+  sleep: (ms: number) => Promise<void>,
+  now: () => number,
+): Promise<number[]> {
+  if (pids.length === 0) return [];
+  const deadline = now() + timeoutMs;
+  let alive = pids.filter((pid) => isAlive(pid));
+  while (alive.length > 0 && now() < deadline) {
+    await sleep(100);
+    alive = alive.filter((pid) => isAlive(pid));
+  }
+  return alive;
+}
+
 async function stopWindowsTaskProcess(
   spec: ManagedServiceSpec,
   deps?: WindowsTaskDeps,
@@ -246,8 +459,17 @@ async function stopWindowsTaskProcess(
   const isAlive = deps?.isAlive ?? isProcessAlive;
   const sleep = deps?.sleep ?? defaultSleep;
   const now = deps?.now ?? Date.now;
+  const terminatePid =
+    deps?.terminatePid ??
+    ((pid: number, timeoutMs: number) =>
+      terminateProcessTree(pid, timeoutMs, {
+        platform: spec.platform ?? process.platform,
+        sleep,
+        now,
+      }));
 
-  const pidBefore = await spec.readPid();
+  const initial = await discoverManagedWindowsPids(spec, deps);
+  const trackedPids = new Set<number>(initial.pids);
   let stopped = false;
 
   // 1. Prefer graceful shutdown over Local Control IPC so the process exits cleanly with code 0
@@ -264,17 +486,12 @@ async function stopWindowsTaskProcess(
     }
   }
 
-  if (pidBefore && isAlive(pidBefore)) {
-    const deadline = now() + 5_000;
-    while (now() < deadline && isAlive(pidBefore)) {
-      await sleep(100);
-    }
-  }
+  let survivors = await waitForPidsExit(Array.from(trackedPids), 5_000, isAlive, sleep, now);
 
-  // 2. Ensure Task Scheduler marks the task ended if it's still running (or if the tracked
+  // 2. Ensure Task Scheduler marks the task ended if it's still running (or if any managed
   //    process is still alive on a non-English locale where `schtasks /Query` output is localized).
   const state = await queryWindowsTaskState(taskName, deps);
-  if (state.exists && (state.running || Boolean(pidBefore && isAlive(pidBefore)))) {
+  if (state.exists && (state.running || survivors.length > 0)) {
     try {
       await execSchtasks(["/End", "/TN", taskName]);
       stopped = true;
@@ -283,17 +500,28 @@ async function stopWindowsTaskProcess(
     }
   }
 
-  // 3. Final fallback: terminate remaining process tree if PID is still alive.
-  if (pidBefore && isAlive(pidBefore)) {
-    await terminateProcessTree(pidBefore, 2_000, {
-      platform: spec.platform ?? process.platform,
-      sleep,
-      now,
-    });
+  // 3. Re-scan for any orphaned child processes (e.g. `node.exe` left alive after `schtasks /End`
+  //    killed `wscript.exe`, or when `node.pid` was missing/stale) and force-terminate survivors.
+  const afterEnd = await discoverManagedWindowsPids(spec, deps);
+  for (const pid of afterEnd.pids) {
+    trackedPids.add(pid);
+  }
+  survivors = Array.from(trackedPids).filter((pid) => isAlive(pid));
+
+  for (const pid of survivors) {
+    await terminatePid(pid, 3_000);
     stopped = true;
   }
 
-  if (stopped) {
+  // 4. Verify all discovered managed processes have actually exited before returning.
+  const remaining = await waitForPidsExit(Array.from(trackedPids), 2_000, isAlive, sleep, now);
+  if (remaining.length > 0) {
+    throw new Error(
+      `Failed to terminate existing ${spec.kind} process (pid=${remaining.join(", ")}) before restarting. Stop the process manually and retry.`,
+    );
+  }
+
+  if (stopped || initial.trackedPid !== null) {
     await spec.clearPid();
   }
   return stopped;
@@ -328,7 +556,7 @@ export const windowsTaskBackend: ServiceBackend = {
     const resolvedDir = path.resolve(spec.dataDir);
     await mkdir(resolvedDir, { recursive: true });
 
-    // Gracefully stop any running instance before updating & running the scheduled task.
+    // Gracefully stop and verify termination of any running/orphaned instance before launching.
     await stopWindowsTaskProcess(spec, wdeps);
 
     const xmlPath = windowsTaskXmlFilePath(spec);
@@ -382,8 +610,12 @@ export const windowsTaskBackend: ServiceBackend = {
 
     await execSchtasks(["/Run", "/TN", taskName]);
 
+    const pid =
+      (await spec.readPid()) ??
+      (await (wdeps?.probeControlStatus ?? defaultProbeControlStatus)(spec))?.pid ??
+      null;
     return {
-      pid: await spec.readPid(),
+      pid,
       autostart: effectiveAutostart,
       serviceFilePath: xmlPath,
       lingerWarning,
@@ -440,18 +672,18 @@ export const windowsTaskBackend: ServiceBackend = {
     options?: { deps?: BackendRuntimeDeps },
   ): Promise<BackendStatusOutcome> {
     const wdeps = options?.deps?.windowsTaskDeps;
-    const isAlive = wdeps?.isAlive ?? isProcessAlive;
     const xmlPath = windowsTaskXmlFilePath(spec);
-    const taskName = resolveWindowsTaskName(spec);
-    const trackedPid = await spec.readPid();
-    const pidAlive = trackedPid ? isAlive(trackedPid) : false;
-    const query = await queryWindowsTaskState(taskName, wdeps);
+    const discovered = await discoverManagedWindowsPids(spec, wdeps);
+    const query = await queryWindowsTaskState(resolveWindowsTaskName(spec), wdeps);
     const fileExists = existsSync(xmlPath);
     const autostart = fileExists ? await readTaskXmlAutostart(xmlPath) : false;
 
+    const livePid = discovered.ipcPid ?? discovered.pids[0] ?? null;
+    const running = livePid !== null || query.running;
+
     return {
-      running: pidAlive || query.running,
-      pid: pidAlive ? trackedPid : null,
+      running,
+      pid: livePid,
       serviceInstalled: fileExists || query.exists,
       serviceFilePath: fileExists ? xmlPath : null,
       autostart,

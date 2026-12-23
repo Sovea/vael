@@ -75,6 +75,14 @@ export interface WindowsTaskDeps {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   stopGracefully?: (spec: ManagedServiceSpec) => Promise<boolean>;
+  /** Probes live process metadata over Local Control IPC (returns null if unreachable). */
+  probeControlStatus?: (
+    spec: ManagedServiceSpec,
+  ) => Promise<{ pid: number; appVersion?: string | null } | null>;
+  /** Discovers live orphaned Windows processes owned by this managed service spec. */
+  findOrphanPids?: (spec: ManagedServiceSpec) => Promise<number[]>;
+  /** Terminates a surviving process tree (defaults to `terminateProcessTree`). */
+  terminatePid?: (pid: number, timeoutMs: number) => Promise<void>;
 }
 
 export interface SystemdDeps {

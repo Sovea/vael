@@ -335,6 +335,8 @@ export class VaelNodeServer {
     if (method === "GET" && reqUrl.pathname === "/health") {
       sendJson(res, 200, {
         ok: true,
+        nodeId: this.descriptor.id,
+        pid: process.pid,
         appVersion: this.descriptor.appVersion ?? null,
         protocolVersion: this.descriptor.protocolVersion ?? PROTOCOL_VERSION,
         minProtocolVersion: this.descriptor.minProtocolVersion ?? 1,

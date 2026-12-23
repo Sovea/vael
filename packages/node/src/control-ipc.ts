@@ -15,6 +15,8 @@ export interface LocalControlStatusPayload {
   activeRuns?: number;
   draining?: boolean;
   mode?: string;
+  nodeId?: string;
+  appVersion?: string | null;
 }
 
 export interface LocalControlDrainPayload {
