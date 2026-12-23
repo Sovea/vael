@@ -1,16 +1,79 @@
+import crypto from "node:crypto";
+import os from "node:os";
 import type {
+  ConnectNodeInput,
+  ExchangeHubPairingCodeInput,
+  ExchangeHubPairingCodeResult,
+  HubPairingCodeRecord,
+  NodeConnectionMode,
+  NodeDescriptor,
   NodeDrainRequest,
   NodeDrainResult,
   NodeExecutor,
   NodeManagedRunSummary,
   NodeRecord,
+  UpdateNodeInput,
 } from "@vael/shared";
-import { DEFAULT_MAX_PORT_SLOTS, VaelError } from "@vael/shared";
-import { and, asc, eq, inArray } from "drizzle-orm";
-import { nodes, runs } from "../db/index.js";
+import {
+  createPrefixedId,
+  DEFAULT_MAX_PORT_SLOTS,
+  generatePairingCode,
+  normalizeNodeHttpUrl,
+  normalizePairingCode,
+  slugify,
+  VaelError,
+} from "@vael/shared";
+import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm";
+import {
+  artifacts,
+  hubPairingCodes,
+  nodeLinks,
+  nodeRepos,
+  nodes,
+  outboxCommands,
+  providerSessions,
+  runs,
+  taskRepos,
+  tasks,
+  vaelSettings,
+} from "../db/index.js";
 import { LIVE_RUN_STATUSES } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import { parseJsonArray } from "./support.js";
+
+const HUB_INSTANCE_ID_KEY = "hub_instance_id";
+const PAIR_EXCHANGE_TIMEOUT_MS = 15_000;
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function constantTimeHexEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export interface OutboundNodeLink {
+  nodeId: string;
+  endpointUrl: string;
+  outboundToken: string;
+}
+
+export interface ConnectRemoteNodeResult {
+  node: NodeRecord;
+  endpointUrl: string;
+  outboundToken: string;
+}
+
+export interface UnpairNodeResult {
+  nodeId: string;
+  connectionMode: NodeConnectionMode;
+  endpointUrl: string | null;
+  outboundToken: string | null;
+  hardDeleted: boolean;
+}
 
 export class NodeRegistry extends ControlPlaneService {
   private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -21,6 +84,39 @@ export class NodeRegistry extends ControlPlaneService {
       clearTimeout(timer);
     }
     this.reattachGraceTimers.clear();
+  }
+
+  getOrCreateHubId(): string {
+    const existing = this.ctx.db
+      .select()
+      .from(vaelSettings)
+      .where(eq(vaelSettings.key, HUB_INSTANCE_ID_KEY))
+      .get();
+    if (existing?.valueJson) {
+      try {
+        const parsed = JSON.parse(existing.valueJson) as unknown;
+        if (typeof parsed === "string" && parsed.trim()) {
+          return parsed.trim();
+        }
+      } catch {
+        // Fall through to regenerate
+      }
+    }
+    const generated = `hub_${crypto.randomBytes(12).toString("hex")}`;
+    const now = Date.now();
+    this.ctx.db
+      .insert(vaelSettings)
+      .values({
+        key: HUB_INSTANCE_ID_KEY,
+        valueJson: JSON.stringify(generated),
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: vaelSettings.key,
+        set: { valueJson: JSON.stringify(generated), updatedAt: now },
+      })
+      .run();
+    return generated;
   }
 
   scheduleNodeReattachGrace(nodeId: string, reason: string): void {
@@ -63,7 +159,13 @@ export class NodeRegistry extends ControlPlaneService {
 
   registerNodeExecutor(
     executor: NodeExecutor,
-    options?: { draining?: boolean; activeRuns?: NodeManagedRunSummary[] },
+    options?: {
+      draining?: boolean;
+      activeRuns?: NodeManagedRunSummary[];
+      connectionMode?: NodeConnectionMode;
+      endpointUrl?: string | null;
+      preserveHubMetadata?: boolean;
+    },
   ): NodeRecord {
     const desc = executor.descriptor;
     const now = Date.now();
@@ -73,16 +175,30 @@ export class NodeRegistry extends ControlPlaneService {
 
     this.ctx.uow.run(() => {
       const existing = this.ctx.db.select().from(nodes).where(eq(nodes.id, desc.id)).get();
+      const resolvedMode: NodeConnectionMode =
+        desc.transport === "in_process"
+          ? "in_process"
+          : (options?.connectionMode ??
+            (existing?.connectionMode as NodeConnectionMode | undefined) ??
+            "node_outbound");
+      const resolvedEndpointUrl =
+        options?.endpointUrl !== undefined ? options.endpointUrl : (existing?.endpointUrl ?? null);
+
       if (existing) {
+        const keepHubMeta = Boolean(options?.preserveHubMetadata && existing.removedAt === null);
         this.ctx.db
           .update(nodes)
           .set({
-            name: desc.name,
+            name: keepHubMeta ? existing.name : this.resolveUniqueNodeName(desc.name, desc.id),
             transport: desc.transport,
+            connectionMode: resolvedMode,
+            endpointUrl: resolvedEndpointUrl,
+            lastError: null,
+            removedAt: null,
             os: desc.os,
             arch: desc.arch,
-            sshHost: desc.sshHost,
-            tagsJson: JSON.stringify(desc.tags),
+            sshHost: keepHubMeta ? existing.sshHost : desc.sshHost,
+            tagsJson: keepHubMeta ? existing.tagsJson : JSON.stringify(desc.tags),
             agentsJson: JSON.stringify(desc.agents),
             maxConcurrency: desc.maxConcurrency,
             status: nextStatus,
@@ -92,12 +208,17 @@ export class NodeRegistry extends ControlPlaneService {
           .where(eq(nodes.id, desc.id))
           .run();
       } else {
+        const uniqueName = this.resolveUniqueNodeName(desc.name, desc.id);
         this.ctx.db
           .insert(nodes)
           .values({
             id: desc.id,
-            name: desc.name,
+            name: uniqueName,
             transport: desc.transport,
+            connectionMode: resolvedMode,
+            endpointUrl: resolvedEndpointUrl,
+            lastError: null,
+            removedAt: null,
             os: desc.os,
             arch: desc.arch,
             sshHost: desc.sshHost,
@@ -128,6 +249,625 @@ export class NodeRegistry extends ControlPlaneService {
     });
 
     return this.getNode(desc.id);
+  }
+
+  /**
+   * Server-initiated pairing (T3-style): dials `<url>/pair/exchange` on a listening `vael-node`,
+   * exchanges the one-time pairing code for a per-node token, and persists the link atomically.
+   */
+  async connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {
+    let endpointUrl: string;
+    try {
+      endpointUrl = normalizeNodeHttpUrl(input.url);
+    } catch (err) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        err instanceof Error ? err.message : "Invalid machine URL",
+      );
+    }
+
+    const normalizedCode = normalizePairingCode(input.pairingCode);
+    if (!normalizedCode) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Pairing code must be 12 characters (for example ABCD-EFGH-JKLM).",
+      );
+    }
+
+    const hubId = this.getOrCreateHubId();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PAIR_EXCHANGE_TIMEOUT_MS);
+    timer.unref();
+
+    let res: Response;
+    try {
+      res = await fetch(`${endpointUrl}/pair/exchange`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          pairingCode: normalizedCode,
+          hubId,
+          hubLabel: os.hostname(),
+        }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.name === "AbortError"
+          ? `timed out after ${PAIR_EXCHANGE_TIMEOUT_MS / 1000}s`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `Could not reach machine at ${endpointUrl} (${detail}). Verify 'vael node serve' is running and reachable from this hub.`,
+        { endpointUrl },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      nodeId?: string;
+      descriptor?: NodeDescriptor;
+      nodeToken?: string;
+      error?: { code?: string; message?: string };
+    };
+
+    if (!res.ok) {
+      const msg = payload.error?.message ?? `Machine rejected pairing (HTTP ${res.status})`;
+      if (res.status === 401) {
+        throw new VaelError("UNAUTHORIZED", msg, { endpointUrl, status: res.status });
+      }
+      if (res.status === 409) {
+        throw new VaelError("CONFLICT", msg, { endpointUrl, status: res.status });
+      }
+      throw new VaelError("VALIDATION_ERROR", msg, { endpointUrl, status: res.status });
+    }
+
+    if (!payload.nodeId || !payload.descriptor || !payload.nodeToken) {
+      throw new VaelError(
+        "INTERNAL_ERROR",
+        `Machine at ${endpointUrl} returned an incomplete pairing response`,
+      );
+    }
+
+    const desc = payload.descriptor;
+    const nodeId = payload.nodeId;
+    const outboundToken = payload.nodeToken;
+    const desiredName = input.name?.trim() || desc.name || nodeId;
+    const desiredTags =
+      input.tags && input.tags.length > 0 ? input.tags : desc.tags.length > 0 ? desc.tags : [];
+    const desiredSshHost = input.sshHost !== undefined ? input.sshHost : desc.sshHost;
+    const now = Date.now();
+
+    this.ctx.uow.run(() => {
+      const existing = this.ctx.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+      const uniqueName = input.name?.trim()
+        ? this.assertOrUseExplicitNodeName(desiredName, nodeId)
+        : this.resolveUniqueNodeName(desiredName, nodeId);
+
+      if (existing) {
+        this.ctx.db
+          .update(nodes)
+          .set({
+            name: uniqueName,
+            transport: "ws",
+            connectionMode: "hub_outbound",
+            endpointUrl,
+            lastError: null,
+            removedAt: null,
+            os: desc.os,
+            arch: desc.arch,
+            sshHost: desiredSshHost ?? null,
+            tagsJson: JSON.stringify(desiredTags),
+            agentsJson: JSON.stringify(desc.agents),
+            maxConcurrency: desc.maxConcurrency,
+            status: "offline",
+            updatedAt: now,
+          })
+          .where(eq(nodes.id, nodeId))
+          .run();
+      } else {
+        this.ctx.db
+          .insert(nodes)
+          .values({
+            id: nodeId,
+            name: uniqueName,
+            transport: "ws",
+            connectionMode: "hub_outbound",
+            endpointUrl,
+            lastError: null,
+            removedAt: null,
+            os: desc.os,
+            arch: desc.arch,
+            sshHost: desiredSshHost ?? null,
+            tagsJson: JSON.stringify(desiredTags),
+            agentsJson: JSON.stringify(desc.agents),
+            maxConcurrency: desc.maxConcurrency,
+            status: "offline",
+            lastHeartbeatAt: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      }
+
+      this.ctx.db
+        .insert(nodeLinks)
+        .values({
+          nodeId,
+          endpointUrl,
+          outboundToken,
+          inboundTokenHash: null,
+          pairedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: nodeLinks.nodeId,
+          set: {
+            endpointUrl,
+            outboundToken,
+            inboundTokenHash: null,
+            pairedAt: now,
+            updatedAt: now,
+          },
+        })
+        .run();
+
+      const insertSlot = this.ctx.sqlite.prepare(
+        `INSERT OR IGNORE INTO port_slots (node_id, slot_id, task_id, leased_at) VALUES (?, ?, NULL, NULL)`,
+      );
+      for (let slot = 1; slot <= DEFAULT_MAX_PORT_SLOTS; slot += 1) {
+        insertSlot.run(nodeId, slot);
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId,
+        type: "node.paired",
+        payload: { nodeId, name: uniqueName, connectionMode: "hub_outbound", endpointUrl },
+        now,
+      });
+    });
+
+    return {
+      node: this.getNode(nodeId),
+      endpointUrl,
+      outboundToken,
+    };
+  }
+
+  updateNode(
+    nodeId: string,
+    input: UpdateNodeInput,
+  ): { node: NodeRecord; endpointChanged: boolean } {
+    const now = Date.now();
+    let endpointChanged = false;
+
+    this.ctx.uow.run(() => {
+      const existing = this.ctx.db
+        .select()
+        .from(nodes)
+        .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+        .get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+      }
+
+      let nextEndpoint = existing.endpointUrl;
+      if (input.endpointUrl !== undefined) {
+        if (existing.connectionMode !== "hub_outbound") {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            "Only direct-link (hub_outbound) machines have a configurable endpoint URL",
+          );
+        }
+        try {
+          nextEndpoint = normalizeNodeHttpUrl(input.endpointUrl);
+        } catch (err) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            err instanceof Error ? err.message : "Invalid endpoint URL",
+          );
+        }
+        endpointChanged = nextEndpoint !== existing.endpointUrl;
+      }
+
+      const nextName =
+        input.name !== undefined
+          ? this.assertOrUseExplicitNodeName(input.name.trim(), nodeId)
+          : existing.name;
+      const nextTagsJson =
+        input.tags !== undefined ? JSON.stringify(input.tags) : existing.tagsJson;
+      const nextSshHost = input.sshHost !== undefined ? input.sshHost : existing.sshHost;
+
+      this.ctx.db
+        .update(nodes)
+        .set({
+          name: nextName,
+          tagsJson: nextTagsJson,
+          sshHost: nextSshHost,
+          endpointUrl: nextEndpoint,
+          ...(endpointChanged ? { lastError: null } : {}),
+          updatedAt: now,
+        })
+        .where(eq(nodes.id, nodeId))
+        .run();
+
+      if (endpointChanged && nextEndpoint) {
+        this.ctx.db
+          .update(nodeLinks)
+          .set({ endpointUrl: nextEndpoint, updatedAt: now })
+          .where(eq(nodeLinks.nodeId, nodeId))
+          .run();
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId,
+        type: "node.updated",
+        payload: { nodeId, name: nextName },
+        now,
+      });
+    });
+
+    return { node: this.getNode(nodeId), endpointChanged };
+  }
+
+  /**
+   * Unpairs and removes a remote machine from the hub. Credentials are always revoked immediately;
+   * if historical runs still reference the node, the row is soft-removed so task history remains intact.
+   */
+  unpairNode(nodeId: string): UnpairNodeResult {
+    const now = Date.now();
+    let result: UnpairNodeResult | null = null;
+
+    this.ctx.uow.run((tx) => {
+      const existing = this.ctx.db
+        .select()
+        .from(nodes)
+        .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+        .get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+      }
+      if (existing.transport === "in_process" || existing.connectionMode === "in_process") {
+        throw new VaelError("VALIDATION_ERROR", "The built-in local host cannot be removed");
+      }
+
+      const activeRuns = this.ctx.db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
+        .all();
+      if (activeRuns.length > 0) {
+        throw new VaelError(
+          "CONFLICT",
+          `Machine '${existing.name}' still has ${activeRuns.length} active run(s). Drain or finish them before unpairing.`,
+          { nodeId, activeRuns: activeRuns.length },
+        );
+      }
+
+      const link = this.ctx.db.select().from(nodeLinks).where(eq(nodeLinks.nodeId, nodeId)).get();
+
+      // Clear preferred node references on tasks and delete credentials/outbox/repo mappings
+      this.ctx.db
+        .update(tasks)
+        .set({ preferredNodeId: null })
+        .where(eq(tasks.preferredNodeId, nodeId))
+        .run();
+      this.ctx.db.delete(nodeLinks).where(eq(nodeLinks.nodeId, nodeId)).run();
+      this.ctx.db.delete(nodeRepos).where(eq(nodeRepos.nodeId, nodeId)).run();
+      this.ctx.db.delete(outboxCommands).where(eq(outboxCommands.nodeId, nodeId)).run();
+
+      const hasHistory = Boolean(
+        this.ctx.db.select({ id: runs.id }).from(runs).where(eq(runs.nodeId, nodeId)).get() ||
+          this.ctx.db
+            .select({ id: taskRepos.id })
+            .from(taskRepos)
+            .where(eq(taskRepos.nodeId, nodeId))
+            .get() ||
+          this.ctx.db
+            .select({ id: providerSessions.id })
+            .from(providerSessions)
+            .where(eq(providerSessions.nodeId, nodeId))
+            .get() ||
+          this.ctx.db
+            .select({ id: artifacts.id })
+            .from(artifacts)
+            .where(eq(artifacts.nodeId, nodeId))
+            .get(),
+      );
+
+      if (hasHistory) {
+        // Soft-remove so FK provenance stays valid while freeing the original unique name
+        const retiredName = `${existing.name} (removed ${now.toString(36)})`;
+        this.ctx.db
+          .update(nodes)
+          .set({
+            name: retiredName,
+            status: "offline",
+            endpointUrl: null,
+            lastError: null,
+            removedAt: now,
+            updatedAt: now,
+          })
+          .where(eq(nodes.id, nodeId))
+          .run();
+      } else {
+        this.ctx.db.delete(nodes).where(eq(nodes.id, nodeId)).run();
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId: hasHistory ? nodeId : null,
+        type: "node.removed",
+        payload: { nodeId, name: existing.name },
+        now,
+      });
+
+      tx.afterCommit(() => {
+        this.clearNodeReattachGrace(nodeId);
+        this.ctx.executors.delete(nodeId);
+      });
+
+      result = {
+        nodeId,
+        connectionMode: existing.connectionMode as NodeConnectionMode,
+        endpointUrl: link?.endpointUrl ?? existing.endpointUrl ?? null,
+        outboundToken: link?.outboundToken ?? null,
+        hardDeleted: !hasHistory,
+      };
+    });
+
+    if (!result) {
+      throw new VaelError("INTERNAL_ERROR", "Failed to unpair node");
+    }
+    return result;
+  }
+
+  /**
+   * Issues a short-lived, single-use Hub pairing code for NAT-traversing `vael node join --code`.
+   */
+  issueHubPairingCode(ttlSeconds = 600): HubPairingCodeRecord {
+    const now = Date.now();
+    const clampedTtl = Math.max(60, Math.min(3600, Math.floor(ttlSeconds)));
+    const expiresAt = now + clampedTtl * 1000;
+    const id = createPrefixedId("pair");
+    const code = generatePairingCode();
+    const codeHash = sha256Hex(code);
+
+    this.ctx.uow.run(() => {
+      // Prune expired codes to keep table tidy
+      this.ctx.db.delete(hubPairingCodes).where(lt(hubPairingCodes.expiresAt, now)).run();
+      this.ctx.db
+        .insert(hubPairingCodes)
+        .values({
+          id,
+          codeHash,
+          expiresAt,
+          usedAt: null,
+          createdAt: now,
+        })
+        .run();
+    });
+
+    return { id, code, expiresAt, createdAt: now };
+  }
+
+  /**
+   * Consumes a single-use Hub pairing code and issues a scoped per-node bearer token for `/ws/node`.
+   */
+  exchangeHubPairingCode(input: ExchangeHubPairingCodeInput): ExchangeHubPairingCodeResult {
+    const normalizedCode = normalizePairingCode(input.pairingCode);
+    if (!normalizedCode) {
+      throw new VaelError("UNAUTHORIZED", "Invalid pairing code format");
+    }
+
+    const codeHash = sha256Hex(normalizedCode);
+    const now = Date.now();
+    const nodeToken = `vnt_${crypto.randomBytes(32).toString("hex")}`;
+    const inboundTokenHash = sha256Hex(nodeToken);
+    const desiredName = input.name?.trim() || "remote-node";
+    const resolvedNodeId = input.nodeId?.trim() || `node_${slugify(desiredName)}`;
+
+    this.ctx.uow.run(() => {
+      const codeRow = this.ctx.db
+        .select()
+        .from(hubPairingCodes)
+        .where(eq(hubPairingCodes.codeHash, codeHash))
+        .get();
+
+      if (!codeRow || codeRow.usedAt !== null || codeRow.expiresAt <= now) {
+        throw new VaelError(
+          "UNAUTHORIZED",
+          "Pairing code is invalid or expired. Generate a new code from Vael Hub Machines settings.",
+        );
+      }
+
+      const markUsed = this.ctx.db
+        .update(hubPairingCodes)
+        .set({ usedAt: now })
+        .where(and(eq(hubPairingCodes.id, codeRow.id), isNull(hubPairingCodes.usedAt)))
+        .run();
+      if (markUsed.changes !== 1) {
+        throw new VaelError("UNAUTHORIZED", "Pairing code has already been used");
+      }
+
+      const existing = this.ctx.db.select().from(nodes).where(eq(nodes.id, resolvedNodeId)).get();
+      if (!existing) {
+        const uniqueName = this.resolveUniqueNodeName(desiredName, resolvedNodeId);
+        this.ctx.db
+          .insert(nodes)
+          .values({
+            id: resolvedNodeId,
+            name: uniqueName,
+            transport: "ws",
+            connectionMode: "node_outbound",
+            endpointUrl: null,
+            lastError: null,
+            removedAt: null,
+            os: "unknown",
+            arch: "unknown",
+            sshHost: null,
+            tagsJson: "[]",
+            agentsJson: "[]",
+            maxConcurrency: 6,
+            status: "offline",
+            lastHeartbeatAt: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+      } else {
+        this.ctx.db
+          .update(nodes)
+          .set({
+            connectionMode: "node_outbound",
+            removedAt: null,
+            lastError: null,
+            updatedAt: now,
+          })
+          .where(eq(nodes.id, resolvedNodeId))
+          .run();
+      }
+
+      this.ctx.db
+        .insert(nodeLinks)
+        .values({
+          nodeId: resolvedNodeId,
+          endpointUrl: null,
+          outboundToken: null,
+          inboundTokenHash,
+          pairedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: nodeLinks.nodeId,
+          set: {
+            endpointUrl: null,
+            outboundToken: null,
+            inboundTokenHash,
+            pairedAt: now,
+            updatedAt: now,
+          },
+        })
+        .run();
+
+      const insertSlot = this.ctx.sqlite.prepare(
+        `INSERT OR IGNORE INTO port_slots (node_id, slot_id, task_id, leased_at) VALUES (?, ?, NULL, NULL)`,
+      );
+      for (let slot = 1; slot <= DEFAULT_MAX_PORT_SLOTS; slot += 1) {
+        insertSlot.run(resolvedNodeId, slot);
+      }
+
+      this.ctx.insertEventInTx({
+        nodeId: resolvedNodeId,
+        type: "node.paired",
+        payload: { nodeId: resolvedNodeId, connectionMode: "node_outbound" },
+        now,
+      });
+    });
+
+    return {
+      nodeId: resolvedNodeId,
+      nodeToken,
+      hubWsPath: "/ws/node",
+    };
+  }
+
+  /**
+   * Verifies a per-node inbound bearer token on `/ws/node`. Returns the bound `nodeId` or `null`.
+   */
+  authenticateInboundNodeToken(token: string | null | undefined): string | null {
+    const trimmed = token?.trim();
+    if (!trimmed) return null;
+    const candidateHash = sha256Hex(trimmed);
+    const link = this.ctx.db
+      .select({
+        nodeId: nodeLinks.nodeId,
+        inboundTokenHash: nodeLinks.inboundTokenHash,
+        removedAt: nodes.removedAt,
+      })
+      .from(nodeLinks)
+      .innerJoin(nodes, eq(nodeLinks.nodeId, nodes.id))
+      .where(and(eq(nodeLinks.inboundTokenHash, candidateHash), isNull(nodes.removedAt)))
+      .get();
+    if (!link?.inboundTokenHash) return null;
+    if (!constantTimeHexEquals(candidateHash, link.inboundTokenHash)) return null;
+    return link.nodeId;
+  }
+
+  listOutboundNodeLinks(): OutboundNodeLink[] {
+    const rows = this.ctx.db
+      .select({
+        nodeId: nodeLinks.nodeId,
+        endpointUrl: nodeLinks.endpointUrl,
+        outboundToken: nodeLinks.outboundToken,
+      })
+      .from(nodeLinks)
+      .innerJoin(nodes, eq(nodeLinks.nodeId, nodes.id))
+      .where(and(eq(nodes.connectionMode, "hub_outbound"), isNull(nodes.removedAt)))
+      .all();
+
+    return rows
+      .filter((r): r is { nodeId: string; endpointUrl: string; outboundToken: string } =>
+        Boolean(r.endpointUrl && r.outboundToken),
+      )
+      .map((r) => ({
+        nodeId: r.nodeId,
+        endpointUrl: r.endpointUrl,
+        outboundToken: r.outboundToken,
+      }));
+  }
+
+  getOutboundNodeLink(nodeId: string): OutboundNodeLink | null {
+    const row = this.ctx.db
+      .select({
+        nodeId: nodeLinks.nodeId,
+        endpointUrl: nodeLinks.endpointUrl,
+        outboundToken: nodeLinks.outboundToken,
+      })
+      .from(nodeLinks)
+      .innerJoin(nodes, eq(nodeLinks.nodeId, nodes.id))
+      .where(
+        and(
+          eq(nodeLinks.nodeId, nodeId),
+          eq(nodes.connectionMode, "hub_outbound"),
+          isNull(nodes.removedAt),
+        ),
+      )
+      .get();
+    if (!row?.endpointUrl || !row.outboundToken) return null;
+    return {
+      nodeId: row.nodeId,
+      endpointUrl: row.endpointUrl,
+      outboundToken: row.outboundToken,
+    };
+  }
+
+  setNodeLastError(nodeId: string, errorMessage: string | null): void {
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      const existing = this.ctx.db
+        .select({ id: nodes.id, lastError: nodes.lastError })
+        .from(nodes)
+        .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+        .get();
+      if (!existing || existing.lastError === errorMessage) return;
+      this.ctx.db
+        .update(nodes)
+        .set({ lastError: errorMessage, updatedAt: now })
+        .where(eq(nodes.id, nodeId))
+        .run();
+      this.ctx.insertEventInTx({
+        nodeId,
+        type: "node.updated",
+        payload: { nodeId, lastError: errorMessage },
+        now,
+      });
+    });
   }
 
   setNodeDraining(nodeId: string): NodeRecord {
@@ -221,7 +961,11 @@ export class NodeRegistry extends ControlPlaneService {
   }
 
   getNode(nodeId: string): NodeRecord {
-    const row = this.ctx.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+    const row = this.ctx.db
+      .select()
+      .from(nodes)
+      .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+      .get();
     if (!row) {
       throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
     }
@@ -232,6 +976,7 @@ export class NodeRegistry extends ControlPlaneService {
     return this.ctx.db
       .select()
       .from(nodes)
+      .where(isNull(nodes.removedAt))
       .orderBy(asc(nodes.createdAt))
       .all()
       .map((r) => this.mapNodeRow(r));
@@ -239,7 +984,11 @@ export class NodeRegistry extends ControlPlaneService {
 
   getOnlineExecutor(nodeId: string): NodeExecutor {
     const executor = this.ctx.executors.get(nodeId);
-    const node = this.ctx.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+    const node = this.ctx.db
+      .select()
+      .from(nodes)
+      .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+      .get();
     if (!executor || !node || node.status !== "online") {
       throw new VaelError("NODE_OFFLINE", `Node '${nodeId}' is offline or unavailable`, {
         nodeId,
@@ -257,15 +1006,51 @@ export class NodeRegistry extends ControlPlaneService {
       const local = this.ctx.db
         .select()
         .from(nodes)
-        .where(eq(nodes.id, this.ctx.localNodeId))
+        .where(and(eq(nodes.id, this.ctx.localNodeId), isNull(nodes.removedAt)))
         .get();
       if (local && local.status === "online") return this.ctx.localNodeId;
     }
-    const online = this.ctx.db.select().from(nodes).where(eq(nodes.status, "online")).get();
+    const online = this.ctx.db
+      .select()
+      .from(nodes)
+      .where(and(eq(nodes.status, "online"), isNull(nodes.removedAt)))
+      .get();
     if (!online || !this.ctx.executors.has(online.id)) {
       throw new VaelError("NODE_OFFLINE", "No online execution node available");
     }
     return online.id;
+  }
+
+  private resolveUniqueNodeName(baseName: string, excludeNodeId: string): string {
+    const trimmed = baseName.trim() || excludeNodeId;
+    const conflict = this.ctx.db
+      .select({ id: nodes.id })
+      .from(nodes)
+      .where(eq(nodes.name, trimmed))
+      .get();
+    if (!conflict || conflict.id === excludeNodeId) return trimmed;
+    for (let suffix = 2; suffix <= 99; suffix += 1) {
+      const candidate = `${trimmed}-${suffix}`;
+      const taken = this.ctx.db
+        .select({ id: nodes.id })
+        .from(nodes)
+        .where(eq(nodes.name, candidate))
+        .get();
+      if (!taken || taken.id === excludeNodeId) return candidate;
+    }
+    return `${trimmed}-${excludeNodeId.slice(-4)}`;
+  }
+
+  private assertOrUseExplicitNodeName(name: string, excludeNodeId: string): string {
+    const conflict = this.ctx.db
+      .select({ id: nodes.id })
+      .from(nodes)
+      .where(eq(nodes.name, name))
+      .get();
+    if (conflict && conflict.id !== excludeNodeId) {
+      throw new VaelError("CONFLICT", `A machine named '${name}' already exists`, { name });
+    }
+    return name;
   }
 
   private mapNodeRow(row: typeof nodes.$inferSelect): NodeRecord {
@@ -273,6 +1058,9 @@ export class NodeRegistry extends ControlPlaneService {
       id: row.id,
       name: row.name,
       transport: row.transport as NodeRecord["transport"],
+      connectionMode: (row.connectionMode as NodeConnectionMode) || "in_process",
+      endpointUrl: row.endpointUrl ?? null,
+      lastError: row.lastError ?? null,
       os: row.os,
       arch: row.arch,
       sshHost: row.sshHost,

@@ -593,8 +593,73 @@ export const NodeExecuteRunRequestSchema = z.object({
   commandOverride: z.string().nullable().optional(),
   argsOverride: z.array(z.string()).nullable().optional(),
   mcpServers: z.array(NodeMcpServerSpecSchema).default([]),
+  /**
+   * When true, remote execution nodes provision their own local `vael-mcp` stdio bridge
+   * tunneled back to the hub over the node WebSocket so MCP calls and attachment fetches work
+   * even when the hub is bound to loopback or behind NAT.
+   */
+  enableVaelMcp: z.boolean().optional(),
 });
 export type NodeExecuteRunRequest = z.infer<typeof NodeExecuteRunRequestSchema>;
+
+export const ConnectNodeInputSchema = z.object({
+  url: z.string().min(1),
+  pairingCode: z.string().min(1),
+  name: z.string().trim().min(1).max(80).optional(),
+  tags: z.array(z.string().trim().min(1)).optional(),
+  sshHost: z.string().trim().nullable().optional(),
+});
+export type ConnectNodeInput = z.infer<typeof ConnectNodeInputSchema>;
+
+export const UpdateNodeInputSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  tags: z.array(z.string().trim().min(1)).optional(),
+  sshHost: z.string().trim().nullable().optional(),
+  endpointUrl: z.string().trim().min(1).optional(),
+});
+export type UpdateNodeInput = z.infer<typeof UpdateNodeInputSchema>;
+
+export const CreateHubPairingCodeInputSchema = z.object({
+  ttlSeconds: z.number().int().min(60).max(3600).default(600),
+});
+export type CreateHubPairingCodeInput = z.infer<typeof CreateHubPairingCodeInputSchema>;
+
+export const ExchangeHubPairingCodeInputSchema = z.object({
+  pairingCode: z.string().min(1),
+  nodeId: z.string().trim().min(1).optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+});
+export type ExchangeHubPairingCodeInput = z.infer<typeof ExchangeHubPairingCodeInputSchema>;
+
+export const ExchangeHubPairingCodeResultSchema = z.object({
+  nodeId: z.string(),
+  nodeToken: z.string(),
+  hubWsPath: z.string(),
+});
+export type ExchangeHubPairingCodeResult = z.infer<typeof ExchangeHubPairingCodeResultSchema>;
+
+export const NodePairExchangeRequestSchema = z.object({
+  pairingCode: z.string().min(1),
+  hubId: z.string().min(1),
+  hubLabel: z.string().optional(),
+});
+export type NodePairExchangeRequest = z.infer<typeof NodePairExchangeRequestSchema>;
+
+export const NodeMcpProxyRequestSchema = z.object({
+  method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
+  path: z.string().startsWith("/api/mcp/"),
+  authorization: z.string().min(1),
+  contentType: z.string().optional(),
+  bodyText: z.string().optional(),
+});
+export type NodeMcpProxyRequest = z.infer<typeof NodeMcpProxyRequestSchema>;
+
+export const NodeMcpProxyResponseSchema = z.object({
+  status: z.number().int(),
+  contentType: z.string().optional(),
+  bodyBase64: z.string(),
+});
+export type NodeMcpProxyResponse = z.infer<typeof NodeMcpProxyResponseSchema>;
 
 export const NodeGetRepoDiffRequestSchema = z.object({
   mountId: z.string(),

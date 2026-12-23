@@ -1,0 +1,502 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import {
+  buildPairingUri,
+  DEFAULT_NODE_LISTEN_PORT,
+  DEFAULT_PAIRING_TTL_MS,
+  generatePairingCode,
+  type NodeDescriptor,
+  type NodeDrainResult,
+  type NodeManagedRunSummary,
+  NodePairExchangeRequestSchema,
+  normalizePairingCode,
+  PROTOCOL_VERSION,
+} from "@vael/shared";
+import { WebSocketServer } from "ws";
+import type { LocalInProcessNode } from "./local-node.js";
+import { NodeRpcSession, type NodeRpcSessionOptions } from "./node-rpc-session.js";
+
+const MAX_PAIRING_ATTEMPTS = 5;
+const MAX_JSON_BODY_BYTES = 64 * 1024;
+
+export interface NodePairingState {
+  hubId: string;
+  hubLabel: string | null;
+  tokenHash: string;
+  pairedAt: number;
+}
+
+export interface ActivePairingCode {
+  code: string;
+  codeHash: string;
+  expiresAt: number;
+  rebind: boolean;
+  failedAttempts: number;
+}
+
+export interface IssuedNodePairingCode {
+  code: string;
+  expiresAt: number;
+  url: string;
+  pairingUri: string;
+  rebind: boolean;
+}
+
+export interface VaelNodeServerOptions extends NodeRpcSessionOptions {
+  host?: string;
+  port?: number;
+  advertiseUrl?: string;
+  initialPairing?: NodePairingState | null;
+  controlToken?: string;
+  onPaired?: (pairing: NodePairingState) => Promise<void> | void;
+  onUnpaired?: () => Promise<void> | void;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function constantTimeHexEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function parseBearerToken(header: string | undefined): string | null {
+  if (!header) return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || null;
+}
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function detectAdvertiseHost(boundHost: string): string {
+  if (boundHost !== "0.0.0.0" && boundHost !== "::") {
+    return boundHost;
+  }
+  const nets = os.networkInterfaces();
+  // Prefer Tailscale CGNAT address (100.64.0.0/10) if present, then private LAN IPv4
+  let lanFallback: string | null = null;
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.internal || info.family !== "IPv4") continue;
+      const parts = info.address.split(".").map(Number);
+      const a = parts[0] ?? 0;
+      const b = parts[1] ?? 0;
+      if (a === 100 && b >= 64 && b <= 127) {
+        return info.address;
+      }
+      if (!lanFallback) {
+        lanFallback = info.address;
+      }
+    }
+  }
+  return lanFallback ?? "127.0.0.1";
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as unknown;
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": String(Buffer.byteLength(payload)),
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+/**
+ * Lightweight listening execution node (`vael node serve`).
+ * Exposes a pairing code exchange endpoint and an authenticated `/ws/node` WebSocket endpoint
+ * so a Vael Hub can initiate and maintain the connection directly from the Hub UI/CLI.
+ *
+ * Strictly SQLite-free: persists only minimal pairing metadata via `onPaired` / `onUnpaired`.
+ */
+export class VaelNodeServer {
+  readonly session: NodeRpcSession;
+  readonly localNode: LocalInProcessNode;
+  readonly descriptor: NodeDescriptor;
+  readonly controlToken: string;
+
+  private readonly host: string;
+  private readonly port: number;
+  private readonly configuredAdvertiseUrl?: string;
+  private readonly onPaired?: (pairing: NodePairingState) => Promise<void> | void;
+  private readonly onUnpaired?: () => Promise<void> | void;
+
+  private httpServer: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private boundHost = "127.0.0.1";
+  private boundPort = 0;
+  private pairing: NodePairingState | null;
+  private activePairingCode: ActivePairingCode | null = null;
+
+  constructor(options: VaelNodeServerOptions) {
+    this.session = new NodeRpcSession(options);
+    this.localNode = this.session.localNode;
+    this.descriptor = this.session.descriptor;
+    this.host = options.host ?? "0.0.0.0";
+    this.port = options.port ?? DEFAULT_NODE_LISTEN_PORT;
+    this.configuredAdvertiseUrl = options.advertiseUrl;
+    this.pairing = options.initialPairing ?? null;
+    this.controlToken =
+      options.controlToken?.trim() || `vnc_${crypto.randomBytes(24).toString("hex")}`;
+    this.onPaired = options.onPaired;
+    this.onUnpaired = options.onUnpaired;
+  }
+
+  getPairingState(): NodePairingState | null {
+    return this.pairing ? { ...this.pairing } : null;
+  }
+
+  isConnected(): boolean {
+    return this.session.isConnected();
+  }
+
+  isDraining(): boolean {
+    return this.session.isDraining();
+  }
+
+  getActiveRunCount(): number {
+    return this.session.getActiveRunCount();
+  }
+
+  getManagedRunSummaries(): NodeManagedRunSummary[] {
+    return this.session.getManagedRunSummaries();
+  }
+
+  requestDrain(exitWhenIdle = false): NodeDrainResult {
+    return this.session.requestDrain(exitWhenIdle);
+  }
+
+  getAdvertiseUrl(): string {
+    if (this.configuredAdvertiseUrl?.trim()) {
+      return this.configuredAdvertiseUrl.trim().replace(/\/+$/, "");
+    }
+    const host = detectAdvertiseHost(this.boundHost);
+    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return `http://${formattedHost}:${this.boundPort}`;
+  }
+
+  /**
+   * Issues a new single-use pairing code (replacing any previous code).
+   */
+  issuePairingCode(options?: {
+    ttlMs?: number;
+    rebind?: boolean;
+    advertiseUrl?: string;
+  }): IssuedNodePairingCode {
+    const ttlMs = Math.max(30_000, Math.min(3_600_000, options?.ttlMs ?? DEFAULT_PAIRING_TTL_MS));
+    const code = generatePairingCode();
+    const expiresAt = Date.now() + ttlMs;
+    const rebind = Boolean(options?.rebind);
+    this.activePairingCode = {
+      code,
+      codeHash: sha256Hex(code),
+      expiresAt,
+      rebind,
+      failedAttempts: 0,
+    };
+    const url = (options?.advertiseUrl?.trim() || this.getAdvertiseUrl()).replace(/\/+$/, "");
+    return {
+      code,
+      expiresAt,
+      url,
+      pairingUri: buildPairingUri(url, code),
+      rebind,
+    };
+  }
+
+  async start(): Promise<{
+    host: string;
+    port: number;
+    url: string;
+    advertiseUrl: string;
+    wsUrl: string;
+  }> {
+    if (this.httpServer) {
+      const advertiseUrl = this.getAdvertiseUrl();
+      return {
+        host: this.boundHost,
+        port: this.boundPort,
+        url: `http://${this.boundHost}:${this.boundPort}`,
+        advertiseUrl,
+        wsUrl: `${advertiseUrl.replace(/^http/i, "ws")}/ws/node`,
+      };
+    }
+
+    const server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
+    });
+    const wss = new WebSocketServer({ noServer: true });
+
+    server.on("upgrade", (req, socket, head) => {
+      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (reqUrl.pathname !== "/ws/node") {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const bearer = parseBearerToken(req.headers.authorization);
+      if (!this.verifyPairedToken(bearer)) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        void this.session.attachOpenSocket(ws).catch(() => {
+          if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+            ws.terminate();
+          }
+        });
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.port, this.host, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    const addr = server.address() as AddressInfo;
+    this.httpServer = server;
+    this.wss = wss;
+    this.boundHost = addr.address === "::" ? "0.0.0.0" : addr.address;
+    this.boundPort = addr.port;
+    const advertiseUrl = this.getAdvertiseUrl();
+
+    return {
+      host: this.boundHost,
+      port: this.boundPort,
+      url: `http://${this.boundHost}:${this.boundPort}`,
+      advertiseUrl,
+      wsUrl: `${advertiseUrl.replace(/^http/i, "ws")}/ws/node`,
+    };
+  }
+
+  async stop(): Promise<void> {
+    await this.session.dispose();
+    if (this.wss) {
+      await new Promise<void>((resolve) => this.wss?.close(() => resolve()));
+      this.wss = null;
+    }
+    if (this.httpServer) {
+      await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
+      this.httpServer = null;
+    }
+  }
+
+  private verifyPairedToken(token: string | null): boolean {
+    if (!token || !this.pairing) return false;
+    return constantTimeHexEquals(sha256Hex(token), this.pairing.tokenHash);
+  }
+
+  private verifyControlRequest(req: http.IncomingMessage): boolean {
+    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) return false;
+    const bearer = parseBearerToken(req.headers.authorization);
+    if (!bearer) return false;
+    return constantTimeHexEquals(sha256Hex(bearer), sha256Hex(this.controlToken));
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const method = (req.method ?? "GET").toUpperCase();
+
+    if (method === "GET" && reqUrl.pathname === "/health") {
+      sendJson(res, 200, {
+        ok: true,
+        protocolVersion: PROTOCOL_VERSION,
+        mode: "node_server",
+        paired: Boolean(this.pairing),
+        connected: this.session.isConnected(),
+      });
+      return;
+    }
+
+    // Loopback-only local CLI control routes
+    if (reqUrl.pathname === "/control/status" && method === "GET") {
+      if (!this.verifyControlRequest(req)) {
+        sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Control auth required" } });
+        return;
+      }
+      const codeActive = Boolean(
+        this.activePairingCode && this.activePairingCode.expiresAt > Date.now(),
+      );
+      sendJson(res, 200, {
+        nodeId: this.descriptor.id,
+        name: this.descriptor.name,
+        tags: this.descriptor.tags,
+        advertiseUrl: this.getAdvertiseUrl(),
+        paired: Boolean(this.pairing),
+        pairedHubId: this.pairing?.hubId ?? null,
+        pairedHubLabel: this.pairing?.hubLabel ?? null,
+        connected: this.session.isConnected(),
+        draining: this.session.isDraining(),
+        activeRuns: this.session.getActiveRunCount(),
+        pairingCodeActive: codeActive,
+        pairingCodeExpiresAt: codeActive ? (this.activePairingCode?.expiresAt ?? null) : null,
+      });
+      return;
+    }
+
+    if (reqUrl.pathname === "/control/pair-code" && method === "POST") {
+      if (!this.verifyControlRequest(req)) {
+        sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Control auth required" } });
+        return;
+      }
+      let body: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string } = {};
+      try {
+        body = (await readJsonBody(req)) as typeof body;
+      } catch {
+        sendJson(res, 400, {
+          error: { code: "VALIDATION_ERROR", message: "Invalid JSON payload" },
+        });
+        return;
+      }
+      const ttlMs =
+        typeof body.ttlSeconds === "number" && Number.isFinite(body.ttlSeconds)
+          ? body.ttlSeconds * 1000
+          : DEFAULT_PAIRING_TTL_MS;
+      const issued = this.issuePairingCode({
+        ttlMs,
+        rebind: Boolean(body.rebind),
+        advertiseUrl: body.advertiseUrl,
+      });
+      sendJson(res, 201, issued);
+      return;
+    }
+
+    // Hub-facing one-time pairing exchange
+    if (reqUrl.pathname === "/pair/exchange" && method === "POST") {
+      let rawBody: unknown;
+      try {
+        rawBody = await readJsonBody(req);
+      } catch {
+        sendJson(res, 400, {
+          error: { code: "VALIDATION_ERROR", message: "Invalid JSON payload" },
+        });
+        return;
+      }
+      const parsed = NodePairExchangeRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        sendJson(res, 400, {
+          error: { code: "VALIDATION_ERROR", message: "Invalid pairing request" },
+        });
+        return;
+      }
+
+      const active = this.activePairingCode;
+      if (!active || active.expiresAt <= Date.now()) {
+        this.activePairingCode = null;
+        sendJson(res, 401, {
+          error: {
+            code: "UNAUTHORIZED",
+            message:
+              "Pairing code has expired or is not active. Run 'vael node pair' on the machine to generate a fresh code.",
+          },
+        });
+        return;
+      }
+
+      const normalized = normalizePairingCode(parsed.data.pairingCode);
+      if (!normalized || !constantTimeHexEquals(sha256Hex(normalized), active.codeHash)) {
+        active.failedAttempts += 1;
+        if (active.failedAttempts >= MAX_PAIRING_ATTEMPTS) {
+          this.activePairingCode = null;
+          sendJson(res, 401, {
+            error: {
+              code: "UNAUTHORIZED",
+              message:
+                "Too many invalid pairing attempts; code has been invalidated. Run 'vael node pair' for a new code.",
+            },
+          });
+          return;
+        }
+        sendJson(res, 401, {
+          error: {
+            code: "UNAUTHORIZED",
+            message: "Invalid pairing code. Check the code printed by 'vael node pair'.",
+          },
+        });
+        return;
+      }
+
+      if (this.pairing && this.pairing.hubId !== parsed.data.hubId && !active.rebind) {
+        sendJson(res, 409, {
+          error: {
+            code: "CONFLICT",
+            message:
+              "This machine is already paired with another Vael hub. Run 'vael node pair --rebind' on the machine to transfer pairing.",
+          },
+        });
+        return;
+      }
+
+      // Consume the code immediately (single-use)
+      this.activePairingCode = null;
+
+      const nodeToken = `vnt_${crypto.randomBytes(32).toString("hex")}`;
+      const nextPairing: NodePairingState = {
+        hubId: parsed.data.hubId,
+        hubLabel: parsed.data.hubLabel ?? null,
+        tokenHash: sha256Hex(nodeToken),
+        pairedAt: Date.now(),
+      };
+      this.pairing = nextPairing;
+      await this.onPaired?.(nextPairing);
+
+      sendJson(res, 200, {
+        nodeId: this.descriptor.id,
+        descriptor: this.descriptor,
+        nodeToken,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      return;
+    }
+
+    // Hub-initiated unpair (clears binding so machine can be paired again cleanly)
+    if (reqUrl.pathname === "/unpair" && method === "POST") {
+      const bearer = parseBearerToken(req.headers.authorization);
+      if (!this.verifyPairedToken(bearer)) {
+        sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Invalid node token" } });
+        return;
+      }
+      this.pairing = null;
+      await this.session.closeSocket();
+      await this.onUnpaired?.();
+      sendJson(res, 200, { unpaired: true });
+      return;
+    }
+
+    sendJson(res, 404, { error: { code: "NOT_FOUND", message: "Not found" } });
+  }
+}

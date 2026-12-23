@@ -13,9 +13,12 @@ import {
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
   CloseTaskInputSchema,
+  ConnectNodeInputSchema,
+  CreateHubPairingCodeInputSchema,
   CreateRepoInputSchema,
   CreateTaskInputSchema,
   CreateTerminalInputSchema,
+  ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   isVaelError,
   type JsonRpcErrorResponse,
@@ -23,10 +26,13 @@ import {
   type JsonRpcSuccessResponse,
   ListTaskFilesInputSchema,
   MountTaskRepoInputSchema,
+  type NodeConnectionMode,
   type NodeDescriptor,
   NodeDrainRequestSchema,
   type NodeExecutor,
   type NodeManagedRunSummary,
+  NodeMcpProxyRequestSchema,
+  type NodeMcpProxyResponse,
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
@@ -49,6 +55,7 @@ import {
   StartReviewInputSchema,
   StartRunInputSchema,
   TaskStatusSchema,
+  UpdateNodeInputSchema,
   UpdateRepoInputSchema,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
@@ -61,6 +68,7 @@ import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
 import { constantTimeEquals, parseBearerToken, WsTicketStore } from "./ws-tickets.js";
@@ -133,8 +141,11 @@ export class VaelServer {
   private unsubscribeTransient: (() => void) | null = null;
   private readonly wsClients = new Set<WebSocket>();
   private readonly wsNodes = new Set<WebSocket>();
+  private readonly wsNodeById = new Map<string, WebSocket>();
   private readonly wsTerminals = new Set<WebSocket>();
   private readonly clientSync: ClientEventSync;
+  private readonly outboundNodes: HubOutboundNodeManager;
+  private readonly pairExchangeAttempts: number[] = [];
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
     this.controlPlane = controlPlane;
@@ -148,6 +159,39 @@ export class VaelServer {
     this.wsPingIntervalMs = options.wsPingIntervalMs;
     this.wsPongTimeoutMs = options.wsPongTimeoutMs;
     this.wsNodeHeartbeatTimeoutMs = options.wsNodeHeartbeatTimeoutMs;
+    this.outboundNodes = new HubOutboundNodeManager({
+      listLinks: () => this.controlPlane.listOutboundNodeLinks(),
+      getLink: (nodeId) => this.controlPlane.getOutboundNodeLink(nodeId),
+      attachOpenSocket: (ws, opts) => {
+        attachWsLiveness(ws, {
+          pingIntervalMs: this.wsPingIntervalMs,
+          timeoutMs: this.wsPongTimeoutMs,
+          messageTimeoutMs: this.wsNodeHeartbeatTimeoutMs ?? DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS,
+        });
+        this.handleNodeWebSocket(ws, {
+          connectionMode: "hub_outbound",
+          expectedNodeId: opts.nodeId,
+          endpointUrl: opts.endpointUrl,
+          preserveHubMetadata: true,
+          onRegistered: opts.onRegistered,
+        });
+      },
+      onLinkError: (nodeId, errorMessage) => {
+        try {
+          this.controlPlane.setNodeLastError(nodeId, errorMessage);
+        } catch {
+          // Ignore if control plane is shutting down
+        }
+      },
+      onLinkConnected: (nodeId) => {
+        try {
+          this.controlPlane.setNodeLastError(nodeId, null);
+        } catch {
+          // Ignore if control plane is shutting down
+        }
+      },
+      logger: this.controlPlane.logger,
+    });
     this.app = this.buildHttpApp();
   }
 
@@ -172,9 +216,14 @@ export class VaelServer {
     const app = new Hono();
 
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
-    // an unauthenticated probe returning only booleans so browsers can render the Auth Gate).
+    // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
+    // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code).
     app.use("/api/*", async (c, next) => {
-      if (c.req.path.startsWith("/api/mcp/") || c.req.path === "/api/auth/status") {
+      if (
+        c.req.path.startsWith("/api/mcp/") ||
+        c.req.path === "/api/auth/status" ||
+        c.req.path === "/api/nodes/pair-exchange"
+      ) {
         await next();
         return;
       }
@@ -277,6 +326,99 @@ export class VaelServer {
     });
 
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
+
+    app.post("/api/nodes/connect", async (c) => {
+      const body = ConnectNodeInputSchema.parse(await c.req.json());
+      const paired = await this.controlPlane.connectRemoteNode(body);
+      await this.outboundNodes.connectNode(
+        {
+          nodeId: paired.node.id,
+          endpointUrl: paired.endpointUrl,
+          outboundToken: paired.outboundToken,
+        },
+        { waitConnectedMs: 3_500 },
+      );
+      const latest = this.controlPlane.getNode(paired.node.id);
+      return c.json({ node: latest }, 201);
+    });
+
+    app.post("/api/nodes/pairing-codes", async (c) => {
+      const body = CreateHubPairingCodeInputSchema.parse(await c.req.json().catch(() => ({})));
+      const pairingCode = this.controlPlane.issueHubPairingCode(body.ttlSeconds);
+      return c.json({ pairingCode }, 201);
+    });
+
+    app.post("/api/nodes/pair-exchange", async (c) => {
+      const now = Date.now();
+      while (
+        this.pairExchangeAttempts.length > 0 &&
+        (this.pairExchangeAttempts[0] ?? 0) < now - 60_000
+      ) {
+        this.pairExchangeAttempts.shift();
+      }
+      if (this.pairExchangeAttempts.length >= 15) {
+        throw new VaelError(
+          "UNAUTHORIZED",
+          "Too many pairing attempts; wait a moment and try again.",
+        );
+      }
+      this.pairExchangeAttempts.push(now);
+      const body = ExchangeHubPairingCodeInputSchema.parse(await c.req.json());
+      const result = this.controlPlane.exchangeHubPairingCode(body);
+      return c.json(result, 200);
+    });
+
+    app.patch("/api/nodes/:id", async (c) => {
+      const nodeId = c.req.param("id");
+      const body = UpdateNodeInputSchema.parse(await c.req.json());
+      const { endpointChanged } = this.controlPlane.updateNode(nodeId, body);
+      if (endpointChanged) {
+        await this.outboundNodes.reconnectNode(nodeId, { waitConnectedMs: 2_500 });
+      }
+      return c.json({ node: this.controlPlane.getNode(nodeId) });
+    });
+
+    app.post("/api/nodes/:id/reconnect", async (c) => {
+      const nodeId = c.req.param("id");
+      const link = this.controlPlane.getOutboundNodeLink(nodeId);
+      if (!link) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          "Only direct-link (hub_outbound) machines can be reconnected from the hub",
+        );
+      }
+      await this.outboundNodes.connectNode(link, { waitConnectedMs: 3_500 });
+      return c.json({ node: this.controlPlane.getNode(nodeId) });
+    });
+
+    app.delete("/api/nodes/:id", async (c) => {
+      const nodeId = c.req.param("id");
+      const unpaired = this.controlPlane.unpairNode(nodeId);
+      this.outboundNodes.disconnectNode(nodeId);
+      const existingSock = this.wsNodeById.get(nodeId);
+      if (existingSock) {
+        this.wsNodeById.delete(nodeId);
+        try {
+          existingSock.close(1000, "Node unpaired");
+        } catch {
+          existingSock.terminate();
+        }
+      }
+      if (unpaired.endpointUrl && unpaired.outboundToken) {
+        // Best-effort notify remote node server so it clears its hub binding cleanly
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4_000);
+        timer.unref();
+        void fetch(`${unpaired.endpointUrl}/unpair`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${unpaired.outboundToken}` },
+          signal: controller.signal,
+        })
+          .catch(() => {})
+          .finally(() => clearTimeout(timer));
+      }
+      return c.json({ removed: true, id: nodeId });
+    });
 
     app.post("/api/nodes/:id/drain", async (c) => {
       const body = NodeDrainRequestSchema.parse(await c.req.json().catch(() => ({})));
@@ -1067,10 +1209,32 @@ export class VaelServer {
         return;
       }
 
-      if (this.authToken) {
-        // Headers (nodes, CLI) or a single-use ticket (browsers). The long-lived token is never
+      let boundInboundNodeId: string | undefined;
+      const headerToken = parseBearerToken(req.headers.authorization);
+
+      if (reqUrl.pathname === "/ws/node") {
+        // Remote nodes authenticate via a per-node token (from one-time pairing code exchange)
+        // OR the hub bearer token (legacy/local mode).
+        if (headerToken) {
+          const perNodeId = this.controlPlane.authenticateInboundNodeToken(headerToken);
+          if (perNodeId) {
+            boundInboundNodeId = perNodeId;
+          } else if (this.authToken && !constantTimeEquals(headerToken, this.authToken)) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+        } else if (this.authToken) {
+          const ticketOk = this.wsTickets.consume(reqUrl.searchParams.get("ticket"));
+          if (!ticketOk) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+        }
+      } else if (this.authToken) {
+        // Headers (CLI) or a single-use ticket (browsers). The long-lived token is never
         // accepted in the URL, where it would end up in logs and browser history.
-        const headerToken = parseBearerToken(req.headers.authorization);
         const authorized = headerToken
           ? constantTimeEquals(headerToken, this.authToken)
           : this.wsTickets.consume(reqUrl.searchParams.get("ticket"));
@@ -1091,7 +1255,10 @@ export class VaelServer {
               : undefined,
         });
         if (reqUrl.pathname === "/ws/node") {
-          this.handleNodeWebSocket(ws);
+          this.handleNodeWebSocket(ws, {
+            connectionMode: "node_outbound",
+            expectedNodeId: boundInboundNodeId,
+          });
         } else if (reqUrl.pathname === "/ws/terminal") {
           void this.handleTerminalWebSocket(ws, reqUrl);
         } else {
@@ -1142,6 +1309,7 @@ export class VaelServer {
     const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
     const url = `http://${boundHost}:${addr.port}`;
     this.controlPlane.setHubUrl(url);
+    this.outboundNodes.startAll();
 
     return {
       host: boundHost,
@@ -1151,7 +1319,42 @@ export class VaelServer {
     };
   }
 
-  private handleNodeWebSocket(ws: WebSocket): void {
+  private async handleNodeMcpProxy(rawParams: unknown): Promise<NodeMcpProxyResponse> {
+    const req = NodeMcpProxyRequestSchema.parse(rawParams);
+    const headers: Record<string, string> = {
+      Authorization: req.authorization,
+      Accept: "application/json",
+    };
+    if (req.contentType) {
+      headers["Content-Type"] = req.contentType;
+    }
+    const fetchReq = new Request(`http://vael-hub.internal${req.path}`, {
+      method: req.method,
+      headers,
+      body:
+        req.method !== "GET" && req.method !== "DELETE" && req.bodyText !== undefined
+          ? req.bodyText
+          : undefined,
+    });
+    const res = await this.app.fetch(fetchReq);
+    const buf = Buffer.from(await res.arrayBuffer());
+    return {
+      status: res.status,
+      contentType: res.headers.get("content-type") ?? undefined,
+      bodyBase64: buf.toString("base64"),
+    };
+  }
+
+  private handleNodeWebSocket(
+    ws: WebSocket,
+    options?: {
+      connectionMode?: NodeConnectionMode;
+      expectedNodeId?: string;
+      endpointUrl?: string | null;
+      preserveHubMetadata?: boolean;
+      onRegistered?: () => void;
+    },
+  ): void {
     this.wsNodes.add(ws);
     let remoteExecutor: RemoteWsNodeExecutor | null = null;
 
@@ -1160,6 +1363,9 @@ export class VaelServer {
       if (remoteExecutor) {
         const exec = remoteExecutor;
         const nodeId = exec.descriptor.id;
+        if (this.wsNodeById.get(nodeId) === ws) {
+          this.wsNodeById.delete(nodeId);
+        }
         exec.rejectAllPending();
         try {
           if (this.controlPlane.isCurrentExecutor(nodeId, exec)) {
@@ -1275,10 +1481,32 @@ export class VaelServer {
         return;
       }
 
-      // Node-initiated JSON-RPC request (node.register)
+      // Node-initiated JSON-RPC request (node.register, hub.mcpProxy)
       const parsedReq = JsonRpcRequestSchema.safeParse(msg);
       if (!parsedReq.success) return;
       const req = parsedReq.data;
+
+      if (req.method === "hub.mcpProxy") {
+        try {
+          if (!remoteExecutor) {
+            throw new VaelError("UNAUTHORIZED", "Node must register before proxying MCP calls");
+          }
+          const result = await this.handleNodeMcpProxy(req.params);
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: {
+                code: isVaelError(err) ? err.rpcCode : -32603,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }),
+          );
+        }
+        return;
+      }
 
       if (req.method === "node.register") {
         try {
@@ -1293,10 +1521,23 @@ export class VaelServer {
               "node.register requires descriptor.id and name",
             );
           }
+          if (options?.expectedNodeId && p.descriptor.id !== options.expectedNodeId) {
+            throw new VaelError(
+              "UNAUTHORIZED",
+              `Credential is bound to node '${options.expectedNodeId}', not '${p.descriptor.id}'`,
+            );
+          }
           const draining = Boolean(p.draining);
           const activeRuns = Array.isArray(p.activeRuns) ? p.activeRuns : [];
           remoteExecutor = new RemoteWsNodeExecutor(p.descriptor, ws);
-          this.controlPlane.registerNodeExecutor(remoteExecutor, { draining, activeRuns });
+          this.wsNodeById.set(p.descriptor.id, ws);
+          this.controlPlane.registerNodeExecutor(remoteExecutor, {
+            draining,
+            activeRuns,
+            connectionMode: options?.connectionMode,
+            endpointUrl: options?.endpointUrl,
+            preserveHubMetadata: options?.preserveHubMetadata,
+          });
 
           ws.send(
             JSON.stringify({
@@ -1305,6 +1546,7 @@ export class VaelServer {
               result: { ok: true, protocolVersion: PROTOCOL_VERSION, nodeId: p.descriptor.id },
             }),
           );
+          options?.onRegistered?.();
 
           // First reattach any live/un-acked runs seamlessly, then reconcile & flush delayed outbox
           const joinedNodeId = p.descriptor.id;
@@ -1642,6 +1884,7 @@ export class VaelServer {
 
   async stop(): Promise<void> {
     this.controlPlane.setHubDraining(true);
+    this.outboundNodes.stopAll();
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
     this.unsubscribeTransient?.();
@@ -1657,6 +1900,7 @@ export class VaelServer {
       nodeWs.close(1012, "Service Restart");
     }
     this.wsNodes.clear();
+    this.wsNodeById.clear();
 
     for (const termWs of this.wsTerminals) {
       termWs.close(1012, "Service Restart");

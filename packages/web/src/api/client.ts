@@ -9,11 +9,13 @@ import type {
   AttachmentSource,
   AuthSessionState,
   BrowseDirectoryResult,
+  ConnectNodeInput,
   CounselOptions,
   CounselRecord,
   GlobalSettings,
   GlobalSkillRecord,
   HubAuthStatus,
+  HubPairingCodeRecord,
   InitialRepoMountSpec,
   MountGitStatus,
   NodeDrainResult,
@@ -48,6 +50,7 @@ import type {
   TaskRewindRecord,
   TerminalSessionRecord,
   UndoRewindPreview,
+  UpdateNodeInput,
   UpdateRepoInput,
   UpsertAgentProfileInput,
   VaelEvent,
@@ -342,6 +345,25 @@ export const vaelApi = {
     apiFetch<{ stats: OrchestratorStats }>("GET", `/api/orchestrator/stats?days=${days}`),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
+  connectNode: (input: ConnectNodeInput) =>
+    apiFetch<{ node: NodeRecord }>("POST", "/api/nodes/connect", input),
+  updateNode: (nodeId: string, input: UpdateNodeInput) =>
+    apiFetch<{ node: NodeRecord }>("PATCH", `/api/nodes/${encodeURIComponent(nodeId)}`, input),
+  reconnectNode: (nodeId: string) =>
+    apiFetch<{ node: NodeRecord }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/reconnect`,
+      {},
+    ),
+  removeNode: (nodeId: string) =>
+    apiFetch<{ removed: boolean; id: string }>(
+      "DELETE",
+      `/api/nodes/${encodeURIComponent(nodeId)}`,
+    ),
+  createHubPairingCode: (ttlSeconds = 600) =>
+    apiFetch<{ pairingCode: HubPairingCodeRecord }>("POST", "/api/nodes/pairing-codes", {
+      ttlSeconds,
+    }),
   drainNode: (nodeId: string, exitWhenIdle = false) =>
     apiFetch<{ result: NodeDrainResult }>(
       "POST",

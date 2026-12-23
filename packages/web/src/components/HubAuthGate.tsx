@@ -210,10 +210,9 @@ export function HubAuthGate() {
                   <span className={styles.inlineCode}>&lt;path&gt;/auth.token</span>.
                 </span>
                 <span>
-                  To pair a remote execution machine with this hub, run:{" "}
-                  <span className={styles.inlineCode}>
-                    vael node join {origin} --token &lt;token&gt;
-                  </span>
+                  Once signed in, pair remote execution machines directly from{" "}
+                  <span className={styles.inlineCode}>Settings → Machines</span> using a one-time
+                  pairing code (no hub master token needed).
                 </span>
               </div>
             </details>

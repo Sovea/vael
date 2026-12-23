@@ -15,6 +15,7 @@ import type {
   BrowseDirectoryResult,
   CloneRepoInput,
   CloseTaskInput,
+  ConnectNodeInput,
   CounselOptions,
   CounselRecord,
   CreateRepoInput,
@@ -22,11 +23,15 @@ import type {
   CreateTerminalInput,
   DecisionRecord,
   DelegationPolicy,
+  ExchangeHubPairingCodeInput,
+  ExchangeHubPairingCodeResult,
   GlobalSettings,
   GlobalSkillRecord,
+  HubPairingCodeRecord,
   ListTaskFilesInput,
   MountGitStatus,
   MountTaskRepoInput,
+  NodeConnectionMode,
   NodeDrainRequest,
   NodeDrainResult,
   NodeExecutor,
@@ -79,6 +84,7 @@ import type {
   TaskStatus,
   TerminalSessionRecord,
   UndoRewindPreview,
+  UpdateNodeInput,
   UpdateRepoInput,
   UpdateTaskInput,
   UpsertAgentProfileInput,
@@ -91,6 +97,11 @@ import type { VaelDrizzleDb } from "./db/index.js";
 import type { HistoryReadField } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
 import { ControlPlaneContext } from "./services/context.js";
+import type {
+  ConnectRemoteNodeResult,
+  OutboundNodeLink,
+  UnpairNodeResult,
+} from "./services/node-registry.js";
 import { createServices, type ServiceRegistry } from "./services/registry.js";
 import type {
   ControlPlaneOptions,
@@ -286,9 +297,51 @@ export class VaelControlPlane {
     options?: {
       draining?: boolean;
       activeRuns?: NodeManagedRunSummary[];
+      connectionMode?: NodeConnectionMode;
+      endpointUrl?: string | null;
+      preserveHubMetadata?: boolean;
     },
   ): NodeRecord {
     return this.services.nodes.registerNodeExecutor(executor, options);
+  }
+
+  connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {
+    return this.services.nodes.connectRemoteNode(input);
+  }
+
+  updateNode(
+    nodeId: string,
+    input: UpdateNodeInput,
+  ): { node: NodeRecord; endpointChanged: boolean } {
+    return this.services.nodes.updateNode(nodeId, input);
+  }
+
+  unpairNode(nodeId: string): UnpairNodeResult {
+    return this.services.nodes.unpairNode(nodeId);
+  }
+
+  issueHubPairingCode(ttlSeconds?: number): HubPairingCodeRecord {
+    return this.services.nodes.issueHubPairingCode(ttlSeconds);
+  }
+
+  exchangeHubPairingCode(input: ExchangeHubPairingCodeInput): ExchangeHubPairingCodeResult {
+    return this.services.nodes.exchangeHubPairingCode(input);
+  }
+
+  authenticateInboundNodeToken(token: string | null | undefined): string | null {
+    return this.services.nodes.authenticateInboundNodeToken(token);
+  }
+
+  listOutboundNodeLinks(): OutboundNodeLink[] {
+    return this.services.nodes.listOutboundNodeLinks();
+  }
+
+  getOutboundNodeLink(nodeId: string): OutboundNodeLink | null {
+    return this.services.nodes.getOutboundNodeLink(nodeId);
+  }
+
+  setNodeLastError(nodeId: string, errorMessage: string | null): void {
+    this.services.nodes.setNodeLastError(nodeId, errorMessage);
   }
 
   setNodeDraining(nodeId: string): NodeRecord {

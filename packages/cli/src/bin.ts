@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -18,12 +19,14 @@ import {
   writePersistedDaemonAuthToken,
 } from "@vael/daemon";
 import {
+  type IssuedNodePairingCode,
   nodeConfigFilePath,
   nodeLogFilePath,
   readNodeConfig,
   readNodePidFile,
   removeNodeConfig,
   removeNodePidFile,
+  VaelNodeServer,
   VaelNodeWsClient,
   writeNodeConfig,
   writeNodePidFile,
@@ -31,13 +34,14 @@ import {
 import type {
   AgentCatalogEntry,
   DecisionRecord,
+  ExchangeHubPairingCodeResult,
   NodeRecord,
   RepoWithLocations,
   RunRecord,
   TaskDetail,
   TaskRepoRecord,
 } from "@vael/shared";
-import { slugify } from "@vael/shared";
+import { DEFAULT_NODE_LISTEN_PORT, parsePairingInput, slugify } from "@vael/shared";
 import { Command } from "commander";
 import { VaelHttpClient } from "./client.js";
 import {
@@ -116,6 +120,107 @@ function wsUrlToHttpBase(wsUrl: string): string {
     .replace(/^wss:\/\//i, "https://")
     .replace(/\/ws\/node\/?$/i, "")
     .replace(/\/+$/, "");
+}
+
+function nodeServerLocalBase(port: number): string {
+  return `http://127.0.0.1:${port}`;
+}
+
+async function isNodeServerHealthy(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`${nodeServerLocalBase(port)}/health`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(1_500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function requestNodeServerPairCode(
+  port: number,
+  controlToken: string,
+  options?: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string },
+): Promise<IssuedNodePairingCode> {
+  const res = await fetch(`${nodeServerLocalBase(port)}/control/pair-code`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: `Bearer ${controlToken}`,
+    },
+    body: JSON.stringify(options ?? {}),
+    signal: AbortSignal.timeout(5_000),
+  });
+  const payload = (await res.json().catch(() => ({}))) as IssuedNodePairingCode & {
+    error?: { message?: string };
+  };
+  if (!res.ok) {
+    throw new Error(payload.error?.message ?? `Failed to issue pairing code (HTTP ${res.status})`);
+  }
+  return payload;
+}
+
+async function fetchNodeServerControlStatus(
+  port: number,
+  controlToken: string,
+): Promise<{
+  nodeId: string;
+  name: string;
+  advertiseUrl: string;
+  paired: boolean;
+  pairedHubId: string | null;
+  pairedHubLabel: string | null;
+  connected: boolean;
+  draining: boolean;
+  activeRuns: number;
+} | null> {
+  try {
+    const res = await fetch(`${nodeServerLocalBase(port)}/control/status`, {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${controlToken}`,
+      },
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      nodeId: string;
+      name: string;
+      advertiseUrl: string;
+      paired: boolean;
+      pairedHubId: string | null;
+      pairedHubLabel: string | null;
+      connected: boolean;
+      draining: boolean;
+      activeRuns: number;
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function exchangeHubPairingCodeForToken(
+  hubHttpBase: string,
+  input: { pairingCode: string; nodeId?: string; name?: string },
+): Promise<ExchangeHubPairingCodeResult> {
+  const res = await fetch(`${hubHttpBase}/api/nodes/pair-exchange`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const payload = (await res.json().catch(() => ({}))) as ExchangeHubPairingCodeResult & {
+    error?: { message?: string };
+  };
+  if (!res.ok) {
+    throw new Error(payload.error?.message ?? `Hub rejected pairing code (HTTP ${res.status})`);
+  }
+  return payload;
 }
 
 function daemonProbeUrl(host: string, port: number): string {
@@ -698,31 +803,348 @@ function createProgram(): Command {
     });
 
   // --- node ---
-  const nodeCmd = program.command("node").description("Inspect and join execution nodes");
+  const nodeCmd = program
+    .command("node")
+    .description("Serve, pair, connect, and manage execution nodes");
+
   nodeCmd
     .command("list")
-    .description("List registered execution nodes")
+    .description("List registered execution nodes on the hub")
     .action(async () => {
       const res = await getClient().request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
       printOutput(res, () => {
         for (const n of res.nodes) {
+          const modeLabel =
+            n.connectionMode === "hub_outbound"
+              ? `direct (${n.endpointUrl ?? "unconfigured"})`
+              : n.connectionMode === "node_outbound"
+                ? "nat-join"
+                : "local";
           console.log(
-            `${n.id}  ${n.name}  [${n.status}]  ${n.os}/${n.arch}  transport=${n.transport}  tags=${n.tags.join(",")}`,
+            `${n.id}  ${n.name}  [${n.status}]  ${n.os}/${n.arch}  mode=${modeLabel}  tags=${n.tags.join(",")}`,
           );
         }
       });
     });
 
   nodeCmd
-    .command("join <hubUrl>")
+    .command("serve")
     .description(
-      "Pair this machine with a Vael hub and run it persistently (uses systemd --user / launchd when available, or detached daemon)",
+      "Run this machine as a pairable Vael execution node (add it directly from Hub UI via URL + pairing code)",
+    )
+    .option("--host <host>", "Bind interface", "0.0.0.0")
+    .option("--port <port>", "Listening port", String(DEFAULT_NODE_LISTEN_PORT))
+    .option(
+      "--advertise-url <url>",
+      "Reachable URL shown in pairing output (e.g. https://box.ts.net:7421)",
     )
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
     .option("--ssh-host <host>", "Optional SSH host alias for remote IDE open")
-    .option("--token <token>", "Hub bearer token (overrides VAEL_AUTH_TOKEN)")
+    .option("--ttl <seconds>", "Initial pairing code lifetime in seconds", "600")
+    .option("--rebind", "Allow replacing an existing hub pairing with the initial code", false)
+    .option(
+      "--foreground",
+      "Stay attached in the foreground instead of running in background",
+      false,
+    )
+    .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(
+      async (opts: {
+        host: string;
+        port: string;
+        advertiseUrl?: string;
+        id?: string;
+        name: string;
+        tags: string;
+        sshHost?: string;
+        ttl: string;
+        rebind: boolean;
+        foreground: boolean;
+        autostart: boolean;
+        dataDir: string;
+      }) => {
+        const port = Number(opts.port) || DEFAULT_NODE_LISTEN_PORT;
+        const ttlSeconds = Number(opts.ttl) || 600;
+        const existingCfg = await readNodeConfig(opts.dataDir);
+        const nodeId = opts.id ?? existingCfg?.nodeId ?? `node_${slugify(opts.name)}`;
+        const controlToken =
+          existingCfg?.controlToken ?? `vnc_${crypto.randomBytes(24).toString("hex")}`;
+        const tags = opts.tags
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+
+        const configPath = await writeNodeConfig(opts.dataDir, {
+          mode: "serve",
+          listenHost: opts.host,
+          listenPort: port,
+          advertiseUrl: opts.advertiseUrl?.trim() || null,
+          controlToken,
+          pairing: existingCfg?.pairing ?? null,
+          nodeId,
+          name: opts.name,
+          tags,
+          sshHost: opts.sshHost ?? existingCfg?.sshHost ?? null,
+          updatedAt: Date.now(),
+        });
+
+        const spec = buildNodeServiceSpec(opts.dataDir);
+
+        if (opts.foreground) {
+          await stopManagedProcess(spec);
+          const server = new VaelNodeServer({
+            nodeId,
+            name: opts.name,
+            dataDir: opts.dataDir,
+            sshHost: opts.sshHost ?? existingCfg?.sshHost ?? null,
+            tags,
+            host: opts.host,
+            port,
+            advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            initialPairing: existingCfg?.pairing ?? null,
+            controlToken,
+            keepProcessAlive: true,
+            onPaired: async (pairing) => {
+              await writeNodeConfig(opts.dataDir, {
+                mode: "serve",
+                listenHost: opts.host,
+                listenPort: port,
+                advertiseUrl: opts.advertiseUrl?.trim() || null,
+                controlToken,
+                pairing,
+                nodeId,
+                name: opts.name,
+                tags,
+                sshHost: opts.sshHost ?? existingCfg?.sshHost ?? null,
+                updatedAt: Date.now(),
+              });
+            },
+            onUnpaired: async () => {
+              await writeNodeConfig(opts.dataDir, {
+                mode: "serve",
+                listenHost: opts.host,
+                listenPort: port,
+                advertiseUrl: opts.advertiseUrl?.trim() || null,
+                controlToken,
+                pairing: null,
+                nodeId,
+                name: opts.name,
+                tags,
+                sshHost: opts.sshHost ?? existingCfg?.sshHost ?? null,
+                updatedAt: Date.now(),
+              });
+            },
+          });
+
+          const bound = await server.start();
+          await writeNodePidFile(opts.dataDir, {
+            pid: process.pid,
+            mode: "serve",
+            nodeId,
+            name: opts.name,
+            hubWsUrl: bound.wsUrl,
+            listenHost: bound.host,
+            listenPort: bound.port,
+            advertiseUrl: bound.advertiseUrl,
+            dataDir: path.resolve(opts.dataDir),
+            startedAt: Date.now(),
+          });
+
+          const issued = server.issuePairingCode({
+            ttlMs: ttlSeconds * 1000,
+            rebind: opts.rebind,
+            advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+          });
+          console.log(`vael-node listening on ${bound.url} (${nodeId}, ${opts.name}) (foreground)`);
+          console.log(`Machine URL:  ${issued.url}`);
+          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
+          console.log(`Quick paste:  ${issued.pairingUri}`);
+          console.log(`Config saved: ${configPath} (0600)`);
+
+          const shutdown = async () => {
+            await server.stop();
+            await removeNodePidFile(opts.dataDir, process.pid);
+            process.exit(0);
+          };
+          process.on("SIGINT", () => void shutdown());
+          process.on("SIGTERM", () => void shutdown());
+          return;
+        }
+
+        const started = await startManagedProcess(spec, {
+          autostart: opts.autostart,
+          waitReady: () => isNodeServerHealthy(port),
+        });
+
+        let issued: IssuedNodePairingCode | null = null;
+        if (started.ready) {
+          try {
+            issued = await requestNodeServerPairCode(port, controlToken, {
+              ttlSeconds,
+              rebind: opts.rebind,
+              advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            });
+          } catch {
+            // Fall through; user can run `vael node pair`
+          }
+        }
+
+        printOutput(
+          {
+            serving: true,
+            backend: started.backend,
+            autostart: started.autostart,
+            ready: started.ready,
+            pid: started.pid,
+            nodeId,
+            name: opts.name,
+            listenHost: opts.host,
+            listenPort: port,
+            configPath,
+            logPath: started.logPath,
+            serviceFilePath: started.serviceFilePath,
+            lingerWarning: started.lingerWarning,
+            pairing: issued,
+          },
+          () => {
+            console.log(
+              `Started vael-node server (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — listening" : " — starting..."}`,
+            );
+            if (issued) {
+              console.log("");
+              console.log(`Machine URL:  ${issued.url}`);
+              console.log(
+                `Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`,
+              );
+              console.log(`Quick paste:  ${issued.pairingUri}`);
+              console.log("");
+              console.log(
+                "Add this machine in Vael Hub -> Settings -> Machines -> Connect machine.",
+              );
+            } else {
+              console.log("Run 'vael node pair' once ready to print a one-time pairing code.");
+            }
+            console.log(`Config: ${configPath} (0600)`);
+            console.log(`Logs:   ${started.logPath}`);
+            if (started.lingerWarning) {
+              console.log(`Note:   ${started.lingerWarning}`);
+            }
+          },
+        );
+      },
+    );
+
+  nodeCmd
+    .command("pair")
+    .description("Generate a fresh one-time pairing code for the local vael-node server")
+    .option("--ttl <seconds>", "Code lifetime in seconds", "600")
+    .option("--rebind", "Allow pairing with a different Vael hub", false)
+    .option("--advertise-url <url>", "Override the advertised machine URL")
+    .option(
+      "--data-dir <dir>",
+      "Local node data directory",
+      process.env.VAEL_NODE_DATA_DIR ?? DEFAULT_NODE_DATA_DIR,
+    )
+    .action(
+      async (opts: { ttl: string; rebind: boolean; advertiseUrl?: string; dataDir: string }) => {
+        const cfg = await readNodeConfig(opts.dataDir);
+        if (cfg?.mode !== "serve" || !cfg.controlToken) {
+          throw new Error(
+            `No local vael-node server config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' first.`,
+          );
+        }
+        const port = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+        const ttlSeconds = Number(opts.ttl) || 600;
+        const issued = await requestNodeServerPairCode(port, cfg.controlToken, {
+          ttlSeconds,
+          rebind: opts.rebind,
+          advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+        });
+        printOutput(issued, () => {
+          console.log(`Machine URL:  ${issued.url}`);
+          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
+          console.log(`Quick paste:  ${issued.pairingUri}`);
+        });
+      },
+    );
+
+  nodeCmd
+    .command("connect <urlOrPairingUri>")
+    .description(
+      "Connect this Vael hub to a remote listening vael-node using its URL and pairing code",
+    )
+    .option("--code <pairingCode>", "One-time pairing code printed by 'vael node serve' / 'pair'")
+    .option("--name <name>", "Optional friendly alias for this machine")
+    .option("--tags <csv>", "Optional comma-separated capability tags")
+    .option("--ssh-host <host>", "Optional SSH host alias")
+    .action(
+      async (
+        urlOrPairingUri: string,
+        opts: { code?: string; name?: string; tags?: string; sshHost?: string },
+      ) => {
+        const parsed = parsePairingInput(urlOrPairingUri);
+        const url = parsed.url ?? urlOrPairingUri;
+        const pairingCode = opts.code?.trim() || parsed.code;
+        if (!pairingCode) {
+          throw new Error(
+            "Pairing code is required. Pass --code <XXXX-XXXX-XXXX> or a full vael-pair:// URI.",
+          );
+        }
+        const tags = opts.tags
+          ? opts.tags
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : undefined;
+        const res = await getClient().request<{ node: NodeRecord }>("POST", "/api/nodes/connect", {
+          url,
+          pairingCode,
+          ...(opts.name ? { name: opts.name } : {}),
+          ...(tags ? { tags } : {}),
+          ...(opts.sshHost !== undefined ? { sshHost: opts.sshHost } : {}),
+        });
+        printOutput(res, () => {
+          console.log(
+            `Connected machine ${res.node.name} (${res.node.id}) [${res.node.status}] at ${res.node.endpointUrl ?? url}`,
+          );
+        });
+      },
+    );
+
+  nodeCmd
+    .command("remove <nodeId>")
+    .description("Unpair and remove a remote machine from this Vael hub")
+    .action(async (nodeId: string) => {
+      const res = await getClient().request<{ removed: boolean; id: string }>(
+        "DELETE",
+        `/api/nodes/${encodeURIComponent(nodeId)}`,
+      );
+      printOutput(res, () => {
+        console.log(`Removed machine ${res.id}`);
+      });
+    });
+
+  nodeCmd
+    .command("join <hubUrl>")
+    .description(
+      "Pair this machine outbound to a Vael hub (for machines behind NAT) and run persistently",
+    )
+    .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
+    .option("--name <name>", "Human-readable node alias", os.hostname())
+    .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
+    .option("--ssh-host <host>", "Optional SSH host alias for remote IDE open")
+    .option(
+      "--code <pairingCode>",
+      "One-time Hub pairing code from Settings -> Machines -> Behind NAT",
+    )
+    .option("--token <token>", "Hub bearer token (legacy; prefer --code)")
     .option(
       "--foreground",
       "Stay attached in the foreground instead of running in background",
@@ -742,6 +1164,7 @@ function createProgram(): Command {
           name: string;
           tags: string;
           sshHost?: string;
+          code?: string;
           token?: string;
           foreground: boolean;
           autostart: boolean;
@@ -749,18 +1172,32 @@ function createProgram(): Command {
         },
       ) => {
         const globalOpts = program.opts<{ token?: string }>();
-        const effectiveToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
         const hubWsUrl = normalizeHubWsUrl(hubUrl);
         const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
-        const nodeId = opts.id ?? `node_${slugify(opts.name)}`;
+        let nodeId = opts.id ?? `node_${slugify(opts.name)}`;
         const tags = opts.tags
           .split(",")
           .map((t) => t.trim())
           .filter(Boolean);
 
-        await preflightHubAuth(hubHttpBase, effectiveToken);
+        let effectiveToken: string | undefined;
+        let usedPairingCode = false;
+        if (opts.code?.trim()) {
+          const exchanged = await exchangeHubPairingCodeForToken(hubHttpBase, {
+            pairingCode: opts.code.trim(),
+            nodeId,
+            name: opts.name,
+          });
+          nodeId = exchanged.nodeId;
+          effectiveToken = exchanged.nodeToken;
+          usedPairingCode = true;
+        } else {
+          effectiveToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
+          await preflightHubAuth(hubHttpBase, effectiveToken);
+        }
 
         const configPath = await writeNodeConfig(opts.dataDir, {
+          mode: "join",
           hubWsUrl,
           nodeId,
           name: opts.name,
@@ -776,6 +1213,7 @@ function createProgram(): Command {
           await stopManagedProcess(spec);
           await writeNodePidFile(opts.dataDir, {
             pid: process.pid,
+            mode: "join",
             nodeId,
             name: opts.name,
             hubWsUrl,
@@ -813,11 +1251,14 @@ function createProgram(): Command {
 
         const started = await startManagedProcess(spec, {
           autostart: opts.autostart,
-          waitReady: () => isNodeOnlineOnHub(hubHttpBase, nodeId, effectiveToken),
+          waitReady: usedPairingCode
+            ? undefined
+            : () => isNodeOnlineOnHub(hubHttpBase, nodeId, effectiveToken),
         });
         printOutput(
           {
             joined: true,
+            usedPairingCode,
             backend: started.backend,
             autostart: started.autostart,
             confirmedOnline: started.ready,
@@ -861,19 +1302,88 @@ function createProgram(): Command {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
-          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node join <hubUrl> --name <name>' first.`,
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' or 'vael node join <hubUrl>' first.`,
         );
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
-      const hubHttpBase = wsUrlToHttpBase(cfg.hubWsUrl);
+
+      if (cfg.mode === "serve") {
+        const port = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+        if (opts.foreground) {
+          await stopManagedProcess(spec);
+          const server = new VaelNodeServer({
+            nodeId: cfg.nodeId,
+            name: cfg.name,
+            dataDir: opts.dataDir,
+            sshHost: cfg.sshHost,
+            tags: cfg.tags,
+            host: cfg.listenHost ?? "0.0.0.0",
+            port,
+            advertiseUrl: cfg.advertiseUrl ?? undefined,
+            initialPairing: cfg.pairing ?? null,
+            controlToken: cfg.controlToken,
+            keepProcessAlive: true,
+          });
+          const bound = await server.start();
+          await writeNodePidFile(opts.dataDir, {
+            pid: process.pid,
+            mode: "serve",
+            nodeId: cfg.nodeId,
+            name: cfg.name,
+            hubWsUrl: bound.wsUrl,
+            listenHost: bound.host,
+            listenPort: bound.port,
+            advertiseUrl: bound.advertiseUrl,
+            dataDir: path.resolve(opts.dataDir),
+            startedAt: Date.now(),
+          });
+          console.log(`vael-node server listening in foreground on ${bound.url} (${cfg.nodeId})`);
+          const shutdown = async () => {
+            await server.stop();
+            await removeNodePidFile(opts.dataDir, process.pid);
+            process.exit(0);
+          };
+          process.on("SIGINT", () => void shutdown());
+          process.on("SIGTERM", () => void shutdown());
+          return;
+        }
+        const started = await startManagedProcess(spec, {
+          autostart: opts.autostart,
+          waitReady: () => isNodeServerHealthy(port),
+        });
+        printOutput(
+          {
+            started: true,
+            mode: "serve",
+            backend: started.backend,
+            autostart: started.autostart,
+            pid: started.pid,
+            nodeId: cfg.nodeId,
+            listenPort: port,
+            logPath: started.logPath,
+            ready: started.ready,
+          },
+          () => {
+            console.log(
+              `Started vael-node server (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, port=${port})${started.ready ? " — listening" : " — starting..."}`,
+            );
+            console.log(`Logs: ${started.logPath}`);
+          },
+        );
+        return;
+      }
+
+      const hubWsUrl = cfg.hubWsUrl ?? "";
+      const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
 
       if (opts.foreground) {
         await stopManagedProcess(spec);
         await writeNodePidFile(opts.dataDir, {
           pid: process.pid,
+          mode: "join",
           nodeId: cfg.nodeId,
           name: cfg.name,
-          hubWsUrl: cfg.hubWsUrl,
+          hubWsUrl,
           dataDir: path.resolve(opts.dataDir),
           startedAt: Date.now(),
         });
@@ -883,13 +1393,13 @@ function createProgram(): Command {
           dataDir: opts.dataDir,
           sshHost: cfg.sshHost,
           tags: cfg.tags,
-          hubWsUrl: cfg.hubWsUrl,
+          hubWsUrl,
           authToken: cfg.authToken,
           autoReconnect: true,
           keepProcessAlive: true,
         });
         await client.connect();
-        console.log(`vael-node running in foreground (${cfg.nodeId} -> ${cfg.hubWsUrl})`);
+        console.log(`vael-node running in foreground (${cfg.nodeId} -> ${hubWsUrl})`);
         const shutdown = async () => {
           await client.disconnect();
           await removeNodePidFile(opts.dataDir, process.pid);
@@ -907,11 +1417,12 @@ function createProgram(): Command {
       printOutput(
         {
           started: true,
+          mode: "join",
           backend: started.backend,
           autostart: started.autostart,
           pid: started.pid,
           nodeId: cfg.nodeId,
-          hubWsUrl: cfg.hubWsUrl,
+          hubWsUrl,
           logPath: started.logPath,
           confirmedOnline: started.ready,
           serviceFilePath: started.serviceFilePath,
@@ -919,7 +1430,7 @@ function createProgram(): Command {
         },
         () => {
           console.log(
-            `Started vael-node (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, hub=${cfg.hubWsUrl})${started.ready ? " — online" : " — connecting..."}`,
+            `Started vael-node (${started.backend}, pid=${started.pid ?? "?"}, node=${cfg.nodeId}, hub=${hubWsUrl})${started.ready ? " — online" : " — connecting..."}`,
           );
           console.log(`Logs: ${started.logPath}`);
           if (started.lingerWarning) {
@@ -931,7 +1442,7 @@ function createProgram(): Command {
 
   nodeCmd
     .command("status")
-    .description("Show local vael-node status, supervisor backend, and saved hub pairing")
+    .description("Show local vael-node status, supervisor backend, and saved pairing")
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -945,8 +1456,66 @@ function createProgram(): Command {
         readNodePidFile(opts.dataDir),
       ]);
       const configPath = nodeConfigFilePath(opts.dataDir);
-      const hubWsUrl = cfg?.hubWsUrl ?? pidInfo?.hubWsUrl ?? null;
+      const mode = cfg?.mode ?? pidInfo?.mode ?? "join";
       const nodeId = cfg?.nodeId ?? pidInfo?.nodeId ?? null;
+
+      if (mode === "serve") {
+        const port = cfg?.listenPort ?? pidInfo?.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+        const liveStatus =
+          status.running && cfg?.controlToken
+            ? await fetchNodeServerControlStatus(port, cfg.controlToken)
+            : null;
+        printOutput(
+          {
+            running: status.running,
+            mode: "serve",
+            backend: status.backend,
+            pid: status.pid,
+            autostart: status.autostart,
+            configured: Boolean(cfg),
+            nodeId,
+            name: cfg?.name ?? pidInfo?.name ?? null,
+            listenHost: cfg?.listenHost ?? pidInfo?.listenHost ?? "0.0.0.0",
+            listenPort: port,
+            advertiseUrl:
+              liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? pidInfo?.advertiseUrl ?? null,
+            paired: liveStatus?.paired ?? Boolean(cfg?.pairing),
+            connected: liveStatus?.connected ?? false,
+            configPath,
+            logPath: status.logPath,
+            serviceFilePath: status.serviceFilePath,
+            lingerWarning: status.lingerWarning,
+          },
+          () => {
+            if (status.running) {
+              console.log(
+                `vael-node server is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
+              );
+              console.log(
+                `Listen: ${liveStatus?.advertiseUrl ?? cfg?.advertiseUrl ?? `port ${port}`}`,
+              );
+              console.log(
+                `Hub:    ${liveStatus?.connected ? "connected" : liveStatus?.paired || cfg?.pairing ? "paired (waiting for hub)" : "unpaired — run 'vael node pair'"}`,
+              );
+              console.log(`Logs:   ${status.logPath}`);
+              if (status.lingerWarning) {
+                console.log(`Note:   ${status.lingerWarning}`);
+              }
+            } else if (cfg) {
+              console.log(
+                `vael-node server is stopped (${cfg.nodeId}, port ${port}). Run 'vael node start' to resume.`,
+              );
+            } else {
+              console.log(
+                "vael-node is not configured. Run 'vael node serve' or 'vael node join <hubUrl>'.",
+              );
+            }
+          },
+        );
+        return;
+      }
+
+      const hubWsUrl = cfg?.hubWsUrl ?? pidInfo?.hubWsUrl ?? null;
       const hubOnline =
         status.running && hubWsUrl && nodeId
           ? await isNodeOnlineOnHub(wsUrlToHttpBase(hubWsUrl), nodeId, cfg?.authToken)
@@ -955,6 +1524,7 @@ function createProgram(): Command {
       printOutput(
         {
           running: status.running,
+          mode: "join",
           backend: status.backend,
           pid: status.pid,
           autostart: status.autostart,
@@ -988,7 +1558,9 @@ function createProgram(): Command {
               `vael-node is stopped (configured for ${cfg.nodeId} -> ${cfg.hubWsUrl}). Run 'vael node start' to reconnect.`,
             );
           } else {
-            console.log("vael-node is not configured. Run 'vael node join <hubUrl>' to connect.");
+            console.log(
+              "vael-node is not configured. Run 'vael node serve' or 'vael node join <hubUrl>'.",
+            );
           }
         },
       );
@@ -1031,17 +1603,21 @@ function createProgram(): Command {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
-          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node join <hubUrl> --name <name>' first.`,
+          `No saved node config found at ${nodeConfigFilePath(opts.dataDir)}. Run 'vael node serve' or 'vael node join <hubUrl>' first.`,
         );
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
-      const hubHttpBase = wsUrlToHttpBase(cfg.hubWsUrl);
-      const res = await restartManagedProcess(spec, {
-        waitReady: () => isNodeOnlineOnHub(hubHttpBase, cfg.nodeId, cfg.authToken),
-      });
+      const waitReady =
+        cfg.mode === "serve"
+          ? () => isNodeServerHealthy(cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT)
+          : cfg.hubWsUrl
+            ? () =>
+                isNodeOnlineOnHub(wsUrlToHttpBase(cfg.hubWsUrl ?? ""), cfg.nodeId, cfg.authToken)
+            : undefined;
+      const res = await restartManagedProcess(spec, { waitReady });
       printOutput({ restarted: true, ...res }, () => {
         console.log(
-          `Restarted vael-node (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — online" : " — connecting..."}`,
+          `Restarted vael-node (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — ready" : " — starting..."}`,
         );
       });
     });

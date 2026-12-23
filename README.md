@@ -18,7 +18,7 @@ Instead of wrapping a single IDE or a single Git repository, Vael decouples **th
   - **Async Suspend & Resume Decisions** release the agent process while waiting for human input and automatically resume once answered.
 - **Cross-Family Review & Visible Routing**: When a turn ends with new commits, a read-only model from a different family reviews them, and you decide whether the Lead acts on the findings. Every run records who chose its model, and Settings shows routing and review activity over the last 30 days.
 - **Counsel**: When an answer matters, ask up to two models from other families the same question. They answer independently without seeing the Lead's reply, you compare them point by point, and the Lead weighs them and says whether its position changed.
-- **Multi-Device Outbound Nodes (`vael node join`)**: Connect laptops, macOS build hosts, GPU boxes, or secondary servers outbound over WebSocket (`/ws/node`) with zero inbound ports required.
+- **Multi-Device Machine Pairing (`vael node serve` / `vael node join`)**: Connect VPS hosts, GPU boxes, or Tailscale machines directly from the Hub UI via URL + one-time pairing code (no hub ports exposed), or link NAT-restricted laptops outbound with a single-use pairing code and scoped per-machine credentials. MCP tool calls and attachments tunnel back over the node WebSocket automatically.
 - **Attention-First Mission Control UI**: Custom React 19 + `@base-ui/react` + CSS Modules interface styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette, served same-origin by `vaeld` to desktop and mobile browsers, with app badges, browser notifications, and Web Push for decisions and failures.
 
 ---
@@ -100,17 +100,30 @@ pnpm vael inbox
 pnpm vael decide <decision-id> --option cookie
 ```
 
-### Join a Remote Device (NAT-Friendly Outbound Node)
+### Connect a Remote Execution Machine
+
+**Direct link (recommended — add from Hub UI via URL + pairing code):**
+
+On the remote machine (VPS, GPU box, or Tailscale peer):
 
 ```bash
-pnpm vael node join https://<your-hub-host>:7420 \
-  --name macbook-pro \
-  --tags darwin,macos-gui,xcode \
-  --ssh-host macbook.tailnet \
-  --token <your-auth-token>
+pnpm vael node serve --name gpu-box --tags linux,gpu --ssh-host gpu-box.tailnet
 ```
 
-`vael node join` verifies hub authentication, saves pairing credentials to `~/.vael-node/node.json` (`0600`), and starts the execution node persistently in the background using the same OS supervisor / detached fallback as `vael daemon`:
+This starts `vael-node` persistently in the background and prints a machine URL, a 12-character one-time pairing code, and a single-line `vael-pair://...` quick-paste string. Open **Settings → Machines → Connect machine** in the Vael Hub UI (or run `pnpm vael node connect <url> --code <code>`) to pair it. Run `pnpm vael node pair` anytime on the machine for a fresh pairing code.
+
+**Behind NAT (outbound node join with a one-time hub pairing code):**
+
+When the remote machine sits behind a firewall or home NAT and cannot accept incoming connections, open **Settings → Machines → Connect machine → Behind NAT** to generate a 10-minute single-use pairing code, then run on the remote machine:
+
+```bash
+pnpm vael node join https://<your-hub-host>:7420 --code <PAIRING-CODE> \
+  --name macbook-pro \
+  --tags darwin,macos-gui,xcode \
+  --ssh-host macbook.tailnet
+```
+
+Both modes save scoped per-machine credentials to `~/.vael-node/node.json` (`0600`) without copying the hub master token, tunnel `vael-mcp` and attachment fetches over the node WebSocket, and run persistently via the OS supervisor (`systemd --user` / `launchd`) or a detached daemon:
 
 ```bash
 pnpm vael node status

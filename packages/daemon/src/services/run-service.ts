@@ -1277,6 +1277,7 @@ export class RunService extends ControlPlaneService {
       commandOverride,
       argsOverride,
       mcpServers,
+      enableVaelMcp: !isAdviser,
     };
 
     if (this.runContexts.get(runId)?.dispatchId !== dispatchId) {

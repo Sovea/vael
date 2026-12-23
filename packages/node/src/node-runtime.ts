@@ -1,9 +1,25 @@
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_NODE_LISTEN_PORT } from "@vael/shared";
+
+export type NodeRuntimeMode = "join" | "serve";
+
+export interface PersistedNodePairing {
+  hubId: string;
+  hubLabel: string | null;
+  tokenHash: string;
+  pairedAt: number;
+}
 
 export interface PersistedNodeConfig {
-  hubWsUrl: string;
+  mode?: NodeRuntimeMode;
+  hubWsUrl?: string;
+  listenHost?: string;
+  listenPort?: number;
+  advertiseUrl?: string | null;
+  controlToken?: string;
+  pairing?: PersistedNodePairing | null;
   nodeId: string;
   name: string;
   tags: string[];
@@ -14,9 +30,13 @@ export interface PersistedNodeConfig {
 
 export interface NodePidInfo {
   pid: number;
+  mode?: NodeRuntimeMode;
   nodeId: string;
   name: string;
   hubWsUrl: string;
+  listenHost?: string;
+  listenPort?: number;
+  advertiseUrl?: string;
   dataDir: string;
   startedAt: number;
 }
@@ -56,10 +76,61 @@ export async function readNodeConfig(dataDir: string): Promise<PersistedNodeConf
   try {
     const raw = await readFile(nodeConfigFilePath(dataDir), "utf8");
     const parsed = JSON.parse(raw) as Partial<PersistedNodeConfig>;
-    if (typeof parsed.hubWsUrl !== "string" || typeof parsed.nodeId !== "string") {
+    if (typeof parsed.nodeId !== "string") {
       return null;
     }
+    const mode: NodeRuntimeMode | undefined =
+      parsed.mode === "serve" ? "serve" : parsed.mode === "join" ? "join" : undefined;
+
+    if (mode === "serve") {
+      const pairingRaw = parsed.pairing;
+      const pairing: PersistedNodePairing | null =
+        pairingRaw &&
+        typeof pairingRaw.hubId === "string" &&
+        typeof pairingRaw.tokenHash === "string"
+          ? {
+              hubId: pairingRaw.hubId,
+              hubLabel: typeof pairingRaw.hubLabel === "string" ? pairingRaw.hubLabel : null,
+              tokenHash: pairingRaw.tokenHash,
+              pairedAt: typeof pairingRaw.pairedAt === "number" ? pairingRaw.pairedAt : 0,
+            }
+          : null;
+
+      return {
+        mode: "serve",
+        listenHost:
+          typeof parsed.listenHost === "string" && parsed.listenHost.trim()
+            ? parsed.listenHost.trim()
+            : "0.0.0.0",
+        listenPort:
+          typeof parsed.listenPort === "number" && Number.isFinite(parsed.listenPort)
+            ? parsed.listenPort
+            : DEFAULT_NODE_LISTEN_PORT,
+        advertiseUrl:
+          typeof parsed.advertiseUrl === "string" && parsed.advertiseUrl.trim()
+            ? parsed.advertiseUrl.trim()
+            : null,
+        controlToken:
+          typeof parsed.controlToken === "string" && parsed.controlToken.trim()
+            ? parsed.controlToken.trim()
+            : undefined,
+        pairing,
+        nodeId: parsed.nodeId,
+        name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : os.hostname(),
+        tags: Array.isArray(parsed.tags)
+          ? parsed.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          : [process.platform, "remote"],
+        sshHost: typeof parsed.sshHost === "string" ? parsed.sshHost : null,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
+      };
+    }
+
+    if (typeof parsed.hubWsUrl !== "string") {
+      return null;
+    }
+
     return {
+      ...(mode ? { mode } : {}),
       hubWsUrl: parsed.hubWsUrl,
       nodeId: parsed.nodeId,
       name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name : os.hostname(),
@@ -99,9 +170,13 @@ export async function readNodePidFile(dataDir: string): Promise<NodePidInfo | nu
     if (typeof parsed.pid !== "number" || typeof parsed.hubWsUrl !== "string") return null;
     return {
       pid: parsed.pid,
+      ...(parsed.mode === "serve" || parsed.mode === "join" ? { mode: parsed.mode } : {}),
       nodeId: typeof parsed.nodeId === "string" ? parsed.nodeId : "node_local",
       name: typeof parsed.name === "string" ? parsed.name : os.hostname(),
       hubWsUrl: parsed.hubWsUrl,
+      ...(typeof parsed.listenHost === "string" ? { listenHost: parsed.listenHost } : {}),
+      ...(typeof parsed.listenPort === "number" ? { listenPort: parsed.listenPort } : {}),
+      ...(typeof parsed.advertiseUrl === "string" ? { advertiseUrl: parsed.advertiseUrl } : {}),
       dataDir: typeof parsed.dataDir === "string" ? parsed.dataDir : path.resolve(dataDir),
       startedAt: typeof parsed.startedAt === "number" ? parsed.startedAt : 0,
     };

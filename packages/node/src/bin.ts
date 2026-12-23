@@ -1,13 +1,24 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { VaelError } from "@vael/shared";
+import { DEFAULT_NODE_LISTEN_PORT, VaelError } from "@vael/shared";
 import pino from "pino";
-import { readNodeConfig, removeNodePidFile, writeNodePidFile } from "./node-runtime.js";
+import {
+  type NodeRuntimeMode,
+  readNodeConfig,
+  removeNodePidFile,
+  writeNodeConfig,
+  writeNodePidFile,
+} from "./node-runtime.js";
+import { VaelNodeServer } from "./node-server.js";
 import { VaelNodeWsClient } from "./remote-client.js";
 
 interface NodeCliOptions {
+  mode?: NodeRuntimeMode;
   hubWsUrl?: string;
+  listenHost?: string;
+  listenPort?: number;
+  advertiseUrl?: string;
   nodeId?: string;
   name?: string;
   sshHost?: string | null;
@@ -24,7 +35,16 @@ function normalizeHubWsUrl(raw: string): string {
 }
 
 function parseArgs(argv: string[]): NodeCliOptions {
+  let mode: NodeRuntimeMode | undefined =
+    process.env.VAEL_NODE_MODE === "serve"
+      ? "serve"
+      : process.env.VAEL_NODE_MODE === "join"
+        ? "join"
+        : undefined;
   let hubWsUrl = process.env.VAEL_HUB_WS_URL;
+  let listenHost = process.env.VAEL_NODE_HOST;
+  let listenPort = process.env.VAEL_NODE_PORT ? Number(process.env.VAEL_NODE_PORT) : undefined;
+  let advertiseUrl = process.env.VAEL_NODE_ADVERTISE_URL;
   let nodeId = process.env.VAEL_NODE_ID;
   let name = process.env.VAEL_NODE_NAME;
   let sshHost: string | null | undefined = process.env.VAEL_NODE_SSH_HOST;
@@ -41,8 +61,20 @@ function parseArgs(argv: string[]): NodeCliOptions {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = argv[i + 1];
-    if ((arg === "--hub-url" || arg === "--hub-ws-url") && next) {
+    if (arg === "--serve") {
+      mode = "serve";
+    } else if (arg === "--host" && next) {
+      listenHost = next;
+      i += 1;
+    } else if (arg === "--port" && next) {
+      listenPort = Number(next);
+      i += 1;
+    } else if (arg === "--advertise-url" && next) {
+      advertiseUrl = next;
+      i += 1;
+    } else if ((arg === "--hub-url" || arg === "--hub-ws-url") && next) {
       hubWsUrl = normalizeHubWsUrl(next);
+      mode = "join";
       i += 1;
     } else if (arg === "--node-id" && next) {
       nodeId = next;
@@ -70,16 +102,170 @@ function parseArgs(argv: string[]): NodeCliOptions {
     }
   }
 
-  return { hubWsUrl, nodeId, name, sshHost, dataDir, authToken, tags, enableMockAgent };
+  return {
+    mode,
+    hubWsUrl,
+    listenHost,
+    listenPort,
+    advertiseUrl,
+    nodeId,
+    name,
+    sshHost,
+    dataDir,
+    authToken,
+    tags,
+    enableMockAgent,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function runServeMode(
+  cli: NodeCliOptions,
+  persisted: Awaited<ReturnType<typeof readNodeConfig>>,
+  logger: pino.Logger,
+): Promise<void> {
+  const resolvedNodeId = cli.nodeId ?? persisted?.nodeId ?? "node_local";
+  const resolvedName = cli.name ?? persisted?.name ?? os.hostname();
+  const resolvedSshHost = cli.sshHost !== undefined ? cli.sshHost : (persisted?.sshHost ?? null);
+  const resolvedTags = cli.tags ?? persisted?.tags ?? [process.platform, "remote"];
+  const resolvedHost = cli.listenHost ?? persisted?.listenHost ?? "0.0.0.0";
+  const resolvedPort = cli.listenPort ?? persisted?.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+  const resolvedAdvertiseUrl = cli.advertiseUrl ?? persisted?.advertiseUrl ?? undefined;
+
+  let shuttingDown = false;
+  const server = new VaelNodeServer({
+    nodeId: resolvedNodeId,
+    name: resolvedName,
+    dataDir: cli.dataDir,
+    sshHost: resolvedSshHost,
+    tags: resolvedTags,
+    host: resolvedHost,
+    port: resolvedPort,
+    advertiseUrl: resolvedAdvertiseUrl,
+    initialPairing: persisted?.pairing ?? null,
+    controlToken: persisted?.controlToken,
+    enableMockAgent: cli.enableMockAgent,
+    keepProcessAlive: true,
+    onPaired: async (pairing) => {
+      await writeNodeConfig(cli.dataDir, {
+        mode: "serve",
+        listenHost: resolvedHost,
+        listenPort: resolvedPort,
+        advertiseUrl: resolvedAdvertiseUrl ?? null,
+        controlToken: server.controlToken,
+        pairing,
+        nodeId: resolvedNodeId,
+        name: resolvedName,
+        tags: resolvedTags,
+        sshHost: resolvedSshHost,
+        updatedAt: Date.now(),
+      });
+    },
+    onUnpaired: async () => {
+      await writeNodeConfig(cli.dataDir, {
+        mode: "serve",
+        listenHost: resolvedHost,
+        listenPort: resolvedPort,
+        advertiseUrl: resolvedAdvertiseUrl ?? null,
+        controlToken: server.controlToken,
+        pairing: null,
+        nodeId: resolvedNodeId,
+        name: resolvedName,
+        tags: resolvedTags,
+        sshHost: resolvedSshHost,
+        updatedAt: Date.now(),
+      });
+    },
+    onDrainComplete: () => {
+      logger.info({ nodeId: resolvedNodeId }, "vael-node drain complete; exiting cleanly");
+      void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
+    },
+  });
+
+  // Persist controlToken if newly generated so local CLI (`vael node pair`) can talk to us
+  if (!persisted?.controlToken || persisted.mode !== "serve") {
+    await writeNodeConfig(cli.dataDir, {
+      mode: "serve",
+      listenHost: resolvedHost,
+      listenPort: resolvedPort,
+      advertiseUrl: resolvedAdvertiseUrl ?? null,
+      controlToken: server.controlToken,
+      pairing: persisted?.pairing ?? null,
+      nodeId: resolvedNodeId,
+      name: resolvedName,
+      tags: resolvedTags,
+      sshHost: resolvedSshHost,
+      updatedAt: Date.now(),
+    });
+  }
+
+  const bound = await server.start();
+
+  await writeNodePidFile(cli.dataDir, {
+    pid: process.pid,
+    mode: "serve",
+    nodeId: resolvedNodeId,
+    name: resolvedName,
+    hubWsUrl: bound.wsUrl,
+    listenHost: bound.host,
+    listenPort: bound.port,
+    advertiseUrl: bound.advertiseUrl,
+    dataDir: path.resolve(cli.dataDir),
+    startedAt: Date.now(),
+  });
+
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(
+      { signal, nodeId: resolvedNodeId, activeRuns: server.getActiveRunCount() },
+      "Shutting down vael-node server",
+    );
+    await server.stop();
+    await removeNodePidFile(cli.dataDir, process.pid);
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGUSR1", () => {
+    const res = server.requestDrain(true);
+    logger.info(
+      { nodeId: resolvedNodeId, activeRuns: res.activeRuns, exiting: res.exiting },
+      "vael-node entered drain mode via SIGUSR1",
+    );
+  });
+
+  logger.info(
+    {
+      nodeId: resolvedNodeId,
+      name: resolvedName,
+      listenUrl: bound.url,
+      advertiseUrl: bound.advertiseUrl,
+      paired: Boolean(server.getPairingState()),
+      dataDir: cli.dataDir,
+    },
+    "vael-node listening for hub connection",
+  );
+}
+
 async function main(): Promise<void> {
   const cli = parseArgs(process.argv.slice(2));
   const persisted = await readNodeConfig(cli.dataDir);
+  const logger = pino({
+    name: "vael-node",
+    level: process.env.VAEL_LOG_LEVEL ?? "info",
+  });
+
+  const effectiveMode: NodeRuntimeMode = cli.mode ?? persisted?.mode ?? "join";
+  if (effectiveMode === "serve") {
+    await runServeMode(cli, persisted, logger);
+    return;
+  }
+
   const defaultHost = process.env.VAEL_HOST ?? "127.0.0.1";
   const defaultPort = process.env.VAEL_PORT ?? "7420";
 
@@ -91,13 +277,9 @@ async function main(): Promise<void> {
   const resolvedTags = cli.tags ?? persisted?.tags ?? ["local"];
   const resolvedAuthToken = cli.authToken ?? persisted?.authToken;
 
-  const logger = pino({
-    name: "vael-node",
-    level: process.env.VAEL_LOG_LEVEL ?? "info",
-  });
-
   await writeNodePidFile(cli.dataDir, {
     pid: process.pid,
+    mode: "join",
     nodeId: resolvedNodeId,
     name: resolvedName,
     hubWsUrl: resolvedHubWsUrl,
@@ -177,7 +359,7 @@ async function main(): Promise<void> {
           error: err instanceof Error ? err.message : String(err),
           ...(isAuthErr
             ? {
-                hint: "Run 'vael node join <hubUrl> --token <token>' to update saved credentials.",
+                hint: "Run 'vael node join <hubUrl> --code <code>' to update saved credentials.",
               }
             : {}),
         },

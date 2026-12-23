@@ -682,6 +682,43 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_counsel_answers_run ON counsel_answers(run
 CREATE UNIQUE INDEX IF NOT EXISTS idx_counsel_answers_ordinal ON counsel_answers(counsel_id, ordinal);
 `,
   },
+  {
+    version: 30,
+    name: "030_node_pairing_and_links",
+    // Supports server-initiated remote machine pairing (hub_outbound) and one-time pairing codes
+    // with per-node credentials for NAT-traversing nodes (node_outbound), plus soft-removal when
+    // historical runs still reference a retired node.
+    sql: `
+ALTER TABLE nodes ADD COLUMN connection_mode TEXT NOT NULL DEFAULT 'in_process';
+ALTER TABLE nodes ADD COLUMN endpoint_url TEXT;
+ALTER TABLE nodes ADD COLUMN last_error TEXT;
+ALTER TABLE nodes ADD COLUMN removed_at INTEGER;
+
+UPDATE nodes SET connection_mode = 'node_outbound' WHERE transport = 'ws';
+
+CREATE TABLE IF NOT EXISTS node_links (
+  node_id            TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+  endpoint_url       TEXT,
+  outbound_token     TEXT,
+  inbound_token_hash TEXT,
+  paired_at          INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_links_inbound_token_hash
+  ON node_links(inbound_token_hash) WHERE inbound_token_hash IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS hub_pairing_codes (
+  id         TEXT PRIMARY KEY,
+  code_hash  TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  used_at    INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hub_pairing_codes_expires ON hub_pairing_codes(expires_at);
+`,
+  },
 ];
 
 export function runMigrations(sqlite: Database.Database): void {

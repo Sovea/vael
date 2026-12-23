@@ -40,7 +40,8 @@ export function createPrefixedId(
     | "att"
     | "rev"
     | "cns"
-    | "cna",
+    | "cna"
+    | "pair",
 ): string {
   return `${prefix}_${longNano()}`;
 }

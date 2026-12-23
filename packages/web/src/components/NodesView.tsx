@@ -1,211 +1,491 @@
-import { Check, Copy, Cpu, KeyRound, PauseCircle, Server } from "lucide-react";
-import { useState } from "react";
+import type { NodeRecord } from "@vael/shared";
+import {
+  Cpu,
+  Globe,
+  PauseCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Terminal,
+  Trash2,
+  Unplug,
+} from "lucide-react";
+import { useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
+import styles from "../styles/machines.module.css";
 import ui from "../styles/ui.module.css";
+import { type ConnectDialogTab, ConnectMachineDialog } from "./ConnectMachineDialog.js";
+
+function topologyLabel(node: NodeRecord): string {
+  if (node.connectionMode === "in_process" || node.transport === "in_process") {
+    return "Local host";
+  }
+  if (node.connectionMode === "hub_outbound") {
+    return "Direct link";
+  }
+  return "NAT tunnel";
+}
+
+function statusState(node: NodeRecord): "online" | "draining" | "offline" | "error" {
+  if (node.status === "online") return "online";
+  if (node.status === "draining") return "draining";
+  if (node.lastError) return "error";
+  return "offline";
+}
+
+function statusTone(node: NodeRecord): "review" | "decision" | "failed" | "closed" {
+  if (node.status === "online") return "review";
+  if (node.status === "draining") return "decision";
+  if (node.lastError) return "failed";
+  return "closed";
+}
+
+function statusLabel(node: NodeRecord): string {
+  if (node.status === "online") return "Online";
+  if (node.status === "draining") return "Draining";
+  if (node.lastError) return "Connection issue";
+  return "Offline";
+}
 
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
-  const hubAuthRequired = useVaelStore((s) => s.hubAuthRequired);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
-  const [copied, setCopied] = useState<"join" | "token" | null>(null);
-  const [drainingId, setDrainingId] = useState<string | null>(null);
 
-  async function handleDrainNode(nodeId: string) {
-    setDrainingId(nodeId);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [connectTab, setConnectTab] = useState<ConnectDialogTab>("direct");
+  const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ nodeId: string; message: string } | null>(null);
+
+  // Inline editing state
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editTags, setEditTags] = useState("");
+  const [editSshHost, setEditSshHost] = useState("");
+  const [editEndpoint, setEditEndpoint] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Inline unpair confirmation state
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+
+  const onlineCount = useMemo(() => nodes.filter((n) => n.status === "online").length, [nodes]);
+  const remoteCount = useMemo(
+    () =>
+      nodes.filter((n) => n.transport !== "in_process" && n.connectionMode !== "in_process").length,
+    [nodes],
+  );
+
+  function openConnect(tab: ConnectDialogTab) {
+    setConnectTab(tab);
+    setConnectOpen(true);
+  }
+
+  function startEditing(node: NodeRecord) {
+    setConfirmRemoveId(null);
+    setActionError(null);
+    setEditingNodeId(node.id);
+    setEditName(node.name);
+    setEditTags(node.tags.join(", "));
+    setEditSshHost(node.sshHost ?? "");
+    setEditEndpoint(node.endpointUrl ?? "");
+  }
+
+  async function handleSaveEdit(node: NodeRecord) {
+    setSavingEdit(true);
+    setActionError(null);
+    try {
+      const tags = editTags
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      await vaelApi.updateNode(node.id, {
+        name: editName.trim() || node.name,
+        tags,
+        sshHost: editSshHost.trim() || null,
+        ...(node.connectionMode === "hub_outbound" && editEndpoint.trim()
+          ? { endpointUrl: editEndpoint.trim() }
+          : {}),
+      });
+      setEditingNodeId(null);
+      await refreshNodes();
+    } catch (err) {
+      setActionError({
+        nodeId: node.id,
+        message: err instanceof Error ? err.message : "Failed to save machine settings.",
+      });
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleReconnect(nodeId: string) {
+    setBusyNodeId(nodeId);
+    setActionError(null);
+    try {
+      await vaelApi.reconnectNode(nodeId);
+      await refreshNodes();
+    } catch (err) {
+      setActionError({
+        nodeId,
+        message: err instanceof Error ? err.message : "Failed to reconnect machine.",
+      });
+    } finally {
+      setBusyNodeId(null);
+    }
+  }
+
+  async function handleDrain(nodeId: string) {
+    setBusyNodeId(nodeId);
+    setActionError(null);
     try {
       await vaelApi.drainNode(nodeId, false);
       await refreshNodes();
+    } catch (err) {
+      setActionError({
+        nodeId,
+        message: err instanceof Error ? err.message : "Failed to drain machine.",
+      });
     } finally {
-      setDrainingId(null);
+      setBusyNodeId(null);
     }
   }
 
-  const hubOrigin =
-    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7420";
-  const tokenFlag = hubAuthRequired ? " --token <hub-token>" : "";
-  const joinCmd = `vael node join ${hubOrigin} --name my-machine${tokenFlag}`;
-  const tokenLookupCmd = "vael daemon token";
-
-  async function copyText(kind: "join" | "token", text: string) {
+  async function handleRemove(nodeId: string) {
+    setBusyNodeId(nodeId);
+    setActionError(null);
     try {
-      await navigator.clipboard.writeText(text);
-      setCopied(kind);
-      setTimeout(() => setCopied(null), 1800);
-    } catch {
-      // Ignore clipboard failure
+      await vaelApi.removeNode(nodeId);
+      setConfirmRemoveId(null);
+      if (editingNodeId === nodeId) setEditingNodeId(null);
+      await refreshNodes();
+    } catch (err) {
+      setActionError({
+        nodeId,
+        message: err instanceof Error ? err.message : "Failed to remove machine.",
+      });
+    } finally {
+      setBusyNodeId(null);
     }
   }
+
+  const summaryText =
+    nodes.length === 0
+      ? "No execution machines are registered yet."
+      : `${onlineCount} of ${nodes.length} ${nodes.length === 1 ? "machine" : "machines"} online. Tasks run locally or dispatch to any linked host.`;
 
   return (
-    <div style={{ height: "100%", overflowY: "auto" }}>
+    <div className={styles.pageScroll}>
       <div className={layout.fullPage}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.02em" }}>
-            Machines
-          </h2>
-          <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-            Local and remote machines connected to this Vael hub. Tasks can run across machines
-            simultaneously without opening inbound ports.
-          </p>
+        <div className={styles.header}>
+          <div className={styles.headerCopy}>
+            <h2 className={styles.title}>Machines</h2>
+            <p className={styles.subtitle}>{summaryText}</p>
+          </div>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnPrimary}`}
+            onClick={() => openConnect("direct")}
+          >
+            <Plus size={14} />
+            Connect machine
+          </button>
         </div>
 
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            borderTop: "1px solid var(--border-hairline)",
-          }}
-        >
-          {nodes.map((node) => (
-            <div
-              key={node.id}
-              style={{
-                padding: "16px 0",
-                borderBottom: "1px solid var(--border-hairline)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div className={ui.row}>
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: "50%",
-                      background:
-                        node.status === "online"
-                          ? "var(--status-review)"
-                          : node.status === "draining"
-                            ? "var(--brand-gold)"
-                            : "var(--status-closed)",
-                    }}
-                  />
-                  <Server size={14} color="var(--text-secondary)" />
-                  <strong style={{ fontSize: 14 }}>{node.name}</strong>
-                  <span
-                    className={ui.badge}
-                    data-tone={
-                      node.status === "online"
-                        ? "review"
-                        : node.status === "draining"
-                          ? "decision"
-                          : "closed"
-                    }
-                  >
-                    {node.status}
-                  </span>
-                </div>
-                <div
-                  className={ui.row}
-                  style={{ fontSize: 12, color: "var(--text-muted)", gap: 12 }}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                    <Cpu size={12} /> {node.os} / {node.arch}
-                  </span>
-                  <span>{node.transport === "in_process" ? "Local host" : "WebSocket node"}</span>
-                  {node.sshHost && <span className="mono">ssh: {node.sshHost}</span>}
-                </div>
-              </div>
+        <div className={styles.ledger}>
+          {nodes.map((node) => {
+            const isLocal = node.transport === "in_process" || node.connectionMode === "in_process";
+            const isDirect = node.connectionMode === "hub_outbound";
+            const isBusy = busyNodeId === node.id;
+            const isEditing = editingNodeId === node.id;
+            const isConfirmingRemove = confirmRemoveId === node.id;
+            const rowError = actionError?.nodeId === node.id ? actionError.message : null;
 
-              <div className={ui.row}>
-                {node.tags.map((t) => (
-                  <span key={t} className={ui.badge} data-tone="closed">
-                    {t}
-                  </span>
-                ))}
-                {node.transport === "ws" && node.status === "online" && (
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    style={{ fontSize: 12, padding: "4px 8px" }}
-                    disabled={drainingId === node.id}
-                    onClick={() => void handleDrainNode(node.id)}
-                  >
-                    <PauseCircle size={12} />
-                    {drainingId === node.id ? "Draining..." : "Drain"}
-                  </button>
+            return (
+              <div key={node.id} className={styles.machineBlock}>
+                <div className={styles.machineRow}>
+                  <div className={styles.machineIdentity}>
+                    <span
+                      className={styles.statusBeacon}
+                      data-state={statusState(node)}
+                      aria-hidden="true"
+                    />
+                    <div className={styles.identityBody}>
+                      <div className={styles.nameLine}>
+                        <span className={styles.machineName}>{node.name}</span>
+                        <span className={ui.badge} data-tone={statusTone(node)}>
+                          {statusLabel(node)}
+                        </span>
+                        <span className={styles.topologyTag}>{topologyLabel(node)}</span>
+                      </div>
+
+                      <div className={styles.detailLine}>
+                        <span className={styles.detailItem}>
+                          <Cpu size={12} />
+                          <span>
+                            {node.os}/{node.arch}
+                          </span>
+                        </span>
+
+                        {node.endpointUrl && (
+                          <span className={styles.detailItem}>
+                            <Globe size={12} />
+                            <span className={styles.addressText}>{node.endpointUrl}</span>
+                          </span>
+                        )}
+
+                        {node.sshHost && (
+                          <span className={styles.detailItem}>
+                            <Terminal size={12} />
+                            <span className={styles.addressText}>{node.sshHost}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {node.tags.length > 0 && (
+                        <div className={styles.tagsLine}>
+                          {node.tags.map((tag) => (
+                            <span key={tag} className={styles.capTag}>
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className={styles.actionRail}>
+                    {isDirect && node.status !== "online" && (
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        disabled={isBusy}
+                        onClick={() => void handleReconnect(node.id)}
+                      >
+                        <RefreshCw size={12} />
+                        {isBusy ? "Reconnecting..." : "Reconnect"}
+                      </button>
+                    )}
+
+                    {!isLocal && node.status === "online" && (
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        disabled={isBusy}
+                        onClick={() => void handleDrain(node.id)}
+                      >
+                        <PauseCircle size={13} />
+                        {isBusy ? "Draining..." : "Drain"}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnGhost}`}
+                      disabled={isBusy}
+                      onClick={() => (isEditing ? setEditingNodeId(null) : startEditing(node))}
+                    >
+                      <Pencil size={12} />
+                      Edit
+                    </button>
+
+                    {!isLocal && (
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        disabled={isBusy}
+                        onClick={() => {
+                          setEditingNodeId(null);
+                          setConfirmRemoveId((curr) => (curr === node.id ? null : node.id));
+                        }}
+                      >
+                        <Unplug size={12} />
+                        Unpair
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {node.lastError && node.status !== "online" && (
+                  <div className={styles.diagnostic}>
+                    <span className={styles.diagnosticText}>{node.lastError}</span>
+                    {isDirect && (
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        disabled={isBusy}
+                        onClick={() => void handleReconnect(node.id)}
+                      >
+                        <RefreshCw size={12} />
+                        Retry now
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {rowError && <div className={styles.diagnostic}>{rowError}</div>}
+
+                {isEditing && (
+                  <div className={styles.inlinePanel}>
+                    <div className={styles.editGrid}>
+                      <div className={ui.field}>
+                        <label className={ui.fieldLabel} htmlFor={`edit-name-${node.id}`}>
+                          Machine name
+                        </label>
+                        <input
+                          id={`edit-name-${node.id}`}
+                          type="text"
+                          className={ui.input}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      </div>
+
+                      <div className={ui.field}>
+                        <label className={ui.fieldLabel} htmlFor={`edit-ssh-${node.id}`}>
+                          SSH host
+                        </label>
+                        <input
+                          id={`edit-ssh-${node.id}`}
+                          type="text"
+                          className={ui.input}
+                          placeholder="box.tailnet"
+                          value={editSshHost}
+                          onChange={(e) => setEditSshHost(e.target.value)}
+                        />
+                      </div>
+
+                      <div className={ui.field}>
+                        <label className={ui.fieldLabel} htmlFor={`edit-tags-${node.id}`}>
+                          Capability tags
+                        </label>
+                        <input
+                          id={`edit-tags-${node.id}`}
+                          type="text"
+                          className={ui.input}
+                          placeholder="linux, gpu, cuda"
+                          value={editTags}
+                          onChange={(e) => setEditTags(e.target.value)}
+                        />
+                      </div>
+
+                      {isDirect && (
+                        <div className={ui.field}>
+                          <label className={ui.fieldLabel} htmlFor={`edit-endpoint-${node.id}`}>
+                            Endpoint URL
+                          </label>
+                          <input
+                            id={`edit-endpoint-${node.id}`}
+                            type="text"
+                            className={ui.input}
+                            value={editEndpoint}
+                            onChange={(e) => setEditEndpoint(e.target.value)}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className={styles.editActions}>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        disabled={savingEdit}
+                        onClick={() => setEditingNodeId(null)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        disabled={savingEdit || !editName.trim()}
+                        onClick={() => void handleSaveEdit(node)}
+                      >
+                        {savingEdit ? "Saving..." : "Save changes"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isConfirmingRemove && (
+                  <div className={styles.inlineConfirm}>
+                    <span className={styles.inlineConfirmCopy}>
+                      Unpairing <strong>{node.name}</strong> revokes its credentials immediately.
+                      Past task history stays intact, and you can pair this machine again later.
+                    </span>
+                    <div className={ui.row}>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        disabled={isBusy}
+                        onClick={() => setConfirmRemoveId(null)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnDanger}`}
+                        disabled={isBusy}
+                        onClick={() => void handleRemove(node.id)}
+                      >
+                        <Trash2 size={12} />
+                        {isBusy ? "Unpairing..." : "Confirm unpair"}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 6 }}>
-          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-            <span style={{ fontSize: 13.5, fontWeight: 600 }}>Connect another machine</span>
-            <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Saves credentials to <span className="mono">~/.vael-node/node.json</span> (0600) and
-              starts persistently in the background via <span className="mono">systemd --user</span>{" "}
-              on Linux, <span className="mono">launchd</span> on macOS, or a detached daemon
-              elsewhere.
-            </span>
-          </div>
-
-          <div className={ui.row} style={{ flexWrap: "nowrap" }}>
-            <pre className={ui.preBox} style={{ flex: 1, padding: "9px 12px", fontSize: 12 }}>
-              {joinCmd}
-            </pre>
-            <button type="button" className={ui.btn} onClick={() => void copyText("join", joinCmd)}>
-              {copied === "join" ? <Check size={13} /> : <Copy size={13} />}
-              {copied === "join" ? "Copied" : "Copy"}
-            </button>
-          </div>
-
-          <span style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-            Manage with <span className="mono">vael node status</span>,{" "}
-            <span className="mono">vael node logs</span>,{" "}
-            <span className="mono">vael node stop</span>, or{" "}
-            <span className="mono">vael node leave</span>. Pass{" "}
-            <span className="mono">--foreground</span> inside containers or{" "}
-            <span className="mono">--no-autostart</span> to skip boot autostart.
-          </span>
-
-          {hubAuthRequired && (
-            <div
-              style={{
-                padding: "11px 13px",
-                borderRadius: "var(--radius-sm)",
-                border: "1px solid var(--border-subtle)",
-                borderLeft: "2.5px solid var(--brand-gold)",
-                background: "var(--bg-surface)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <span
-                className={ui.row}
-                style={{ gap: 7, fontSize: 12.5, color: "var(--text-secondary)" }}
-              >
-                <KeyRound size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                <span>
-                  This hub requires authentication. On the hub machine, read{" "}
-                  <span className="mono">&lt;hub-token&gt;</span> via{" "}
-                  <span className="mono">vael daemon token</span> or{" "}
-                  <span className="mono">cat ~/.vael/auth.token</span>.
-                </span>
-              </span>
-              <button
-                type="button"
-                className={ui.btn}
-                style={{ fontSize: 11.5, padding: "4px 8px" }}
-                onClick={() => void copyText("token", tokenLookupCmd)}
-              >
-                {copied === "token" ? <Check size={12} /> : <Copy size={12} />}
-                {copied === "token" ? "Copied" : "Copy token command"}
-              </button>
+        {remoteCount === 0 && (
+          <div className={styles.inviteStrip}>
+            <div className={`${styles.invitePath} ${styles.invitePathPrimary}`}>
+              <div>
+                <h3 className={styles.inviteTitle}>Connect a reachable machine</h3>
+                <p className={styles.inviteDesc}>
+                  Start <span className="mono">vael node serve</span> on a VPS, GPU host, or
+                  Tailscale machine, then enter its URL and one-time pairing code here. No hub ports
+                  need to be exposed.
+                </p>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  onClick={() => openConnect("direct")}
+                >
+                  Connect with pairing code
+                </button>
+              </div>
             </div>
-          )}
-        </div>
+
+            <div className={styles.invitePath}>
+              <div>
+                <h3 className={styles.inviteTitle}>Link a machine behind NAT</h3>
+                <p className={styles.inviteDesc}>
+                  Generate a single-use hub pairing code for laptops or office machines that cannot
+                  accept incoming connections. Never shares this hub&apos;s master token.
+                </p>
+              </div>
+              <div>
+                <button type="button" className={ui.btn} onClick={() => openConnect("nat")}>
+                  Generate NAT join command
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      <ConnectMachineDialog
+        open={connectOpen}
+        initialTab={connectTab}
+        onOpenChange={setConnectOpen}
+        onConnected={() => {
+          void refreshNodes();
+        }}
+      />
     </div>
   );
 }

@@ -4,6 +4,10 @@ export const nodes = sqliteTable("nodes", {
   id: text("id").primaryKey(),
   name: text("name").notNull().unique(),
   transport: text("transport").notNull(),
+  connectionMode: text("connection_mode").notNull().default("in_process"),
+  endpointUrl: text("endpoint_url"),
+  lastError: text("last_error"),
+  removedAt: integer("removed_at"),
   os: text("os").notNull(),
   arch: text("arch").notNull(),
   sshHost: text("ssh_host"),
@@ -14,6 +18,25 @@ export const nodes = sqliteTable("nodes", {
   lastHeartbeatAt: integer("last_heartbeat_at"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
+});
+
+export const nodeLinks = sqliteTable("node_links", {
+  nodeId: text("node_id")
+    .primaryKey()
+    .references(() => nodes.id, { onDelete: "cascade" }),
+  endpointUrl: text("endpoint_url"),
+  outboundToken: text("outbound_token"),
+  inboundTokenHash: text("inbound_token_hash"),
+  pairedAt: integer("paired_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const hubPairingCodes = sqliteTable("hub_pairing_codes", {
+  id: text("id").primaryKey(),
+  codeHash: text("code_hash").notNull().unique(),
+  expiresAt: integer("expires_at").notNull(),
+  usedAt: integer("used_at"),
+  createdAt: integer("created_at").notNull(),
 });
 
 export const repos = sqliteTable("repos", {

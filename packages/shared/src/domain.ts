@@ -3,6 +3,9 @@ import { z } from "zod";
 export const NodeTransportSchema = z.enum(["in_process", "ws"]);
 export type NodeTransport = z.infer<typeof NodeTransportSchema>;
 
+export const NodeConnectionModeSchema = z.enum(["in_process", "hub_outbound", "node_outbound"]);
+export type NodeConnectionMode = z.infer<typeof NodeConnectionModeSchema>;
+
 export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;
 
@@ -135,6 +138,9 @@ export const NodeRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
   transport: NodeTransportSchema,
+  connectionMode: NodeConnectionModeSchema.default("in_process"),
+  endpointUrl: z.string().nullable().default(null),
+  lastError: z.string().nullable().default(null),
   os: z.string(),
   arch: z.string(),
   sshHost: z.string().nullable(),
@@ -147,6 +153,14 @@ export const NodeRecordSchema = z.object({
   updatedAt: z.number().int(),
 });
 export type NodeRecord = z.infer<typeof NodeRecordSchema>;
+
+export const HubPairingCodeRecordSchema = z.object({
+  id: z.string(),
+  code: z.string(),
+  expiresAt: z.number().int(),
+  createdAt: z.number().int(),
+});
+export type HubPairingCodeRecord = z.infer<typeof HubPairingCodeRecordSchema>;
 
 export const RepoRecordSchema = z.object({
   id: z.string(),
