@@ -29,12 +29,29 @@ function escapeXml(value: string): string {
 }
 
 function quoteWinArg(arg: string): string {
-  if (/^[A-Za-z0-9_./:\\-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '\\"')}"`;
+  if (arg.length > 0 && /^[A-Za-z0-9_./:\\-]+$/.test(arg)) return arg;
+  // Standard Win32 CommandLineToArgvW quoting: double backslashes before quotes and at string end.
+  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
+function toJScriptStringLiteral(value: string): string {
+  return JSON.stringify(value).replace(/[^ -~]/g, (ch) => {
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
 }
 
 export function windowsTaskXmlFilePath(spec: ManagedServiceSpec): string {
   return path.join(path.resolve(spec.dataDir), `${spec.kind}.task.xml`);
+}
+
+export function windowsTaskLauncherFilePath(spec: ManagedServiceSpec): string {
+  return path.join(path.resolve(spec.dataDir), `${spec.kind}.launcher.js`);
+}
+
+export function resolveWscriptExecutable(env: NodeJS.ProcessEnv = process.env): string {
+  const systemRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || "C:\\Windows";
+  return `${systemRoot.replace(/[\\/]+$/, "")}\\System32\\wscript.exe`;
 }
 
 export function encodeWindowsTaskXml(xml: string): Buffer {
@@ -58,32 +75,71 @@ export function resolveCurrentWindowsUserId(
 }
 
 /**
- * Generates a Windows Task Scheduler 1.2 XML definition for an unprivileged user-level
- * background service:
- * - UTF-16 declaration (written as UTF-16 LE with BOM, as required by `schtasks.exe /Create /XML`)
- * - No admin elevation required (InteractiveToken + LeastPrivilege, user-scoped LogonTrigger when `autostart` is true)
- * - Unlimited runtime (`ExecutionTimeLimit = PT0S`, overriding the 72h default)
- * - Automatic crash recovery (`RestartOnFailure` every 1 minute)
- * - Runs `node.exe` directly with `--data-dir` and `--log-file` (`Hidden = true`, no console window)
+ * Generates an ASCII-only WSH JScript launcher executed via `wscript.exe //B //NoLogo //E:JScript`.
+ *
+ * Why a `wscript.exe` JScript proxy instead of invoking `node.exe` directly from Task Scheduler:
+ * - `node.exe` is a Console (`CUI`) subsystem binary; launching it directly under an `InteractiveToken`
+ *   Task Scheduler session always spawns a visible console window (`<Hidden>true</Hidden>` only hides
+ *   the task in the Task Scheduler UI).
+ * - `wscript.exe` is a built-in, Microsoft-signed GUI (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) host that calls
+ *   `WshShell.Run(cmd, 0, true)` (`0 = SW_HIDE`, `true = wait synchronously`) and forwards the child's
+ *   exact exit code via `WScript.Quit(exitCode)`, preserving `RestartOnFailure` and `Running` status
+ *   with zero console window flash and without depending on deprecated VBScript.
+ * - All string literals are encoded as pure ASCII (`\uXXXX` for non-ASCII paths) to remain immune to
+ *   Windows OEM/ANSI code page differences.
  */
-export function renderWindowsTaskXml(options: {
-  description: string;
+export function renderWindowsTaskLauncherScript(options: {
   nodeExecutable: string;
   entryScript: string;
   dataDir: string;
   logPath: string;
-  autostart: boolean;
-  userId?: string;
 }): string {
   const resolvedDir = path.resolve(options.dataDir);
   const resolvedLog = path.resolve(options.logPath);
-  const args = [
+  const commandLine = [
+    quoteWinArg(options.nodeExecutable),
     quoteWinArg(options.entryScript),
     "--data-dir",
     quoteWinArg(resolvedDir),
     "--log-file",
     quoteWinArg(resolvedLog),
   ].join(" ");
+
+  return [
+    "// Auto-generated hidden service launcher for Windows Task Scheduler (WSH JScript).",
+    'var shell = WScript.CreateObject("WScript.Shell");',
+    "try {",
+    `  shell.CurrentDirectory = ${toJScriptStringLiteral(resolvedDir)};`,
+    `  var exitCode = shell.Run(${toJScriptStringLiteral(commandLine)}, 0, true);`,
+    "  WScript.Quit(exitCode);",
+    "} catch (err) {",
+    "  WScript.Quit(1);",
+    "}",
+    "",
+  ].join("\r\n");
+}
+
+/**
+ * Generates a Windows Task Scheduler 1.2 XML definition for an unprivileged user-level
+ * background service:
+ * - UTF-16 declaration (written as UTF-16 LE with BOM, as required by `schtasks.exe /Create /XML`)
+ * - No admin elevation required (InteractiveToken + LeastPrivilege, user-scoped LogonTrigger when `autostart` is true)
+ * - Unlimited runtime (`ExecutionTimeLimit = PT0S`, overriding the 72h default)
+ * - Automatic crash recovery (`RestartOnFailure` every 1 minute)
+ * - Invokes `wscript.exe //B //NoLogo //E:JScript <launcherScript>` so `node.exe` starts completely hidden
+ */
+export function renderWindowsTaskXml(options: {
+  description: string;
+  launcherScript: string;
+  dataDir: string;
+  autostart: boolean;
+  userId?: string;
+  wscriptExecutable?: string;
+}): string {
+  const resolvedDir = path.resolve(options.dataDir);
+  const resolvedLauncher = path.resolve(options.launcherScript);
+  const wscriptExe = options.wscriptExecutable ?? resolveWscriptExecutable();
+  const args = `//B //NoLogo //E:JScript ${quoteWinArg(resolvedLauncher)}`;
 
   const userIdLine = options.userId ? `      <UserId>${escapeXml(options.userId)}</UserId>` : null;
 
@@ -141,7 +197,7 @@ export function renderWindowsTaskXml(options: {
     "  </Settings>",
     '  <Actions Context="Author">',
     "    <Exec>",
-    `      <Command>${escapeXml(options.nodeExecutable)}</Command>`,
+    `      <Command>${escapeXml(wscriptExe)}</Command>`,
     `      <Arguments>${escapeXml(args)}</Arguments>`,
     `      <WorkingDirectory>${escapeXml(resolvedDir)}</WorkingDirectory>`,
     "    </Exec>",
@@ -215,9 +271,10 @@ async function stopWindowsTaskProcess(
     }
   }
 
-  // 2. Ensure Task Scheduler marks the task ended if it's still running.
+  // 2. Ensure Task Scheduler marks the task ended if it's still running (or if the tracked
+  //    process is still alive on a non-English locale where `schtasks /Query` output is localized).
   const state = await queryWindowsTaskState(taskName, deps);
-  if (state.running) {
+  if (state.exists && (state.running || Boolean(pidBefore && isAlive(pidBefore)))) {
     try {
       await execSchtasks(["/End", "/TN", taskName]);
       stopped = true;
@@ -275,17 +332,27 @@ export const windowsTaskBackend: ServiceBackend = {
     await stopWindowsTaskProcess(spec, wdeps);
 
     const xmlPath = windowsTaskXmlFilePath(spec);
+    const launcherPath = windowsTaskLauncherFilePath(spec);
     const userId = resolveCurrentWindowsUserId();
     let effectiveAutostart = options.autostart;
     let lingerWarning: string | null = null;
 
-    const writeXml = async (autostart: boolean) => {
-      const xmlContent = renderWindowsTaskXml({
-        description: spec.description,
+    await writeFile(
+      launcherPath,
+      renderWindowsTaskLauncherScript({
         nodeExecutable: process.execPath,
         entryScript: spec.entryScript,
         dataDir: resolvedDir,
         logPath: spec.logPath,
+      }),
+      "utf8",
+    );
+
+    const writeXml = async (autostart: boolean) => {
+      const xmlContent = renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: launcherPath,
+        dataDir: resolvedDir,
         autostart,
         userId,
       });
@@ -356,10 +423,14 @@ export const windowsTaskBackend: ServiceBackend = {
     }
 
     const xmlPath = windowsTaskXmlFilePath(spec);
+    const launcherPath = windowsTaskLauncherFilePath(spec);
     let removedServiceFile: string | null = null;
     if (existsSync(xmlPath)) {
       await rm(xmlPath, { force: true });
       removedServiceFile = xmlPath;
+    }
+    if (existsSync(launcherPath)) {
+      await rm(launcherPath, { force: true });
     }
     return { stopped, removedServiceFile };
   },

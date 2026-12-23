@@ -44,8 +44,12 @@ export {
 export {
   decodeWindowsTaskXml,
   encodeWindowsTaskXml,
+  renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
+  resolveCurrentWindowsUserId,
+  resolveWscriptExecutable,
   windowsTaskBackend,
+  windowsTaskLauncherFilePath,
   windowsTaskXmlFilePath,
 } from "./backends/windows-task.js";
 export { viewManagedLogs } from "./logs.js";

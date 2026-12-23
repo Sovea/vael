@@ -17,12 +17,14 @@ import {
   type ManagedServiceSpec,
   renderLaunchdPlist,
   renderSystemdUserUnit,
+  renderWindowsTaskLauncherScript,
   renderWindowsTaskXml,
   restartManagedProcess,
   restartServiceViaInstalledCli,
   runPostUpgradeRestarts,
   startManagedProcess,
   stopManagedProcess,
+  windowsTaskLauncherFilePath,
   windowsTaskXmlFilePath,
 } from "../src/runtime-manager.js";
 
@@ -382,18 +384,17 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     ).rejects.toThrow(/Bootstrap failed: permission denied/);
   });
 
-  it("renders Windows Task Scheduler XML with unlimited runtime, crash recovery, and autostart toggle", () => {
+  it("renders Windows Task Scheduler XML with wscript.exe hidden launcher, unlimited runtime, crash recovery, and autostart toggle", () => {
     const dataDir = path.join(tmpRoot, "win data");
-    const logPath = path.join(dataDir, "vaeld.log");
+    const launcherScript = path.join(dataDir, "daemon.launcher.js");
 
     const autostartXml = renderWindowsTaskXml({
       description: "Vael Control Plane Daemon",
-      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
-      entryScript: "C:\\Users\\alice\\AppData\\Local\\pnpm\\vael\\dist\\bin.js",
+      launcherScript,
       dataDir,
-      logPath,
       autostart: true,
       userId: "DESKTOP-1\\alice",
+      wscriptExecutable: "C:\\Windows\\System32\\wscript.exe",
     });
     expect(autostartXml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
     expect(autostartXml).toContain("<UserId>DESKTOP-1\\alice</UserId>");
@@ -403,19 +404,34 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(autostartXml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
     expect(autostartXml).toContain("<RestartOnFailure>");
     expect(autostartXml).toContain("<Hidden>true</Hidden>");
-    expect(autostartXml).toContain("--data-dir");
-    expect(autostartXml).toContain("--log-file");
+    expect(autostartXml).toContain("<Command>C:\\Windows\\System32\\wscript.exe</Command>");
+    expect(autostartXml).toContain("//B //NoLogo //E:JScript");
+    expect(autostartXml).toContain("daemon.launcher.js");
 
     const manualXml = renderWindowsTaskXml({
       description: "Vael Control Plane Daemon",
-      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
-      entryScript: "C:\\vael\\bin.js",
+      launcherScript,
       dataDir,
-      logPath,
       autostart: false,
+      wscriptExecutable: "C:\\Windows\\System32\\wscript.exe",
     });
     expect(manualXml).toContain("<Triggers />");
     expect(manualXml).not.toContain("<LogonTrigger>");
+
+    const launcher = renderWindowsTaskLauncherScript({
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+      entryScript: "C:\\Users\\caf\u00e9\\AppData\\Local\\pnpm\\vael\\dist\\bin.js",
+      dataDir,
+      logPath: path.join(dataDir, "vaeld.log"),
+    });
+    // Launcher must be pure ASCII so WSH JScript never trips over Windows OEM code pages
+    expect(/^[\t\n\r -~]+$/.test(launcher)).toBe(true);
+    expect(launcher).toContain('WScript.CreateObject("WScript.Shell")');
+    expect(launcher).toContain(", 0, true)");
+    expect(launcher).toContain("WScript.Quit(exitCode);");
+    expect(launcher).toContain("\\u00e9");
+    expect(launcher).toContain("--data-dir");
+    expect(launcher).toContain("--log-file");
   });
 
   it("runs full windows-task backend lifecycle (start, status, restart with refreshed script, stop via IPC, cleanup)", async () => {
@@ -484,6 +500,7 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       waitReady: async () => true,
       windowsTaskDeps,
     });
+    const launcherPath = windowsTaskLauncherFilePath(makeSpec("C:\\vael-v1\\bin.js"));
     expect(startRes.backend).toBe("windows-task");
     expect(startRes.autostart).toBe(true);
     expect(startRes.ready).toBe(true);
@@ -492,7 +509,9 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     // Verify UTF-16 LE BOM (required by Windows schtasks.exe /Create /XML)
     expect(rawXmlV1[0]).toBe(0xff);
     expect(rawXmlV1[1]).toBe(0xfe);
-    expect(decodeWindowsTaskXml(rawXmlV1)).toContain("C:\\vael-v1\\bin.js");
+    expect(decodeWindowsTaskXml(rawXmlV1)).toContain("wscript.exe");
+    expect(decodeWindowsTaskXml(rawXmlV1)).toContain("daemon.launcher.js");
+    expect(await readFile(launcherPath, "utf8")).toContain("C:\\\\vael-v1\\\\bin.js");
 
     const status = await getManagedStatus(makeSpec("C:\\vael-v1\\bin.js"), { windowsTaskDeps });
     expect(status).toMatchObject({
@@ -502,7 +521,7 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       autostart: true,
     });
 
-    // Restart with a newer entryScript rewrites UTF-16 XML and re-registers task
+    // Restart with a newer entryScript rewrites UTF-16 XML + JScript launcher and re-registers task
     const restartRes = await restartManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), {
       waitReady: async () => true,
       windowsTaskDeps,
@@ -512,7 +531,7 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     const rawXmlV2 = await readFile(restartRes.serviceFilePath ?? "");
     expect(rawXmlV2[0]).toBe(0xff);
     expect(rawXmlV2[1]).toBe(0xfe);
-    expect(decodeWindowsTaskXml(rawXmlV2)).toContain("C:\\vael-v2\\bin.js");
+    expect(await readFile(launcherPath, "utf8")).toContain("C:\\\\vael-v2\\\\bin.js");
 
     const stopRes = await stopManagedProcess(makeSpec("C:\\vael-v2\\bin.js"), { windowsTaskDeps });
     expect(stopRes).toEqual({ stopped: true, drained: false, backend: "windows-task" });
@@ -525,6 +544,7 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       windowsTaskXmlFilePath(makeSpec("C:\\vael-v2\\bin.js")),
     );
     expect(existsSync(cleanRes.removedServiceFile ?? "")).toBe(false);
+    expect(existsSync(launcherPath)).toBe(false);
     expect(schtasksCalls.some((c) => c[0] === "/Delete" && c.includes("Vael-vaeld"))).toBe(true);
   });
 
