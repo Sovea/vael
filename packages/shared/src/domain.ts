@@ -35,6 +35,9 @@ export type DefaultBaseStrategy = z.infer<typeof DefaultBaseStrategySchema>;
 export const TaskRepoStatusSchema = z.enum(["mounting", "mounted", "unmounted", "error"]);
 export type TaskRepoStatus = z.infer<typeof TaskRepoStatusSchema>;
 
+export const MountModeSchema = z.enum(["worktree", "direct"]);
+export type MountMode = z.infer<typeof MountModeSchema>;
+
 export const RunRoleSchema = z.enum(["lead", "worker", "reviewer", "researcher"]);
 export type RunRole = z.infer<typeof RunRoleSchema>;
 
@@ -206,6 +209,7 @@ export const TaskRepoRecordSchema = z.object({
   nodeId: z.string(),
   repoId: z.string(),
   mountSlug: z.string(),
+  mountMode: MountModeSchema.default("worktree"),
   worktreePath: z.string(),
   branchName: z.string(),
   baseRef: z.string(),
@@ -885,6 +889,7 @@ export const GlobalSettingsSchema = z.object({
   autoResumeInterruptedRuns: z.boolean().default(false),
   delegationPolicy: DelegationPolicySchema.default("auto"),
   defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  defaultMountMode: MountModeSchema.default("direct"),
   fetchRemoteOnMount: z.boolean().default(true),
   /** Review new commits with a different model family when a top-level turn ends. */
   autoReview: z.boolean().default(true),

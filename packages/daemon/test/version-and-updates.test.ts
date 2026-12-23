@@ -79,6 +79,18 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
         );
+        CREATE TABLE task_repos (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          repo_id TEXT NOT NULL,
+          mount_slug TEXT NOT NULL,
+          worktree_path TEXT NOT NULL,
+          branch_name TEXT NOT NULL,
+          base_ref TEXT NOT NULL,
+          status TEXT NOT NULL,
+          mounted_at INTEGER NOT NULL
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite

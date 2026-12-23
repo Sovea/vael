@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   BRAND,
@@ -176,13 +176,15 @@ export class TerminalManager {
 
     const ptyMod = await loadNodePty();
     const workspaceDir = this.getWorkspaceDir(input.taskId);
-    const cwdPath = resolveSafeCwdScope(workspaceDir, input.cwdScope || ".");
+    const scopedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope || ".");
 
     try {
-      await access(cwdPath);
+      await access(scopedCwd);
     } catch {
-      throw new VaelError("NOT_FOUND", `Terminal working directory does not exist: ${cwdPath}`);
+      throw new VaelError("NOT_FOUND", `Terminal working directory does not exist: ${scopedCwd}`);
     }
+    const cwdPath =
+      scopedCwd !== workspaceDir ? await realpath(scopedCwd).catch(() => scopedCwd) : scopedCwd;
 
     const envFilePath = path.join(this.getTaskDir(input.taskId), ".env.task");
     const taskEnv = await readTaskEnvFile(envFilePath);

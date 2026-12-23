@@ -262,6 +262,11 @@ export class RewindService extends ControlPlaneService {
 
     const snapSlugs = new Set(checkpoint.repos.map((s) => s.mountSlug));
     for (const m of mountedNow) {
+      if (m.mountMode === "direct") {
+        warnings.push(
+          `Repository '${m.mountSlug}' is mounted directly to your local checkout; restoring code will overwrite local files in that directory.`,
+        );
+      }
       if (!snapSlugs.has(m.mountSlug)) {
         repoPreviews.push({
           mountSlug: m.mountSlug,

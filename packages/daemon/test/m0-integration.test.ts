@@ -264,7 +264,11 @@ describe("Vael M0 End-to-End Integration", () => {
     await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
 
     const task = await cp.createTask({ title: "Crashed task", specMd: "" });
-    const mount = await cp.mountTaskRepo(task.id, { repoRef: "crash-repo", fetchRemote: false });
+    const mount = await cp.mountTaskRepo(task.id, {
+      repoRef: "crash-repo",
+      mountMode: "worktree",
+      fetchRemote: false,
+    });
 
     const { child, pgid } = spawnDetachedProcess(process.execPath, [
       "-e",

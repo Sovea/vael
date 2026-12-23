@@ -362,7 +362,7 @@ rl.on("line", (line) => {
     try {
       const repo = cp.registerRepo({ localPath: localClone, slug: "demo-app" });
       const task = await cp.createTask({ title: "Close feature cleanly" });
-      const mount = await cp.mountTaskRepo(task.id, { repoRef: repo.id });
+      const mount = await cp.mountTaskRepo(task.id, { repoRef: repo.id, mountMode: "worktree" });
 
       // Modify a file in the task worktree (uncommitted)
       await writeFile(path.join(mount.worktreePath, "feature.ts"), "export const ok = true;\n");

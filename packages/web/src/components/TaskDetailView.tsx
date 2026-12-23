@@ -9,6 +9,7 @@ import {
   type DecisionRecord,
   getTranscriptBlocks,
   isSideRunTrigger,
+  type MountMode,
   modelFamilyLabel,
   type PendingPermissionRequest,
   parseCounselWeighing,
@@ -42,6 +43,7 @@ import {
   FileCode2,
   FileDiff,
   FolderGit2,
+  FolderOpen,
   FolderTree,
   GitBranch,
   History,
@@ -673,6 +675,11 @@ function WorkspaceMountEventCard({
   const slug = String(event.payload.mountSlug ?? "");
   const branch = String(event.payload.branchName ?? "");
   const baseRef = String(event.payload.baseRef ?? "");
+  const mountMode = event.payload.mountMode === "direct" ? "direct" : "worktree";
+  const fallbackReason =
+    typeof event.payload.mountModeFallbackReason === "string"
+      ? event.payload.mountModeFallbackReason
+      : null;
   const previousBaseRef = String(event.payload.previousBaseRef ?? "");
   const strategyUsed = String(event.payload.strategyUsed ?? "");
   const skills = Array.isArray(event.payload.discoveredSkills)
@@ -681,12 +688,24 @@ function WorkspaceMountEventCard({
   const instructions = Array.isArray(event.payload.discoveredInstructions)
     ? (event.payload.discoveredInstructions as string[])
     : [];
+  const fallbackLabel =
+    fallbackReason === "local_mount_in_use"
+      ? "Auto-switched to worktree (local checkout in use by another task)"
+      : fallbackReason === "no_local_checkout"
+        ? "Auto-switched to worktree (no local checkout on target machine)"
+        : fallbackReason === "custom_base_ref"
+          ? "Using worktree for custom base branch"
+          : fallbackReason === "node_unsupported"
+            ? "Auto-switched to worktree (node does not support local mounts)"
+            : null;
   return (
     <div className={ws.mountEventCard} data-kind={isUnmounted ? "unmounted" : "mounted"}>
       <div className={ws.mountEventTop}>
         <span className={ui.row} style={{ gap: 7 }}>
           {isRetargeted ? (
             <ArrowRightLeft size={13} color="var(--brand-gold)" />
+          ) : mountMode === "direct" && !isUnmounted ? (
+            <FolderOpen size={13} color="var(--status-review)" />
           ) : (
             <FolderGit2
               size={13}
@@ -719,6 +738,11 @@ function WorkspaceMountEventCard({
               <span className="mono">repos/{slug}</span>
             )}
           </span>
+          {!isUnmounted && !isRetargeted && mountMode === "direct" && (
+            <span className={ui.monoChip} style={{ fontSize: 10.5, padding: "1px 6px" }}>
+              local
+            </span>
+          )}
         </span>
         {branch && (
           <span className={ui.monoChip}>
@@ -735,9 +759,12 @@ function WorkspaceMountEventCard({
               <span className="mono">{baseRef}</span>
               {strategyUsed ? ` (${strategyUsed})` : ""}
             </span>
+          ) : mountMode === "direct" ? (
+            <span>local checkout</span>
           ) : (
             baseRef && <span>from {baseRef}</span>
           )}
+          {fallbackLabel && <span>{fallbackLabel}</span>}
           {instructions.map((inst) =>
             onOpenFile ? (
               <button
@@ -2367,6 +2394,7 @@ export function TaskDetailView({
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [selectedSquadKey, setSelectedSquadKey] = useState<string>("all");
   const [repoRef, setRepoRef] = useState("");
+  const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
   const [mountFetchRemote, setMountFetchRemote] = useState(settings.fetchRemoteOnMount);
   const [mountDialogPickerOpen, setMountDialogPickerOpen] = useState(false);
@@ -3120,7 +3148,8 @@ export function TaskDetailView({
     try {
       await vaelApi.mountRepo(task.id, {
         repoRef: repoRef.trim(),
-        baseRef: mountBaseRef.trim() || undefined,
+        mountMode,
+        baseRef: mountMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
         fetchRemote: mountFetchRemote,
       });
       await refreshTasks();
@@ -3137,13 +3166,14 @@ export function TaskDetailView({
 
   async function handleQuickMountRepo(
     slug: string,
-    options?: { baseRef?: string; fetchRemote?: boolean },
+    options?: { mountMode?: MountMode; baseRef?: string; fetchRemote?: boolean },
   ) {
     if (mountingSlug) return;
     setMountingSlug(slug);
     try {
       await vaelApi.mountRepo(task.id, {
         repoRef: slug,
+        mountMode: options?.mountMode,
         baseRef: options?.baseRef,
         fetchRemote: options?.fetchRemote,
       });
@@ -4419,6 +4449,7 @@ export function TaskDetailView({
                             setQuickMountOpen(false);
                             setQuickMountBranchRepo(null);
                             void handleQuickMountRepo(slug, {
+                              mountMode: "worktree",
                               baseRef: ref,
                               fetchRemote: opts.fetchRemote,
                             });
@@ -5074,6 +5105,7 @@ export function TaskDetailView({
         onOpenChange={(open) => {
           setMountOpen(open);
           if (open) {
+            setMountMode(settings.defaultMountMode);
             setMountFetchRemote(settings.fetchRemoteOnMount);
             setMountDialogError(null);
           } else {
@@ -5089,8 +5121,7 @@ export function TaskDetailView({
               Mount repository
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
-              Pick an indexed repository or paste a Git URL to create an isolated worktree for this
-              task.
+              Pick an indexed repository or paste a Git URL to mount into this task workspace.
             </Dialog.Description>
             <form
               onSubmit={handleMount}
@@ -5116,67 +5147,100 @@ export function TaskDetailView({
                 </datalist>
               </label>
 
-              {(() => {
-                const matchedRepo = repos.find(
-                  (r) => r.slug === repoRef.trim() || r.id === repoRef.trim(),
-                );
-                return (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <label className={ui.field}>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
-                        {matchedRepo && (
-                          <button
-                            type="button"
-                            className={ui.btn}
-                            style={{ padding: "2px 8px", fontSize: 11.5 }}
-                            onClick={() => setMountDialogPickerOpen((v) => !v)}
-                          >
-                            <GitBranch size={11} />
-                            {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
-                          </button>
-                        )}
-                      </div>
-                      <input
-                        className={`${ui.input} mono`}
-                        value={mountBaseRef}
-                        onChange={(e) => setMountBaseRef(e.target.value)}
-                        placeholder={
-                          matchedRepo
-                            ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedRepo.defaultBranch}`})`
-                            : "origin/main, feat/branch, or commit SHA"
-                        }
-                      />
-                    </label>
+              <div className={ui.field}>
+                <span className={ui.fieldLabel}>Mount mode</span>
+                <div className={ui.row} style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={mountMode === "direct" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => {
+                      setMountMode("direct");
+                      setMountDialogPickerOpen(false);
+                    }}
+                  >
+                    <FolderOpen size={13} /> Local directory
+                  </button>
+                  <button
+                    type="button"
+                    className={mountMode === "worktree" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    onClick={() => setMountMode("worktree")}
+                  >
+                    <GitBranch size={13} /> Isolated worktree
+                  </button>
+                </div>
+                <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                  {mountMode === "direct"
+                    ? "Edits happen directly inside your local checkout on its current branch. Closing or killing the task never deletes local files or branches."
+                    : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
+                </span>
+              </div>
 
-                    {matchedRepo && mountDialogPickerOpen && (
-                      <BranchPickerPanel
-                        embedded
-                        repoRef={matchedRepo.id}
-                        selectedRef={mountBaseRef.trim() || undefined}
-                        excludeTaskId={task.id}
-                        fetchRemote={mountFetchRemote}
-                        onSelect={(ref) => {
-                          setMountBaseRef(ref);
-                          setMountDialogPickerOpen(false);
-                        }}
-                      />
-                    )}
-                  </div>
-                );
-              })()}
+              {mountMode === "worktree" &&
+                (() => {
+                  const matchedRepo = repos.find(
+                    (r) => r.slug === repoRef.trim() || r.id === repoRef.trim(),
+                  );
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <label className={ui.field}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                          }}
+                        >
+                          <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
+                          {matchedRepo && (
+                            <button
+                              type="button"
+                              className={ui.btn}
+                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                              onClick={() => setMountDialogPickerOpen((v) => !v)}
+                            >
+                              <GitBranch size={11} />
+                              {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          className={`${ui.input} mono`}
+                          value={mountBaseRef}
+                          onChange={(e) => setMountBaseRef(e.target.value)}
+                          placeholder={
+                            matchedRepo
+                              ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedRepo.defaultBranch}`})`
+                              : "origin/main, feat/branch, or commit SHA"
+                          }
+                        />
+                      </label>
+
+                      {matchedRepo && mountDialogPickerOpen && (
+                        <BranchPickerPanel
+                          embedded
+                          repoRef={matchedRepo.id}
+                          selectedRef={mountBaseRef.trim() || undefined}
+                          excludeTaskId={task.id}
+                          fetchRemote={mountFetchRemote}
+                          onSelect={(ref) => {
+                            setMountBaseRef(ref);
+                            setMountDialogPickerOpen(false);
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
 
               <BranchFetchSwitch
                 standalone
                 checked={mountFetchRemote}
                 onChange={setMountFetchRemote}
-                label="Fetch latest remote refs before creating worktree"
+                label={
+                  mountMode === "direct"
+                    ? "Fetch latest remote refs before mounting"
+                    : "Fetch latest remote refs before creating worktree"
+                }
               />
 
               {mountDialogError && (
@@ -5188,7 +5252,11 @@ export function TaskDetailView({
               <div className={ui.dialogActions}>
                 <Dialog.Close className={ui.btn}>Cancel</Dialog.Close>
                 <button type="submit" className={`${ui.btn} ${ui.btnPrimary}`} disabled={mountBusy}>
-                  {mountBusy ? "Mounting..." : "Mount worktree"}
+                  {mountBusy
+                    ? "Mounting..."
+                    : mountMode === "direct"
+                      ? "Mount local repo"
+                      : "Mount worktree"}
                 </button>
               </div>
             </form>
@@ -5231,8 +5299,9 @@ function MountedRepoChip({
   const [statusError, setStatusError] = useState<string | null>(null);
   const [statusInfo, setStatusInfo] = useState<string | null>(null);
 
+  const isDirect = mount.mountMode === "direct";
   const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
-  const isCustomBase = isNonDefaultBaseRef(mount.baseRef, defaultBranch);
+  const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
 
   async function handleRetarget(targetBaseRef: string, fetchRemote: boolean) {
     setBusy(true);
@@ -5275,18 +5344,29 @@ function MountedRepoChip({
       <Popover.Trigger
         className={ws.mountChip}
         data-custom-base={isCustomBase ? "true" : "false"}
-        title={`Branch ${mount.branchName} — based on ${mount.baseRef}`}
+        title={
+          isDirect
+            ? `Local directory (${mount.worktreePath}) — branch ${mount.branchName}`
+            : `Worktree branch ${mount.branchName} — based on ${mount.baseRef}`
+        }
       >
         <span className={ws.mountLiveDot} aria-hidden="true" />
         <span className="mono">{mount.mountSlug}</span>
-        {shortBase && (
-          <span
-            className={`${ws.mountBaseTag} mono`}
-            data-custom-base={isCustomBase ? "true" : "false"}
-          >
-            {isCustomBase && <GitBranch size={10} style={{ flexShrink: 0 }} />}
-            {shortBase}
+        {isDirect ? (
+          <span className={`${ws.mountBaseTag} mono`} data-custom-base="false">
+            <FolderOpen size={10} style={{ flexShrink: 0 }} />
+            local{mount.branchName && mount.branchName !== "HEAD" ? ` · ${mount.branchName}` : ""}
           </span>
+        ) : (
+          shortBase && (
+            <span
+              className={`${ws.mountBaseTag} mono`}
+              data-custom-base={isCustomBase ? "true" : "false"}
+            >
+              {isCustomBase && <GitBranch size={10} style={{ flexShrink: 0 }} />}
+              {shortBase}
+            </span>
+          )
         )}
         {runningWorkerAlias && <span className={ws.mountWorkerTag}>{runningWorkerAlias}</span>}
       </Popover.Trigger>
@@ -5335,17 +5415,32 @@ function MountedRepoChip({
                     )}
                   </div>
                   <div className={ws.mountMetaGrid}>
+                    <span className={ws.mountMetaKey}>Mode</span>
+                    <span className={ws.mountMetaVal}>
+                      {isDirect ? "Local directory" : "Isolated worktree"}
+                    </span>
                     <span className={ws.mountMetaKey}>Branch</span>
                     <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
                       {mount.branchName}
                     </span>
-                    <span className={ws.mountMetaKey}>Based on</span>
-                    <span
-                      className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
-                      title={mount.baseRef}
-                    >
-                      {mount.baseRef}
-                    </span>
+                    {isDirect ? (
+                      <>
+                        <span className={ws.mountMetaKey}>Path</span>
+                        <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
+                          {mount.worktreePath}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className={ws.mountMetaKey}>Based on</span>
+                        <span
+                          className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
+                          title={mount.baseRef}
+                        >
+                          {mount.baseRef}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -5360,7 +5455,7 @@ function MountedRepoChip({
                   </div>
                 )}
 
-                {!isClosed && (
+                {!isClosed && !isDirect && (
                   <>
                     <button
                       type="button"
@@ -5431,7 +5526,11 @@ function MountedRepoChip({
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
                       <Trash2 size={12} />
-                      {unmounting ? "Unmounting..." : "Unmount worktree"}
+                      {unmounting
+                        ? "Unmounting..."
+                        : isDirect
+                          ? "Detach local repo"
+                          : "Unmount worktree"}
                     </span>
                   </button>
                 )}

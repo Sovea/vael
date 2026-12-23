@@ -131,6 +131,7 @@ describe("Branch baseline management: listRepoRefs, per-repo baseRef, strategies
     await execGit(["push", bareRemote, "main:main"], seedDir);
 
     const repo = await cp.registerLocalOrRemoteRepo({ localPath: localRepo });
+    cp.updateSettings({ defaultMountMode: "worktree" });
 
     // Default strategy is remote_default + fetchRemoteOnMount=true -> should fetch v2-remote
     const taskRemote = await cp.createTask({

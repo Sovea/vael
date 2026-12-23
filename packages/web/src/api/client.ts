@@ -18,6 +18,7 @@ import type {
   HubPairingCodeRecord,
   InitialRepoMountSpec,
   MountGitStatus,
+  MountMode,
   NodeDrainResult,
   NodeListTaskFilesResult,
   NodeProxyTestInput,
@@ -674,12 +675,13 @@ export const vaelApi = {
   ) => apiFetch<{ task: TaskDetail }>("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, input),
   mountRepo: (
     taskId: string,
-    input: { repoRef: string; baseRef?: string; fetchRemote?: boolean },
+    input: { repoRef: string; mountMode?: MountMode; baseRef?: string; fetchRemote?: boolean },
   ) =>
     apiFetch<{
       mount: unknown;
       discoveredInstructions: string[];
       discoveredSkills: Array<{ namespacedName: string }>;
+      mountModeFallbackReason?: string;
     }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/mounts`, input),
   retargetMount: (
     taskId: string,

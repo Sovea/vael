@@ -739,6 +739,13 @@ ALTER TABLE nodes ADD COLUMN proxy_config_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE nodes ADD COLUMN detected_system_proxy TEXT;
 `,
   },
+  {
+    version: 33,
+    name: "033_task_repo_mount_mode",
+    sql: `
+ALTER TABLE task_repos ADD COLUMN mount_mode TEXT NOT NULL DEFAULT 'worktree';
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

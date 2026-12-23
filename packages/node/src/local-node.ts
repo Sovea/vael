@@ -1,4 +1,4 @@
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import {
   type AgentCatalogEntry,
@@ -427,16 +427,15 @@ export class LocalInProcessNode implements NodeExecutor {
       throw new VaelError("NOT_FOUND", `No runtime adapter available for agent '${input.agentId}'`);
     }
     const workspaceDir = this.worktreeManager.getWorkspaceDir(input.taskId);
-    const resolvedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
-    if (
-      resolvedCwd !== workspaceDir &&
-      !(await stat(resolvedCwd).catch(() => null))?.isDirectory()
-    ) {
+    const scopedCwd = resolveSafeCwdScope(workspaceDir, input.cwdScope);
+    if (scopedCwd !== workspaceDir && !(await stat(scopedCwd).catch(() => null))?.isDirectory()) {
       throw new VaelError(
         "NOT_FOUND",
         `Run working directory '${input.cwdScope}' is unavailable on this node`,
       );
     }
+    const resolvedCwd =
+      scopedCwd !== workspaceDir ? await realpath(scopedCwd).catch(() => scopedCwd) : scopedCwd;
     const materializedAttachments = await materializeRunAttachments(
       workspaceDir,
       resolvedCwd,

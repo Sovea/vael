@@ -16,6 +16,7 @@ import {
   type GlobalSkillRecord,
   MAX_COUNSEL_ADVISERS,
   type MountGitStatus,
+  MountModeSchema,
   type PendingPermissionRequest,
   PendingPermissionRequestSchema,
   PermissionModeSchema,
@@ -160,6 +161,7 @@ export const InitialRepoMountSpecSchema = z.union([
     repoRef: z.string().min(1),
     baseRef: z.string().min(1).optional(),
     mountSlug: z.string().min(1).optional(),
+    mountMode: MountModeSchema.optional(),
     fetchRemote: z.boolean().optional(),
   }),
 ]);
@@ -201,6 +203,7 @@ export const MountTaskRepoInputSchema = z.object({
   nodeId: z.string().optional(),
   baseRef: z.string().optional(),
   mountSlug: z.string().optional(),
+  mountMode: MountModeSchema.optional(),
   fetchRemote: z.boolean().optional(),
   clientRequestId: z.string().min(1).optional(),
 });
@@ -407,6 +410,7 @@ export const NodeMountRepoRequestSchema = z.object({
   repoId: z.string(),
   repoSlug: z.string(),
   mountSlug: z.string(),
+  mountMode: MountModeSchema.default("worktree"),
   sourceMode: RepoSourceModeSchema,
   localPath: z.string().nullable(),
   barePath: z.string().nullable(),
@@ -426,6 +430,7 @@ export type NodeMountRepoRequest = z.infer<typeof NodeMountRepoRequestSchema>;
 
 export const NodeMountRepoResultSchema = z.object({
   worktreePath: z.string(),
+  mountMode: MountModeSchema.default("worktree"),
   branchName: z.string(),
   baseRef: z.string(),
   headSha: z.string().nullable().optional(),
@@ -487,6 +492,7 @@ export const NodeUnmountRepoRequestSchema = z.object({
   repoId: z.string(),
   sourceGitDir: z.string(),
   worktreePath: z.string(),
+  mountMode: MountModeSchema.default("worktree"),
   branchName: z.string(),
   deleteBranch: z.boolean().default(false),
 });
@@ -502,6 +508,7 @@ export const NodeCleanupTaskRequestSchema = z.object({
       repoId: z.string(),
       sourceGitDir: z.string(),
       worktreePath: z.string(),
+      mountMode: MountModeSchema.default("worktree"),
       branchName: z.string(),
     }),
   ),

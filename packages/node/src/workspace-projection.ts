@@ -203,8 +203,50 @@ async function safeRemoveSymlinkOrPath(target: string): Promise<void> {
 }
 
 export interface ProjectedMountMeta {
+  mountMode?: "worktree" | "direct";
+  localPath?: string;
   branchName?: string;
   baseRef?: string;
+}
+
+const DIRECT_MOUNTS_META_FILENAME = "direct-mounts.json";
+
+function directMountsMetaPath(workspaceDir: string): string {
+  return path.join(path.dirname(workspaceDir), DIRECT_MOUNTS_META_FILENAME);
+}
+
+async function readTrackedDirectMounts(workspaceDir: string): Promise<Record<string, string>> {
+  try {
+    const raw = await readFile(directMountsMetaPath(workspaceDir), "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.length > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function writeTrackedDirectMounts(
+  workspaceDir: string,
+  entries: Record<string, string>,
+): Promise<void> {
+  const metaFile = directMountsMetaPath(workspaceDir);
+  await mkdir(path.dirname(metaFile), { recursive: true });
+  await writeFile(metaFile, JSON.stringify(entries, null, 2), "utf8");
+}
+
+export async function removeTrackedDirectMount(
+  workspaceDir: string,
+  mountSlug: string,
+): Promise<void> {
+  const tracked = await readTrackedDirectMounts(workspaceDir);
+  if (!(mountSlug in tracked)) return;
+  delete tracked[mountSlug];
+  await writeTrackedDirectMounts(workspaceDir, tracked);
 }
 
 export async function projectWorkspaceContext(input: {
@@ -216,17 +258,49 @@ export async function projectWorkspaceContext(input: {
 }): Promise<{
   repos: RepoContextDiscovery[];
 }> {
+  const trackedDirectMounts = await readTrackedDirectMounts(input.workspaceDir);
+  let trackedChanged = false;
+  for (const [slug, meta] of Object.entries(input.mountMetaBySlug ?? {})) {
+    if (meta.mountMode === "direct" && meta.localPath) {
+      const canonical = await realpath(meta.localPath).catch(() =>
+        path.resolve(meta.localPath ?? ""),
+      );
+      if (trackedDirectMounts[slug] !== canonical) {
+        trackedDirectMounts[slug] = canonical;
+        trackedChanged = true;
+      }
+    } else if (meta.mountMode === "worktree" && slug in trackedDirectMounts) {
+      delete trackedDirectMounts[slug];
+      trackedChanged = true;
+    }
+  }
+  if (trackedChanged) {
+    await writeTrackedDirectMounts(input.workspaceDir, trackedDirectMounts);
+  }
+
   const reposDir = path.join(input.workspaceDir, "repos");
-  let mountedSlugs: string[] = [];
+  const mountedSlugs: string[] = [];
   try {
     const entries = await readdir(reposDir, { withFileTypes: true });
-    // Only worktree directories are mounts. Never import context through a legacy link.
-    mountedSlugs = entries
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .sort();
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        mountedSlugs.push(e.name);
+        continue;
+      }
+      // Only project symlinks that correspond to explicitly tracked direct mounts whose target
+      // matches the registered local checkout path (never project leftover/untracked links).
+      if (e.isSymbolicLink()) {
+        const expectedTarget = trackedDirectMounts[e.name];
+        if (!expectedTarget) continue;
+        const resolved = await realpath(path.join(reposDir, e.name)).catch(() => null);
+        if (resolved && resolved === expectedTarget) {
+          mountedSlugs.push(e.name);
+        }
+      }
+    }
+    mountedSlugs.sort();
   } catch {
-    mountedSlugs = [];
+    // No repos directory yet
   }
 
   const discoveries: RepoContextDiscovery[] = [];
@@ -282,14 +356,22 @@ export async function projectWorkspaceContext(input: {
     for (const d of discoveries) {
       const wtPath = path.join(reposDir, d.repoSlug);
       const meta = input.mountMetaBySlug?.[d.repoSlug];
+      const entryStat = await lstat(wtPath).catch(() => null);
+      const isDirectMount = meta?.mountMode === "direct" || Boolean(entryStat?.isSymbolicLink());
+      const resolvedRealPath = isDirectMount
+        ? (meta?.localPath ?? (await realpath(wtPath).catch(() => null)))
+        : null;
       const [branchRes, shaRes] = await Promise.all([
         tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
         tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
       ]);
       const branch = branchRes?.stdout || meta?.branchName || "";
       const sha = shaRes?.stdout || "";
-      const baseRef = meta?.baseRef || "";
+      const baseRef = !isDirectMount ? meta?.baseRef || "" : "";
       const parts: string[] = [];
+      if (isDirectMount) {
+        parts.push(resolvedRealPath ? `local checkout \`${resolvedRealPath}\`` : "local checkout");
+      }
       if (branch) parts.push(`branch \`${branch}\``);
       if (baseRef) parts.push(`based on \`${baseRef}\``);
       if (sha) parts.push(`HEAD \`${sha}\``);
@@ -317,7 +399,7 @@ export async function projectWorkspaceContext(input: {
     "",
     "## Working in This Workspace",
     "",
-    `- Each mounted repository lives under \`repos/<slug>/\` on its own isolated \`${BRAND.branchPrefix}/*\` git branch. Read a repository's instruction files (listed below) before changing it.`,
+    `- Each mounted repository lives under \`repos/<slug>/\` (either linked directly to its local checkout or on an isolated \`${BRAND.branchPrefix}/*\` git worktree branch). Read a repository's instruction files (listed below) before changing it.`,
     `- For deep work that needs one repository's own instructions and skills, delegate with \`${mcpToolName("spawn_run")}({ cwdScope: "repos/<slug>", prompt })\`. Searching and reading across this workspace needs no delegation.`,
     `- Save deliverables for the user (reports, diagrams, HTML prototypes, images) inside this task workspace and link to them in Markdown with workspace-relative paths (e.g. \`[Prototype](demo/index.html)\`). ${BRAND.name} previews Markdown, images, code, and interactive HTML directly in the side panel; do not copy deliverables to \`/mnt/data\` or emit \`sandbox:\` links.`,
     "",

@@ -206,21 +206,24 @@ export function createVaelMcpServer(options: VaelMcpBridgeOptions): McpServer {
   server.registerTool(
     t("mount_repo"),
     {
-      title: "Mount Repository Worktree",
+      title: "Mount Repository",
       description:
-        "Dynamically mount a repository worktree into workspace/repos/<slug>. Returns local path, branch, and discovered instruction/skill files.",
+        "Dynamically mount a repository into workspace/repos/<slug> (using local checkout or isolated worktree per settings/mountMode). Returns local path, branch, mountMode, and discovered instruction/skill files.",
       inputSchema: {
         repoRef: z.string().min(1).describe("Repository ID, slug, or git remote URL"),
         nodeId: z.string().optional().describe("Optional target execution node ID"),
+        mountMode: z
+          .enum(["worktree", "direct"])
+          .optional()
+          .describe(
+            "Optional mount mode: 'direct' uses the local checkout directly, 'worktree' creates an isolated Git worktree. Omit to follow workspace default (auto-falls back to worktree on conflict).",
+          ),
         baseRef: z
           .string()
           .optional()
-          .describe("Optional git base ref (default: origin/<default>)"),
+          .describe("Optional git base ref (implies worktree mode; default: origin/<default>)"),
         mountSlug: z.string().optional().describe("Optional custom folder name under repos/"),
-        fetchRemote: z
-          .boolean()
-          .optional()
-          .describe("Whether to fetch origin before creating worktree"),
+        fetchRemote: z.boolean().optional().describe("Whether to fetch origin before mounting"),
       },
     },
     async (args) => {

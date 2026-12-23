@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter, VaelNodeWsClient } from "@vael/node";
@@ -105,7 +105,11 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
     const { client, repoDir } = await connectRepo();
     try {
       const task = await cp.createTask({ title: "Keep remote work" });
-      const mount = await cp.mountTaskRepo(task.id, { repoRef: "sample", fetchRemote: false });
+      const mount = await cp.mountTaskRepo(task.id, {
+        repoRef: "sample",
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
       const file = path.join(mount.worktreePath, "src/app.txt");
       await writeFile(file, "committed");
       await execGit(["commit", "-am", "Local work"], mount.worktreePath);
@@ -146,7 +150,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       cwd = ctx.resolvedCwd;
       await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
     });
-    const { client } = await connectRepo(mock);
+    const { client, repoDir } = await connectRepo(mock);
     try {
       const local = path.join(tmpRoot, "local");
       await initTempGitRepo(local, { "app.txt": "local" });
@@ -166,7 +170,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       if (!lead) throw new Error("Expected a lead run");
       await cp.waitForRun(lead.id);
       expect(lead.nodeId).toBe("node_remote");
-      expect(cwd).toBe(path.join(task.mounts[1]?.worktreePath ?? "", "src"));
+      expect(cwd).toBe(await realpath(path.join(repoDir, "src")));
     } finally {
       await client.disconnect();
     }
@@ -401,7 +405,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       });
       await cp.waitForRun(remoteRun.id);
 
-      expect(remoteObservedCwd).toBe(mounted.mount.worktreePath);
+      expect(remoteObservedCwd).toBe(await realpath(macRepoDir));
       const finishedRun = cp.getRun(remoteRun.id);
       expect(finishedRun.status).toBe("completed");
       expect(finishedRun.summary).toContain("Built iOS app on remote MacBook node!");

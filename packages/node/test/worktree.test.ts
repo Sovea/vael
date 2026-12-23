@@ -886,4 +886,139 @@ describe("WorktreeManager", () => {
     expect(await pathExists(orphanMount.worktreePath)).toBe(false);
     expect(await hasGitRef(repoDir, `refs/heads/${orphanMount.branchName}`)).toBe(false);
   });
+
+  it("mounts local checkout in direct mode and never deletes source files or branches on unmount, kill, or reconcile", async () => {
+    const repoDir = path.join(tmpRoot, "repo-direct");
+    await initTempGitRepo(repoDir, {
+      "README.md": "# Local repo\n",
+      "AGENTS.md": "Use strict mode\n",
+    });
+    await execGit(["checkout", "-b", "feat/user-local"], repoDir);
+    await writeFile(path.join(repoDir, "uncommitted.txt"), "precious local work\n", "utf8");
+
+    const mount = await manager.mountRepo({
+      taskId: "task_direct_1",
+      repoId: "r_direct",
+      repoSlug: "local-app",
+      mountSlug: "local-app",
+      mountMode: "direct",
+      sourceMode: "local",
+      baseStrategy: "remote_default",
+      localPath: repoDir,
+      remoteUrl: null,
+      barePath: null,
+      defaultBranch: "main",
+      fetchRemote: false,
+      envCopyPatterns: [],
+      specMd: "Work directly in local checkout",
+      portSlot: defaultPortSlot,
+    });
+
+    expect(mount.mountMode).toBe("direct");
+    expect(mount.branchName).toBe("feat/user-local");
+    expect(mount.discoveredInstructions).toEqual(["repos/local-app/AGENTS.md"]);
+    expect((await lstat(mount.worktreePath)).isSymbolicLink()).toBe(true);
+    expect(await realpath(mount.worktreePath)).toBe(await realpath(repoDir));
+
+    // Re-running ensureTaskWorkspace preserves tracked direct mount projection
+    await manager.ensureTaskWorkspace({
+      taskId: "task_direct_1",
+      specMd: "Work directly in local checkout",
+      portSlot: defaultPortSlot,
+    });
+    const wsAgents = await readFile(
+      path.join(manager.getWorkspaceDir("task_direct_1"), "AGENTS.md"),
+      "utf8",
+    );
+    expect(wsAgents).toContain("repos/local-app/");
+    expect(wsAgents).toContain("local checkout");
+
+    // Unmount only unlinks the workspace symlink — local checkout, dirty file, and branch stay intact
+    await manager.unmountRepo({
+      taskId: "task_direct_1",
+      repoId: "r_direct",
+      sourceGitDir: repoDir,
+      worktreePath: mount.worktreePath,
+      branchName: mount.branchName,
+      mountMode: "direct",
+      deleteBranch: true,
+    });
+    await expect(lstat(mount.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path.join(repoDir, "uncommitted.txt"), "utf8")).toBe(
+      "precious local work\n",
+    );
+    expect(await hasGitRef(repoDir, "refs/heads/feat/user-local")).toBe(true);
+
+    // Re-mount and test cleanupTask(killed, deleteBranches=true) and reconcile(orphan)
+    const mount2 = await manager.mountRepo({
+      taskId: "task_direct_2",
+      repoId: "r_direct",
+      repoSlug: "local-app",
+      mountSlug: "local-app",
+      mountMode: "direct",
+      sourceMode: "local",
+      baseStrategy: "remote_default",
+      localPath: repoDir,
+      remoteUrl: null,
+      barePath: null,
+      defaultBranch: "main",
+      fetchRemote: false,
+      envCopyPatterns: [],
+      specMd: "Kill safety check",
+      portSlot: defaultPortSlot,
+    });
+
+    await manager.cleanupTask({
+      taskId: "task_direct_2",
+      mode: "killed",
+      force: false,
+      deleteBranches: true,
+      mounts: [
+        {
+          repoId: "r_direct",
+          sourceGitDir: repoDir,
+          worktreePath: mount2.worktreePath,
+          branchName: mount2.branchName,
+          mountMode: "direct",
+        },
+      ],
+      pgids: [],
+    });
+
+    expect(await pathExists(mount2.worktreePath)).toBe(false);
+    expect(await readFile(path.join(repoDir, "uncommitted.txt"), "utf8")).toBe(
+      "precious local work\n",
+    );
+    expect(await hasGitRef(repoDir, "refs/heads/feat/user-local")).toBe(true);
+
+    // Orphan direct-mount workspace cleaned by reconcile also preserves local checkout
+    const mount3 = await manager.mountRepo({
+      taskId: "task_direct_orphan",
+      repoId: "r_direct",
+      repoSlug: "local-app",
+      mountSlug: "local-app",
+      mountMode: "direct",
+      sourceMode: "local",
+      baseStrategy: "remote_default",
+      localPath: repoDir,
+      remoteUrl: null,
+      barePath: null,
+      defaultBranch: "main",
+      fetchRemote: false,
+      envCopyPatterns: [],
+      specMd: "Orphan safety check",
+      portSlot: defaultPortSlot,
+    });
+    const rec = await manager.reconcile({
+      activeTaskIds: [],
+      trackedPgids: [],
+      knownRepos: [{ repoId: "r_direct", sourceGitDir: repoDir }],
+    });
+    expect(rec.removedOrphanTaskDirs).toContain("task_direct_orphan");
+    expect(await pathExists(mount3.worktreePath)).toBe(false);
+    expect(await readFile(path.join(repoDir, "uncommitted.txt"), "utf8")).toBe(
+      "precious local work\n",
+    );
+    expect(await hasGitRef(repoDir, "refs/heads/feat/user-local")).toBe(true);
+  });
 });

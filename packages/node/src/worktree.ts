@@ -42,9 +42,10 @@ import {
   tryExecGit,
   tryFetchRemoteBestEffort,
 } from "./git.js";
+import { linkDirectory } from "./platform/fs-security.js";
 import { isProcessGroupAlive, terminateProcessGroup } from "./process-groups.js";
 import { isGitDirectory } from "./repo-fs.js";
-import { projectWorkspaceContext } from "./workspace-projection.js";
+import { projectWorkspaceContext, removeTrackedDirectMount } from "./workspace-projection.js";
 
 async function pathExists(p: string): Promise<boolean> {
   try {
@@ -158,9 +159,74 @@ export class WorktreeManager {
         throw new VaelError("CONFLICT", `Worktree mount path already exists: ${worktreePath}`);
       }
 
+      const mountMode = input.mountMode ?? "worktree";
+
       const localExists = Boolean(
         input.sourceMode === "local" && input.localPath && (await pathExists(input.localPath)),
       );
+
+      if (mountMode === "direct") {
+        if (!localExists || !input.localPath) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            `Direct local mount requires an existing local checkout of '${input.repoSlug}' on this machine.`,
+          );
+        }
+        if (!(await isGitDirectory(input.localPath))) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            `Repo '${input.repoSlug}' at '${input.localPath}' is not a Git repository. Run \`git init\` and create an initial commit, then mount it again.`,
+          );
+        }
+
+        let fetchWarning: string | null = null;
+        if (input.fetchRemote) {
+          const fetchRes = await tryFetchRemoteBestEffort(input.localPath, { isBare: false });
+          fetchWarning = fetchRes.warning;
+        }
+
+        const [branchRes, fullHeadRes, shortHeadRes] = await Promise.all([
+          tryExecGit(["symbolic-ref", "--short", "HEAD"], input.localPath),
+          tryExecGit(["rev-parse", "HEAD"], input.localPath),
+          tryExecGit(["rev-parse", "--short", "HEAD"], input.localPath),
+        ]);
+        const branchName = branchRes?.stdout?.trim() || "HEAD";
+        const baseRef = fullHeadRes?.stdout?.trim() || "HEAD";
+        const headSha = shortHeadRes?.stdout?.trim() || null;
+
+        await linkDirectory(input.localPath, worktreePath);
+
+        const projected = await projectWorkspaceContext({
+          taskId: input.taskId,
+          workspaceDir,
+          specMd: input.specMd,
+          portSlot: input.portSlot,
+          mountMetaBySlug: {
+            [input.mountSlug]: {
+              mountMode: "direct",
+              localPath: input.localPath,
+              branchName,
+              baseRef,
+            },
+          },
+        });
+        const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
+
+        return {
+          worktreePath,
+          mountMode: "direct",
+          branchName,
+          baseRef,
+          headSha,
+          fetchWarning,
+          barePath: null,
+          workspaceDir,
+          envFilePath,
+          discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
+          discoveredSkills: currentRepoDiscovery?.skills ?? [],
+        };
+      }
+
       if (localExists && input.localPath && !(await isGitDirectory(input.localPath))) {
         throw new VaelError(
           "VALIDATION_ERROR",
@@ -252,6 +318,7 @@ export class WorktreeManager {
         portSlot: input.portSlot,
         mountMetaBySlug: {
           [input.mountSlug]: {
+            mountMode: "worktree",
             branchName,
             baseRef: resolvedBaseRef,
           },
@@ -261,6 +328,7 @@ export class WorktreeManager {
 
       return {
         worktreePath,
+        mountMode: "worktree",
         branchName,
         baseRef: resolvedBaseRef,
         headSha,
@@ -458,8 +526,59 @@ export class WorktreeManager {
     });
   }
 
+  /**
+   * Unlinks a direct-mount symlink/junction inside a task workspace without ever touching the
+   * target local repository directory or its Git state.
+   */
+  private async safeUnlinkDirectMount(worktreePath: string): Promise<void> {
+    const st = await lstatOrNull(worktreePath);
+    if (!st) return;
+    if (!st.isSymbolicLink()) return;
+    try {
+      await unlink(worktreePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+
+  /**
+   * Unlinks any direct-mount symlinks/junctions under `<workspace>/repos/` before removing the
+   * workspace folder so recursive deletion never interacts with linked local directories.
+   */
+  private async unlinkDirectSymlinksInWorkspace(workspaceDir: string): Promise<void> {
+    const reposDir = path.join(workspaceDir, "repos");
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(reposDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const candidate = path.join(reposDir, entry.name);
+      const st = await lstatOrNull(candidate);
+      if (st?.isSymbolicLink()) {
+        await unlink(candidate).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "ENOENT") throw err;
+        });
+      }
+    }
+  }
+
   async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
     return this.repoLock.withLock(input.repoId, async () => {
+      const mountSlug = path.basename(input.worktreePath);
+      const workspaceDir = this.getWorkspaceDir(input.taskId);
+      if (input.mountMode === "direct") {
+        await this.safeUnlinkDirectMount(input.worktreePath);
+        await removeTrackedDirectMount(workspaceDir, mountSlug);
+        return;
+      }
+      const existing = await lstatOrNull(input.worktreePath);
+      if (existing?.isSymbolicLink()) {
+        await this.safeUnlinkDirectMount(input.worktreePath);
+        await removeTrackedDirectMount(workspaceDir, mountSlug);
+        return;
+      }
       if (await pathExists(input.sourceGitDir)) {
         await tryExecGit(["worktree", "remove", "--force", input.worktreePath], input.sourceGitDir);
         await tryExecGit(["worktree", "prune"], input.sourceGitDir);
@@ -486,13 +605,23 @@ export class WorktreeManager {
 
     for (const mount of input.mounts) {
       await this.repoLock.withLock(mount.repoId, async () => {
+        // Direct mounts point to the user's live local checkout: only unlink the workspace symlink
+        // and never block on uncommitted edits, remove the directory, or delete any local branch.
+        if (mount.mountMode === "direct") {
+          await this.safeUnlinkDirectMount(mount.worktreePath);
+          return;
+        }
+        const entry = await lstat(mount.worktreePath).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return null;
+          throw err;
+        });
+        if (entry?.isSymbolicLink()) {
+          await this.safeUnlinkDirectMount(mount.worktreePath);
+          return;
+        }
         // A command may arrive long after the daemon's initial check. Refuse to
         // discard late edits, including changes hidden by local Git preferences.
         if (input.mode === "completed" && !input.force) {
-          const entry = await lstat(mount.worktreePath).catch((err: NodeJS.ErrnoException) => {
-            if (err.code === "ENOENT") return null;
-            throw err;
-          });
           if (!entry) return; // Already removed by a prior delivery.
           if (!entry.isDirectory() || (await readWorktreeStatus(mount.worktreePath)).stdout) {
             throw new VaelError(
@@ -526,6 +655,9 @@ export class WorktreeManager {
     const workspaceDir = path.join(taskDir, "workspace");
     const tmpDir = path.join(taskDir, "tmp");
     const hadWorkspace = await pathExists(workspaceDir);
+
+    // Unlink any remaining direct-mount symlinks before removing workspace/
+    await this.unlinkDirectSymlinksInWorkspace(workspaceDir);
 
     // Burn-after-use: delete heavy workspace/ and tmp/, preserve spec.md & artifacts/
     await Promise.all([
@@ -578,6 +710,10 @@ export class WorktreeManager {
       );
       const aheadCount = aheadRes?.stdout ? Number.parseInt(aheadRes.stdout, 10) || 0 : 0;
 
+      const liveBranchRes = await tryExecGit(
+        ["symbolic-ref", "--short", "HEAD"],
+        input.worktreePath,
+      );
       const upstreamRes = await tryExecGit(
         ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
         input.worktreePath,
@@ -588,7 +724,7 @@ export class WorktreeManager {
         mountId: input.mountId,
         mountSlug: input.mountSlug,
         nodeId: input.nodeId,
-        branchName: input.branchName,
+        branchName: liveBranchRes?.stdout?.trim() || input.branchName,
         baseRef: input.baseRef,
         dirtyFilesCount: lines.length,
         stagedCount,
@@ -714,6 +850,7 @@ export class WorktreeManager {
         const workspaceDir = path.join(this.tasksDir, entry.name, "workspace");
         const tmpDir = path.join(this.tasksDir, entry.name, "tmp");
         if ((await pathExists(workspaceDir)) || (await pathExists(tmpDir))) {
+          await this.unlinkDirectSymlinksInWorkspace(workspaceDir);
           await rm(workspaceDir, { recursive: true, force: true });
           await rm(tmpDir, { recursive: true, force: true });
           removedOrphanTaskDirs.push(entry.name);

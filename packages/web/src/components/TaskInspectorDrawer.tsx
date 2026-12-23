@@ -505,6 +505,12 @@ export function TaskInspectorDrawer({
                         >
                           {m.status}
                         </span>
+                        <span
+                          className={ui.monoChip}
+                          style={{ fontSize: 10.5, padding: "1px 6px" }}
+                        >
+                          {m.mountMode === "direct" ? "local" : "worktree"}
+                        </span>
                         <strong className="mono">{m.mountSlug}</strong>
                       </div>
                       <span className={ui.monoChip}>

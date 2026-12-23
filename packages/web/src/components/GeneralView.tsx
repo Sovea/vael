@@ -3,6 +3,7 @@ import {
   type DefaultBaseStrategy,
   defaultHubUrl,
   isNewerVersion,
+  type MountMode,
   type PushStatus,
 } from "@vael/shared";
 import {
@@ -15,6 +16,7 @@ import {
   Eye,
   EyeOff,
   FileDiff,
+  FolderOpen,
   GitBranch,
   KeyRound,
   LogOut,
@@ -81,6 +83,25 @@ const STYLE_OPTIONS: Array<{
     value: "split",
     label: "Split",
     description: "Side-by-side comparison of base and updated lines.",
+  },
+];
+
+const MOUNT_MODE_OPTIONS: Array<{
+  value: MountMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "direct",
+    label: "Local directory",
+    description:
+      "Work directly in your local checkout by default. Automatically switches to an isolated worktree if another active task is using it or when a custom base branch is selected.",
+  },
+  {
+    value: "worktree",
+    label: "Isolated worktree",
+    description:
+      "Always create a dedicated Git worktree and task branch for every task, keeping your local checkout untouched.",
   },
 ];
 
@@ -357,6 +378,17 @@ export function GeneralView() {
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingResilience(false);
+    }
+  }
+
+  async function updateMountMode(defaultMountMode: MountMode) {
+    if (settings.defaultMountMode === defaultMountMode) return;
+    setSavingGitDefaults(true);
+    try {
+      const res = await vaelApi.updateSettings({ defaultMountMode });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingGitDefaults(false);
     }
   }
 
@@ -792,6 +824,35 @@ export function GeneralView() {
             </div>
 
             <div className={styles.ledger}>
+              <div className={styles.rowStack}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <FolderOpen size={14} color="var(--accent-interactive)" />
+                  <strong className={styles.rowTitle}>Default repository mount mode</strong>
+                </div>
+                <div className={styles.optionGridWide}>
+                  {MOUNT_MODE_OPTIONS.map((opt) => {
+                    const selected = settings.defaultMountMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={ui.optionBtn}
+                        data-selected={selected}
+                        disabled={savingGitDefaults}
+                        onClick={() => void updateMountMode(opt.value)}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                        <span
+                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                        >
+                          {opt.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
                   <GitBranch size={14} color="var(--accent-interactive)" />

@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
@@ -273,10 +273,8 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
     expect(responded.resumedRun).not.toBeNull();
     await cp.waitForRun(responded.resumedRun?.id ?? "");
 
-    // Verify repo-scoped worker ran directly inside workspace/repos/web-app!
-    expect(capturedWorkerCwd).toBe(
-      path.join(dataDir, "tasks", created.id, "workspace", "repos", "web-app"),
-    );
+    // Verify repo-scoped worker ran directly inside the mounted repository (canonicalized for direct mount)
+    expect(capturedWorkerCwd).toBe(await realpath(webDir));
 
     // Verify the resumed turn completed, published its check, and handed control back
     expect(cp.getRun(responded.resumedRun?.id ?? "").status).toBe("completed");

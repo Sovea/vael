@@ -8,6 +8,7 @@ import type {
   LegacyDirectMount,
   ListTaskFilesInput,
   MountGitStatus,
+  MountMode,
   MountTaskRepoInput,
   NodeCleanupTaskRequest,
   NodeExecutor,
@@ -32,6 +33,7 @@ import type {
   UpdateTaskInput,
 } from "@vael/shared";
 import { createPrefixedId, createTaskId, portRangeForSlot, slugify, VaelError } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
   artifacts,
@@ -60,6 +62,7 @@ import {
 
 export class TaskService extends ControlPlaneService {
   private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
+  private readonly directMountLock = new KeyedAsyncLock();
 
   // --- Port Lease Helper ---
 
@@ -513,124 +516,213 @@ export class TaskService extends ControlPlaneService {
 
       const settings = this.services.agents.getSettings();
       const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
+      const requestedMode = input.mountMode;
+      const preferredMode: MountMode = requestedMode ?? settings.defaultMountMode;
 
-      const mountResult = await executor.mountRepo({
-        taskId,
-        specMd: task.specMd,
-        repoId: repo.id,
-        repoSlug: repo.slug,
-        mountSlug,
-        sourceMode,
-        localPath: nodeLoc?.localPath ?? null,
-        barePath: nodeLoc?.barePath ?? null,
-        remoteUrl: repo.remoteUrl,
-        defaultBranch: repo.defaultBranch,
-        baseRef: input.baseRef,
-        baseStrategy: settings.defaultBaseStrategy,
-        envCopyPatterns: repo.envCopyPatterns,
-        fetchRemote: shouldFetchRemote,
-        portSlot: {
-          slotId: lease.slotId,
-          portBase: lease.portBase,
-          portEnd: lease.portEnd,
-        },
-      });
+      const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
+        let effectiveMountMode: MountMode = preferredMode;
+        let mountModeFallbackReason: string | undefined;
 
-      const mountId = createPrefixedId("mnt");
-      const mountedAt = Date.now();
+        if (preferredMode === "direct") {
+          const supportsDirect = this.services.nodes.hasNodeCapability(
+            targetNodeId,
+            "mounts.direct.v1",
+          );
+          const hasLocalCheckout = sourceMode === "local" && Boolean(nodeLoc?.localPath);
+          const hasExplicitBaseRef = Boolean(input.baseRef?.trim());
 
-      this.ctx.uow.run(() => {
-        if (mountResult.barePath) {
-          const existingNodeRepo = this.ctx.db
-            .select()
-            .from(nodeRepos)
-            .where(and(eq(nodeRepos.nodeId, targetNodeId), eq(nodeRepos.repoId, repo.id)))
-            .get();
-          if (existingNodeRepo) {
-            this.ctx.db
-              .update(nodeRepos)
-              .set({ barePath: mountResult.barePath })
-              .where(eq(nodeRepos.id, existingNodeRepo.id))
-              .run();
-          } else {
-            this.ctx.db
-              .insert(nodeRepos)
-              .values({
-                id: createPrefixedId("nrepo"),
-                nodeId: targetNodeId,
-                repoId: repo.id,
-                sourceMode: "bare_pool",
-                localPath: null,
-                barePath: mountResult.barePath,
-                lastIndexedAt: mountedAt,
-              })
-              .run();
+          const conflictingDirect = this.ctx.db
+            .select({
+              taskId: taskRepos.taskId,
+              mountSlug: taskRepos.mountSlug,
+              taskTitle: tasks.title,
+            })
+            .from(taskRepos)
+            .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
+            .where(
+              and(
+                eq(taskRepos.nodeId, targetNodeId),
+                eq(taskRepos.repoId, repo.id),
+                eq(taskRepos.status, "mounted"),
+                eq(taskRepos.mountMode, "direct"),
+                inArray(tasks.status, ACTIVE_TASK_STATUSES),
+              ),
+            )
+            .all()
+            .find((row) => row.taskId !== taskId || row.mountSlug !== mountSlug);
+
+          if (!supportsDirect) {
+            if (requestedMode === "direct") {
+              throw new VaelError(
+                "CAPABILITY_UNSUPPORTED",
+                `Node '${targetNodeId}' does not support direct local directory mounts. Upgrade the node or mount as a worktree.`,
+              );
+            }
+            effectiveMountMode = "worktree";
+            mountModeFallbackReason = "node_unsupported";
+          } else if (!hasLocalCheckout) {
+            if (requestedMode === "direct") {
+              throw new VaelError(
+                "VALIDATION_ERROR",
+                `Repository '${repo.slug}' has no local checkout on node '${targetNodeId}'. Mount as a worktree instead.`,
+              );
+            }
+            effectiveMountMode = "worktree";
+            mountModeFallbackReason = "no_local_checkout";
+          } else if (hasExplicitBaseRef) {
+            if (requestedMode === "direct") {
+              throw new VaelError(
+                "VALIDATION_ERROR",
+                `Cannot specify baseRef '${input.baseRef?.trim()}' with local directory mount mode. Omit baseRef or mount as a worktree.`,
+              );
+            }
+            effectiveMountMode = "worktree";
+            mountModeFallbackReason = "custom_base_ref";
+          } else if (conflictingDirect) {
+            if (requestedMode === "direct") {
+              throw new VaelError(
+                "CONFLICT",
+                `Repository '${repo.slug}' is already mounted in local mode by active task '${conflictingDirect.taskTitle}' (${conflictingDirect.taskId}). Mount as a worktree instead.`,
+                {
+                  conflictingTaskId: conflictingDirect.taskId,
+                  conflictingTaskTitle: conflictingDirect.taskTitle,
+                },
+              );
+            }
+            effectiveMountMode = "worktree";
+            mountModeFallbackReason = "local_mount_in_use";
           }
         }
 
-        // Clear any previous unmounted row for the same (task, node, slug) so re-mounting succeeds cleanly
-        this.ctx.db
-          .delete(taskRepos)
-          .where(
-            and(
-              eq(taskRepos.taskId, taskId),
-              eq(taskRepos.nodeId, targetNodeId),
-              eq(taskRepos.mountSlug, mountSlug),
-              eq(taskRepos.status, "unmounted"),
-            ),
-          )
-          .run();
-
-        this.ctx.db
-          .insert(taskRepos)
-          .values({
-            id: mountId,
-            taskId,
-            nodeId: targetNodeId,
-            repoId: repo.id,
-            mountSlug,
-            worktreePath: mountResult.worktreePath,
-            branchName: mountResult.branchName,
-            baseRef: mountResult.baseRef,
-            status: "mounted",
-            discoveredInstructionsJson: JSON.stringify(mountResult.discoveredInstructions ?? []),
-            discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
-            mountedAt,
-            unmountedAt: null,
-          })
-          .run();
-
-        this.ctx.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
-
-        this.ctx.insertEventInTx({
+        const mountResult = await executor.mountRepo({
           taskId,
-          runId: refs.runId ?? null,
-          nodeId: targetNodeId,
-          type: "task.repo.mounted",
-          payload: {
-            mountId,
-            repoId: repo.id,
-            mountSlug,
-            worktreePath: mountResult.worktreePath,
-            branchName: mountResult.branchName,
-            baseRef: mountResult.baseRef,
-            sourceMode,
-            discoveredInstructions: mountResult.discoveredInstructions,
-            discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
+          specMd: task.specMd,
+          repoId: repo.id,
+          repoSlug: repo.slug,
+          mountSlug,
+          mountMode: effectiveMountMode,
+          sourceMode,
+          localPath: nodeLoc?.localPath ?? null,
+          barePath: nodeLoc?.barePath ?? null,
+          remoteUrl: repo.remoteUrl,
+          defaultBranch: repo.defaultBranch,
+          baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
+          baseStrategy: settings.defaultBaseStrategy,
+          envCopyPatterns: repo.envCopyPatterns,
+          fetchRemote: shouldFetchRemote,
+          portSlot: {
+            slotId: lease.slotId,
+            portBase: lease.portBase,
+            portEnd: lease.portEnd,
           },
-          now: mountedAt,
         });
-      });
 
-      const row = this.ctx.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
-      if (!row) {
-        throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
-      }
-      return {
-        mount: this.mapTaskRepoRow(row),
-        discoveredInstructions: mountResult.discoveredInstructions,
-        discoveredSkills: mountResult.discoveredSkills,
+        const resolvedMountMode: MountMode =
+          mountResult.mountMode === "direct" ? "direct" : "worktree";
+        const mountId = createPrefixedId("mnt");
+        const mountedAt = Date.now();
+
+        this.ctx.uow.run(() => {
+          if (mountResult.barePath) {
+            const existingNodeRepo = this.ctx.db
+              .select()
+              .from(nodeRepos)
+              .where(and(eq(nodeRepos.nodeId, targetNodeId), eq(nodeRepos.repoId, repo.id)))
+              .get();
+            if (existingNodeRepo) {
+              this.ctx.db
+                .update(nodeRepos)
+                .set({ barePath: mountResult.barePath })
+                .where(eq(nodeRepos.id, existingNodeRepo.id))
+                .run();
+            } else {
+              this.ctx.db
+                .insert(nodeRepos)
+                .values({
+                  id: createPrefixedId("nrepo"),
+                  nodeId: targetNodeId,
+                  repoId: repo.id,
+                  sourceMode: "bare_pool",
+                  localPath: null,
+                  barePath: mountResult.barePath,
+                  lastIndexedAt: mountedAt,
+                })
+                .run();
+            }
+          }
+
+          // Clear any previous unmounted row for the same (task, node, slug) so re-mounting succeeds cleanly
+          this.ctx.db
+            .delete(taskRepos)
+            .where(
+              and(
+                eq(taskRepos.taskId, taskId),
+                eq(taskRepos.nodeId, targetNodeId),
+                eq(taskRepos.mountSlug, mountSlug),
+                eq(taskRepos.status, "unmounted"),
+              ),
+            )
+            .run();
+
+          this.ctx.db
+            .insert(taskRepos)
+            .values({
+              id: mountId,
+              taskId,
+              nodeId: targetNodeId,
+              repoId: repo.id,
+              mountSlug,
+              worktreePath: mountResult.worktreePath,
+              branchName: mountResult.branchName,
+              baseRef: mountResult.baseRef,
+              mountMode: resolvedMountMode,
+              status: "mounted",
+              discoveredInstructionsJson: JSON.stringify(mountResult.discoveredInstructions ?? []),
+              discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
+              mountedAt,
+              unmountedAt: null,
+            })
+            .run();
+
+          this.ctx.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
+
+          this.ctx.insertEventInTx({
+            taskId,
+            runId: refs.runId ?? null,
+            nodeId: targetNodeId,
+            type: "task.repo.mounted",
+            payload: {
+              mountId,
+              repoId: repo.id,
+              mountSlug,
+              worktreePath: mountResult.worktreePath,
+              branchName: mountResult.branchName,
+              baseRef: mountResult.baseRef,
+              mountMode: resolvedMountMode,
+              ...(mountModeFallbackReason ? { mountModeFallbackReason } : {}),
+              sourceMode,
+              discoveredInstructions: mountResult.discoveredInstructions,
+              discoveredSkills: mountResult.discoveredSkills.map((s) => s.namespacedName),
+            },
+            now: mountedAt,
+          });
+        });
+
+        const row = this.ctx.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
+        if (!row) {
+          throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
+        }
+        return {
+          mount: this.mapTaskRepoRow(row),
+          discoveredInstructions: mountResult.discoveredInstructions,
+          discoveredSkills: mountResult.discoveredSkills,
+          ...(mountModeFallbackReason ? { mountModeFallbackReason } : {}),
+        };
       };
+
+      return preferredMode === "direct"
+        ? this.directMountLock.withLock(`${targetNodeId}:${repo.id}`, executeMount)
+        : executeMount();
     });
   }
 
@@ -929,6 +1021,7 @@ export class TaskService extends ControlPlaneService {
         (row) =>
           row.taskStatus !== "completed" &&
           row.taskStatus !== "killed" &&
+          row.mount.mountMode !== "direct" &&
           Boolean(row.mount.branchName) &&
           row.mount.taskId !== options.excludeTaskId,
       );
@@ -1020,6 +1113,12 @@ export class TaskService extends ControlPlaneService {
         throw new VaelError(
           "NOT_FOUND",
           `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
+        );
+      }
+      if (mount.mountMode === "direct") {
+        throw new VaelError(
+          "CONFLICT",
+          `Cannot switch base branch on local directory mount '${mountSlug}'. Switch branches directly in your local checkout or mount it as a worktree.`,
         );
       }
 
@@ -1241,13 +1340,15 @@ export class TaskService extends ControlPlaneService {
 
       const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
+      const mountMode: MountMode = mount.mountMode === "direct" ? "direct" : "worktree";
       await executor.unmountRepo({
         taskId,
         repoId: mount.repoId,
         sourceGitDir,
         worktreePath: mount.worktreePath,
         branchName: mount.branchName,
-        deleteBranch,
+        mountMode,
+        deleteBranch: mountMode === "direct" ? false : deleteBranch,
       });
 
       const now = Date.now();
@@ -1346,9 +1447,21 @@ export class TaskService extends ControlPlaneService {
         return this.getTask(taskId);
       }
 
-      // Guard against silently discarding uncommitted worktree edits when completing a task
+      // Guard against silently discarding uncommitted worktree edits when completing a task.
+      // Direct local mounts point to the user's own checkout and are never deleted on close.
       if (input.mode === "completed" && !input.force) {
-        const statuses = await this.getTaskGitStatus(taskId);
+        const mountedRows = this.ctx.db
+          .select({ id: taskRepos.id, mountMode: taskRepos.mountMode })
+          .from(taskRepos)
+          .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+          .all();
+        const worktreeMountIds = new Set(
+          mountedRows.filter((m) => m.mountMode !== "direct").map((m) => m.id),
+        );
+        const statuses =
+          worktreeMountIds.size > 0
+            ? (await this.getTaskGitStatus(taskId)).filter((s) => worktreeMountIds.has(s.mountId))
+            : [];
         const unknownMounts = statuses.filter((s) => s.error != null);
         if (unknownMounts.length > 0) {
           const summary = unknownMounts.map((m) => `${m.mountSlug} (${m.error})`).join(", ");
@@ -1474,6 +1587,7 @@ export class TaskService extends ControlPlaneService {
               sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
               worktreePath: m.worktreePath,
               branchName: m.branchName,
+              mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
             }));
           const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
 
@@ -1667,6 +1781,7 @@ export class TaskService extends ControlPlaneService {
       worktreePath: row.worktreePath,
       branchName: row.branchName,
       baseRef: row.baseRef,
+      mountMode: row.mountMode === "direct" ? "direct" : "worktree",
       status: row.status as TaskRepoRecord["status"],
       discoveredInstructions: parseJsonArray(row.discoveredInstructionsJson),
       discoveredSkills,

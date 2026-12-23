@@ -194,7 +194,11 @@ describe("Automatic cross-family review", () => {
         defaultAgentId: "mock",
         defaultModel: "gpt-6",
       });
-      const mount = await cp.mountTaskRepo(task.id, { repoRef: "api", fetchRemote: false });
+      const mount = await cp.mountTaskRepo(task.id, {
+        repoRef: "api",
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
       worktreePath = mount.worktreePath;
 
       await cp.startRun(task.id, { prompt: "Add a feature flag", agentId: "mock", model: "gpt-6" });
@@ -323,7 +327,11 @@ describe("Automatic cross-family review", () => {
       cp.updateSettings({ autoReview: false });
       await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
       const task = await cp.createTask({ title: "B", specMd: "" });
-      const mount = await cp.mountTaskRepo(task.id, { repoRef: "api", fetchRemote: false });
+      const mount = await cp.mountTaskRepo(task.id, {
+        repoRef: "api",
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
       worktreePath = mount.worktreePath;
 
       await cp.startRun(task.id, { prompt: "Add b", agentId: "mock", model: "gpt-6" });

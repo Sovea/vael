@@ -96,7 +96,11 @@ describe("Repository onboarding: browse, clone, create, and Git-only registratio
     );
 
     const task = await cp.createTask({ title: "Work on cloned repo", specMd: "" });
-    const mount = await cp.mountTaskRepo(task.id, { repoRef: "demo-lib", fetchRemote: false });
+    const mount = await cp.mountTaskRepo(task.id, {
+      repoRef: "demo-lib",
+      mountMode: "worktree",
+      fetchRemote: false,
+    });
     expect(mount.branchName).toContain(`${BRAND.branchPrefix}/`);
     expect(await exists(path.join(mount.worktreePath, "README.md"))).toBe(true);
   });

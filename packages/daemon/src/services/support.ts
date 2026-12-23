@@ -138,6 +138,7 @@ export interface MountTaskRepoDetailedResult {
   mount: TaskRepoRecord;
   discoveredInstructions: string[];
   discoveredSkills: DiscoveredSkill[];
+  mountModeFallbackReason?: string;
 }
 
 export const ACTIVE_TASK_STATUSES: TaskStatus[] = ["active", "needs_decision", "failed"];

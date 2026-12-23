@@ -123,6 +123,7 @@ export const taskRepos = sqliteTable(
       .notNull()
       .references(() => repos.id),
     mountSlug: text("mount_slug").notNull(),
+    mountMode: text("mount_mode").notNull().default("worktree"),
     worktreePath: text("worktree_path").notNull(),
     branchName: text("branch_name").notNull(),
     baseRef: text("base_ref").notNull(),

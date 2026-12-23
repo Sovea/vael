@@ -6,6 +6,7 @@ import {
   type AttachmentSource,
   BRAND,
   type InitialRepoMountSpec,
+  type MountMode,
   type PermissionMode,
   type RunRole,
   type TaskRepoRecord,
@@ -16,6 +17,7 @@ import {
   Check,
   ChevronDown,
   FolderGit2,
+  FolderOpen,
   FolderPlus,
   GitBranch,
   Layers,
@@ -40,6 +42,7 @@ import {
   getMachineBeaconState,
   getMachineTopologyLabel,
   getNodeLocalRepoCount,
+  nodeHasCapability,
   resolveDefaultOnlineNodeId,
 } from "../lib/machines.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
@@ -226,7 +229,7 @@ export function ChatComposer({
   const [savingPreset, setSavingPreset] = useState(false);
   const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
   const [selectedRepoBases, setSelectedRepoBases] = useState<
-    Record<string, { baseRef?: string; fetchRemote?: boolean }>
+    Record<string, { mountMode?: MountMode; baseRef?: string; fetchRemote?: boolean }>
   >({});
   const [openBranchPickerSlug, setOpenBranchPickerSlug] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -1383,12 +1386,16 @@ export function ChatComposer({
         nodeId: effectiveNodeId || undefined,
         initialRepos: selectedRepos.map((slug) => {
           const override = selectedRepoBases[slug];
-          if (!override || (!override.baseRef && override.fetchRemote === undefined)) {
+          if (
+            !override ||
+            (!override.mountMode && !override.baseRef && override.fetchRemote === undefined)
+          ) {
             return slug;
           }
           return {
             repoRef: slug,
-            baseRef: override.baseRef,
+            mountMode: override.mountMode,
+            baseRef: override.mountMode === "direct" ? undefined : override.baseRef,
             fetchRemote: override.fetchRemote,
           };
         }),
@@ -1976,20 +1983,59 @@ export function ChatComposer({
                 override?.baseRef && isNonDefaultBaseRef(override.baseRef, repo?.defaultBranch),
               );
               const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
-              const repoAvailability =
-                repo && nodes.length >= 2
-                  ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
-                  : "local";
+              const repoAvailability = repo
+                ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
+                : "local";
+              const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
+              const occupyingTask =
+                repo && effectiveNodeId
+                  ? tasks.find(
+                      (t) =>
+                        t.status !== "completed" &&
+                        t.status !== "killed" &&
+                        t.mounts.some(
+                          (m) =>
+                            m.status === "mounted" &&
+                            m.mountMode === "direct" &&
+                            m.repoId === repo.id &&
+                            m.nodeId === effectiveNodeId,
+                        ),
+                    )
+                  : undefined;
+              const canUseDirect =
+                repoAvailability === "local" && nodeSupportsDirect && !occupyingTask;
+              const effectiveMountMode: MountMode =
+                override?.mountMode === "direct" && canUseDirect
+                  ? "direct"
+                  : override?.mountMode === "worktree" || override?.baseRef
+                    ? "worktree"
+                    : settings.defaultMountMode === "direct" && canUseDirect
+                      ? "direct"
+                      : "worktree";
+              const worktreeFallbackNote =
+                settings.defaultMountMode === "direct" &&
+                effectiveMountMode === "worktree" &&
+                !override?.mountMode &&
+                !override?.baseRef
+                  ? occupyingTask
+                    ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
+                    : repoAvailability === "remote_clone" && effectiveNode
+                      ? `Will clone as worktree on ${effectiveNode.name}`
+                      : "Will mount as isolated worktree"
+                  : undefined;
 
               return (
                 <span
                   key={slug}
                   className={ws.stagedChip}
-                  data-custom-base={isCustomBase ? "true" : "false"}
+                  data-custom-base={
+                    effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"
+                  }
                   title={
-                    repoAvailability === "remote_clone" && effectiveNode
+                    worktreeFallbackNote ??
+                    (repoAvailability === "remote_clone" && effectiveNode
                       ? `Will clone from remote on ${effectiveNode.name}`
-                      : undefined
+                      : undefined)
                   }
                 >
                   <span className={ws.stagedChipSlug}>
@@ -1997,65 +2043,121 @@ export function ChatComposer({
                     <span className="mono">{slug}</span>
                   </span>
 
-                  <Popover.Root
-                    open={openBranchPickerSlug === slug}
-                    onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
-                  >
-                    <Popover.Trigger
+                  {effectiveMountMode === "direct" ? (
+                    <button
+                      type="button"
                       className={ws.stagedChipBranchBtn}
-                      data-custom-base={isCustomBase ? "true" : "false"}
-                      title={
-                        override?.baseRef
-                          ? `Base branch: ${override.baseRef} — click to change`
-                          : `Default base (${effectiveBaseLabel}) — click to pick a branch`
-                      }
+                      title="Using local directory directly — click to switch to an isolated worktree"
+                      onClick={() => {
+                        setSelectedRepoBases((prev) => ({
+                          ...prev,
+                          [slug]: { ...prev[slug], mountMode: "worktree" },
+                        }));
+                      }}
                     >
-                      <GitBranch size={10} style={{ flexShrink: 0 }} />
-                      <span className={`${ws.stagedChipBranchLabel} mono`}>
-                        {effectiveBaseLabel}
-                      </span>
-                      <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
-                    </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Positioner side="top" align="start" sideOffset={8}>
-                        <Popover.Popup
-                          className={ws.repoPickerPopup}
-                          style={{ width: "auto", maxHeight: "none" }}
-                          initialFocus={skipTouchInitialFocus}
+                      <FolderOpen size={10} style={{ flexShrink: 0 }} />
+                      <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
+                    </button>
+                  ) : (
+                    <>
+                      {canUseDirect && (
+                        <button
+                          type="button"
+                          className={ws.stagedChipBranchBtn}
+                          title="Isolated worktree — click to switch back to local directory"
+                          onClick={() => {
+                            setSelectedRepoBases((prev) => ({
+                              ...prev,
+                              [slug]: {
+                                ...prev[slug],
+                                mountMode: "direct",
+                                baseRef: undefined,
+                              },
+                            }));
+                            setOpenBranchPickerSlug((curr) => (curr === slug ? null : curr));
+                          }}
                         >
-                          <BranchPickerPanel
-                            repoRef={repo?.id ?? slug}
-                            repoLabel={slug}
-                            selectedRef={override?.baseRef}
-                            nodeId={effectiveNodeId || undefined}
-                            fetchRemote={effectiveFetch}
-                            onFetchRemoteChange={(next) =>
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: { ...prev[slug], fetchRemote: next },
-                              }))
-                            }
-                            onResetToDefault={() => {
-                              setSelectedRepoBases((prev) => {
-                                const next = { ...prev };
-                                delete next[slug];
-                                return next;
-                              });
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onSelect={(ref, opts) => {
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: { baseRef: ref, fetchRemote: opts.fetchRemote },
-                              }));
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onClose={() => setOpenBranchPickerSlug(null)}
-                          />
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
-                  </Popover.Root>
+                          <GitBranch size={10} style={{ flexShrink: 0 }} />
+                          <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
+                        </button>
+                      )}
+                      <Popover.Root
+                        open={openBranchPickerSlug === slug}
+                        onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
+                      >
+                        <Popover.Trigger
+                          className={ws.stagedChipBranchBtn}
+                          data-custom-base={isCustomBase ? "true" : "false"}
+                          title={
+                            worktreeFallbackNote ??
+                            (override?.baseRef
+                              ? `Base branch: ${override.baseRef} — click to change`
+                              : `Worktree base (${effectiveBaseLabel}) — click to pick a branch`)
+                          }
+                        >
+                          {!canUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
+                          <span className={`${ws.stagedChipBranchLabel} mono`}>
+                            {effectiveBaseLabel}
+                          </span>
+                          <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
+                        </Popover.Trigger>
+                        <Popover.Portal>
+                          <Popover.Positioner side="top" align="start" sideOffset={8}>
+                            <Popover.Popup
+                              className={ws.repoPickerPopup}
+                              style={{ width: "auto", maxHeight: "none" }}
+                              initialFocus={skipTouchInitialFocus}
+                            >
+                              <BranchPickerPanel
+                                repoRef={repo?.id ?? slug}
+                                repoLabel={slug}
+                                selectedRef={override?.baseRef}
+                                nodeId={effectiveNodeId || undefined}
+                                fetchRemote={effectiveFetch}
+                                onFetchRemoteChange={(next) =>
+                                  setSelectedRepoBases((prev) => ({
+                                    ...prev,
+                                    [slug]: {
+                                      ...prev[slug],
+                                      mountMode: "worktree",
+                                      fetchRemote: next,
+                                    },
+                                  }))
+                                }
+                                onResetToDefault={() => {
+                                  setSelectedRepoBases((prev) => {
+                                    const current = prev[slug];
+                                    if (!current?.mountMode) {
+                                      const next = { ...prev };
+                                      delete next[slug];
+                                      return next;
+                                    }
+                                    return {
+                                      ...prev,
+                                      [slug]: { mountMode: current.mountMode },
+                                    };
+                                  });
+                                  setOpenBranchPickerSlug(null);
+                                }}
+                                onSelect={(ref, opts) => {
+                                  setSelectedRepoBases((prev) => ({
+                                    ...prev,
+                                    [slug]: {
+                                      mountMode: "worktree",
+                                      baseRef: ref,
+                                      fetchRemote: opts.fetchRemote,
+                                    },
+                                  }));
+                                  setOpenBranchPickerSlug(null);
+                                }}
+                                onClose={() => setOpenBranchPickerSlug(null)}
+                              />
+                            </Popover.Popup>
+                          </Popover.Positioner>
+                        </Popover.Portal>
+                      </Popover.Root>
+                    </>
+                  )}
 
                   <button
                     type="button"

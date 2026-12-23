@@ -17,6 +17,7 @@ export const NODE_CAPABILITIES = [
   "agent.async_setup.v1",
   "node.proxy.v1",
   "node.self_update.v1",
+  "mounts.direct.v1",
 ] as const;
 
 export type NodeCapability = (typeof NODE_CAPABILITIES)[number];

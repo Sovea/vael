@@ -120,7 +120,11 @@ describe("Migration 025: remove direct mounts", () => {
         ],
         repo,
       );
-      const mount = await cp.mountTaskRepo("tsk_1", { repoRef: "notes", fetchRemote: false });
+      const mount = await cp.mountTaskRepo("tsk_1", {
+        repoRef: "notes",
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
       expect(mount.status).toBe("mounted");
       await cp.reconcileNode();
       expect((await lstat(mount.worktreePath)).isSymbolicLink()).toBe(false);
