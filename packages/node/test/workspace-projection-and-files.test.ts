@@ -375,12 +375,21 @@ describe("Task Files Sandbox (listTaskFiles & readTaskFile)", () => {
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
 
-    // Internal control-plane files inside dataDir blocked (direct, missing, or via symlink)
+    // Internal control-plane files inside dataDir blocked (direct, missing, symlinked dataDir alias, or via symlink)
+    const dataDirAlias = path.join(tmpRoot, "data-symlink-alias");
+    await symlink(dataDir, dataDirAlias);
     await expect(
       readTaskFile(dataDir, { taskId, filePath: internalTokenFile }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(
-      readTaskFile(dataDir, { taskId, filePath: path.join(dataDir, "vael.db") }),
+      readTaskFile(dataDir, { taskId, filePath: path.join(dataDir, "missing-internal.db") }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    // Simulates macOS `/var/folders/...` vs `/private/var/folders/...` for missing files under dataDir
+    await expect(
+      readTaskFile(dataDir, {
+        taskId,
+        filePath: path.join(dataDirAlias, "nested", "missing-internal.db"),
+      }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(
       readTaskFile(dataDir, { taskId, filePath: "bad-symlink.txt" }),

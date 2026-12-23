@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, VaelNodeWsClient } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane, VaelServer } from "../src/index.js";
 
@@ -125,7 +126,10 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
       cp.readTaskFile(task.id, { filePath: path.join(dataDir, "tasks", task.id, ".env.task") }),
     ).rejects.toThrow(/restricted|outside/i);
     await expect(
-      cp.readTaskFile(task.id, { filePath: path.join(dataDir, "vael.db") }),
+      cp.readTaskFile(task.id, { filePath: path.join(dataDir, `${BRAND.cli}.db`) }),
+    ).rejects.toThrow(/restricted/i);
+    await expect(
+      cp.readTaskFile(task.id, { filePath: path.join(dataDir, "missing-internal.token") }),
     ).rejects.toThrow(/restricted/i);
     await expect(
       cp.listTaskFiles(task.id, { relativeDir: "../..", showHidden: false }),

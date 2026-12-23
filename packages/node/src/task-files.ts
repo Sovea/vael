@@ -73,7 +73,9 @@ function toPosixPath(p: string): string {
 }
 
 function isWithinRoot(candidateReal: string, rootReal: string): boolean {
-  return candidateReal === rootReal || candidateReal.startsWith(`${rootReal}${path.sep}`);
+  const candidate = process.platform === "win32" ? candidateReal.toLowerCase() : candidateReal;
+  const root = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
+  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
 
 async function safeRealpath(p: string): Promise<string | null> {
@@ -81,6 +83,28 @@ async function safeRealpath(p: string): Promise<string | null> {
     return await realpath(p);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Resolves symlinks on the nearest existing ancestor of `absPath` so missing paths
+ * beneath symlinked roots (e.g. macOS `/var/folders/...` -> `/private/var/folders/...`)
+ * compare consistently against canonical `realpath()` roots.
+ */
+async function resolveCanonicalForMissingPath(absPath: string): Promise<string> {
+  let cursor = path.resolve(absPath);
+  const trailing: string[] = [];
+  for (;;) {
+    const resolved = await safeRealpath(cursor);
+    if (resolved) {
+      return trailing.length > 0 ? path.join(resolved, ...trailing.reverse()) : resolved;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return path.resolve(absPath);
+    }
+    trailing.push(path.basename(cursor));
+    cursor = parent;
   }
 }
 
@@ -455,10 +479,10 @@ export async function readTaskFile(
   if (!realTarget) {
     // Reject non-existent absolute paths inside dataDir outside this task's roots without leaking existence.
     if (path.isAbsolute(normalized) && ctx.dataDirReal) {
-      const resolvedAbs = path.resolve(normalized);
+      const canonicalAbs = await resolveCanonicalForMissingPath(normalized);
       if (
-        isWithinRoot(resolvedAbs, ctx.dataDirReal) &&
-        !isInsideTaskAllowedRoots(resolvedAbs, ctx)
+        isWithinRoot(canonicalAbs, ctx.dataDirReal) &&
+        !isInsideTaskAllowedRoots(canonicalAbs, ctx)
       ) {
         throw new VaelError(
           "FORBIDDEN",
