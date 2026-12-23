@@ -97,6 +97,8 @@ describe("Counsel", () => {
       outboxPollIntervalMs: 60_000,
     });
     await cp.start();
+    expect(cp.getSettings().counselEnabled).toBe(false);
+    cp.updateSettings({ counselEnabled: true });
     setReadyModels(["gpt-6", "claude-opus-5", "gemini-4"]);
   });
 
@@ -328,6 +330,24 @@ describe("Counsel", () => {
       status: "completed",
     });
     expect(counselOf(taskId).answers[0]?.answer).toContain("Use a table.");
+  });
+
+  it("is disabled by default and blocks new counsel requests while letting existing counsels settle", async () => {
+    const { taskId, targetRunId } = await answeredTask();
+    cp.updateSettings({ counselEnabled: false });
+
+    await expect(cp.getCounselOptions(taskId)).rejects.toThrow("currently disabled");
+    await expect(
+      cp.seekCounsel(taskId, { targetRunId, question: QUESTION, families: ["google"] }),
+    ).rejects.toThrow("currently disabled");
+
+    // Re-enable, request counsel, then disable again: the existing counsel can still be dismissed.
+    cp.updateSettings({ counselEnabled: true });
+    await cp.seekCounsel(taskId, { targetRunId, question: QUESTION, families: ["google"] });
+    await waitUntil(() => settled(taskId));
+
+    cp.updateSettings({ counselEnabled: false });
+    expect(cp.dismissCounsel(counselOf(taskId).id).outcome).toBe("dismissed");
   });
 
   it("follows retries and rewinds of the turn that weighs", async () => {

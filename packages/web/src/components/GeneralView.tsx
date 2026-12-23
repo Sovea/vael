@@ -22,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Rows2,
+  Scale,
   Send,
   Server,
 } from "lucide-react";
@@ -162,6 +163,7 @@ export function GeneralView() {
   // Server settings state
   const [savingResilience, setSavingResilience] = useState(false);
   const [savingGitDefaults, setSavingGitDefaults] = useState(false);
+  const [savingExperimental, setSavingExperimental] = useState(false);
 
   // Web Push state
   const [pushEnv, setPushEnv] = useState(() => getPwaEnvironment());
@@ -377,6 +379,17 @@ export function GeneralView() {
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingGitDefaults(false);
+    }
+  }
+
+  async function toggleCounselEnabled() {
+    setSavingExperimental(true);
+    try {
+      const next = !settings.counselEnabled;
+      const res = await vaelApi.updateSettings({ counselEnabled: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingExperimental(false);
     }
   }
 
@@ -926,6 +939,41 @@ export function GeneralView() {
                   onClick={resetInspectorTabs}
                 >
                   <RotateCcw size={13} /> Reset tabs
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 5. Experimental */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Experimental</h3>
+              <span className={styles.sectionScope}>Server-wide</span>
+            </div>
+
+            <div className={styles.ledger}>
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <Scale size={14} color="var(--brand-gold)" />
+                    <strong className={styles.rowTitle}>Counsel</strong>
+                    <span className={ui.badge} data-tone="decision">
+                      Experimental
+                    </span>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    Ask models from other families to answer a question independently before handing
+                    their replies to the Lead. Requires multiple configured model families; off by
+                    default.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={settings.counselEnabled ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                  disabled={savingExperimental}
+                  onClick={() => void toggleCounselEnabled()}
+                >
+                  {settings.counselEnabled ? "Enabled" : "Disabled"}
                 </button>
               </div>
             </div>

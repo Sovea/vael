@@ -68,6 +68,7 @@ export class CounselService extends ControlPlaneService {
 
   /** The question to start from and the models that can answer it independently. */
   async getOptions(taskId: string): Promise<CounselOptions> {
+    this.requireEnabled();
     const target = this.requireAnsweredTurn(taskId);
     const { question } = this.questionOf(target);
     const leadFamily = modelFamilyOf(target.agentId, target.model);
@@ -86,6 +87,7 @@ export class CounselService extends ControlPlaneService {
   }
 
   async seek(taskId: string, input: SeekCounselInput): Promise<CounselRecord> {
+    this.requireEnabled();
     const options = await this.getOptions(taskId);
     const advisers = [...new Set(input.families)].map((family) => {
       const adviser = options.advisers.find((a) => a.family === family);
@@ -360,6 +362,15 @@ export class CounselService extends ControlPlaneService {
         afterRunInsertInTx,
       },
     );
+  }
+
+  private requireEnabled(): void {
+    if (!this.services.agents.getSettings().counselEnabled) {
+      throw new VaelError(
+        "CONFLICT",
+        "Counsel is an experimental feature and is currently disabled. Enable it in Settings › General.",
+      );
+    }
   }
 
   /** The latest Lead turn, which must have ended with an answer. */

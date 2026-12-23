@@ -2626,7 +2626,7 @@ export function TaskDetailView({
     [refreshTasks],
   );
   const [seekingOnRunId, setSeekingOnRunId] = useState<string | null>(null);
-  const counselableRunId = counselTargetRunId(task);
+  const counselableRunId = settings.counselEnabled ? counselTargetRunId(task) : null;
   const { counselsByTargetRunId, counselByWeighedRunId } = useMemo(() => {
     const byTarget = new Map<string, CounselRecord[]>();
     const byWeighed = new Map<string, CounselRecord>();
