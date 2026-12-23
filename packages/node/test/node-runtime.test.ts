@@ -11,6 +11,7 @@ import {
   writeNodeConfig,
   writeNodePidFile,
 } from "../src/node-runtime.js";
+import { installGlobalPackageVersion } from "../src/package-update.js";
 
 describe("node-runtime config and PID persistence", () => {
   let tmpRoot: string;
@@ -75,5 +76,37 @@ describe("node-runtime config and PID persistence", () => {
 
     await removeNodePidFile(dataDir, 42424);
     expect(await readNodePidFile(dataDir)).toBeNull();
+  });
+
+  it("installGlobalPackageVersion preserves stderr (and falls back to stdout) when package manager fails", async () => {
+    await expect(
+      installGlobalPackageVersion({
+        packageName: "@acme/vael",
+        targetVersion: "0.2.0",
+        registryUrl: "https://registry.npmjs.org",
+        updateStrategy: "pnpm",
+        execFileFn: async () => {
+          throw Object.assign(new Error("Command failed: pnpm add -g @acme/vael@0.2.0"), {
+            stderr: "ERR_PNPM_NO_GLOBAL_BIN_DIR Unable to find the global bin directory\n",
+            stdout: "",
+          });
+        },
+      }),
+    ).rejects.toThrow(/ERR_PNPM_NO_GLOBAL_BIN_DIR Unable to find the global bin directory/);
+
+    await expect(
+      installGlobalPackageVersion({
+        packageName: "@acme/vael",
+        targetVersion: "0.2.0",
+        registryUrl: "https://registry.npmjs.org",
+        updateStrategy: "npm",
+        execFileFn: async () => {
+          throw Object.assign(new Error("Command failed: npm install -g @acme/vael@0.2.0"), {
+            stderr: "   ",
+            stdout: "EACCES: permission denied, mkdir '/usr/local/lib/node_modules/@acme'\n",
+          });
+        },
+      }),
+    ).rejects.toThrow(/EACCES: permission denied/);
   });
 });

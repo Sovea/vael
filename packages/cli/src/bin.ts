@@ -68,6 +68,7 @@ import {
   getManagedStatus,
   type ManagedServiceSpec,
   restartManagedProcess,
+  runPostUpgradeRestarts,
   startManagedProcess,
   stopManagedProcess,
   viewManagedLogs,
@@ -2142,9 +2143,12 @@ function createProgram(): Command {
           }
         }
 
-        console.log(
-          `Installing ${meta.packageName}@${targetVersion} via ${meta.updateStrategy} (${registryUrl})...`,
-        );
+        const jsonMode = Boolean(program.opts<{ json?: boolean }>().json);
+        if (!jsonMode) {
+          console.log(
+            `Installing ${meta.packageName}@${targetVersion} via ${meta.updateStrategy} (${registryUrl})...`,
+          );
+        }
         await installGlobalPackageVersion({
           packageName: meta.packageName,
           targetVersion,
@@ -2152,19 +2156,23 @@ function createProgram(): Command {
           updateStrategy: meta.updateStrategy,
         });
 
-        const restarted: string[] = [];
-        if (daemonStatus.running) {
-          const cfg = await readDaemonConfig(opts.dataDir);
-          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? BRAND.defaultHubPort);
-          await restartManagedProcess(daemonSpec, {
-            waitReady: async () => Boolean((await fetchDaemonHealth(probe))?.ok),
-          });
-          restarted.push(BRAND.daemonBin);
-        }
-        if (nodeStatus.running) {
-          await restartManagedProcess(nodeSpec);
-          restarted.push(BRAND.nodeBin);
-        }
+        const daemonCfg = daemonStatus.running ? await readDaemonConfig(opts.dataDir) : null;
+        const daemonProbe = daemonProbeUrl(
+          daemonCfg?.host ?? "127.0.0.1",
+          daemonCfg?.port ?? BRAND.defaultHubPort,
+        );
+        const restarted = await runPostUpgradeRestarts({
+          cliBinName: BRAND.cli,
+          daemonLabel: BRAND.daemonBin,
+          nodeLabel: BRAND.nodeBin,
+          daemonRunning: daemonStatus.running,
+          daemonDataDir: opts.dataDir,
+          nodeRunning: nodeStatus.running,
+          nodeDataDir: opts.nodeDataDir,
+          waitDaemonReady: daemonStatus.running
+            ? async () => Boolean((await fetchDaemonHealth(daemonProbe))?.ok)
+            : undefined,
+        });
 
         printOutput(
           {

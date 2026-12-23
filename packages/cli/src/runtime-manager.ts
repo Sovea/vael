@@ -298,11 +298,260 @@ async function stopDetachedPid(spec: ManagedServiceSpec, signal: NodeJS.Signals)
   return true;
 }
 
+export interface LaunchdControlDeps {
+  execLaunchctl?: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  isAlive?: (pid: number) => boolean;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  unloadTimeoutMs?: number;
+  unloadPollMs?: number;
+  bootstrapAttempts?: number;
+  bootstrapRetryDelayMs?: number;
+}
+
+export type InstalledCliExecFn = (
+  file: string,
+  args: string[],
+  options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; shell?: boolean },
+) => Promise<{ stdout: string; stderr: string }>;
+
+const DEFAULT_LAUNCHD_UNLOAD_TIMEOUT_MS = 5_000;
+const DEFAULT_LAUNCHD_UNLOAD_POLL_MS = 100;
+const DEFAULT_LAUNCHD_BOOTSTRAP_ATTEMPTS = 5;
+const DEFAULT_LAUNCHD_BOOTSTRAP_RETRY_DELAY_MS = 300;
+
+function extractExecErrorOutput(err: unknown): {
+  stdout: string;
+  stderr: string;
+  message: string;
+} {
+  if (typeof err === "object" && err !== null) {
+    const rec = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
+    const stdout = typeof rec.stdout === "string" ? rec.stdout.trim() : "";
+    const stderr = typeof rec.stderr === "string" ? rec.stderr.trim() : "";
+    const message = typeof rec.message === "string" ? rec.message.trim() : String(err);
+    return { stdout, stderr, message };
+  }
+  return { stdout: "", stderr: "", message: String(err) };
+}
+
+function defaultExecLaunchctl(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync("launchctl", args, { encoding: "utf8" });
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseLaunchctlPrintPid(output: string): number | null {
+  const match = /\bpid\s*=\s*(\d+)\b/.exec(output);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function isTransientLaunchdBootstrapError(err: unknown): boolean {
+  const { stdout, stderr, message } = extractExecErrorOutput(err);
+  const combined = `${message}\n${stderr}\n${stdout}`;
+  return /Bootstrap failed:\s*5\b|Input\/output error/i.test(combined);
+}
+
+/**
+ * Unloads a macOS launchd job and waits for both the previous process to terminate and
+ * launchd to finish unloading the service label (verified via `launchctl print`).
+ */
+export async function bootoutLaunchdService(
+  domain: string,
+  label: string,
+  options?: {
+    readPid?: () => Promise<number | null>;
+    deps?: LaunchdControlDeps;
+  },
+): Promise<{ bootedOut: boolean }> {
+  const execLaunchctl = options?.deps?.execLaunchctl ?? defaultExecLaunchctl;
+  const isAlive = options?.deps?.isAlive ?? isProcessAlive;
+  const sleep = options?.deps?.sleep ?? defaultSleep;
+  const now = options?.deps?.now ?? Date.now;
+  const timeoutMs = options?.deps?.unloadTimeoutMs ?? DEFAULT_LAUNCHD_UNLOAD_TIMEOUT_MS;
+  const pollMs = options?.deps?.unloadPollMs ?? DEFAULT_LAUNCHD_UNLOAD_POLL_MS;
+  const target = `${domain}/${label}`;
+
+  let pid = options?.readPid ? await options.readPid() : null;
+  if (!pid) {
+    try {
+      const printed = await execLaunchctl(["print", target]);
+      pid = parseLaunchctlPrintPid(printed.stdout);
+    } catch {
+      // Service is not currently loaded in launchd
+    }
+  }
+
+  let bootedOut = false;
+  try {
+    await execLaunchctl(["bootout", target]);
+    bootedOut = true;
+  } catch {
+    // Ignore "Could not find service" / "No such process" when already unloaded
+  }
+
+  const deadline = now() + timeoutMs;
+
+  if (pid && isAlive(pid)) {
+    while (now() < deadline && isAlive(pid)) {
+      await sleep(pollMs);
+    }
+  }
+
+  // Poll `launchctl print` until launchd confirms the job is completely unloaded.
+  while (now() < deadline) {
+    try {
+      await execLaunchctl(["print", target]);
+    } catch {
+      return { bootedOut };
+    }
+    await sleep(pollMs);
+  }
+
+  return { bootedOut };
+}
+
+/**
+ * Bootstraps a macOS launchd plist with short retries when launchd returns transient
+ * `Bootstrap failed: 5: Input/output error` right after an unload.
+ */
+export async function bootstrapLaunchdService(
+  domain: string,
+  plistPath: string,
+  options?: { deps?: LaunchdControlDeps },
+): Promise<void> {
+  const execLaunchctl = options?.deps?.execLaunchctl ?? defaultExecLaunchctl;
+  const sleep = options?.deps?.sleep ?? defaultSleep;
+  const maxAttempts = Math.max(
+    1,
+    options?.deps?.bootstrapAttempts ?? DEFAULT_LAUNCHD_BOOTSTRAP_ATTEMPTS,
+  );
+  const retryDelayMs =
+    options?.deps?.bootstrapRetryDelayMs ?? DEFAULT_LAUNCHD_BOOTSTRAP_RETRY_DELAY_MS;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await execLaunchctl(["bootstrap", domain, plistPath]);
+      return;
+    } catch (err) {
+      if (attempt < maxAttempts && isTransientLaunchdBootstrapError(err)) {
+        await sleep(retryDelayMs);
+        continue;
+      }
+      const { stderr, stdout, message } = extractExecErrorOutput(err);
+      const detail = stderr || stdout || message;
+      throw new Error(
+        `Failed to bootstrap launchd service (${plistPath}) after ${attempt} attempt${attempt === 1 ? "" : "s"}: ${detail}`,
+        { cause: err },
+      );
+    }
+  }
+}
+
+/**
+ * Restarts a managed daemon or node service by invoking the newly installed CLI binary,
+ * ensuring service units/plists are rewritten with the newly installed package paths.
+ */
+export async function restartServiceViaInstalledCli(options: {
+  cliBinName: string;
+  kind: "daemon" | "node";
+  dataDir: string;
+  platform?: NodeJS.Platform;
+  timeoutMs?: number;
+  execFileFn?: InstalledCliExecFn;
+}): Promise<{ stdout: string; stderr: string }> {
+  const platform = options.platform ?? process.platform;
+  const bin = platform === "win32" ? `${options.cliBinName}.cmd` : options.cliBinName;
+  const resolvedDir = path.resolve(options.dataDir);
+  const args = [options.kind, "restart", "--data-dir", resolvedDir];
+  const runExec: InstalledCliExecFn =
+    options.execFileFn ??
+    ((file, execArgs, execOpts) =>
+      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
+
+  try {
+    return await runExec(bin, args, {
+      timeout: options.timeoutMs ?? 30_000,
+      maxBuffer: 1024 * 1024,
+      env: process.env,
+      ...(platform === "win32" ? { shell: true } : {}),
+    });
+  } catch (err) {
+    const { stderr, stdout, message } = extractExecErrorOutput(err);
+    const detail = stderr || stdout || message;
+    throw new Error(`Failed to restart ${options.kind} via '${bin} ${args.join(" ")}': ${detail}`, {
+      cause: err,
+    });
+  }
+}
+
+/**
+ * Restarts running local daemon and/or node services after a global package upgrade by
+ * delegating to the newly installed CLI binary instead of restarting in-process with stale paths.
+ */
+export async function runPostUpgradeRestarts(options: {
+  cliBinName: string;
+  daemonLabel: string;
+  nodeLabel: string;
+  daemonRunning: boolean;
+  daemonDataDir: string;
+  nodeRunning: boolean;
+  nodeDataDir: string;
+  waitDaemonReady?: () => Promise<boolean>;
+  daemonReadyTimeoutMs?: number;
+  platform?: NodeJS.Platform;
+  execFileFn?: InstalledCliExecFn;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<string[]> {
+  const restarted: string[] = [];
+  const sleep = options.sleep ?? defaultSleep;
+
+  if (options.daemonRunning) {
+    await restartServiceViaInstalledCli({
+      cliBinName: options.cliBinName,
+      kind: "daemon",
+      dataDir: options.daemonDataDir,
+      platform: options.platform,
+      execFileFn: options.execFileFn,
+    });
+    if (options.waitDaemonReady) {
+      const deadline = Date.now() + (options.daemonReadyTimeoutMs ?? 8_000);
+      while (Date.now() < deadline) {
+        try {
+          if (await options.waitDaemonReady()) break;
+        } catch {
+          // Keep polling until ready
+        }
+        await sleep(200);
+      }
+    }
+    restarted.push(options.daemonLabel);
+  }
+
+  if (options.nodeRunning) {
+    await restartServiceViaInstalledCli({
+      cliBinName: options.cliBinName,
+      kind: "node",
+      dataDir: options.nodeDataDir,
+      platform: options.platform,
+      execFileFn: options.execFileFn,
+    });
+    restarted.push(options.nodeLabel);
+  }
+
+  return restarted;
+}
+
 export async function startManagedProcess(
   spec: ManagedServiceSpec,
   options: {
     autostart: boolean;
     waitReady?: () => Promise<boolean>;
+    launchdDeps?: LaunchdControlDeps;
   },
 ): Promise<ManagedStartResult> {
   const resolvedDir = path.resolve(spec.dataDir);
@@ -343,6 +592,14 @@ export async function startManagedProcess(
     await execFileAsync("systemctl", ["--user", "restart", spec.systemdUnit]);
     lingerWarning = await checkLinuxLingerWarning();
   } else if (backend === "launchd") {
+    const domain = launchdDomain();
+    const execLaunchctl = options.launchdDeps?.execLaunchctl ?? defaultExecLaunchctl;
+    // Unload any existing launchd job first so KeepAlive never races with SIGTERM,
+    // then clean up any stray detached PID before writing the plist and bootstrapping.
+    await bootoutLaunchdService(domain, spec.launchdLabel, {
+      readPid: spec.readPid,
+      deps: options.launchdDeps,
+    });
     await stopDetachedPid(spec, "SIGTERM");
     serviceFilePath = launchdPlistFilePath(spec.launchdLabel, homeDir);
     await mkdir(path.dirname(serviceFilePath), { recursive: true });
@@ -358,11 +615,9 @@ export async function startManagedProcess(
       }),
       "utf8",
     );
-    const domain = launchdDomain();
-    await execFileAsync("launchctl", ["bootout", `${domain}/${spec.launchdLabel}`]).catch(() => {});
-    await execFileAsync("launchctl", ["bootstrap", domain, serviceFilePath]);
+    await bootstrapLaunchdService(domain, serviceFilePath, { deps: options.launchdDeps });
     if (!options.autostart) {
-      await execFileAsync("launchctl", ["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
+      await execLaunchctl(["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
     }
   } else {
     await stopDetachedPid(spec, "SIGTERM");
@@ -425,7 +680,7 @@ export async function startManagedProcess(
 
 export async function stopManagedProcess(
   spec: ManagedServiceSpec,
-  options?: { drain?: boolean },
+  options?: { drain?: boolean; launchdDeps?: LaunchdControlDeps },
 ): Promise<{ stopped: boolean; drained: boolean; backend: RuntimeBackend | "none" }> {
   const installed = getInstalledServiceInfo(spec);
 
@@ -454,17 +709,10 @@ export async function stopManagedProcess(
     }
   } else if (installed.backend === "launchd") {
     const domain = launchdDomain();
-    const pidBefore = await spec.readPid();
-    let bootedOut = false;
-    try {
-      await execFileAsync("launchctl", ["bootout", `${domain}/${spec.launchdLabel}`]);
-      bootedOut = true;
-    } catch {
-      // Already unloaded
-    }
-    if (pidBefore && isProcessAlive(pidBefore)) {
-      await waitForPidExit(pidBefore, 5_000);
-    }
+    const { bootedOut } = await bootoutLaunchdService(domain, spec.launchdLabel, {
+      readPid: spec.readPid,
+      deps: options?.launchdDeps,
+    });
     if (bootedOut) {
       await spec.clearPid();
       return { stopped: true, drained: false, backend: "launchd" };
@@ -481,7 +729,7 @@ export async function stopManagedProcess(
 
 export async function restartManagedProcess(
   spec: ManagedServiceSpec,
-  options?: { waitReady?: () => Promise<boolean> },
+  options?: { waitReady?: () => Promise<boolean>; launchdDeps?: LaunchdControlDeps },
 ): Promise<ManagedStartResult> {
   const status = await getManagedStatus(spec);
   if (status.serviceInstalled && status.backend === "systemd-user") {
@@ -533,7 +781,12 @@ export async function restartManagedProcess(
 
   if (status.serviceInstalled && status.backend === "launchd") {
     const domain = launchdDomain();
+    const execLaunchctl = options?.launchdDeps?.execLaunchctl ?? defaultExecLaunchctl;
     if (status.serviceFilePath && isUsingDefaultDataDir(spec)) {
+      await bootoutLaunchdService(domain, spec.launchdLabel, {
+        readPid: spec.readPid,
+        deps: options?.launchdDeps,
+      });
       const refreshedPlist = renderLaunchdPlist({
         label: spec.launchdLabel,
         nodeExecutable: process.execPath,
@@ -543,16 +796,20 @@ export async function restartManagedProcess(
         autostart: status.autostart,
       });
       await writeFile(status.serviceFilePath, refreshedPlist, "utf8");
-      await execFileAsync("launchctl", ["bootout", `${domain}/${spec.launchdLabel}`]).catch(
-        () => {},
-      );
-      await execFileAsync("launchctl", ["bootstrap", domain, status.serviceFilePath]);
+      await bootstrapLaunchdService(domain, status.serviceFilePath, {
+        deps: options?.launchdDeps,
+      });
+      if (!status.autostart) {
+        await execLaunchctl(["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
+      }
     } else {
       try {
-        await execFileAsync("launchctl", ["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
+        await execLaunchctl(["kickstart", "-k", `${domain}/${spec.launchdLabel}`]);
       } catch {
         if (status.serviceFilePath) {
-          await execFileAsync("launchctl", ["bootstrap", domain, status.serviceFilePath]);
+          await bootstrapLaunchdService(domain, status.serviceFilePath, {
+            deps: options?.launchdDeps,
+          });
         }
       }
     }
@@ -611,9 +868,7 @@ export async function cleanupManagedService(spec: ManagedServiceSpec): Promise<{
     await execFileAsync("systemctl", ["--user", "daemon-reload"]).catch(() => {});
     removedServiceFile = installed.filePath;
   } else if (installed.backend === "launchd" && installed.filePath) {
-    await execFileAsync("launchctl", ["bootout", `${launchdDomain()}/${spec.launchdLabel}`]).catch(
-      () => {},
-    );
+    await bootoutLaunchdService(launchdDomain(), spec.launchdLabel, { readPid: spec.readPid });
     await rm(installed.filePath, { force: true });
     removedServiceFile = installed.filePath;
   }

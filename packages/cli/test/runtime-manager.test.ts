@@ -1,14 +1,22 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  bootoutLaunchdService,
+  bootstrapLaunchdService,
   detectRuntimeBackend,
+  type InstalledCliExecFn,
+  launchdPlistFilePath,
   type ManagedServiceSpec,
   renderLaunchdPlist,
   renderSystemdUserUnit,
+  restartManagedProcess,
+  restartServiceViaInstalledCli,
+  runPostUpgradeRestarts,
+  startManagedProcess,
 } from "../src/runtime-manager.js";
 
 describe("CLI unified RuntimeManager (daemon & node)", () => {
@@ -121,5 +129,243 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(nodeBin).toMatch(/dist[\\/]bin\.js$/);
     expect(existsSync(daemonBin)).toBe(true);
     expect(existsSync(nodeBin)).toBe(true);
+  });
+
+  it("bootoutLaunchdService waits for old PID exit and polls launchctl print until unloaded", async () => {
+    const calls: string[][] = [];
+    let aliveChecks = 0;
+    let printChecks = 0;
+    let fakeNow = 1_000;
+
+    const result = await bootoutLaunchdService("gui/501", "io.vael.daemon", {
+      readPid: async () => 99999,
+      deps: {
+        execLaunchctl: async (args) => {
+          calls.push(args);
+          if (args[0] === "bootout") {
+            return { stdout: "", stderr: "" };
+          }
+          if (args[0] === "print") {
+            printChecks += 1;
+            if (printChecks < 3) {
+              return { stdout: "state = running\npid = 99999\n", stderr: "" };
+            }
+            throw Object.assign(new Error("Could not find service"), {
+              stderr: 'Could not find service "io.vael.daemon" in domain for user gui: 501',
+            });
+          }
+          return { stdout: "", stderr: "" };
+        },
+        isAlive: () => {
+          aliveChecks += 1;
+          return aliveChecks <= 2;
+        },
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+        now: () => fakeNow,
+      },
+    });
+
+    expect(result).toEqual({ bootedOut: true });
+    expect(aliveChecks).toBeGreaterThanOrEqual(3);
+    expect(printChecks).toBe(3);
+    expect(calls[0]).toEqual(["bootout", "gui/501/io.vael.daemon"]);
+    expect(calls.slice(1)).toEqual([
+      ["print", "gui/501/io.vael.daemon"],
+      ["print", "gui/501/io.vael.daemon"],
+      ["print", "gui/501/io.vael.daemon"],
+    ]);
+  });
+
+  it("bootstrapLaunchdService retries transient EIO Bootstrap failed: 5 errors and fails fast on non-EIO errors", async () => {
+    let attempts = 0;
+    const sleeps: number[] = [];
+
+    await bootstrapLaunchdService("gui/501", "/tmp/io.vael.daemon.plist", {
+      deps: {
+        execLaunchctl: async () => {
+          attempts += 1;
+          if (attempts < 3) {
+            throw Object.assign(new Error("Command failed: launchctl bootstrap"), {
+              stderr: "Bootstrap failed: 5: Input/output error\n",
+            });
+          }
+          return { stdout: "", stderr: "" };
+        },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        bootstrapAttempts: 5,
+        bootstrapRetryDelayMs: 250,
+      },
+    });
+
+    expect(attempts).toBe(3);
+    expect(sleeps).toEqual([250, 250]);
+
+    // Non-EIO error should not be retried and should include stderr
+    let nonEioAttempts = 0;
+    await expect(
+      bootstrapLaunchdService("gui/501", "/tmp/bad.plist", {
+        deps: {
+          execLaunchctl: async () => {
+            nonEioAttempts += 1;
+            throw Object.assign(new Error("Command failed"), {
+              stderr: "Malformed plist XML",
+            });
+          },
+          sleep: async () => {},
+          bootstrapAttempts: 5,
+        },
+      }),
+    ).rejects.toThrow(/Malformed plist XML/);
+    expect(nonEioAttempts).toBe(1);
+  });
+
+  it("startManagedProcess and restartManagedProcess unload launchd before writing plist, retry EIO bootstrap, and kickstart when autostart is false", async () => {
+    const homeDir = path.join(tmpRoot, "home");
+    const dataDir = path.join(homeDir, ".vael");
+    const plistPath = launchdPlistFilePath("io.vael.daemon", homeDir);
+    const events: string[] = [];
+    let bootstrapTry = 0;
+
+    const makeSpec = (entryScript: string): ManagedServiceSpec => ({
+      kind: "daemon",
+      description: "Vael Daemon",
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript,
+      logPath: path.join(dataDir, "vaeld.log"),
+      readPid: async () => null,
+      clearPid: async () => {
+        events.push("clearPid");
+      },
+      homeDir,
+      platform: "darwin",
+    });
+
+    const launchdDeps = {
+      execLaunchctl: async (args: string[]) => {
+        events.push(`launchctl:${args[0]}`);
+        if (args[0] === "print") {
+          throw new Error("Could not find service");
+        }
+        if (args[0] === "bootstrap") {
+          bootstrapTry += 1;
+          if (bootstrapTry === 1) {
+            throw Object.assign(new Error("Command failed"), {
+              stderr: "Bootstrap failed: 5: Input/output error",
+            });
+          }
+        }
+        return { stdout: "", stderr: "" };
+      },
+      isAlive: () => false,
+      sleep: async () => {},
+    };
+
+    const startRes = await startManagedProcess(makeSpec("/opt/vael-v1/dist/bin.js"), {
+      autostart: false,
+      waitReady: async () => true,
+      launchdDeps,
+    });
+    expect(startRes.backend).toBe("launchd");
+    expect(startRes.ready).toBe(true);
+    // Bootout must happen before clearPid (stopDetachedPid), then bootstrap (with retry), then kickstart
+    expect(events.indexOf("launchctl:bootout")).toBeLessThan(events.indexOf("clearPid"));
+    expect(events.filter((e) => e === "launchctl:bootstrap")).toHaveLength(2);
+    expect(events[events.length - 1]).toBe("launchctl:kickstart");
+
+    // Restart with a refreshed entryScript rewrites plist, bootouts, bootstraps, and kickstarts because RunAtLoad is false
+    events.length = 0;
+    bootstrapTry = 0;
+    await mkdir(path.dirname(plistPath), { recursive: true });
+    await writeFile(
+      plistPath,
+      renderLaunchdPlist({
+        label: "io.vael.daemon",
+        nodeExecutable: process.execPath,
+        entryScript: "/opt/vael-v1/dist/bin.js",
+        dataDir,
+        logPath: path.join(dataDir, "vaeld.log"),
+        autostart: false,
+      }),
+      "utf8",
+    );
+
+    const restartRes = await restartManagedProcess(makeSpec("/opt/vael-v2/dist/bin.js"), {
+      waitReady: async () => true,
+      launchdDeps,
+    });
+    expect(restartRes.backend).toBe("launchd");
+    expect(restartRes.ready).toBe(true);
+    expect(await readFile(plistPath, "utf8")).toContain("/opt/vael-v2/dist/bin.js");
+    expect(events.filter((e) => e === "launchctl:bootstrap")).toHaveLength(2);
+    expect(events[events.length - 1]).toBe("launchctl:kickstart");
+  });
+
+  it("runPostUpgradeRestarts delegates restarts to newly installed CLI binary, captures stdout, and surfaces stderr on failure", async () => {
+    const calls: Array<{ file: string; args: string[]; shell?: boolean }> = [];
+    const execMock: InstalledCliExecFn = vi.fn(async (file, args, opts) => {
+      calls.push({ file, args, shell: opts.shell });
+      return { stdout: "Restarted service (captured)\n", stderr: "" };
+    });
+
+    const daemonDir = path.join(tmpRoot, "daemon-data");
+    const nodeDir = path.join(tmpRoot, "node-data");
+    let healthChecks = 0;
+
+    const restarted = await runPostUpgradeRestarts({
+      cliBinName: "vael",
+      daemonLabel: "vaeld",
+      nodeLabel: "vael-node",
+      daemonRunning: true,
+      daemonDataDir: daemonDir,
+      nodeRunning: true,
+      nodeDataDir: nodeDir,
+      waitDaemonReady: async () => {
+        healthChecks += 1;
+        return healthChecks >= 2;
+      },
+      platform: "darwin",
+      execFileFn: execMock,
+      sleep: async () => {},
+    });
+
+    expect(restarted).toEqual(["vaeld", "vael-node"]);
+    expect(healthChecks).toBe(2);
+    expect(calls).toEqual([
+      {
+        file: "vael",
+        args: ["daemon", "restart", "--data-dir", path.resolve(daemonDir)],
+        shell: undefined,
+      },
+      {
+        file: "vael",
+        args: ["node", "restart", "--data-dir", path.resolve(nodeDir)],
+        shell: undefined,
+      },
+    ]);
+
+    // Windows uses .cmd + shell: true and surfaces stderr clearly on failure
+    await expect(
+      restartServiceViaInstalledCli({
+        cliBinName: "vael",
+        kind: "daemon",
+        dataDir: daemonDir,
+        platform: "win32",
+        execFileFn: async (file, args, opts) => {
+          expect(file).toBe("vael.cmd");
+          expect(args).toEqual(["daemon", "restart", "--data-dir", path.resolve(daemonDir)]);
+          expect(opts.shell).toBe(true);
+          throw Object.assign(new Error("Command failed"), {
+            stderr: "Bootstrap failed: permission denied\n",
+          });
+        },
+      }),
+    ).rejects.toThrow(/Bootstrap failed: permission denied/);
   });
 });

@@ -172,6 +172,30 @@ function packageManagerBinary(strategy: "npm" | "pnpm"): string {
   return process.platform === "win32" ? `${base}.cmd` : base;
 }
 
+export type PackageExecFileFn = (
+  file: string,
+  args: string[],
+  options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; shell?: boolean },
+) => Promise<{ stdout: string; stderr: string }>;
+
+function formatPackageManagerError(bin: string, args: string[], err: unknown): Error {
+  let stderr = "";
+  let stdout = "";
+  let message = String(err);
+  if (typeof err === "object" && err !== null) {
+    const rec = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
+    if (typeof rec.stderr === "string") stderr = rec.stderr.trim();
+    if (typeof rec.stdout === "string") stdout = rec.stdout.trim();
+    if (typeof rec.message === "string") message = rec.message.trim();
+  }
+  const detail = stderr || stdout;
+  const cmdSummary = `${bin} ${args.join(" ")}`;
+  if (detail) {
+    return new Error(`Command failed: ${cmdSummary}\n${detail}`, { cause: err });
+  }
+  return new Error(message || `Command failed: ${cmdSummary}`, { cause: err });
+}
+
 /**
  * Produces a child-process environment for npm/pnpm update checks and global installs,
  * applying the node's configured outbound proxy (or clearing inherited proxy env in direct mode).
@@ -217,6 +241,7 @@ export async function queryLatestPackageVersion(options: {
   updateStrategy: UpdateStrategy;
   timeoutMs?: number;
   proxy?: NodeProxyConfig;
+  execFileFn?: PackageExecFileFn;
 }): Promise<string | null> {
   const pm: "npm" | "pnpm" = options.updateStrategy === "pnpm" ? "pnpm" : "npm";
   const bin = packageManagerBinary(pm);
@@ -228,11 +253,21 @@ export async function queryLatestPackageVersion(options: {
     options.registryUrl,
     "--json",
   ];
-  const { stdout } = await execFileAsync(bin, args, {
-    timeout: options.timeoutMs ?? 12_000,
-    maxBuffer: 512 * 1024,
-    env: buildUpdateProcessEnv(process.env, options.proxy),
-  });
+  const runExec: PackageExecFileFn =
+    options.execFileFn ??
+    ((file, execArgs, execOpts) =>
+      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
+  let stdout: string;
+  try {
+    ({ stdout } = await runExec(bin, args, {
+      timeout: options.timeoutMs ?? 12_000,
+      maxBuffer: 512 * 1024,
+      env: buildUpdateProcessEnv(process.env, options.proxy),
+      ...(process.platform === "win32" ? { shell: true } : {}),
+    }));
+  } catch (err) {
+    throw formatPackageManagerError(bin, args, err);
+  }
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   const parsed = JSON.parse(trimmed) as unknown;
@@ -256,6 +291,7 @@ export async function installGlobalPackageVersion(options: {
   updateStrategy: "npm" | "pnpm";
   timeoutMs?: number;
   proxy?: NodeProxyConfig;
+  execFileFn?: PackageExecFileFn;
 }): Promise<void> {
   if (!isValidUpdateVersionTarget(options.targetVersion)) {
     throw new VaelError(
@@ -269,12 +305,21 @@ export async function installGlobalPackageVersion(options: {
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
+  const runExec: PackageExecFileFn =
+    options.execFileFn ??
+    ((file, execArgs, execOpts) =>
+      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
 
-  await execFileAsync(bin, args, {
-    timeout: options.timeoutMs ?? 180_000,
-    maxBuffer: 4 * 1024 * 1024,
-    env: buildUpdateProcessEnv(process.env, options.proxy),
-  });
+  try {
+    await runExec(bin, args, {
+      timeout: options.timeoutMs ?? 180_000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: buildUpdateProcessEnv(process.env, options.proxy),
+      ...(process.platform === "win32" ? { shell: true } : {}),
+    });
+  } catch (err) {
+    throw formatPackageManagerError(bin, args, err);
+  }
 }
 
 /**
