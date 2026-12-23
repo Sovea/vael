@@ -30,6 +30,8 @@ import {
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeOpenTerminalRequest,
+  type NodeProxyConfig,
+  type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
@@ -277,14 +279,17 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.call<GlobalSkillRecord[]>("node.listSkills", {});
   }
 
-  listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]> {
+  listAgents(options?: {
+    refreshRegistry?: boolean;
+    proxy?: NodeProxyConfig;
+  }): Promise<AgentCatalogEntry[]> {
     return this.call<AgentCatalogEntry[]>("node.listAgents", options ?? {});
   }
 
   async installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; proxy?: NodeProxyConfig },
   ): Promise<AgentInstallResult> {
     if (onProgress) {
       this.agentProgressListeners.set(agentId, onProgress);
@@ -301,9 +306,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
     try {
       // Idle timeout renewed on every node.agentProgress tick so long healthy downloads never time out.
-      return await this.call<AgentInstallResult>("node.installAgent", { agentId }, 90_000, {
-        progressAgentId: agentId,
-      });
+      return await this.call<AgentInstallResult>(
+        "node.installAgent",
+        { agentId, ...(options?.proxy ? { proxy: options.proxy } : {}) },
+        90_000,
+        {
+          progressAgentId: agentId,
+        },
+      );
     } finally {
       if (options?.signal) {
         options.signal.removeEventListener("abort", onAbort);
@@ -312,6 +322,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
         this.agentProgressListeners.delete(agentId);
       }
     }
+  }
+
+  testProxy(input?: { proxy?: NodeProxyConfig; targetUrl?: string }): Promise<NodeProxyTestResult> {
+    return this.call<NodeProxyTestResult>("node.testProxy", input ?? {}, 20_000);
   }
 
   async cancelAgentSetup(agentId: string): Promise<void> {

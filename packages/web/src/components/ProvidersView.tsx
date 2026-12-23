@@ -6,6 +6,7 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   BRAND,
+  type NodeRecord,
   type PermissionMode,
   parseShellArgs,
 } from "@vael/shared";
@@ -15,12 +16,14 @@ import {
   Bot,
   Check,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   ExternalLink,
   KeyRound,
   LogIn,
   LogOut,
+  Network,
   Plus,
   Radar,
   RefreshCw,
@@ -34,7 +37,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { useVaelStore } from "../store/vael-store.js";
+import { agentProgressKey, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
 import {
@@ -68,6 +71,7 @@ function formatDurationCompact(sec: number): string {
 function isProgressInFlight(progress: AgentSetupProgress | null | undefined): boolean {
   if (!progress) return false;
   return (
+    progress.stage === "queued" ||
     progress.stage === "downloading" ||
     progress.stage === "verifying" ||
     progress.stage === "extracting" ||
@@ -75,16 +79,48 @@ function isProgressInFlight(progress: AgentSetupProgress | null | undefined): bo
   );
 }
 
+function progressShortStatus(progress: AgentSetupProgress): string {
+  if (progress.stage === "queued") return "Queued";
+  if (progress.stage === "downloading") {
+    if (typeof progress.percent === "number") return `Downloading ${progress.percent}%`;
+    return "Downloading...";
+  }
+  if (progress.stage === "verifying") return "Verifying...";
+  if (progress.stage === "extracting") return "Extracting...";
+  if (progress.stage === "probing") return "Probing ACP...";
+  if (progress.stage === "error") return "Install failed";
+  if (progress.stage === "cancelled") return "Cancelled";
+  return "Done";
+}
+
+function nodeProxyLabel(node: NodeRecord | null): string {
+  if (!node) return "Direct";
+  if (node.proxy.mode === "custom" && node.proxy.url) {
+    return `Custom (${node.proxy.url})`;
+  }
+  if (node.proxy.mode === "direct") {
+    return "Direct";
+  }
+  if (node.detectedSystemProxy) {
+    return `System env (${node.detectedSystemProxy})`;
+  }
+  return "Auto (direct)";
+}
+
 function SetupProgressCard({
   progress,
+  compact = false,
   onCancel,
   onRetry,
   onDismiss,
+  onConfigureProxy,
 }: {
   progress: AgentSetupProgress;
+  compact?: boolean;
   onCancel?: () => void;
   onRetry?: () => void;
   onDismiss?: () => void;
+  onConfigureProxy?: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isStalled = Boolean(progress.stalled && isProgressInFlight(progress));
@@ -104,11 +140,14 @@ function SetupProgressCard({
         ? "completed"
         : progress.stage === "cancelled"
           ? "cancelled"
-          : isStalled
-            ? "stalled"
-            : "active";
+          : progress.stage === "queued"
+            ? "queued"
+            : isStalled
+              ? "stalled"
+              : "active";
 
   const metricsLabel = (() => {
+    if (progress.stage === "queued") return "Queued";
     if (progress.stage === "downloading") {
       if (
         typeof progress.downloadedBytes === "number" &&
@@ -158,32 +197,42 @@ function SetupProgressCard({
       return rate;
     }
     if (progress.stage === "error") {
-      return "Check outbound network or proxy settings on the target node and retry.";
+      return "Check outbound network or proxy settings on the target machine and retry.";
     }
     return null;
   })();
 
   const showCancel = Boolean(onCancel && progress.cancellable && isProgressInFlight(progress));
   const showRetry = Boolean(onRetry && (progress.stage === "error" || isStalled));
+  const showProxyAction = Boolean(onConfigureProxy && (progress.stage === "error" || isStalled));
   const showDismiss = Boolean(
     onDismiss && (progress.stage === "error" || progress.stage === "cancelled"),
   );
 
   return (
-    <div className={styles.progressCard} data-tone={tone}>
+    <div
+      className={
+        compact ? `${styles.progressCard} ${styles.progressCardCompact}` : styles.progressCard
+      }
+      data-tone={tone}
+    >
       <div className={styles.progressHeader}>
         <span className={ui.row} style={{ gap: 7, minWidth: 0 }}>
-          <Download
-            size={13}
-            color={
-              tone === "error"
-                ? "var(--status-failed)"
-                : tone === "completed"
-                  ? "var(--status-review)"
-                  : "var(--brand-gold)"
-            }
-            style={{ flexShrink: 0 }}
-          />
+          {progress.stage === "queued" ? (
+            <Clock size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+          ) : (
+            <Download
+              size={13}
+              color={
+                tone === "error"
+                  ? "var(--status-failed)"
+                  : tone === "completed"
+                    ? "var(--status-review)"
+                    : "var(--brand-gold)"
+              }
+              style={{ flexShrink: 0 }}
+            />
+          )}
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {progress.message}
           </span>
@@ -197,13 +246,15 @@ function SetupProgressCard({
             <div className={styles.progressFill} style={{ width: `${progress.percent}%` }} />
           ) : progress.stage === "completed" ? (
             <div className={styles.progressFill} style={{ width: "100%" }} />
+          ) : progress.stage === "queued" ? (
+            <div className={styles.progressQueuedBar} />
           ) : (
             <div className={styles.progressIndeterminate} />
           )}
         </div>
       )}
 
-      {(detailText || showCancel || showRetry || showDismiss) && (
+      {(detailText || showCancel || showRetry || showProxyAction || showDismiss) && (
         <div className={styles.progressFooter}>
           <span
             className={`${styles.progressDetail} ${progress.stage === "probing" && !isStalled ? "mono" : ""}`}
@@ -211,8 +262,18 @@ function SetupProgressCard({
           >
             {detailText ?? ""}
           </span>
-          {(showRetry || showCancel || showDismiss) && (
+          {(showProxyAction || showRetry || showCancel || showDismiss) && (
             <div className={styles.progressActions}>
+              {showProxyAction && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={onConfigureProxy}
+                >
+                  <Network size={11} /> Proxy
+                </button>
+              )}
               {showRetry && (
                 <button
                   type="button"
@@ -867,13 +928,17 @@ function RegistryCatalogDialog({
   onOpenChange,
   agents,
   nodeId,
+  activeNode,
   onSelectConfigured,
+  onConfigureProxy,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   agents: AgentCatalogEntry[];
   nodeId?: string;
+  activeNode: NodeRecord | null;
   onSelectConfigured: (agentId: string) => void;
+  onConfigureProxy: () => void;
 }) {
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
   const agentProgress = useVaelStore((s) => s.agentProgress);
@@ -883,7 +948,6 @@ function RegistryCatalogDialog({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "ready" | "binary">("all");
   const [refreshing, setRefreshing] = useState(false);
-  const [trackingId, setTrackingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const catalogAgents = agents.filter((a) => {
@@ -898,17 +962,14 @@ function RegistryCatalogDialog({
     );
   });
 
-  const activeProgress = trackingId ? (agentProgress[trackingId] ?? null) : null;
-  const trackingInFlight = isProgressInFlight(activeProgress);
-
-  useEffect(() => {
-    if (!open || !trackingId) return;
-    if (activeProgress?.stage === "completed") {
-      onSelectConfigured(trackingId);
-      setTrackingId(null);
-      onOpenChange(false);
-    }
-  }, [open, trackingId, activeProgress?.stage, onSelectConfigured, onOpenChange]);
+  const nodeProgressEntries = Object.values(agentProgress).filter(
+    (p) => !nodeId || !p.nodeId || p.nodeId === nodeId,
+  );
+  const activeCount = nodeProgressEntries.filter(
+    (p) => isProgressInFlight(p) && p.stage !== "queued",
+  ).length;
+  const queuedCount = nodeProgressEntries.filter((p) => p.stage === "queued").length;
+  const totalInFlight = activeCount + queuedCount;
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -928,7 +989,6 @@ function RegistryCatalogDialog({
       onOpenChange(false);
       return;
     }
-    setTrackingId(agent.id);
     setError(null);
     try {
       await startAgentSetup(agent.id, nodeId);
@@ -943,37 +1003,67 @@ function RegistryCatalogDialog({
         <Dialog.Backdrop className={ui.dialogBackdrop} />
         <Dialog.Popup
           className={ui.dialogPopup}
-          style={{ width: "min(720px, calc(100vw - 28px))" }}
+          style={{ width: "min(760px, calc(100vw - 28px))" }}
         >
-          <div className={ui.rowBetween}>
-            <div>
-              <Dialog.Title className={ui.dialogTitle}>Add Provider from ACP Registry</Dialog.Title>
+          <div className={ui.rowBetween} style={{ alignItems: "flex-start" }}>
+            <div style={{ minWidth: 0 }}>
+              <div className={ui.row} style={{ gap: 8 }}>
+                <Dialog.Title className={ui.dialogTitle}>
+                  Add Providers from ACP Registry
+                </Dialog.Title>
+                {totalInFlight > 0 && (
+                  <span className={ui.badge} data-tone="decision">
+                    {activeCount > 0 ? `${activeCount} installing` : ""}
+                    {activeCount > 0 && queuedCount > 0 ? " · " : ""}
+                    {queuedCount > 0 ? `${queuedCount} queued` : ""}
+                  </span>
+                )}
+              </div>
               <Dialog.Description className={ui.dialogDesc}>
-                Adding a provider downloads its verified binary (when shipped) and discovers models,
-                auth methods, and options via ACP. Downloads continue in the background if you close
-                this dialog.
+                Select multiple providers to install and discover in parallel. Downloads continue in
+                the background if you close this dialog.
               </Dialog.Description>
             </div>
-            <button
-              type="button"
-              className={ui.btn}
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-            >
-              <RefreshCw size={13} /> {refreshing ? "Syncing..." : "Sync Registry"}
-            </button>
+            <div className={ui.row} style={{ flexShrink: 0 }}>
+              <button
+                type="button"
+                className={ui.btn}
+                disabled={refreshing}
+                onClick={() => void handleRefresh()}
+              >
+                <RefreshCw size={13} /> {refreshing ? "Syncing..." : "Sync Registry"}
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                onClick={() => onOpenChange(false)}
+              >
+                Done
+              </button>
+            </div>
           </div>
 
-          {activeProgress && trackingId && (
-            <SetupProgressCard
-              progress={activeProgress}
-              onCancel={() => void cancelAgentSetup(trackingId, nodeId)}
-              onRetry={() => void startAgentSetup(trackingId, nodeId)}
-              onDismiss={() => {
-                clearAgentProgress(trackingId);
-                setTrackingId(null);
-              }}
-            />
+          {activeNode && (
+            <div className={styles.networkStrip}>
+              <span className={ui.row} style={{ gap: 6, minWidth: 0 }}>
+                <Network size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                <span className={styles.networkStripText}>
+                  Outbound network on <strong>{activeNode.name}</strong>:{" "}
+                  <span className="mono">{nodeProxyLabel(activeNode)}</span>
+                </span>
+              </span>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "3px 8px", fontSize: 11.5, flexShrink: 0 }}
+                onClick={() => {
+                  onOpenChange(false);
+                  onConfigureProxy();
+                }}
+              >
+                Configure proxy
+              </button>
+            </div>
           )}
 
           <div className={ui.rowBetween}>
@@ -1020,64 +1110,71 @@ function RegistryCatalogDialog({
           >
             {catalogAgents.map((agent) => {
               const needsDownload = agent.distributionKinds.includes("binary") && !agent.installed;
-              const rowProgress = agentProgress[agent.id];
+              const rowProgress = agentProgress[agentProgressKey(nodeId, agent.id)] ?? null;
               const isRowInFlight = isProgressInFlight(rowProgress);
               return (
-                <div
-                  key={agent.id}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    padding: "11px 13px",
-                    borderRadius: "var(--radius-md)",
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--bg-input)",
-                  }}
-                >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                    <div className={ui.row}>
-                      <strong style={{ fontSize: 13.5 }}>{agent.name}</strong>
-                      <span className={ui.monoChip}>{agent.id}</span>
-                      <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
-                      {agent.configured && (
-                        <span className={ui.badge} data-tone="review">
-                          Added
+                <div key={agent.id} className={styles.catalogRowCard}>
+                  <div className={styles.catalogRowMain}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                      <div className={ui.row}>
+                        <strong style={{ fontSize: 13.5 }}>{agent.name}</strong>
+                        <span className={ui.monoChip}>{agent.id}</span>
+                        <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
+                        {agent.configured && !isRowInFlight && (
+                          <span className={ui.badge} data-tone="review">
+                            Added
+                          </span>
+                        )}
+                      </div>
+                      {agent.description && (
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          {agent.description}
                         </span>
                       )}
                     </div>
-                    {agent.description && (
-                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                        {agent.description}
-                      </span>
-                    )}
+
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
+                      style={{ flexShrink: 0 }}
+                      disabled={isRowInFlight}
+                      onClick={() => void handleAdd(agent)}
+                    >
+                      {isRowInFlight ? (
+                        rowProgress?.stage === "queued" ? (
+                          "Queued"
+                        ) : rowProgress?.stage === "probing" ? (
+                          "Probing ACP..."
+                        ) : (
+                          "Installing..."
+                        )
+                      ) : agent.configured ? (
+                        "Open"
+                      ) : needsDownload ? (
+                        <>
+                          <Download size={13} /> Install & Add
+                        </>
+                      ) : (
+                        <>
+                          <Plus size={13} /> Add & Discover
+                        </>
+                      )}
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${agent.configured ? "" : ui.btnPrimary}`}
-                    disabled={isRowInFlight || (trackingInFlight && trackingId !== agent.id)}
-                    onClick={() => void handleAdd(agent)}
-                  >
-                    {isRowInFlight ? (
-                      rowProgress?.stage === "probing" ? (
-                        "Probing ACP..."
-                      ) : (
-                        "Installing..."
-                      )
-                    ) : agent.configured ? (
-                      "Open"
-                    ) : needsDownload ? (
-                      <>
-                        <Download size={13} /> Install & Add
-                      </>
-                    ) : (
-                      <>
-                        <Plus size={13} /> Add & Discover
-                      </>
-                    )}
-                  </button>
+                  {rowProgress && (
+                    <SetupProgressCard
+                      compact
+                      progress={rowProgress}
+                      onCancel={() => void cancelAgentSetup(agent.id, nodeId)}
+                      onRetry={() => void startAgentSetup(agent.id, nodeId)}
+                      onDismiss={() => clearAgentProgress(agent.id, nodeId)}
+                      onConfigureProxy={() => {
+                        onOpenChange(false);
+                        onConfigureProxy();
+                      }}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -1092,13 +1189,15 @@ function ProviderDetailPane({
   agent,
   nodeId,
   onRemoved,
+  onConfigureProxy,
 }: {
   agent: AgentCatalogEntry;
   nodeId?: string;
   onRemoved: () => void;
+  onConfigureProxy: () => void;
 }) {
   const probeResults = useVaelStore((s) => s.probeResults);
-  const progress = useVaelStore((s) => s.agentProgress[agent.id] ?? null);
+  const progress = useVaelStore((s) => s.agentProgress[agentProgressKey(nodeId, agent.id)] ?? null);
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
   const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
   const startAgentInstall = useVaelStore((s) => s.startAgentInstall);
@@ -1379,7 +1478,8 @@ function ProviderDetailPane({
           onRetry={() =>
             void (needsBinaryInstall ? handleDiscoverOrInstall() : handleUpdateRuntime())
           }
-          onDismiss={() => clearAgentProgress(agent.id)}
+          onDismiss={() => clearAgentProgress(agent.id, nodeId)}
+          onConfigureProxy={onConfigureProxy}
         />
       )}
 
@@ -1710,6 +1810,7 @@ export function ProvidersView() {
   const startAgentSetup = useVaelStore((s) => s.startAgentSetup);
   const cancelAgentSetup = useVaelStore((s) => s.cancelAgentSetup);
   const clearAgentProgress = useVaelStore((s) => s.clearAgentProgress);
+  const openSettings = useVaelStore((s) => s.openSettings);
   const bootstrap = useVaelStore((s) => s.bootstrap);
 
   const configuredAgents = agents.filter((a) => a.configured);
@@ -1727,6 +1828,7 @@ export function ProvidersView() {
       ? selectedProviderNodeId
       : (defaultOnlineNode?.id ?? "");
   const activeNodeId = effectiveSelectedNodeId || undefined;
+  const activeNode = nodes.find((n) => n.id === effectiveSelectedNodeId) ?? null;
 
   const [selectedId, setSelectedId] = useState<string | "defaults">(
     configuredAgents[0]?.id ?? "defaults",
@@ -1752,9 +1854,19 @@ export function ProvidersView() {
   const selectedAgent =
     selectedId !== "defaults" ? (configuredAgents.find((a) => a.id === selectedId) ?? null) : null;
 
-  const backgroundProgressEntries = Object.values(agentProgress).filter(
-    (p) => !configuredAgents.some((a) => a.id === p.agentId),
+  const nodeProgressEntries = Object.values(agentProgress).filter(
+    (p) => !activeNodeId || !p.nodeId || p.nodeId === activeNodeId,
   );
+  const backgroundProgressEntries = nodeProgressEntries.filter(
+    (p) => !selectedAgent || p.agentId !== selectedAgent.id,
+  );
+  const unconfiguredInFlightEntries = nodeProgressEntries.filter(
+    (p) => isProgressInFlight(p) && !configuredAgents.some((a) => a.id === p.agentId),
+  );
+
+  function openMachineProxySettings() {
+    openSettings("nodes", activeNode ? { machineNodeId: activeNode.id } : undefined);
+  }
 
   async function saveDefaults(e: React.FormEvent) {
     e.preventDefault();
@@ -1809,7 +1921,7 @@ export function ProvidersView() {
         </div>
 
         <div className={styles.listScroll}>
-          {configuredAgents.length === 0 ? (
+          {configuredAgents.length === 0 && unconfiguredInFlightEntries.length === 0 ? (
             <div
               style={{
                 padding: "24px 12px",
@@ -1821,36 +1933,71 @@ export function ProvidersView() {
               No providers added yet.
             </div>
           ) : (
-            configuredAgents.map((agent) => (
-              <button
-                key={agent.id}
-                type="button"
-                className={styles.providerRow}
-                data-selected={selectedId === agent.id}
-                onClick={() => {
-                  setSelectedId(agent.id);
-                  setMobileShowDetail(true);
-                }}
-              >
-                <div className={styles.providerRowLeft}>
-                  <span
-                    className={styles.statusDot}
-                    data-status={agent.lastProbeStatus ?? "unknown"}
-                  />
-                  <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                    <span className={styles.providerName}>{agent.name}</span>
-                    <span className={styles.providerSub}>
-                      {agent.enabled ? agent.defaultModel || "Provider default" : "Disabled"}
-                    </span>
-                  </div>
-                </div>
-                {!agent.enabled && (
-                  <span className={ui.badge} data-tone="closed">
-                    Off
-                  </span>
-                )}
-              </button>
-            ))
+            <>
+              {configuredAgents.map((agent) => {
+                const rowProg = agentProgress[agentProgressKey(activeNodeId, agent.id)] ?? null;
+                const rowBusy = isProgressInFlight(rowProg);
+                return (
+                  <button
+                    key={agent.id}
+                    type="button"
+                    className={styles.providerRow}
+                    data-selected={selectedId === agent.id}
+                    onClick={() => {
+                      setSelectedId(agent.id);
+                      setMobileShowDetail(true);
+                    }}
+                  >
+                    <div className={styles.providerRowLeft}>
+                      <span
+                        className={styles.statusDot}
+                        data-status={rowBusy ? "busy" : (agent.lastProbeStatus ?? "unknown")}
+                      />
+                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                        <span className={styles.providerName}>{agent.name}</span>
+                        <span className={styles.providerSub}>
+                          {rowProg && rowBusy
+                            ? progressShortStatus(rowProg)
+                            : agent.enabled
+                              ? agent.defaultModel || "Provider default"
+                              : "Disabled"}
+                        </span>
+                      </div>
+                    </div>
+                    {!agent.enabled && !rowBusy && (
+                      <span className={ui.badge} data-tone="closed">
+                        Off
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+
+              {unconfiguredInFlightEntries.map((prog) => {
+                const catalogEntry = agents.find((a) => a.id === prog.agentId);
+                return (
+                  <button
+                    key={`installing-${prog.agentId}`}
+                    type="button"
+                    className={styles.providerRow}
+                    onClick={() => setCatalogOpen(true)}
+                  >
+                    <div className={styles.providerRowLeft}>
+                      <span
+                        className={styles.statusDot}
+                        data-status={prog.stage === "queued" ? "queued" : "busy"}
+                      />
+                      <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                        <span className={styles.providerName}>
+                          {catalogEntry?.name ?? prog.agentId}
+                        </span>
+                        <span className={styles.providerSub}>{progressShortStatus(prog)}</span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </>
           )}
         </div>
 
@@ -1884,14 +2031,15 @@ export function ProvidersView() {
           </button>
         </div>
         {!catalogOpen && backgroundProgressEntries.length > 0 && (
-          <div className={styles.detailInner} style={{ marginBottom: 18 }}>
+          <div className={styles.detailInner} style={{ marginBottom: 18, gap: 10 }}>
             {backgroundProgressEntries.map((prog) => (
               <SetupProgressCard
-                key={prog.agentId}
+                key={agentProgressKey(prog.nodeId ?? activeNodeId, prog.agentId)}
                 progress={prog}
                 onCancel={() => void cancelAgentSetup(prog.agentId, activeNodeId)}
                 onRetry={() => void startAgentSetup(prog.agentId, activeNodeId)}
-                onDismiss={() => clearAgentProgress(prog.agentId)}
+                onDismiss={() => clearAgentProgress(prog.agentId, activeNodeId)}
+                onConfigureProxy={openMachineProxySettings}
               />
             ))}
           </div>
@@ -1905,6 +2053,7 @@ export function ProvidersView() {
               setSelectedId("defaults");
               setMobileShowDetail(false);
             }}
+            onConfigureProxy={openMachineProxySettings}
           />
         ) : configuredAgents.length === 0 ? (
           <div className={styles.detailInner}>
@@ -1996,10 +2145,12 @@ export function ProvidersView() {
         onOpenChange={setCatalogOpen}
         agents={agents}
         nodeId={activeNodeId}
+        activeNode={activeNode}
         onSelectConfigured={(id) => {
           setSelectedId(id);
           setMobileShowDetail(true);
         }}
+        onConfigureProxy={openMachineProxySettings}
       />
     </div>
   );

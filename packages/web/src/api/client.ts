@@ -20,6 +20,8 @@ import type {
   MountGitStatus,
   NodeDrainResult,
   NodeListTaskFilesResult,
+  NodeProxyTestInput,
+  NodeProxyTestResult,
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
@@ -351,6 +353,12 @@ export const vaelApi = {
     apiFetch<{ node: NodeRecord }>("POST", "/api/nodes/connect", input),
   updateNode: (nodeId: string, input: UpdateNodeInput) =>
     apiFetch<{ node: NodeRecord }>("PATCH", `/api/nodes/${encodeURIComponent(nodeId)}`, input),
+  testNodeProxy: (nodeId: string, input?: NodeProxyTestInput) =>
+    apiFetch<{ result: NodeProxyTestResult }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/proxy/test`,
+      input ?? {},
+    ),
   reconnectNode: (nodeId: string) =>
     apiFetch<{ node: NodeRecord }>(
       "POST",

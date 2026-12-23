@@ -28,6 +28,11 @@ import {
   RunTriggerKindSchema,
   type TaskRepoDiff,
 } from "./domain.js";
+import {
+  type NodeProxyConfig,
+  NodeProxyConfigInputSchema,
+  type NodeProxyTestResult,
+} from "./proxy.js";
 import type { NodeSelfUpdateRequest, NodeSelfUpdateResult, UpdateStrategy } from "./version.js";
 
 export const PROTOCOL_VERSION = 1 as const;
@@ -617,6 +622,7 @@ export const UpdateNodeInputSchema = z.object({
   tags: z.array(z.string().trim().min(1)).optional(),
   sshHost: z.string().trim().nullable().optional(),
   endpointUrl: z.string().trim().min(1).optional(),
+  proxy: NodeProxyConfigInputSchema.optional(),
 });
 export type UpdateNodeInput = z.infer<typeof UpdateNodeInputSchema>;
 
@@ -692,6 +698,7 @@ export interface NodeDescriptor {
   minProtocolVersion?: number | null;
   capabilities?: string[];
   updateStrategy?: UpdateStrategy;
+  detectedSystemProxy?: string | null;
 }
 
 export const StartAgentAuthInputSchema = z.object({
@@ -993,12 +1000,16 @@ export interface NodeExecutor {
   cloneRepo(input: NodeCloneRepoRequest): Promise<InspectedLocalRepo>;
   createLocalRepo(input: NodeCreateRepoRequest): Promise<InspectedLocalRepo>;
   listSkills?(): Promise<GlobalSkillRecord[]>;
-  listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]>;
+  listAgents(options?: {
+    refreshRegistry?: boolean;
+    proxy?: NodeProxyConfig;
+  }): Promise<AgentCatalogEntry[]>;
   installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; proxy?: NodeProxyConfig },
   ): Promise<AgentInstallResult>;
+  testProxy?(input?: { proxy?: NodeProxyConfig; targetUrl?: string }): Promise<NodeProxyTestResult>;
   cancelAgentSetup?(agentId: string): Promise<void>;
   probeAgent(
     agentId: string,

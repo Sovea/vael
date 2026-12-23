@@ -12,6 +12,9 @@ import type {
   NodeDrainResult,
   NodeExecutor,
   NodeManagedRunSummary,
+  NodeProxyConfig,
+  NodeProxyTestInput,
+  NodeProxyTestResult,
   NodeRecord,
   NodeSelfUpdateRequest,
   NodeSelfUpdateResult,
@@ -19,12 +22,17 @@ import type {
   UpdateStrategy,
 } from "@vael/shared";
 import {
+  buildNodeProxyChildEnv,
   createPrefixedId,
   DEFAULT_MAX_PORT_SLOTS,
   generatePairingCode,
+  mergeNodeProxyConfig,
   normalizeNodeHttpUrl,
   normalizePairingCode,
+  parseStoredNodeProxyConfig,
+  sanitizeProxyUrl,
   slugify,
+  toPublicNodeProxyConfig,
   VaelError,
 } from "@vael/shared";
 import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm";
@@ -187,6 +195,10 @@ export class NodeRegistry extends ControlPlaneService {
             "node_outbound");
       const resolvedEndpointUrl =
         options?.endpointUrl !== undefined ? options.endpointUrl : (existing?.endpointUrl ?? null);
+      const detectedSystemProxy =
+        desc.detectedSystemProxy !== undefined
+          ? sanitizeProxyUrl(desc.detectedSystemProxy).displayUrl
+          : (existing?.detectedSystemProxy ?? null);
 
       if (existing) {
         const keepHubMeta = Boolean(options?.preserveHubMetadata && existing.removedAt === null);
@@ -210,6 +222,7 @@ export class NodeRegistry extends ControlPlaneService {
             protocolVersion: desc.protocolVersion ?? existing.protocolVersion ?? null,
             capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
             updateStrategy: desc.updateStrategy ?? existing.updateStrategy ?? "manual",
+            detectedSystemProxy,
             lastHeartbeatAt: now,
             updatedAt: now,
           })
@@ -238,6 +251,8 @@ export class NodeRegistry extends ControlPlaneService {
             protocolVersion: desc.protocolVersion ?? null,
             capabilitiesJson: JSON.stringify(desc.capabilities ?? []),
             updateStrategy: desc.updateStrategy ?? "manual",
+            proxyConfigJson: "{}",
+            detectedSystemProxy,
             lastHeartbeatAt: now,
             createdAt: now,
             updatedAt: now,
@@ -647,6 +662,19 @@ export class NodeRegistry extends ControlPlaneService {
       const nextTagsJson =
         input.tags !== undefined ? JSON.stringify(input.tags) : existing.tagsJson;
       const nextSshHost = input.sshHost !== undefined ? input.sshHost : existing.sshHost;
+      let nextProxyConfigJson = existing.proxyConfigJson;
+      if (input.proxy !== undefined) {
+        try {
+          const existingProxy = parseStoredNodeProxyConfig(existing.proxyConfigJson);
+          const mergedProxy = mergeNodeProxyConfig(existingProxy, input.proxy);
+          nextProxyConfigJson = JSON.stringify(mergedProxy);
+        } catch (err) {
+          throw new VaelError(
+            "VALIDATION_ERROR",
+            err instanceof Error ? err.message : "Invalid proxy configuration",
+          );
+        }
+      }
 
       this.ctx.db
         .update(nodes)
@@ -655,6 +683,7 @@ export class NodeRegistry extends ControlPlaneService {
           tagsJson: nextTagsJson,
           sshHost: nextSshHost,
           endpointUrl: nextEndpoint,
+          proxyConfigJson: nextProxyConfigJson,
           ...(endpointChanged ? { lastError: null } : {}),
           updatedAt: now,
         })
@@ -1217,6 +1246,45 @@ export class NodeRegistry extends ControlPlaneService {
     return name;
   }
 
+  getNodeProxyConfig(nodeId: string): NodeProxyConfig {
+    const row = this.ctx.db
+      .select({ proxyConfigJson: nodes.proxyConfigJson })
+      .from(nodes)
+      .where(and(eq(nodes.id, nodeId), isNull(nodes.removedAt)))
+      .get();
+    return parseStoredNodeProxyConfig(row?.proxyConfigJson);
+  }
+
+  getNodeProxyChildEnv(nodeId: string): Record<string, string> {
+    return buildNodeProxyChildEnv(this.getNodeProxyConfig(nodeId));
+  }
+
+  async testNodeProxy(nodeId: string, input?: NodeProxyTestInput): Promise<NodeProxyTestResult> {
+    const executor = this.getOnlineExecutor(nodeId);
+    if (!executor.testProxy) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Machine '${nodeId}' does not support proxy testing yet. Update its node runtime first.`,
+      );
+    }
+    const storedProxy = this.getNodeProxyConfig(nodeId);
+    let effectiveProxy = storedProxy;
+    if (input?.proxy) {
+      try {
+        effectiveProxy = mergeNodeProxyConfig(storedProxy, input.proxy);
+      } catch (err) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          err instanceof Error ? err.message : "Invalid proxy configuration",
+        );
+      }
+    }
+    return await executor.testProxy({
+      proxy: effectiveProxy,
+      targetUrl: input?.targetUrl,
+    });
+  }
+
   private mapNodeRow(row: typeof nodes.$inferSelect): NodeRecord {
     return {
       id: row.id,
@@ -1236,6 +1304,8 @@ export class NodeRegistry extends ControlPlaneService {
       protocolVersion: row.protocolVersion ?? null,
       capabilities: parseJsonArray(row.capabilitiesJson),
       updateStrategy: (row.updateStrategy as UpdateStrategy) || "manual",
+      proxy: toPublicNodeProxyConfig(parseStoredNodeProxyConfig(row.proxyConfigJson)),
+      detectedSystemProxy: row.detectedSystemProxy ?? null,
       lastHeartbeatAt: row.lastHeartbeatAt,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

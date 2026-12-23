@@ -19,6 +19,8 @@ export const nodes = sqliteTable("nodes", {
   protocolVersion: integer("protocol_version"),
   capabilitiesJson: text("capabilities_json").notNull().default("[]"),
   updateStrategy: text("update_strategy").notNull().default("manual"),
+  proxyConfigJson: text("proxy_config_json").notNull().default("{}"),
+  detectedSystemProxy: text("detected_system_proxy"),
   lastHeartbeatAt: integer("last_heartbeat_at"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),

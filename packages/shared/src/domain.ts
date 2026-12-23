@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { defaultNodeProxyPublicConfig, NodeProxyPublicConfigSchema } from "./proxy.js";
 import { UpdateStrategySchema } from "./version.js";
 
 export const NodeTransportSchema = z.enum(["in_process", "ws"]);
@@ -153,6 +154,8 @@ export const NodeRecordSchema = z.object({
   protocolVersion: z.number().int().nullable().default(null),
   capabilities: z.array(z.string()).default([]),
   updateStrategy: UpdateStrategySchema.default("manual"),
+  proxy: NodeProxyPublicConfigSchema.default(defaultNodeProxyPublicConfig),
+  detectedSystemProxy: z.string().nullable().default(null),
   lastHeartbeatAt: z.number().int().nullable(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
@@ -749,6 +752,7 @@ export const AgentSetupProgressSchema = z.object({
   agentId: z.string(),
   nodeId: z.string().optional(),
   stage: z.enum([
+    "queued",
     "downloading",
     "verifying",
     "extracting",

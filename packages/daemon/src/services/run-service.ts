@@ -1180,7 +1180,9 @@ export class RunService extends ControlPlaneService {
           ]
         : [];
 
-    const hostEnv: Record<string, string> = {};
+    const hostEnv: Record<string, string> = {
+      ...this.services.nodes.getNodeProxyChildEnv(nodeId),
+    };
     if (agentCfg) {
       for (const [k, v] of Object.entries(parseJsonRecord(agentCfg.envJson))) {
         if (typeof v === "string") hostEnv[k] = v;

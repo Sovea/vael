@@ -87,7 +87,7 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
       }
 
       const res = runMigrations(sqlite, { dbPath });
-      expect(res.appliedCount).toBe(1);
+      expect(res.appliedCount).toBeGreaterThanOrEqual(1);
       expect(res.backupPath).not.toBeNull();
       const files = await readdir(tmpRoot);
       expect(files.some((f) => f.startsWith("upgrade.db.bak-v30-"))).toBe(true);

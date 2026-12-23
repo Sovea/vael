@@ -37,6 +37,7 @@ import {
   type NodeManagedRunSummary,
   NodeMcpProxyRequestSchema,
   type NodeMcpProxyResponse,
+  NodeProxyTestInputSchema,
   NodeSelfUpdateRequestSchema,
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
@@ -426,6 +427,13 @@ export class VaelServer {
         await this.outboundNodes.reconnectNode(nodeId, { waitConnectedMs: 2_500 });
       }
       return c.json({ node: this.controlPlane.getNode(nodeId) });
+    });
+
+    app.post("/api/nodes/:id/proxy/test", async (c) => {
+      const nodeId = c.req.param("id");
+      const body = NodeProxyTestInputSchema.parse(await c.req.json().catch(() => ({})));
+      const result = await this.controlPlane.testNodeProxy(nodeId, body);
+      return c.json({ result });
     });
 
     app.post("/api/nodes/:id/reconnect", async (c) => {

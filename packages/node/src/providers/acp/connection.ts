@@ -10,6 +10,8 @@ import {
   type AgentConfigOptionChoice,
   type AgentSlashCommand,
   BRAND,
+  mergeNoProxyList,
+  PROXY_ENV_KEYS,
   VaelError,
 } from "@vael/shared";
 import { terminateProcessGroup } from "../../process-groups.js";
@@ -78,6 +80,8 @@ function isHostCredentialEnvKey(key: string): boolean {
   return false;
 }
 
+const PROXY_ENV_KEY_SET = new Set<string>(PROXY_ENV_KEYS);
+
 export function buildAcpChildEnv(
   ...overrides: Array<Record<string, string> | undefined>
 ): Record<string, string> {
@@ -93,8 +97,19 @@ export function buildAcpChildEnv(
   for (const layer of overrides) {
     if (!layer) continue;
     for (const [key, value] of Object.entries(layer)) {
-      clean[key] = value;
+      if (value === "" && PROXY_ENV_KEY_SET.has(key)) {
+        delete clean[key];
+      } else {
+        clean[key] = value;
+      }
     }
+  }
+  // Guarantee loopback addresses bypass any active proxy so local hub/MCP/OAuth callbacks work.
+  const hasAnyProxy = PROXY_ENV_KEYS.some((k) => Boolean(clean[k]?.trim()));
+  if (hasAnyProxy) {
+    const mergedNoProxy = mergeNoProxyList(clean.NO_PROXY, clean.no_proxy);
+    clean.NO_PROXY = mergedNoProxy;
+    clean.no_proxy = mergedNoProxy;
   }
   return clean;
 }

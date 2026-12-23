@@ -48,6 +48,10 @@ import {
 import { LiveRunTracker } from "./live-runs.js";
 
 export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "general";
+
+export function agentProgressKey(nodeId: string | null | undefined, agentId: string): string {
+  return `${nodeId || "default"}::${agentId}`;
+}
 export type NavSection =
   | "tasks"
   | "settings"
@@ -515,6 +519,7 @@ interface VaelStoreState {
   draftSeedNodeId: string | null;
   draftSeedPrompt: string | null;
   selectedProviderNodeId: string | null;
+  pendingMachineEditNodeId: string | null;
   uiPreferences: UiPreferences;
   inspectorTabs: InspectorTabInstance[];
   activeInspectorTabId: string | null;
@@ -565,7 +570,11 @@ interface VaelStoreState {
   setActiveInspectorTab: (tabId: string | null) => void;
   resetInspectorTabs: () => void;
   setNav: (nav: NavSection) => void;
-  openSettings: (tab?: SettingsTab, options?: { providerNodeId?: string | null }) => void;
+  openSettings: (
+    tab?: SettingsTab,
+    options?: { providerNodeId?: string | null; machineNodeId?: string | null },
+  ) => void;
+  consumePendingMachineEditNodeId: () => void;
   selectTask: (
     taskId: string | null,
     options?: { runId?: string | null; replace?: boolean },
@@ -630,7 +639,7 @@ interface VaelStoreState {
   installAgent: (agentId: string, nodeId?: string) => Promise<void>;
   startAgentInstall: (agentId: string, nodeId?: string) => Promise<void>;
   cancelAgentSetup: (agentId: string, nodeId?: string) => Promise<void>;
-  clearAgentProgress: (agentId: string) => void;
+  clearAgentProgress: (agentId: string, nodeId?: string) => void;
   unconfigureAgent: (agentId: string, nodeId?: string) => Promise<void>;
   startAgentAuth: (agentId: string, input: StartAgentAuthInput) => Promise<AuthSessionState>;
   respondAgentAuth: (
@@ -688,6 +697,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   draftSeedNodeId: null,
   draftSeedPrompt: initialSharedPrompt,
   selectedProviderNodeId: null,
+  pendingMachineEditNodeId: null,
   uiPreferences: initialUiPreferences,
   inspectorTabs: initialInspectorState.tabs,
   activeInspectorTabId: initialInspectorState.activeTabId,
@@ -908,7 +918,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       void get().refreshAgents(false, options.providerNodeId ?? undefined);
       return;
     }
+    if (tab === "nodes" && options?.machineNodeId) {
+      set({
+        nav: "settings",
+        settingsTab: tab,
+        pendingMachineEditNodeId: options.machineNodeId,
+      });
+      return;
+    }
     set({ nav: "settings", settingsTab: tab });
+  },
+
+  consumePendingMachineEditNodeId() {
+    set({ pendingMachineEditNodeId: null });
   },
 
   selectTask(taskId, options) {
@@ -1226,8 +1248,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         ]) => {
           set((s) => {
             const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
+            const fallbackNodeId = resolveDefaultOnlineNodeId(s.nodes);
             for (const prog of progressRes.progress) {
-              hydratedProgress[prog.agentId] = prog;
+              const resolvedNode = prog.nodeId ?? fallbackNodeId;
+              const key = agentProgressKey(resolvedNode, prog.agentId);
+              hydratedProgress[key] = {
+                ...prog,
+                ...(resolvedNode ? { nodeId: resolvedNode } : {}),
+              };
             }
             const nextUpdate = updateRes?.update ?? s.systemUpdate;
             const nextBuildHash = nextUpdate?.webBuildHash ?? null;
@@ -1686,14 +1714,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async startAgentSetup(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
-        [agentId]: {
+        [key]: {
           agentId,
           nodeId: targetNode,
-          stage: "downloading",
+          stage: "queued",
           message: `Starting setup for ${agentId}`,
           detail: "Preparing download and ACP probe...",
           cancellable: true,
@@ -1706,7 +1739,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       set((s) => ({
         agentProgress: {
           ...s.agentProgress,
-          [agentId]: {
+          [key]: {
             agentId,
             nodeId: targetNode,
             stage: "error",
@@ -1726,14 +1759,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async startAgentInstall(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
-        [agentId]: {
+        [key]: {
           agentId,
           nodeId: targetNode,
-          stage: "downloading",
+          stage: "queued",
           message: `Starting update for ${agentId}`,
           detail: "Connecting to download server...",
           cancellable: true,
@@ -1746,7 +1784,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       set((s) => ({
         agentProgress: {
           ...s.agentProgress,
-          [agentId]: {
+          [key]: {
             agentId,
             nodeId: targetNode,
             stage: "error",
@@ -1760,15 +1798,25 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async cancelAgentSetup(agentId, nodeId) {
-    const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
     await vaelApi.cancelAgentSetup(agentId, targetNode);
   },
 
-  clearAgentProgress(agentId) {
+  clearAgentProgress(agentId, nodeId) {
+    const targetNode =
+      nodeId ??
+      get().selectedProviderNodeId ??
+      resolveDefaultOnlineNodeId(get().nodes) ??
+      undefined;
+    const key = agentProgressKey(targetNode, agentId);
     set((s) => {
-      if (!(agentId in s.agentProgress)) return s;
+      if (!(key in s.agentProgress)) return s;
       const next = { ...s.agentProgress };
-      delete next[agentId];
+      delete next[key];
       return { agentProgress: next };
     });
   },
@@ -2044,30 +2092,37 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.agentProgress" && parsed.params) {
             const prog = parsed.params as AgentSetupProgress;
+            const resolvedNode =
+              prog.nodeId ??
+              get().selectedProviderNodeId ??
+              resolveDefaultOnlineNodeId(get().nodes) ??
+              undefined;
+            const key = agentProgressKey(resolvedNode, prog.agentId);
+            const normalizedProg: AgentSetupProgress = {
+              ...prog,
+              ...(resolvedNode ? { nodeId: resolvedNode } : {}),
+            };
             set((s) => ({
-              agentProgress: { ...s.agentProgress, [prog.agentId]: prog },
+              agentProgress: { ...s.agentProgress, [key]: normalizedProg },
             }));
             if (prog.stage === "completed") {
-              void get().refreshAgents(
-                false,
-                prog.nodeId ?? get().selectedProviderNodeId ?? undefined,
-              );
+              void get().refreshAgents(false, resolvedNode);
               setTimeout(() => {
                 set((s) => {
-                  const cur = s.agentProgress[prog.agentId];
+                  const cur = s.agentProgress[key];
                   if (cur?.stage !== "completed") return s;
                   const next = { ...s.agentProgress };
-                  delete next[prog.agentId];
+                  delete next[key];
                   return { agentProgress: next };
                 });
               }, 2_200);
             } else if (prog.stage === "cancelled") {
               setTimeout(() => {
                 set((s) => {
-                  const cur = s.agentProgress[prog.agentId];
+                  const cur = s.agentProgress[key];
                   if (cur?.stage !== "cancelled") return s;
                   const next = { ...s.agentProgress };
-                  delete next[prog.agentId];
+                  delete next[key];
                   return { agentProgress: next };
                 });
               }, 2_000);

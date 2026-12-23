@@ -264,6 +264,59 @@
   gap: 8px;
 }
 
+.proxySection {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.proxyHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.proxyToggleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.proxyTestRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.proxyTestNotice {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+}
+
+.proxyTestNotice[data-tone="ok"] {
+  border-left: 2.5px solid var(--status-review);
+}
+
+.proxyTestNotice[data-tone="error"] {
+  border-left: 2.5px solid var(--status-failed);
+  background: var(--status-failed-bg);
+}
+
 /* Quiet local-only invitation below the ledger */
 .inviteStrip {
   padding-top: 8px;

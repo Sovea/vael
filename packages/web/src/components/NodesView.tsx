@@ -1,8 +1,16 @@
-import { isNewerVersion, type NodeRecord } from "@vael/shared";
+import { Switch } from "@base-ui/react/switch";
+import {
+  isNewerVersion,
+  type NodeProxyMode,
+  type NodeProxyTestResult,
+  type NodeRecord,
+} from "@vael/shared";
 import {
   ArrowUpCircle,
+  Check,
   Cpu,
   Globe,
+  Network,
   PauseCircle,
   Pencil,
   Plus,
@@ -11,13 +19,14 @@ import {
   Trash2,
   Unplug,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import styles from "../styles/machines.module.css";
 import ui from "../styles/ui.module.css";
 import { type ConnectDialogTab, ConnectMachineDialog } from "./ConnectMachineDialog.js";
+import { SegmentedControl } from "./Primitives.js";
 
 function topologyLabel(node: NodeRecord): string {
   if (node.connectionMode === "in_process" || node.transport === "in_process") {
@@ -51,10 +60,25 @@ function statusLabel(node: NodeRecord): string {
   return "Offline";
 }
 
+function proxyDetailSummary(node: NodeRecord): string | null {
+  if (node.proxy.mode === "custom" && node.proxy.url) {
+    return `Proxy: ${node.proxy.url}`;
+  }
+  if (node.proxy.mode === "direct") {
+    return "Proxy: Direct";
+  }
+  if (node.detectedSystemProxy) {
+    return `System proxy: ${node.detectedSystemProxy}`;
+  }
+  return null;
+}
+
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
+  const pendingMachineEditNodeId = useVaelStore((s) => s.pendingMachineEditNodeId);
+  const consumePendingMachineEditNodeId = useVaelStore((s) => s.consumePendingMachineEditNodeId);
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectTab, setConnectTab] = useState<ConnectDialogTab>("direct");
@@ -70,6 +94,13 @@ export function NodesView() {
   const [editTags, setEditTags] = useState("");
   const [editSshHost, setEditSshHost] = useState("");
   const [editEndpoint, setEditEndpoint] = useState("");
+  const [editProxyMode, setEditProxyMode] = useState<NodeProxyMode>("system");
+  const [editProxyUrl, setEditProxyUrl] = useState("");
+  const [editNoProxy, setEditNoProxy] = useState("");
+  const [editApplyProxyToAgents, setEditApplyProxyToAgents] = useState(true);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<NodeProxyTestResult | null>(null);
+  const [proxyTestError, setProxyTestError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Inline unpair confirmation state
@@ -87,7 +118,7 @@ export function NodesView() {
     setConnectOpen(true);
   }
 
-  function startEditing(node: NodeRecord) {
+  const startEditing = useCallback((node: NodeRecord) => {
     setConfirmRemoveId(null);
     setActionError(null);
     setEditingNodeId(node.id);
@@ -95,6 +126,46 @@ export function NodesView() {
     setEditTags(node.tags.join(", "));
     setEditSshHost(node.sshHost ?? "");
     setEditEndpoint(node.endpointUrl ?? "");
+    setEditProxyMode(node.proxy.mode);
+    setEditProxyUrl(node.proxy.url ?? "");
+    setEditNoProxy(node.proxy.noProxy ?? "");
+    setEditApplyProxyToAgents(node.proxy.applyToAgents);
+    setProxyTestResult(null);
+    setProxyTestError(null);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingMachineEditNodeId) return;
+    const match = nodes.find((n) => n.id === pendingMachineEditNodeId);
+    consumePendingMachineEditNodeId();
+    if (match) {
+      startEditing(match);
+    }
+  }, [pendingMachineEditNodeId, nodes, consumePendingMachineEditNodeId, startEditing]);
+
+  function buildDraftProxyPatch() {
+    return {
+      mode: editProxyMode,
+      url: editProxyMode === "custom" ? editProxyUrl.trim() || null : editProxyUrl.trim() || null,
+      noProxy: editNoProxy.trim() || null,
+      applyToAgents: editApplyProxyToAgents,
+    };
+  }
+
+  async function handleTestProxy(node: NodeRecord) {
+    setTestingProxy(true);
+    setProxyTestResult(null);
+    setProxyTestError(null);
+    try {
+      const { result } = await vaelApi.testNodeProxy(node.id, {
+        proxy: buildDraftProxyPatch(),
+      });
+      setProxyTestResult(result);
+    } catch (err) {
+      setProxyTestError(err instanceof Error ? err.message : "Failed to test proxy connection.");
+    } finally {
+      setTestingProxy(false);
+    }
   }
 
   async function handleSaveEdit(node: NodeRecord) {
@@ -109,6 +180,7 @@ export function NodesView() {
         name: editName.trim() || node.name,
         tags,
         sshHost: editSshHost.trim() || null,
+        proxy: buildDraftProxyPatch(),
         ...(node.connectionMode === "hub_outbound" && editEndpoint.trim()
           ? { endpointUrl: editEndpoint.trim() }
           : {}),
@@ -287,6 +359,13 @@ export function NodesView() {
                             <span className={styles.addressText}>{node.sshHost}</span>
                           </span>
                         )}
+
+                        {proxyDetailSummary(node) && (
+                          <span className={styles.detailItem}>
+                            <Network size={12} />
+                            <span className={styles.addressText}>{proxyDetailSummary(node)}</span>
+                          </span>
+                        )}
                       </div>
 
                       {node.tags.length > 0 && (
@@ -450,6 +529,191 @@ export function NodesView() {
                       )}
                     </div>
 
+                    <div className={styles.proxySection}>
+                      <div className={styles.proxyHeader}>
+                        <div className={ui.row} style={{ gap: 6 }}>
+                          <Network size={13} color="var(--brand-gold)" />
+                          <strong style={{ fontSize: 13 }}>Outbound proxy</strong>
+                        </div>
+                        <SegmentedControl
+                          value={editProxyMode}
+                          onChange={(nextMode) => {
+                            setEditProxyMode(nextMode);
+                            setProxyTestResult(null);
+                            setProxyTestError(null);
+                          }}
+                          options={[
+                            { value: "system", label: "Auto (env)" },
+                            { value: "direct", label: "Direct" },
+                            { value: "custom", label: "Custom" },
+                          ]}
+                        />
+                      </div>
+
+                      {editProxyMode === "system" && (
+                        <span className={styles.fieldHint}>
+                          {node.detectedSystemProxy ? (
+                            <>
+                              Detected on <strong>{node.name}</strong>:{" "}
+                              <span className="mono">{node.detectedSystemProxy}</span> (from{" "}
+                              <span className="mono">HTTPS_PROXY</span> /{" "}
+                              <span className="mono">HTTP_PROXY</span> /{" "}
+                              <span className="mono">ALL_PROXY</span>).
+                            </>
+                          ) : (
+                            <>
+                              No proxy environment variables detected on{" "}
+                              <strong>{node.name}</strong> — downloads and agents connect directly.
+                            </>
+                          )}
+                        </span>
+                      )}
+
+                      {editProxyMode === "direct" && (
+                        <span className={styles.fieldHint}>
+                          Always connect directly from <strong>{node.name}</strong>, ignoring any
+                          host proxy environment variables.
+                        </span>
+                      )}
+
+                      {editProxyMode === "custom" && (
+                        <div className={styles.editGrid}>
+                          <div className={ui.field}>
+                            <label className={ui.fieldLabel} htmlFor={`edit-proxy-url-${node.id}`}>
+                              Proxy URL (reachable from {node.name})
+                            </label>
+                            <input
+                              id={`edit-proxy-url-${node.id}`}
+                              type="text"
+                              className={`${ui.input} mono`}
+                              placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
+                              value={editProxyUrl}
+                              onChange={(e) => {
+                                setEditProxyUrl(e.target.value);
+                                setProxyTestResult(null);
+                                setProxyTestError(null);
+                              }}
+                            />
+                            <span className={styles.fieldHint}>
+                              Supports <span className="mono">http://</span>,{" "}
+                              <span className="mono">https://</span>,{" "}
+                              <span className="mono">socks5://</span>, and{" "}
+                              <span className="mono">socks5h://</span>.
+                              {node.proxy.hasCredentials
+                                ? " Stored credentials are preserved unless you replace this URL."
+                                : ""}
+                            </span>
+                          </div>
+
+                          <div className={ui.field}>
+                            <label className={ui.fieldLabel} htmlFor={`edit-no-proxy-${node.id}`}>
+                              Bypass list (NO_PROXY)
+                            </label>
+                            <input
+                              id={`edit-no-proxy-${node.id}`}
+                              type="text"
+                              className={`${ui.input} mono`}
+                              placeholder="*.corp.internal,10.0.0.0/8"
+                              value={editNoProxy}
+                              onChange={(e) => {
+                                setEditNoProxy(e.target.value);
+                                setProxyTestResult(null);
+                                setProxyTestError(null);
+                              }}
+                            />
+                            <span className={styles.fieldHint}>
+                              <span className="mono">127.0.0.1, localhost, ::1</span> are always
+                              bypassed automatically.
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {editProxyMode !== "system" && (
+                        <div className={styles.proxyToggleRow}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 540 }}>
+                              Apply to ACP agent processes
+                            </span>
+                            <span className={styles.fieldHint}>
+                              Also apply this setting to <span className="mono">npx</span> /{" "}
+                              <span className="mono">uvx</span> packages, authentication, and agent
+                              runs on this machine. Per-provider environment keys override this.
+                            </span>
+                          </div>
+                          <Switch.Root
+                            className={ui.switchRoot}
+                            checked={editApplyProxyToAgents}
+                            onCheckedChange={setEditApplyProxyToAgents}
+                          >
+                            <Switch.Thumb className={ui.switchThumb} />
+                          </Switch.Root>
+                        </div>
+                      )}
+
+                      <div className={styles.proxyTestRow}>
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          disabled={
+                            testingProxy ||
+                            node.status !== "online" ||
+                            (editProxyMode === "custom" && !editProxyUrl.trim())
+                          }
+                          onClick={() => void handleTestProxy(node)}
+                        >
+                          <RefreshCw size={12} />
+                          {testingProxy ? `Testing on ${node.name}...` : `Test on ${node.name}`}
+                        </button>
+                        {node.status !== "online" && (
+                          <span className={styles.fieldHint}>
+                            Machine must be online to run a live connectivity test.
+                          </span>
+                        )}
+                      </div>
+
+                      {proxyTestResult && (
+                        <div
+                          className={styles.proxyTestNotice}
+                          data-tone={proxyTestResult.ok ? "ok" : "error"}
+                        >
+                          {proxyTestResult.ok ? (
+                            <>
+                              <Check size={13} style={{ flexShrink: 0 }} />
+                              <span>
+                                Reachable from <strong>{node.name}</strong> · HTTP{" "}
+                                {proxyTestResult.statusCode} · {proxyTestResult.latencyMs}ms{" "}
+                                {proxyTestResult.effectiveProxy ? (
+                                  <>
+                                    via{" "}
+                                    <span className="mono">{proxyTestResult.effectiveProxy}</span>
+                                  </>
+                                ) : (
+                                  "(direct)"
+                                )}
+                              </span>
+                            </>
+                          ) : (
+                            <span>
+                              Test failed on <strong>{node.name}</strong> (
+                              {proxyTestResult.latencyMs}
+                              ms
+                              {proxyTestResult.effectiveProxy
+                                ? ` via ${proxyTestResult.effectiveProxy}`
+                                : ", direct"}
+                              ): {proxyTestResult.error ?? "Connection error"}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {proxyTestError && (
+                        <div className={styles.proxyTestNotice} data-tone="error">
+                          <span>{proxyTestError}</span>
+                        </div>
+                      )}
+                    </div>
+
                     <div className={styles.editActions}>
                       <button
                         type="button"
@@ -462,7 +726,11 @@ export function NodesView() {
                       <button
                         type="button"
                         className={`${ui.btn} ${ui.btnPrimary}`}
-                        disabled={savingEdit || !editName.trim()}
+                        disabled={
+                          savingEdit ||
+                          !editName.trim() ||
+                          (editProxyMode === "custom" && !editProxyUrl.trim())
+                        }
                         onClick={() => void handleSaveEdit(node)}
                       >
                         {savingEdit ? "Saving..." : "Save changes"}

@@ -8,6 +8,7 @@ import {
   type AuthSessionState,
   BRAND,
   type BrowseDirectoryResult,
+  detectSystemProxyFromEnv,
   type GlobalSkillRecord,
   type InspectedLocalRepo,
   MIN_PROTOCOL_VERSION,
@@ -31,6 +32,8 @@ import {
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
   type NodeOpenTerminalRequest,
+  type NodeProxyConfig,
+  type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
@@ -141,6 +144,7 @@ export class LocalInProcessNode implements NodeExecutor {
       minProtocolVersion: options.minProtocolVersion ?? MIN_PROTOCOL_VERSION,
       capabilities,
       updateStrategy,
+      detectedSystemProxy: detectSystemProxyFromEnv(process.env).displayUrl,
     };
     this.worktreeManager = new WorktreeManager(options.dataDir);
     this.terminalManager = new TerminalManager({
@@ -179,8 +183,14 @@ export class LocalInProcessNode implements NodeExecutor {
     return discoverGlobalSkills();
   }
 
-  listAgents(options?: { refreshRegistry?: boolean }): Promise<AgentCatalogEntry[]> {
-    return this.acpRegistry.listCatalog({ refresh: options?.refreshRegistry });
+  listAgents(options?: {
+    refreshRegistry?: boolean;
+    proxy?: NodeProxyConfig;
+  }): Promise<AgentCatalogEntry[]> {
+    return this.acpRegistry.listCatalog({
+      refresh: options?.refreshRegistry,
+      proxy: options?.proxy,
+    });
   }
 
   private registerAgentSetupController(
@@ -232,16 +242,21 @@ export class LocalInProcessNode implements NodeExecutor {
   async installAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; proxy?: NodeProxyConfig },
   ): Promise<AgentInstallResult> {
     const { controller, release } = this.registerAgentSetupController(agentId, options?.signal);
     try {
       return await this.acpRegistry.installBinaryAgent(agentId, onProgress, {
         signal: controller.signal,
+        proxy: options?.proxy,
       });
     } finally {
       release();
     }
+  }
+
+  testProxy(input?: { proxy?: NodeProxyConfig; targetUrl?: string }): Promise<NodeProxyTestResult> {
+    return this.acpRegistry.testProxy(input);
   }
 
   startAgentAuth(

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { access, chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,8 +9,11 @@ import {
   type AgentInstallResult,
   type AgentSetupProgress,
   BRAND,
+  type NodeProxyConfig,
+  type NodeProxyTestResult,
   VaelError,
 } from "@vael/shared";
+import { fetchWithProxy, resolveEffectiveProxyForUrl } from "./proxy-fetch.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -180,6 +183,7 @@ export class AcpRegistryManager {
   private readonly extractTimeoutMs: number;
   private readonly stallCheckIntervalMs: number;
   private memoryCache: { fetchedAt: number; doc: AcpRegistryDocument } | null = null;
+  private inFlightRegistryFetch: Promise<AcpRegistryDocument> | null = null;
 
   constructor(
     dataDir: string,
@@ -262,7 +266,21 @@ export class AcpRegistryManager {
     return null;
   }
 
-  async getRegistry(options: { refresh?: boolean } = {}): Promise<AcpRegistryDocument> {
+  private async writeCacheFileAtomic(payload: string): Promise<void> {
+    await mkdir(path.dirname(this.cacheFilePath), { recursive: true });
+    const tmpPath = `${this.cacheFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      await writeFile(tmpPath, payload, "utf8");
+      await rename(tmpPath, this.cacheFilePath);
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async getRegistry(
+    options: { refresh?: boolean; proxy?: NodeProxyConfig } = {},
+  ): Promise<AcpRegistryDocument> {
     const now = Date.now();
     if (
       !options.refresh &&
@@ -288,42 +306,113 @@ export class AcpRegistryManager {
       }
     }
 
-    try {
-      const res = await fetch(this.registryUrl, {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const doc = (await res.json()) as AcpRegistryDocument;
-      if (!Array.isArray(doc.agents)) {
-        throw new Error("Invalid ACP registry payload");
-      }
-      await mkdir(path.dirname(this.cacheFilePath), { recursive: true });
-      await writeFile(this.cacheFilePath, JSON.stringify({ fetchedAt: now, doc }, null, 2), "utf8");
-      this.memoryCache = { fetchedAt: now, doc };
-      return doc;
-    } catch {
-      if (await fileExists(this.cacheFilePath)) {
-        try {
-          const raw = await readFile(this.cacheFilePath, "utf8");
-          const parsed = JSON.parse(raw) as { doc?: AcpRegistryDocument };
-          if (parsed.doc && Array.isArray(parsed.doc.agents)) {
-            this.memoryCache = { fetchedAt: now, doc: parsed.doc };
-            return parsed.doc;
-          }
-        } catch {
-          // Ignore corrupted cache
+    // Coalesce concurrent registry refreshes into a single network request + atomic write.
+    if (this.inFlightRegistryFetch) {
+      return await this.inFlightRegistryFetch;
+    }
+
+    const fetchPromise = (async (): Promise<AcpRegistryDocument> => {
+      const fetchNow = Date.now();
+      try {
+        const res = await fetchWithProxy(this.registryUrl, {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+          proxy: options.proxy,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
         }
+        const doc = (await res.json()) as AcpRegistryDocument;
+        if (!Array.isArray(doc.agents)) {
+          throw new Error("Invalid ACP registry payload");
+        }
+        await this.writeCacheFileAtomic(JSON.stringify({ fetchedAt: fetchNow, doc }, null, 2));
+        this.memoryCache = { fetchedAt: fetchNow, doc };
+        return doc;
+      } catch {
+        if (await fileExists(this.cacheFilePath)) {
+          try {
+            const raw = await readFile(this.cacheFilePath, "utf8");
+            const parsed = JSON.parse(raw) as { doc?: AcpRegistryDocument };
+            if (parsed.doc && Array.isArray(parsed.doc.agents)) {
+              this.memoryCache = { fetchedAt: fetchNow, doc: parsed.doc };
+              return parsed.doc;
+            }
+          } catch {
+            // Ignore corrupted cache
+          }
+        }
+        return { agents: [] };
       }
-      return { agents: [] };
+    })();
+
+    this.inFlightRegistryFetch = fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      if (this.inFlightRegistryFetch === fetchPromise) {
+        this.inFlightRegistryFetch = null;
+      }
     }
   }
 
-  async listCatalog(options: { refresh?: boolean } = {}): Promise<AgentCatalogEntry[]> {
+  async testProxy(options?: {
+    proxy?: NodeProxyConfig;
+    targetUrl?: string;
+    timeoutMs?: number;
+  }): Promise<NodeProxyTestResult> {
+    const targetUrl = options?.targetUrl?.trim() || this.registryUrl;
+    const timeoutMs = options?.timeoutMs ?? 12_000;
+    const resolved = resolveEffectiveProxyForUrl(targetUrl, options?.proxy);
+    const startedAt = Date.now();
+    try {
+      const res = await fetchWithProxy(targetUrl, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+        proxy: options?.proxy,
+      });
+      await res.body?.cancel().catch(() => {});
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      if (!res.ok) {
+        return {
+          ok: false,
+          targetUrl,
+          effectiveMode: resolved.mode,
+          effectiveProxy: resolved.displayProxyUrl,
+          statusCode: res.status,
+          latencyMs,
+          error: `Target server returned HTTP ${res.status}`,
+        };
+      }
+      return {
+        ok: true,
+        targetUrl,
+        effectiveMode: resolved.mode,
+        effectiveProxy: resolved.displayProxyUrl,
+        statusCode: res.status,
+        latencyMs,
+        error: null,
+      };
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        ok: false,
+        targetUrl,
+        effectiveMode: resolved.mode,
+        effectiveProxy: resolved.displayProxyUrl,
+        statusCode: null,
+        latencyMs,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async listCatalog(
+    options: { refresh?: boolean; proxy?: NodeProxyConfig } = {},
+  ): Promise<AgentCatalogEntry[]> {
     const [reg, custom] = await Promise.all([
-      this.getRegistry({ refresh: options.refresh }),
+      this.getRegistry({ refresh: options.refresh, proxy: options.proxy }),
       this.loadCustomAgents(),
     ]);
 
@@ -418,7 +507,7 @@ export class AcpRegistryManager {
   async installBinaryAgent(
     agentId: string,
     onProgress?: (progress: AgentSetupProgress) => void,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; proxy?: NodeProxyConfig },
   ): Promise<AgentInstallResult> {
     const externalSignal = options?.signal;
     const assertNotCancelled = () => {
@@ -432,7 +521,7 @@ export class AcpRegistryManager {
     assertNotCancelled();
 
     const [reg, custom] = await Promise.all([
-      this.getRegistry({ refresh: true }),
+      this.getRegistry({ refresh: true, proxy: options?.proxy }),
       this.loadCustomAgents(),
     ]);
     assertNotCancelled();
@@ -562,7 +651,10 @@ export class AcpRegistryManager {
 
     let archiveBytes: Buffer;
     try {
-      const res = await fetch(binEntry.archive, { signal: controller.signal });
+      const res = await fetchWithProxy(binEntry.archive, {
+        signal: controller.signal,
+        proxy: options?.proxy,
+      });
       if (connectTimer) {
         clearTimeout(connectTimer);
         connectTimer = null;

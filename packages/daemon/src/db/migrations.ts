@@ -731,6 +731,14 @@ ALTER TABLE nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE nodes ADD COLUMN update_strategy TEXT NOT NULL DEFAULT 'manual';
 `,
   },
+  {
+    version: 32,
+    name: "032_node_proxy_config",
+    sql: `
+ALTER TABLE nodes ADD COLUMN proxy_config_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE nodes ADD COLUMN detected_system_proxy TEXT;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

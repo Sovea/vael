@@ -26,6 +26,7 @@ import {
   type NodeMcpProxyResponse,
   type NodeMountRepoRequest,
   type NodeOpenTerminalRequest,
+  type NodeProxyConfig,
   type NodePruneCheckpointsRequest,
   type NodeReadTaskFileRequest,
   type NodeReattachRunRequest,
@@ -734,17 +735,25 @@ export class NodeRpcSession {
         return await this.localNode.listSkills();
       }
       case "node.listAgents": {
-        const p = (params ?? {}) as { refreshRegistry?: boolean };
+        const p = (params ?? {}) as { refreshRegistry?: boolean; proxy?: NodeProxyConfig };
         return await this.localNode.listAgents(p);
       }
       case "node.installAgent": {
-        const p = params as { agentId: string };
-        return await this.localNode.installAgent(p.agentId, (progress) => {
-          this.sendNotification("node.agentProgress", {
-            nodeId: this.descriptor.id,
-            progress,
-          });
-        });
+        const p = params as { agentId: string; proxy?: NodeProxyConfig };
+        return await this.localNode.installAgent(
+          p.agentId,
+          (progress) => {
+            this.sendNotification("node.agentProgress", {
+              nodeId: this.descriptor.id,
+              progress,
+            });
+          },
+          { proxy: p.proxy },
+        );
+      }
+      case "node.testProxy": {
+        const p = (params ?? {}) as { proxy?: NodeProxyConfig; targetUrl?: string };
+        return await this.localNode.testProxy(p);
       }
       case "node.cancelAgentSetup": {
         const p = params as { agentId: string };
