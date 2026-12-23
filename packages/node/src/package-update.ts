@@ -7,8 +7,11 @@ import { promisify } from "node:util";
 import {
   BRAND,
   isValidUpdateVersionTarget,
+  mergeNoProxyList,
   NODE_CAPABILITIES,
   type NodeCapability,
+  type NodeProxyConfig,
+  PROXY_ENV_KEYS,
   readBrandEnv,
   resolveEffectiveRegistry,
   type UpdateStrategy,
@@ -170,6 +173,41 @@ function packageManagerBinary(strategy: "npm" | "pnpm"): string {
 }
 
 /**
+ * Produces a child-process environment for npm/pnpm update checks and global installs,
+ * applying the node's configured outbound proxy (or clearing inherited proxy env in direct mode).
+ */
+export function buildUpdateProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  proxy?: NodeProxyConfig,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!proxy || proxy.mode === "system") {
+    const hasSystemProxy = PROXY_ENV_KEYS.some((k) => Boolean(env[k]?.trim()));
+    if (hasSystemProxy) {
+      const merged = mergeNoProxyList(env.NO_PROXY, env.no_proxy, proxy?.noProxy);
+      env.NO_PROXY = merged;
+      env.no_proxy = merged;
+    }
+    return env;
+  }
+  if (proxy.mode === "direct") {
+    for (const k of PROXY_ENV_KEYS) {
+      delete env[k];
+    }
+    return env;
+  }
+  if (proxy.mode === "custom" && proxy.url) {
+    for (const k of PROXY_ENV_KEYS) {
+      env[k] = proxy.url;
+    }
+    const merged = mergeNoProxyList(proxy.noProxy);
+    env.NO_PROXY = merged;
+    env.no_proxy = merged;
+  }
+  return env;
+}
+
+/**
  * Queries the configured npm registry via the local package manager so user `.npmrc` auth
  * tokens, scoped registries, proxies, and enterprise CAs are respected automatically.
  */
@@ -178,6 +216,7 @@ export async function queryLatestPackageVersion(options: {
   registryUrl: string;
   updateStrategy: UpdateStrategy;
   timeoutMs?: number;
+  proxy?: NodeProxyConfig;
 }): Promise<string | null> {
   const pm: "npm" | "pnpm" = options.updateStrategy === "pnpm" ? "pnpm" : "npm";
   const bin = packageManagerBinary(pm);
@@ -192,6 +231,7 @@ export async function queryLatestPackageVersion(options: {
   const { stdout } = await execFileAsync(bin, args, {
     timeout: options.timeoutMs ?? 12_000,
     maxBuffer: 512 * 1024,
+    env: buildUpdateProcessEnv(process.env, options.proxy),
   });
   const trimmed = stdout.trim();
   if (!trimmed) return null;
@@ -215,6 +255,7 @@ export async function installGlobalPackageVersion(options: {
   registryUrl: string;
   updateStrategy: "npm" | "pnpm";
   timeoutMs?: number;
+  proxy?: NodeProxyConfig;
 }): Promise<void> {
   if (!isValidUpdateVersionTarget(options.targetVersion)) {
     throw new VaelError(
@@ -232,6 +273,7 @@ export async function installGlobalPackageVersion(options: {
   await execFileAsync(bin, args, {
     timeout: options.timeoutMs ?? 180_000,
     maxBuffer: 4 * 1024 * 1024,
+    env: buildUpdateProcessEnv(process.env, options.proxy),
   });
 }
 
@@ -247,6 +289,7 @@ export function spawnDetachedPackageUpdater(options: {
   updateStrategy: "npm" | "pnpm";
   dataDir: string;
   delayMs?: number;
+  proxy?: NodeProxyConfig;
 }): void {
   if (!isValidUpdateVersionTarget(options.targetVersion)) {
     throw new VaelError(
@@ -279,7 +322,7 @@ export function spawnDetachedPackageUpdater(options: {
   const child = spawn(process.execPath, ["-e", helperScript], {
     detached: true,
     stdio: "ignore",
-    env: process.env,
+    env: buildUpdateProcessEnv(process.env, options.proxy),
   });
   child.unref();
 }

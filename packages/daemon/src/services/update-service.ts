@@ -11,6 +11,7 @@ import {
   isNewerVersion,
   isValidUpdateVersionTarget,
   MIN_PROTOCOL_VERSION,
+  type NodeProxyConfig,
   PROTOCOL_VERSION,
   readBrandEnv,
   type SystemUpdateStatus,
@@ -33,10 +34,12 @@ export interface UpdateServiceOptions {
   env?: NodeJS.ProcessEnv;
   disableAutoCheck?: boolean;
   checkIntervalMs?: number;
+  getProxyConfig?: () => NodeProxyConfig | undefined;
   queryLatestFn?: (options: {
     packageName: string;
     registryUrl: string;
     updateStrategy: RuntimePackageMetadata["updateStrategy"];
+    proxy?: NodeProxyConfig;
   }) => Promise<string | null>;
   spawnHubUpdaterFn?: (options: {
     packageName: string;
@@ -44,6 +47,7 @@ export interface UpdateServiceOptions {
     registryUrl: string;
     updateStrategy: "npm" | "pnpm";
     dataDir: string;
+    proxy?: NodeProxyConfig;
   }) => void;
 }
 
@@ -80,6 +84,7 @@ export class UpdateService {
   private readonly webBuildHash: string;
   private readonly disableAutoCheck: boolean;
   private readonly checkIntervalMs: number;
+  private readonly getProxyConfig?: () => NodeProxyConfig | undefined;
   private readonly queryLatestFn: NonNullable<UpdateServiceOptions["queryLatestFn"]>;
   private readonly spawnHubUpdaterFn: NonNullable<UpdateServiceOptions["spawnHubUpdaterFn"]>;
 
@@ -99,6 +104,7 @@ export class UpdateService {
     this.webBuildHash = computeWebBuildHash(options.webDistDir);
     this.disableAutoCheck = Boolean(options.disableAutoCheck);
     this.checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
+    this.getProxyConfig = options.getProxyConfig;
     this.queryLatestFn = options.queryLatestFn ?? ((opts) => queryLatestPackageVersion(opts));
     this.spawnHubUpdaterFn =
       options.spawnHubUpdaterFn ??
@@ -185,10 +191,12 @@ export class UpdateService {
       return this.getStatus();
     }
     try {
+      const proxy = this.getProxyConfig?.();
       const latest = await this.queryLatestFn({
         packageName: this.meta.packageName,
         registryUrl: this.meta.registryUrl,
         updateStrategy: this.meta.updateStrategy,
+        ...(proxy ? { proxy } : {}),
       });
       this.latestVersion = latest;
       this.checkedAt = Date.now();
@@ -245,12 +253,14 @@ export class UpdateService {
     }
 
     this.updating = true;
+    const proxy = this.getProxyConfig?.();
     this.spawnHubUpdaterFn({
       packageName: this.meta.packageName,
       targetVersion: requested,
       registryUrl: this.meta.registryUrl,
       updateStrategy: this.meta.updateStrategy,
       dataDir: this.dataDir,
+      ...(proxy ? { proxy } : {}),
     });
 
     return {

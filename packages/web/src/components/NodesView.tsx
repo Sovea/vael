@@ -313,6 +313,7 @@ export function NodesView() {
                 node.updateStrategy !== "manual" &&
                 node.capabilities.includes("node.self_update.v1"),
             );
+            const supportsNodeProxy = node.capabilities.includes("node.proxy.v1");
 
             return (
               <div key={node.id} className={styles.machineBlock}>
@@ -651,6 +652,15 @@ export function NodesView() {
                         </div>
                       )}
 
+                      {!supportsNodeProxy && (
+                        <div className={styles.securityCallout}>
+                          <strong>{node.name}</strong> is running an older runtime without{" "}
+                          <span className="mono">node.proxy.v1</span>. Update this machine to enable
+                          per-machine download proxy routing and live connectivity testing (ACP
+                          agent processes still receive proxy environment overrides).
+                        </div>
+                      )}
+
                       <div className={styles.proxyTestRow}>
                         <button
                           type="button"
@@ -658,6 +668,7 @@ export function NodesView() {
                           disabled={
                             testingProxy ||
                             node.status !== "online" ||
+                            !supportsNodeProxy ||
                             (editProxyMode === "custom" && !editProxyUrl.trim())
                           }
                           onClick={() => void handleTestProxy(node)}
@@ -665,11 +676,15 @@ export function NodesView() {
                           <RefreshCw size={12} />
                           {testingProxy ? `Testing on ${node.name}...` : `Test on ${node.name}`}
                         </button>
-                        {node.status !== "online" && (
+                        {node.status !== "online" ? (
                           <span className={styles.fieldHint}>
                             Machine must be online to run a live connectivity test.
                           </span>
-                        )}
+                        ) : !supportsNodeProxy ? (
+                          <span className={styles.fieldHint}>
+                            Requires machine update (<span className="mono">node.proxy.v1</span>).
+                          </span>
+                        ) : null}
                       </div>
 
                       {proxyTestResult && (

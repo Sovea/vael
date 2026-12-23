@@ -1050,6 +1050,10 @@ function RegistryCatalogDialog({
                 <span className={styles.networkStripText}>
                   Outbound network on <strong>{activeNode.name}</strong>:{" "}
                   <span className="mono">{nodeProxyLabel(activeNode)}</span>
+                  {activeNode.proxy.mode === "custom" &&
+                  !activeNode.capabilities.includes("node.proxy.v1")
+                    ? " · Update machine for download proxy"
+                    : ""}
                 </span>
               </span>
               <button

@@ -100,6 +100,7 @@ export class NodeRpcSession {
     targetVersion: string;
     registryUrl?: string;
     waitForIdle: boolean;
+    proxy?: NodeProxyConfig;
   }) => Promise<NodeSelfUpdateResult>;
   private hubCapabilities = new Set<string>();
   private pendingSelfUpdate: {
@@ -107,6 +108,7 @@ export class NodeRpcSession {
     registryUrl: string;
     packageName: string;
     updateStrategy: "npm" | "pnpm";
+    proxy?: NodeProxyConfig;
   } | null = null;
 
   private ws: WebSocket | null = null;
@@ -366,6 +368,7 @@ export class NodeRpcSession {
     targetVersion: string;
     registryUrl?: string;
     waitForIdle: boolean;
+    proxy?: NodeProxyConfig;
   }): Promise<NodeSelfUpdateResult> {
     if (!isValidUpdateVersionTarget(input.targetVersion)) {
       throw new VaelError("VALIDATION_ERROR", `Invalid target version '${input.targetVersion}'`);
@@ -397,6 +400,7 @@ export class NodeRpcSession {
         registryUrl,
         packageName: meta.packageName,
         updateStrategy: strategy,
+        proxy: input.proxy,
       };
       this.requestDrain(true);
       return {
@@ -416,6 +420,7 @@ export class NodeRpcSession {
       registryUrl,
       updateStrategy: strategy,
       dataDir: this.dataDir,
+      proxy: input.proxy,
     });
     return {
       ok: true,
@@ -445,6 +450,7 @@ export class NodeRpcSession {
         registryUrl: pendingUpdate.registryUrl,
         updateStrategy: pendingUpdate.updateStrategy,
         dataDir: this.dataDir,
+        proxy: pendingUpdate.proxy,
       });
     }
     const timer = setTimeout(() => {

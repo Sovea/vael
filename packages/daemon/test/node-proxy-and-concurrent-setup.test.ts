@@ -169,6 +169,26 @@ describe("per-node proxy config & concurrent multi-provider setup", () => {
     expect(testJson.result.effectiveProxy).toBe(`http://alice:***@127.0.0.1:${proxyPort}`);
   });
 
+  it("gates proxy testing with CAPABILITY_UNSUPPORTED when a legacy node lacks node.proxy.v1", async () => {
+    const legacyNode = new LocalInProcessNode({
+      nodeId: "node_legacy",
+      name: "legacy-box",
+      dataDir: path.join(tmpDir, "legacy"),
+      capabilities: ["mcp.ws_tunnel.v1", "agent.async_setup.v1"],
+    });
+    cp.registerNodeExecutor(legacyNode);
+
+    const res = await fetch(`${baseUrl}/api/nodes/node_legacy/proxy/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(501);
+    const body = (await res.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("CAPABILITY_UNSUPPORTED");
+    expect(body.error?.message).toContain("node.proxy.v1");
+  });
+
   it("runs up to 3 provider setups concurrently per node, queues the 4th, and allows cancelling queued installs", async () => {
     const installedSet = new Set<string>();
     const activeInstalls = new Set<string>();

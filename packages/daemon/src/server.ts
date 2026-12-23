@@ -180,6 +180,7 @@ export class VaelServer {
         dataDir: controlPlane.dataDir,
         webDistDir: this.webDistDir,
         disableAutoCheck: options.disableAutoUpdateCheck,
+        getProxyConfig: () => controlPlane.getLocalNodeProxyConfig(),
       });
     this.outboundNodes = new HubOutboundNodeManager({
       listLinks: () => this.controlPlane.listOutboundNodeLinks(),

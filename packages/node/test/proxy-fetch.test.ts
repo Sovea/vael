@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildUpdateProcessEnv } from "../src/package-update.js";
 import { buildAcpChildEnv } from "../src/providers/acp/connection.js";
 import { fetchWithProxy, resolveEffectiveProxyForUrl } from "../src/providers/acp/proxy-fetch.js";
 import { type AcpRegistryDocument, AcpRegistryManager } from "../src/providers/acp/registry.js";
@@ -349,5 +350,36 @@ describe("proxy-fetch & registry hardening", () => {
       if (prevNoProxy === undefined) delete process.env.NO_PROXY;
       else process.env.NO_PROXY = prevNoProxy;
     }
+  });
+
+  it("buildUpdateProcessEnv applies custom/direct/system proxy modes for package updates", () => {
+    const base = { HTTPS_PROXY: "http://host-env:7890", PATH: "/usr/bin" };
+
+    const sysEnv = buildUpdateProcessEnv(base, {
+      mode: "system",
+      url: null,
+      noProxy: null,
+      applyToAgents: true,
+    });
+    expect(sysEnv.HTTPS_PROXY).toBe("http://host-env:7890");
+    expect(sysEnv.NO_PROXY).toBe("127.0.0.1,localhost,::1");
+
+    const directEnv = buildUpdateProcessEnv(base, {
+      mode: "direct",
+      url: null,
+      noProxy: null,
+      applyToAgents: true,
+    });
+    expect(directEnv.HTTPS_PROXY).toBeUndefined();
+    expect(directEnv.HTTP_PROXY).toBeUndefined();
+
+    const customEnv = buildUpdateProcessEnv(base, {
+      mode: "custom",
+      url: "http://127.0.0.1:7890",
+      noProxy: "registry.internal",
+      applyToAgents: false,
+    });
+    expect(customEnv.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(customEnv.NO_PROXY).toBe("127.0.0.1,localhost,::1,registry.internal");
   });
 });

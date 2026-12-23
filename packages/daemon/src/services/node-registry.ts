@@ -415,7 +415,15 @@ export class NodeRegistry extends ControlPlaneService {
         { nodeId, capability: "node.self_update.v1" },
       );
     }
-    const result = await executor.selfUpdate(input);
+    const effectiveInput: NodeSelfUpdateRequest = {
+      ...input,
+      ...(input.proxy
+        ? { proxy: input.proxy }
+        : node.capabilities.includes("node.proxy.v1")
+          ? { proxy: this.getNodeProxyConfig(nodeId) }
+          : {}),
+    };
+    const result = await executor.selfUpdate(effectiveInput);
     if (result.status === "draining") {
       this.setNodeDraining(nodeId);
     }
@@ -1261,10 +1269,12 @@ export class NodeRegistry extends ControlPlaneService {
 
   async testNodeProxy(nodeId: string, input?: NodeProxyTestInput): Promise<NodeProxyTestResult> {
     const executor = this.getOnlineExecutor(nodeId);
+    this.assertNodeCapability(nodeId, "node.proxy.v1", "outbound proxy testing");
     if (!executor.testProxy) {
       throw new VaelError(
-        "VALIDATION_ERROR",
-        `Machine '${nodeId}' does not support proxy testing yet. Update its node runtime first.`,
+        "CAPABILITY_UNSUPPORTED",
+        `Machine '${nodeId}' does not support outbound proxy testing (missing capability 'node.proxy.v1'). Update this machine to enable it.`,
+        { nodeId, capability: "node.proxy.v1" },
       );
     }
     const storedProxy = this.getNodeProxyConfig(nodeId);

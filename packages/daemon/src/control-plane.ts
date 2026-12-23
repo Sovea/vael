@@ -40,6 +40,7 @@ import type {
   NodeExecutor,
   NodeListTaskFilesResult,
   NodeManagedRunSummary,
+  NodeProxyConfig,
   NodeProxyTestInput,
   NodeProxyTestResult,
   NodeReadTaskFileResult,
@@ -359,6 +360,10 @@ export class VaelControlPlane {
 
   testNodeProxy(nodeId: string, input?: NodeProxyTestInput): Promise<NodeProxyTestResult> {
     return this.services.nodes.testNodeProxy(nodeId, input);
+  }
+
+  getLocalNodeProxyConfig(): NodeProxyConfig {
+    return this.services.nodes.getNodeProxyConfig(this.ctx.localNodeId);
   }
 
   unpairNode(nodeId: string): UnpairNodeResult {

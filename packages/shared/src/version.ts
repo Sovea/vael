@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { NodeProxyConfigSchema } from "./proxy.js";
 
 export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
 
@@ -14,6 +15,7 @@ export const NODE_CAPABILITIES = [
   "checkpoints.rewind.v1",
   "repo.retarget_branch.v1",
   "agent.async_setup.v1",
+  "node.proxy.v1",
   "node.self_update.v1",
 ] as const;
 
@@ -29,6 +31,7 @@ export const NodeSelfUpdateRequestSchema = z.object({
   targetVersion: z.string().min(1).max(64).default("latest"),
   registryUrl: z.string().url().optional(),
   waitForIdle: z.boolean().default(true),
+  proxy: NodeProxyConfigSchema.optional(),
 });
 export type NodeSelfUpdateRequest = z.infer<typeof NodeSelfUpdateRequestSchema>;
 
