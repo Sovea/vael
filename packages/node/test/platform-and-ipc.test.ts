@@ -8,13 +8,17 @@ import {
   startLocalControlServer,
 } from "../src/control-ipc.js";
 import {
+  decodeProcessOutput,
   execManaged,
   extractArchive,
+  extractExecErrorOutput,
   hardenSecretPath,
   isProcessTreeAlive,
   linkDirectory,
   needsWindowsShell,
   resolveCommandForPlatform,
+  resolveSpawnInvocation,
+  resolveWindowsLegacyEncoding,
   terminateProcessTree,
 } from "../src/platform/index.js";
 
@@ -35,6 +39,82 @@ describe("Layer 1: cross-platform OS primitives", () => {
     expect(needsWindowsShell("run.BAT", "win32")).toBe(true);
     expect(needsWindowsShell("node.exe", "win32")).toBe(false);
     expect(needsWindowsShell("npx.cmd", "darwin")).toBe(false);
+  });
+
+  it("bypasses cmd.exe on Windows for npx/npm when bundled CLI JS exists alongside node.exe, and falls back to .cmd otherwise", () => {
+    const bundledNpx = "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js";
+    const direct = resolveSpawnInvocation("npx", ["-y", "@qoder-ai/qodercli@1.2.3", "--acp"], {
+      platform: "win32",
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+      fileExists: (p) => p === bundledNpx,
+    });
+    expect(direct).toEqual({
+      command: "C:\\Program Files\\nodejs\\node.exe",
+      args: [bundledNpx, "-y", "@qoder-ai/qodercli@1.2.3", "--acp"],
+      shell: false,
+    });
+
+    const appDataNpm =
+      "C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\npm\\bin\\npm-cli.js";
+    const viaAppData = resolveSpawnInvocation("npm", ["--version"], {
+      platform: "win32",
+      nodeExecutable: "C:\\CustomNode\\node.exe",
+      env: { APPDATA: "C:\\Users\\alice\\AppData\\Roaming" },
+      fileExists: (p) => p === appDataNpm,
+    });
+    expect(viaAppData).toEqual({
+      command: "C:\\CustomNode\\node.exe",
+      args: [appDataNpm, "--version"],
+      shell: false,
+    });
+
+    const fallback = resolveSpawnInvocation("npx", ["-y", "some-pkg"], {
+      platform: "win32",
+      nodeExecutable: "C:\\CustomNode\\node.exe",
+      fileExists: () => false,
+    });
+    expect(fallback).toEqual({
+      command: "npx.cmd",
+      args: ["-y", "some-pkg"],
+      shell: true,
+    });
+  });
+
+  it("decodes valid UTF-8 cleanly and falls back to Windows OEM locale encoding for non-UTF-8 bytes", () => {
+    expect(resolveWindowsLegacyEncoding("zh-CN")).toBe("gb18030");
+    expect(resolveWindowsLegacyEncoding("zh-TW")).toBe("big5");
+    expect(resolveWindowsLegacyEncoding("ja-JP")).toBe("shift_jis");
+    expect(resolveWindowsLegacyEncoding("ko-KR")).toBe("euc-kr");
+    expect(resolveWindowsLegacyEncoding("en-US")).toBe("windows-1252");
+
+    // Valid UTF-8 text passes straight through on Windows without misdetection
+    const utf8Text = "Status: \u72b6\u6001 OK";
+    expect(
+      decodeProcessOutput(Buffer.from(utf8Text, "utf8"), {
+        platform: "win32",
+        locale: "zh-CN",
+      }),
+    ).toBe(utf8Text);
+
+    // Raw CP936/GBK bytes (0xB4 0xED 0xCE 0xF3 -> U+9519 U+8BEF) decode cleanly on win32 zh-CN
+    const gbkErrorBytes = Buffer.from([0x5e, 0x43, 0x20, 0xb4, 0xed, 0xce, 0xf3]);
+    expect(
+      decodeProcessOutput(gbkErrorBytes, {
+        platform: "win32",
+        locale: "zh-CN",
+      }),
+    ).toBe("^C \u9519\u8bef");
+
+    // Buffer stderr attached to exec errors is also decoded cleanly (real GBK "status: running")
+    const extracted = extractExecErrorOutput(
+      Object.assign(new Error("Command failed"), {
+        stderr: Buffer.from([
+          0xd7, 0xb4, 0xcc, 0xac, 0x3a, 0x20, 0xd5, 0xfd, 0xd4, 0xda, 0xd4, 0xcb, 0xd0, 0xd0,
+        ]),
+      }),
+      { platform: "win32", locale: "zh-CN" },
+    );
+    expect(extracted.stderr).toBe("\u72b6\u6001: \u6b63\u5728\u8fd0\u884c");
   });
 
   it("execManaged passes windowsHide + shell on win32 .cmd and formats stderr on failure", async () => {

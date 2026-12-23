@@ -14,7 +14,12 @@ import {
   PROXY_ENV_KEYS,
   VaelError,
 } from "@vael/shared";
-import { spawnManaged, terminateProcessTree } from "../../platform/index.js";
+import {
+  type DecodeOutputOptions,
+  decodeProcessOutput,
+  spawnManaged,
+  terminateProcessTree,
+} from "../../platform/index.js";
 import { readSessionUpdateParams, type SessionUpdateParams } from "./session-updates.js";
 
 /** Maximum number of trailing stderr bytes retained per ACP child process (64 KiB). */
@@ -200,12 +205,11 @@ export class BoundedStderrBuffer {
     }
   }
 
-  toString(): string {
+  toString(options?: DecodeOutputOptions): string {
     if (this.chunks.length === 0) return "";
-    if (this.chunks.length === 1) {
-      return this.chunks[0]?.toString("utf8") ?? "";
-    }
-    return Buffer.concat(this.chunks, this.totalBytes).toString("utf8");
+    const combined =
+      this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.totalBytes);
+    return combined ? decodeProcessOutput(combined, options) : "";
   }
 }
 
@@ -599,6 +603,17 @@ function extractNegotiatedCapabilities(initRes: AcpInitializeResponse): AcpNegot
 }
 
 /**
+ * Returns whether an ACP child process should be spawned with `detached: true`.
+ * - POSIX: `true` so the child leads its own process group (`process.kill(-pgid)` cleans the whole tree).
+ * - Windows: `false` because libuv maps `detached: true` to `DETACHED_PROCESS`, which disables
+ *   `CREATE_NO_WINDOW` and causes child/grandchild console windows to pop up. Process-tree cleanup
+ *   on Windows uses `taskkill /PID <pid> /T` and does not require `detached: true`.
+ */
+export function shouldDetachAcpChild(platform: NodeJS.Platform = process.platform): boolean {
+  return platform !== "win32";
+}
+
+/**
  * Spawn an ACP child process, wire the `@agentclientprotocol/sdk` stdio ndJson connection,
  * run the ACP `initialize` handshake (with v2 -> v1 fallback), and extract negotiated capabilities.
  *
@@ -610,7 +625,7 @@ export async function createAcpConnection(
 ): Promise<AcpConnection> {
   const child = spawnManaged(options.command, options.args, {
     cwd: options.cwd,
-    detached: true,
+    detached: shouldDetachAcpChild(),
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
     env: buildAcpChildEnv(...(options.envOverrides ?? [])),
@@ -636,7 +651,7 @@ export async function createAcpConnection(
       onInitActivity?.();
     }
     if (options.onStderr) {
-      options.onStderr(chunk.toString("utf8"), stderrBuffer.toString());
+      options.onStderr(decodeProcessOutput(chunk), stderrBuffer.toString());
     }
   };
   child.stderr?.on("data", onStderrData);

@@ -9,6 +9,7 @@ import {
   type AcpProcessHandle,
   BoundedStderrBuffer,
   createAcpConnection,
+  shouldDetachAcpChild,
 } from "../src/providers/acp/connection.js";
 import { AcpRegistryManager } from "../src/providers/acp/registry.js";
 import { AcpAgentAdapter } from "../src/providers/acp/runner.js";
@@ -487,6 +488,20 @@ describe("BoundedStderrBuffer", () => {
     // Keeping the trailing 10 bytes slices into the 2nd rocket; stripping continuation bytes leaves 2 clean rockets
     expect(buf.toString()).toBe("🚀🚀");
     expect(buf.toString()).not.toContain("\uFFFD");
+  });
+
+  it("decodes non-UTF-8 Windows OEM stderr bytes cleanly when platform is win32", () => {
+    const buf = new BoundedStderrBuffer(64);
+    buf.append(Buffer.from([0x5e, 0x43, 0xb4, 0xed, 0xce, 0xf3]));
+    const decoded = buf.toString({ platform: "win32", locale: "zh-CN" });
+    expect(decoded).toBe("^C\u9519\u8bef");
+    expect(decoded).not.toContain("\uFFFD");
+  });
+
+  it("only detaches ACP child processes on POSIX so Windows preserves CREATE_NO_WINDOW", () => {
+    expect(shouldDetachAcpChild("linux")).toBe(true);
+    expect(shouldDetachAcpChild("darwin")).toBe(true);
+    expect(shouldDetachAcpChild("win32")).toBe(false);
   });
 });
 

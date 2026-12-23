@@ -1,9 +1,63 @@
 import { type ChildProcess, execFile, type SpawnOptions, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
 const WINDOWS_CMD_SHIMS = new Set(["npm", "pnpm", "npx", "yarn", "corepack"]);
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_LENIENT_DECODER = new TextDecoder("utf-8", { fatal: false });
+
+export interface DecodeOutputOptions {
+  platform?: NodeJS.Platform;
+  locale?: string;
+  fallbackEncoding?: string;
+}
+
+/**
+ * Maps a BCP-47 locale tag to the legacy Windows OEM/ANSI code page used by native Windows tools
+ * (`cmd.exe`, `schtasks.exe`, `icacls.exe`, `taskkill.exe`, batch shims) when they emit non-UTF-8 bytes.
+ */
+export function resolveWindowsLegacyEncoding(locale?: string): string {
+  const raw = (locale ?? Intl.DateTimeFormat().resolvedOptions().locale ?? "").trim().toLowerCase();
+  if (raw === "zh" || /^zh-(?:hans|cn|sg)\b/.test(raw)) return "gb18030";
+  if (/^zh-(?:hant|tw|hk|mo)\b/.test(raw)) return "big5";
+  if (/^ja\b/.test(raw)) return "shift_jis";
+  if (/^ko\b/.test(raw)) return "euc-kr";
+  if (/^(?:ru|uk|be|bg|mk|sr)\b/.test(raw)) return "windows-1251";
+  return "windows-1252";
+}
+
+/**
+ * Decodes stdout/stderr bytes from a child process cleanly across platforms:
+ * - Fast path: strict UTF-8 validation (`fatal: true`) — preserves 100% of UTF-8 output from
+ *   Node.js, Git, Rust/Go binaries, and ACP agents across all platforms.
+ * - Windows fallback: when strict UTF-8 fails (e.g. localized GBK/Big5/Shift_JIS output from
+ *   `cmd.exe`, `schtasks.exe`, or batch scripts), decodes using the host locale's legacy Windows
+ *   code page via Node's built-in ICU `TextDecoder`.
+ */
+export function decodeProcessOutput(
+  input: Buffer | Uint8Array | string,
+  options?: DecodeOutputOptions,
+): string {
+  if (typeof input === "string") return input;
+  if (input.byteLength === 0) return "";
+  try {
+    return UTF8_FATAL_DECODER.decode(input);
+  } catch {
+    const platform = options?.platform ?? process.platform;
+    if (platform === "win32") {
+      const enc = options?.fallbackEncoding ?? resolveWindowsLegacyEncoding(options?.locale);
+      try {
+        return new TextDecoder(enc, { fatal: false }).decode(input);
+      } catch {
+        // Fall through to lenient UTF-8 if an unrecognized encoding name was passed
+      }
+    }
+    return UTF8_LENIENT_DECODER.decode(input);
+  }
+}
 
 export interface ExecErrorOutput {
   stdout: string;
@@ -11,19 +65,35 @@ export interface ExecErrorOutput {
   message: string;
 }
 
-export function extractExecErrorOutput(err: unknown): ExecErrorOutput {
+function decodeMaybeBuffer(value: unknown, options?: DecodeOutputOptions): string {
+  if (typeof value === "string") return value.trim();
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    return decodeProcessOutput(value, options).trim();
+  }
+  return "";
+}
+
+export function extractExecErrorOutput(
+  err: unknown,
+  options?: DecodeOutputOptions,
+): ExecErrorOutput {
   if (typeof err === "object" && err !== null) {
     const rec = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
-    const stdout = typeof rec.stdout === "string" ? rec.stdout.trim() : "";
-    const stderr = typeof rec.stderr === "string" ? rec.stderr.trim() : "";
+    const stdout = decodeMaybeBuffer(rec.stdout, options);
+    const stderr = decodeMaybeBuffer(rec.stderr, options);
     const message = typeof rec.message === "string" ? rec.message.trim() : String(err);
     return { stdout, stderr, message };
   }
   return { stdout: "", stderr: "", message: String(err) };
 }
 
-export function formatExecError(command: string, args: string[], err: unknown): Error {
-  const { stderr, stdout, message } = extractExecErrorOutput(err);
+export function formatExecError(
+  command: string,
+  args: string[],
+  err: unknown,
+  options?: DecodeOutputOptions,
+): Error {
+  const { stderr, stdout, message } = extractExecErrorOutput(err, options);
   const detail = stderr || stdout;
   const cmdSummary = `${command} ${args.join(" ")}`.trim();
   if (detail) {
@@ -73,13 +143,86 @@ export function needsWindowsShell(
   return platform === "win32" && /\.(?:cmd|bat)$/i.test(command.trim());
 }
 
+export interface ResolvedSpawnInvocation {
+  command: string;
+  args: string[];
+  shell: boolean;
+}
+
+const WINDOWS_DIRECT_NPM_CLI_SCRIPTS: Record<string, string> = {
+  npx: "npx-cli.js",
+  "npx.cmd": "npx-cli.js",
+  npm: "npm-cli.js",
+  "npm.cmd": "npm-cli.js",
+};
+
+/**
+ * Resolves the exact command, argv, and `shell` flag for a managed child process.
+ *
+ * On Windows, `npx` / `npm` prefer invoking the bundled `npx-cli.js` / `npm-cli.js` directly
+ * via `node.exe` (`process.execPath`) whenever present, completely bypassing `cmd.exe` and
+ * `shell: true` (eliminating console flashes, batch quoting hazards, and `^C` broken-pipe spam).
+ * Falls back cleanly to `<cmd>.cmd` with `shell: true` when no bundled CLI JS is found.
+ */
+export function resolveSpawnInvocation(
+  command: string,
+  args: string[],
+  options?: {
+    platform?: NodeJS.Platform;
+    extraWinShims?: Iterable<string>;
+    shell?: boolean;
+    nodeExecutable?: string;
+    env?: NodeJS.ProcessEnv;
+    fileExists?: (filePath: string) => boolean;
+  },
+): ResolvedSpawnInvocation {
+  const platform = options?.platform ?? process.platform;
+  const trimmed = command.trim();
+
+  if (platform === "win32" && options?.shell !== true && trimmed) {
+    const isBareName = !trimmed.includes("/") && !trimmed.includes("\\");
+    const cliFile = isBareName ? WINDOWS_DIRECT_NPM_CLI_SCRIPTS[trimmed.toLowerCase()] : undefined;
+    if (cliFile) {
+      const nodeExe = options?.nodeExecutable ?? process.execPath;
+      const checkExists = options?.fileExists ?? existsSync;
+      const env = options?.env ?? process.env;
+      const winPath = path.win32;
+      const candidates = [
+        winPath.join(winPath.dirname(nodeExe), "node_modules", "npm", "bin", cliFile),
+      ];
+      if (env.APPDATA?.trim()) {
+        candidates.push(
+          winPath.join(env.APPDATA.trim(), "npm", "node_modules", "npm", "bin", cliFile),
+        );
+      }
+      for (const candidate of candidates) {
+        if (checkExists(candidate)) {
+          return {
+            command: nodeExe,
+            args: [candidate, ...args],
+            shell: false,
+          };
+        }
+      }
+    }
+  }
+
+  const resolvedCommand = resolveCommandForPlatform(command, {
+    platform,
+    extraWinShims: options?.extraWinShims,
+  });
+  const useShell = options?.shell ?? needsWindowsShell(resolvedCommand, platform);
+  return { command: resolvedCommand, args, shell: useShell };
+}
+
 export interface SpawnManagedOptions extends SpawnOptions {
   platform?: NodeJS.Platform;
   extraWinShims?: Iterable<string>;
 }
 
 /**
- * Cross-platform `spawn` wrapper that resolves Windows `.cmd` shims, enables `windowsHide: true`,
+ * Cross-platform `spawn` wrapper that resolves Windows `.cmd` shims (preferring direct
+ * `node.exe` execution for `npx`/`npm` to avoid `cmd.exe`), enables `windowsHide: true`,
  * and sets `shell: true` only when invoking `.cmd`/`.bat` wrappers on Windows.
  */
 export function spawnManaged(
@@ -88,12 +231,16 @@ export function spawnManaged(
   options: SpawnManagedOptions = {},
 ): ChildProcess {
   const { platform = process.platform, extraWinShims, ...spawnOpts } = options;
-  const resolvedCommand = resolveCommandForPlatform(command, { platform, extraWinShims });
-  const useShell = spawnOpts.shell ?? needsWindowsShell(resolvedCommand, platform);
-  return spawn(resolvedCommand, args, {
+  const resolved = resolveSpawnInvocation(command, args, {
+    platform,
+    extraWinShims,
+    shell: typeof spawnOpts.shell === "boolean" ? spawnOpts.shell : undefined,
+    env: spawnOpts.env,
+  });
+  return spawn(resolved.command, resolved.args, {
     windowsHide: true,
     ...spawnOpts,
-    ...(useShell ? { shell: useShell } : {}),
+    ...(resolved.shell ? { shell: resolved.shell } : {}),
   });
 }
 
@@ -124,7 +271,8 @@ export type ExecManagedFn = (
 
 /**
  * Cross-platform `execFile` wrapper that resolves Windows `.cmd` shims, hides console windows,
- * captures UTF-8 stdout/stderr, and enriches thrown errors with stderr/stdout details.
+ * decodes stdout/stderr cleanly (UTF-8 with Windows OEM code page fallback), and enriches thrown
+ * errors with decoded stderr/stdout details.
  */
 export async function execManaged(
   command: string,
@@ -133,27 +281,36 @@ export async function execManaged(
   execFn?: ExecManagedFn,
 ): Promise<{ stdout: string; stderr: string }> {
   const platform = options.platform ?? process.platform;
-  const resolvedCommand = resolveCommandForPlatform(command, {
+  const resolved = resolveSpawnInvocation(command, args, {
     platform,
     extraWinShims: options.extraWinShims,
+    shell: options.shell,
+    env: options.env,
   });
-  const useShell = options.shell ?? needsWindowsShell(resolvedCommand, platform);
   const runExec: ExecManagedFn =
     execFn ??
-    ((file, execArgs, execOpts) =>
-      execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" }));
+    (async (file, execArgs, execOpts) => {
+      if (platform === "win32") {
+        const res = await execFileAsync(file, execArgs, { ...execOpts, encoding: "buffer" });
+        return {
+          stdout: decodeProcessOutput(res.stdout, { platform }),
+          stderr: decodeProcessOutput(res.stderr, { platform }),
+        };
+      }
+      return await execFileAsync(file, execArgs, { ...execOpts, encoding: "utf8" });
+    });
 
   try {
-    return await runExec(resolvedCommand, args, {
+    return await runExec(resolved.command, resolved.args, {
       cwd: options.cwd,
       env: options.env,
       timeout: options.timeout,
       maxBuffer: options.maxBuffer,
       signal: options.signal,
       windowsHide: true,
-      ...(useShell ? { shell: true } : {}),
+      ...(resolved.shell ? { shell: true } : {}),
     });
   } catch (err) {
-    throw formatExecError(resolvedCommand, args, err);
+    throw formatExecError(resolved.command, resolved.args, err, { platform });
   }
 }
