@@ -451,7 +451,7 @@ export function BranchPickerPanel({
                         {age && !item.isDefault && !item.dirty && (
                           <span className={styles.refTime}>{age}</span>
                         )}
-                        {isSelected && <Check size={12} color="var(--brand-gold)" />}
+                        {isSelected && <Check size={12} color="var(--accent-interactive)" />}
                       </span>
                     </button>
                   );

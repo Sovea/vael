@@ -362,7 +362,7 @@ export function TaskInspectorDrawer({
                         </span>
                         <span className={ui.row} style={{ gap: 6 }}>
                           {renderToolBadge(tool.id)}
-                          {alreadyOpen && <Check size={12} color="var(--brand-gold)" />}
+                          {alreadyOpen && <Check size={12} color="var(--accent-interactive)" />}
                         </span>
                       </button>
                     );
@@ -678,7 +678,7 @@ export function TaskInspectorDrawer({
                         target="_blank"
                         rel="noreferrer"
                         className={ui.monoChip}
-                        style={{ textDecoration: "none", color: "var(--brand-gold)" }}
+                        style={{ textDecoration: "none", color: "var(--accent-interactive)" }}
                       >
                         {a.pathOrUrl}
                       </a>

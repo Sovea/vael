@@ -424,7 +424,7 @@ export function GeneralView() {
               <div className={styles.serverTopRow}>
                 <div className={styles.serverIdentity}>
                   <div className={styles.versionHeadline}>
-                    <Server size={15} color="var(--brand-gold)" />
+                    <Server size={15} color="var(--accent-interactive)" />
                     <span className={styles.versionPrimary}>
                       {BRAND.name} Server <span className="mono">v{displayVersion}</span>
                     </span>
@@ -572,7 +572,7 @@ export function GeneralView() {
                 <div className={styles.rowTop}>
                   <div className={styles.rowCopy}>
                     <div className={ui.row} style={{ gap: 7 }}>
-                      <KeyRound size={14} color="var(--brand-gold)" />
+                      <KeyRound size={14} color="var(--accent-interactive)" />
                       <strong className={styles.rowTitle}>Hub authentication</strong>
                       <span className={ui.badge} data-tone={hubAuthRequired ? "review" : "closed"}>
                         {hubAuthRequired ? "Token protected" : "Local open"}
@@ -663,7 +663,7 @@ export function GeneralView() {
                 <div className={styles.rowTop}>
                   <div className={styles.rowCopy}>
                     <div className={ui.row} style={{ gap: 7 }}>
-                      <Bell size={14} color="var(--brand-gold)" />
+                      <Bell size={14} color="var(--accent-interactive)" />
                       <strong className={styles.rowTitle}>Background push notifications</strong>
                       {pushStatus?.subscribed && (
                         <span className={ui.badge} data-tone="review">
@@ -741,7 +741,7 @@ export function GeneralView() {
               <div className={styles.row}>
                 <div className={styles.rowCopy}>
                   <div className={ui.row} style={{ gap: 7 }}>
-                    <RefreshCw size={14} color="var(--brand-gold)" />
+                    <RefreshCw size={14} color="var(--accent-interactive)" />
                     <strong className={styles.rowTitle}>
                       Auto-resume interrupted runs on restart
                     </strong>
@@ -776,7 +776,7 @@ export function GeneralView() {
             <div className={styles.ledger}>
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
-                  <GitBranch size={14} color="var(--brand-gold)" />
+                  <GitBranch size={14} color="var(--accent-interactive)" />
                   <strong className={styles.rowTitle}>Default base branch for new worktrees</strong>
                 </div>
                 <div className={styles.optionGridWide}>
@@ -849,7 +849,7 @@ export function GeneralView() {
               {/* Diff Default Expansion */}
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
-                  <FileDiff size={14} color="var(--brand-gold)" />
+                  <FileDiff size={14} color="var(--accent-interactive)" />
                   <strong className={styles.rowTitle}>Diff default file expansion</strong>
                 </div>
                 <div className={styles.optionGrid}>

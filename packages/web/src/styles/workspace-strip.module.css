@@ -82,7 +82,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 650;
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }
 
 .mentionRow {
@@ -174,7 +174,7 @@
 }
 
 .stagedChip[data-custom-base="true"] {
-  border-color: color-mix(in srgb, var(--brand-gold) 48%, var(--border-subtle));
+  border-color: color-mix(in srgb, var(--accent-interactive) 48%, var(--border-subtle));
 }
 
 .stagedChipSlug {
@@ -212,9 +212,9 @@
 }
 
 .stagedChipBranchBtn[data-custom-base="true"] {
-  color: var(--brand-gold);
-  background: var(--status-decision-bg);
-  border-left-color: color-mix(in srgb, var(--brand-gold) 32%, transparent);
+  color: var(--accent-interactive);
+  background: var(--accent-interactive-soft);
+  border-left-color: color-mix(in srgb, var(--accent-interactive) 32%, transparent);
 }
 
 .stagedChipBranchLabel {
@@ -268,8 +268,8 @@
 
 .ghostRepoChip:hover:not(:disabled) {
   border-style: solid;
-  border-color: color-mix(in srgb, var(--brand-gold) 65%, var(--border-strong));
-  background: var(--status-decision-bg);
+  border-color: color-mix(in srgb, var(--accent-interactive) 65%, var(--border-strong));
+  background: var(--accent-interactive-soft);
   color: var(--text-primary);
 }
 
@@ -317,7 +317,7 @@
 }
 
 .mountChip[data-custom-base="true"] {
-  border-color: color-mix(in srgb, var(--brand-gold) 45%, var(--border-subtle));
+  border-color: color-mix(in srgb, var(--accent-interactive) 45%, var(--border-subtle));
 }
 
 .mountBaseTag {
@@ -336,7 +336,7 @@
 }
 
 .mountBaseTag[data-custom-base="true"] {
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }
 
 .mountMetaBlock {
@@ -376,7 +376,7 @@
 }
 
 .mountMetaValCustom {
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }
 
 .mountInlineStatus {
@@ -426,7 +426,7 @@
 
 .repoPickerBranchBtn:hover:not(:disabled) {
   background: var(--bg-surface-hover);
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }
 
 .mountLiveDot {
@@ -442,8 +442,8 @@
   font-weight: 560;
   padding: 1px 5px;
   border-radius: var(--radius-pill);
-  background: var(--status-decision-bg);
-  color: var(--brand-gold);
+  background: var(--accent-interactive-soft);
+  color: var(--accent-interactive);
 }
 
 .stripActionBtn {
@@ -713,7 +713,7 @@
 .subTabBtn[data-active="true"] {
   color: var(--text-primary);
   font-weight: 620;
-  border-bottom-color: var(--brand-gold);
+  border-bottom-color: var(--accent-interactive);
 }
 
 @media (max-width: 768px) {

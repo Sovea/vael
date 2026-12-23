@@ -40,8 +40,8 @@
   padding: 1px 6px;
   border-radius: var(--radius-pill);
   background: var(--status-decision-bg);
-  color: var(--brand-gold);
-  border: 1px solid oklch(from var(--brand-gold) l c h / 0.28);
+  color: var(--accent-interactive);
+  border: 1px solid oklch(from var(--accent-interactive) l c h / 0.28);
   flex-shrink: 0;
 }
 
@@ -260,7 +260,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   flex-shrink: 0;
 }
 
@@ -292,5 +292,5 @@
 
 .tabPinBtn:hover {
   background: var(--bg-surface-hover);
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }

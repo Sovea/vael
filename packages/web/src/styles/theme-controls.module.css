@@ -41,7 +41,7 @@
 }
 
 .specimenCard:focus-visible {
-  outline: 2px solid var(--brand-gold);
+  outline: 2px solid var(--accent-interactive);
   outline-offset: 2px;
 }
 
@@ -192,14 +192,14 @@
   height: 3px;
   width: 42%;
   border-radius: 2px;
-  background: #e5a93c;
+  background: #6b9eff;
 }
 
 .miniBrassLight {
   height: 3px;
   width: 42%;
   border-radius: 2px;
-  background: #c48212;
+  background: #2f6fed;
 }
 
 .specimenMeta {
@@ -229,7 +229,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   flex-shrink: 0;
 }
 

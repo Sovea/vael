@@ -140,7 +140,11 @@ export function TaskFilesPane({
                   <ChevronRight size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                 )}
                 {isExpanded ? (
-                  <FolderOpen size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                  <FolderOpen
+                    size={13}
+                    color="var(--accent-interactive)"
+                    style={{ flexShrink: 0 }}
+                  />
                 ) : (
                   <Folder size={13} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
                 )}

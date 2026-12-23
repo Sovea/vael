@@ -168,7 +168,7 @@ function CoChangeTopologyEdge({
         style={{
           ...style,
           fill: "none",
-          stroke: data?.highlighted ? "var(--brand-gold)" : "var(--border-strong)",
+          stroke: data?.highlighted ? "var(--accent-interactive)" : "var(--border-strong)",
           strokeWidth,
           strokeDasharray: "5 4",
           strokeOpacity: data?.dimmed ? 0.16 : data?.highlighted ? 0.96 : 0.72,
@@ -508,7 +508,7 @@ function TopologyCanvasInner({
                   disabled={Boolean(mountingSlug)}
                   onClick={() => void handleQuickMount(r.slug)}
                 >
-                  <Plus size={11} color="var(--brand-gold)" />
+                  <Plus size={11} color="var(--accent-interactive)" />
                   <span className="mono">{mountingSlug === r.slug ? "Mounting..." : r.slug}</span>
                 </button>
               ))}
@@ -573,7 +573,10 @@ function TopologyCanvasInner({
               )}
 
               {statusFeedback && (
-                <span className={styles.summaryBadge} style={{ color: "var(--brand-gold)" }}>
+                <span
+                  className={styles.summaryBadge}
+                  style={{ color: "var(--accent-interactive)" }}
+                >
                   <Check size={11} /> {statusFeedback}
                 </span>
               )}
@@ -724,7 +727,7 @@ function TopologyCanvasInner({
           <div className={styles.inspectorHeader}>
             <div className={ui.row} style={{ gap: 7, fontSize: 12.5 }}>
               <strong className="mono">{selectedEdge.sourceSlug}</strong>
-              <span className={ui.monoChip} style={{ color: "var(--brand-gold)" }}>
+              <span className={ui.monoChip} style={{ color: "var(--accent-interactive)" }}>
                 {formatCoChangeLabel(selectedEdge.weight)}
               </span>
               <strong className="mono">{selectedEdge.targetSlug}</strong>

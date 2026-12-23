@@ -287,7 +287,7 @@ export function DiffInspectorDrawer({
     >
       <div className={styles.header}>
         <div className={styles.titleGroup}>
-          <FileDiff size={15} color="var(--brand-gold)" />
+          <FileDiff size={15} color="var(--accent-interactive)" />
           <span className={styles.title}>Cross-Repo Diff</span>
           <span className={ui.countPill}>{totalFiles}</span>
           {(totalAdd > 0 || totalDel > 0) && (

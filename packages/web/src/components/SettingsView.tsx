@@ -153,7 +153,9 @@ export function SettingsView({
                     border: 0,
                     background: "transparent",
                     color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    borderBottom: active ? "2px solid var(--brand-gold)" : "2px solid transparent",
+                    borderBottom: active
+                      ? "2px solid var(--accent-interactive)"
+                      : "2px solid transparent",
                     whiteSpace: "nowrap",
                     flexShrink: 0,
                     padding: "8px 12px 10px",

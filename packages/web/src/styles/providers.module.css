@@ -374,7 +374,7 @@
 .progressFill {
   height: 100%;
   border-radius: var(--radius-pill);
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   transition: width 160ms var(--ease-out);
 }
 
@@ -434,7 +434,7 @@
   width: 38%;
   height: 100%;
   border-radius: var(--radius-pill);
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   animation: indeterminateSweep 1.3s ease-in-out infinite;
 }
 
@@ -633,7 +633,7 @@
 }
 
 .orchSegBtn:focus-visible {
-  outline: 1.5px solid var(--brand-gold);
+  outline: 1.5px solid var(--accent-interactive);
   outline-offset: 1px;
 }
 
@@ -805,7 +805,7 @@
 }
 
 .orchPermBtn:focus-visible {
-  outline: 1.5px solid var(--brand-gold);
+  outline: 1.5px solid var(--accent-interactive);
   outline-offset: 1px;
 }
 
@@ -837,7 +837,7 @@
 }
 
 .orchTagChip[data-active="true"] {
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
   color: var(--text-primary);
   background: var(--bg-surface-hover);
 }

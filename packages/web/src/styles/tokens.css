@@ -35,6 +35,8 @@
   --accent-hover: #ffffff;
   --accent-soft: rgba(242, 239, 233, 0.07);
   --accent-fg: #111110;
+  --accent-interactive: #6b9eff;
+  --accent-interactive-soft: rgba(107, 158, 255, 0.14);
   --brand-gold: #e5a93c;
 
   /* Restrained semantic statuses */
@@ -64,12 +66,12 @@
   --ref-cmd-border: rgba(242, 239, 233, 0.13);
 
   /* Clickable workspace file preview references (Markdown links & verified inline refs) */
-  --ref-file-fg: #f3d598;
-  --ref-file-fg-hover: #fbe6bb;
-  --ref-file-glyph: #e5a93c;
-  --ref-file-bg: rgba(229, 169, 60, 0.06);
-  --ref-file-hover: rgba(229, 169, 60, 0.14);
-  --ref-file-underline: rgba(229, 169, 60, 0.48);
+  --ref-file-fg: #93b8ff;
+  --ref-file-fg-hover: #bdd4ff;
+  --ref-file-glyph: #6b9eff;
+  --ref-file-bg: rgba(107, 158, 255, 0.08);
+  --ref-file-hover: rgba(107, 158, 255, 0.16);
+  --ref-file-underline: rgba(107, 158, 255, 0.45);
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--border-hairline);
   --shadow-composer: 0 12px 32px rgba(0, 0, 0, 0.38), 0 0 0 1px var(--border-subtle);
@@ -115,6 +117,8 @@
   --accent-hover: #2d3035;
   --accent-soft: rgba(24, 25, 27, 0.055);
   --accent-fg: #ffffff;
+  --accent-interactive: #2f6fed;
+  --accent-interactive-soft: rgba(47, 111, 237, 0.09);
   --brand-gold: #c48212;
 
   --status-decision: #a46a08;
@@ -142,12 +146,12 @@
   --ref-cmd-bg: rgba(24, 25, 27, 0.055);
   --ref-cmd-border: rgba(24, 25, 27, 0.11);
 
-  --ref-file-fg: #8c5908;
-  --ref-file-fg-hover: #6b4204;
-  --ref-file-glyph: #c48212;
-  --ref-file-bg: rgba(196, 130, 18, 0.06);
-  --ref-file-hover: rgba(196, 130, 18, 0.13);
-  --ref-file-underline: rgba(196, 130, 18, 0.42);
+  --ref-file-fg: #2255c2;
+  --ref-file-fg-hover: #19419a;
+  --ref-file-glyph: #2f6fed;
+  --ref-file-bg: rgba(47, 111, 237, 0.06);
+  --ref-file-hover: rgba(47, 111, 237, 0.13);
+  --ref-file-underline: rgba(47, 111, 237, 0.42);
 
   --shadow-card: 0 1px 2px rgba(24, 25, 27, 0.04), 0 0 0 1px var(--border-subtle);
   --shadow-composer:

@@ -78,7 +78,7 @@ export function VaelSelect({
                     </div>
                     <div className={styles.menuItemRight}>
                       {opt.badge && <span className={styles.menuBadge}>{opt.badge}</span>}
-                      {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                      {isSelected && <Check size={13} color="var(--accent-interactive)" />}
                     </div>
                   </button>
                 );

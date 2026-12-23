@@ -4131,7 +4131,11 @@ export function TaskDetailView({
               aria-label="Copy task link"
               onClick={handleCopyTaskLink}
             >
-              {copiedTaskLink ? <Check size={14} color="var(--brand-gold)" /> : <Link2 size={14} />}
+              {copiedTaskLink ? (
+                <Check size={14} color="var(--accent-interactive)" />
+              ) : (
+                <Link2 size={14} />
+              )}
             </button>
 
             <button

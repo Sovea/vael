@@ -337,7 +337,7 @@
 }
 
 .invitePathPrimary {
-  border-left: 2.5px solid var(--brand-gold);
+  border-left: 2.5px solid var(--accent-interactive);
 }
 
 .inviteTitle {
@@ -427,7 +427,7 @@
 
 .codeInput:focus,
 .codeInput:focus-visible {
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
   background: var(--bg-surface);
 }
 

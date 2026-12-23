@@ -128,7 +128,7 @@
 }
 
 .tickBtn[data-tone="decision"] .tickBar {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   opacity: 0.85;
 }
 
@@ -149,7 +149,7 @@
 }
 
 .tickBtn[data-hovered="true"][data-tone="decision"] .tickBar {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
 }
 
 .tickBtn[data-hovered="true"][data-tone="failed"] .tickBar {

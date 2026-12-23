@@ -156,7 +156,6 @@ export function SplitSash({
         aria-valuemax={valueMax}
         aria-valuenow={valueNow}
         tabIndex={0}
-        title={`${ariaLabel} · Double-click to reset`}
         onPointerDown={handlePointerDown}
         onDoubleClick={(e) => {
           e.preventDefault();

@@ -52,7 +52,7 @@
 
 .fieldTrigger[data-popup-open] {
   background: var(--bg-surface-hover);
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
 }
 
 .pillTrigger[data-popup-open] {

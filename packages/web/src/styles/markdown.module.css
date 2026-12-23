@@ -135,14 +135,14 @@
 }
 
 .markdown :global([data-markdown="blockquote"]) {
-  border-left: 2.5px solid var(--brand-gold);
+  border-left: 2.5px solid var(--accent-interactive);
   padding-left: 12px;
   color: var(--text-secondary);
   margin-inline: 0;
 }
 
 .markdown :global([data-markdown="a"]) {
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -190,12 +190,12 @@
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover) {
   color: var(--ref-file-fg-hover);
   background: var(--ref-file-hover);
-  border-bottom-color: var(--brand-gold);
+  border-bottom-color: var(--accent-interactive);
 }
 
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:focus-visible),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:focus-visible) {
-  outline: 1.5px solid var(--brand-gold);
+  outline: 1.5px solid var(--accent-interactive);
   outline-offset: 2px;
 }
 

@@ -333,7 +333,7 @@
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
 }
 
 .activeFilterRow {
@@ -848,7 +848,7 @@
 .splitSash:hover::after,
 .splitSash:focus-visible::after,
 .splitSash[data-dragging="true"]::after {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   transition: background-color 90ms var(--ease-out) 0ms;
 }
 
@@ -1014,7 +1014,7 @@
   inset: 0 auto 0 0;
   width: 42%;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--brand-gold) 78%, transparent);
+  background: color-mix(in srgb, var(--accent-interactive) 82%, transparent);
   animation: bootstrapSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 

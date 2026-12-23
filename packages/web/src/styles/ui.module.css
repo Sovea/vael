@@ -173,8 +173,8 @@
 }
 
 .optionBtn[data-selected="true"] {
-  border-color: var(--brand-gold);
-  background: var(--status-decision-bg);
+  border-color: var(--accent-interactive);
+  background: var(--accent-interactive-soft);
 }
 
 .input,
@@ -203,7 +203,7 @@
 .textarea:focus-visible,
 .select:focus-visible {
   outline: none;
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
 }
 
 .field {
@@ -301,7 +301,7 @@
 
 .tabTrigger[data-active] {
   color: var(--text-primary);
-  border-bottom-color: var(--brand-gold);
+  border-bottom-color: var(--accent-interactive);
 }
 
 .tabPanel {

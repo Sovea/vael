@@ -39,7 +39,7 @@
 
 .resizeHandle:hover::after,
 .resizeHandle[data-dragging="true"]::after {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
 }
 
 .headerBar {
@@ -233,7 +233,7 @@
 :global([data-theme="dark"]) {
   --vael-term-bg: #111110;
   --vael-term-fg: #e8e4dc;
-  --vael-term-cursor: #e5a93c;
+  --vael-term-cursor: #6b9eff;
   --vael-term-c0: #1b1b19;
   --vael-term-c1: #e06c5b;
   --vael-term-c2: #68b88a;
@@ -256,7 +256,7 @@
 :global([data-theme="light"]) {
   --vael-term-bg: #fafafa;
   --vael-term-fg: #18191b;
-  --vael-term-cursor: #c48212;
+  --vael-term-cursor: #2f6fed;
   --vael-term-c0: #24262b;
   --vael-term-c1: #c23b2b;
   --vael-term-c2: #1e5a43;
@@ -357,8 +357,8 @@
 
   .mobileKeyBtn:active {
     background: var(--bg-surface-hover);
-    border-color: var(--brand-gold);
-    color: var(--brand-gold);
+    border-color: var(--accent-interactive);
+    color: var(--accent-interactive);
   }
 }
 

@@ -293,7 +293,7 @@
 }
 
 .refIconTask {
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
 }
 
 .refText {
@@ -426,7 +426,7 @@
 }
 
 .switchRow[data-checked="true"] .switchTrack {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   border-color: transparent;
 }
 

@@ -1063,7 +1063,7 @@ export function App() {
                             >
                               <span className={layout.filterScopeItemLabel}>
                                 {machineFilterId === null && (
-                                  <Check size={12} color="var(--brand-gold)" />
+                                  <Check size={12} color="var(--accent-interactive)" />
                                 )}
                                 <span>All machines</span>
                               </span>
@@ -1119,7 +1119,7 @@ export function App() {
                           >
                             <span className={layout.filterScopeItemLabel}>
                               {scopeFilter.kind === "all" && (
-                                <Check size={12} color="var(--brand-gold)" />
+                                <Check size={12} color="var(--accent-interactive)" />
                               )}
                               <span>All workspaces</span>
                             </span>
@@ -1137,7 +1137,7 @@ export function App() {
                           >
                             <span className={layout.filterScopeItemLabel}>
                               {scopeFilter.kind === "repoless" && (
-                                <Check size={12} color="var(--brand-gold)" />
+                                <Check size={12} color="var(--accent-interactive)" />
                               )}
                               <span>Repo-less</span>
                             </span>

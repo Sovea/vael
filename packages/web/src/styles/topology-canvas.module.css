@@ -83,7 +83,7 @@
 
 .lensPill[data-active="true"] {
   background: var(--bg-surface-raised);
-  border-color: color-mix(in srgb, var(--brand-gold) 65%, var(--border-strong));
+  border-color: color-mix(in srgb, var(--accent-interactive) 65%, var(--border-strong));
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -172,14 +172,14 @@
 
 .repoNode[data-kind="ghost"]:hover {
   border-style: solid;
-  border-color: color-mix(in srgb, var(--brand-gold) 70%, var(--border-strong));
+  border-color: color-mix(in srgb, var(--accent-interactive) 70%, var(--border-strong));
   background: color-mix(in srgb, var(--bg-surface) 92%, var(--status-decision-bg));
 }
 
 .repoNode[data-selected="true"] {
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
   box-shadow:
-    0 0 0 2px color-mix(in srgb, var(--brand-gold) 18%, transparent),
+    0 0 0 2px color-mix(in srgb, var(--accent-interactive) 18%, transparent),
     var(--shadow-card);
 }
 
@@ -215,7 +215,7 @@
 
 .nodeDot[data-state="ghost"] {
   background: transparent;
-  border: 1.5px dashed var(--brand-gold);
+  border: 1.5px dashed var(--accent-interactive);
 }
 
 .nodeSlug {
@@ -235,9 +235,9 @@
   height: 21px;
   padding: 0 7px;
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--brand-gold) 55%, var(--border-subtle));
+  border: 1px solid color-mix(in srgb, var(--accent-interactive) 55%, var(--border-subtle));
   background: var(--status-decision-bg);
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
   font-size: 10.5px;
   font-weight: 600;
   flex-shrink: 0;
@@ -253,7 +253,7 @@
 }
 
 .nodeMountBtn:hover:not(:disabled) {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   color: var(--vael-iron);
 }
 
@@ -263,7 +263,7 @@
   padding: 1px 6px;
   border-radius: var(--radius-pill);
   background: var(--status-decision-bg);
-  color: var(--brand-gold);
+  color: var(--accent-interactive);
   flex-shrink: 0;
 }
 
@@ -341,8 +341,8 @@
 
 .edgeLabelBtn:hover,
 .edgeLabelBtn[data-highlighted="true"] {
-  border-color: color-mix(in srgb, var(--brand-gold) 72%, var(--border-strong));
-  color: var(--brand-gold);
+  border-color: color-mix(in srgb, var(--accent-interactive) 72%, var(--border-strong));
+  color: var(--accent-interactive);
   background: var(--bg-surface-raised);
 }
 

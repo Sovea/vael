@@ -94,12 +94,12 @@
 }
 
 .signalBar[data-lit="true"] {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   opacity: 1;
 }
 
 .signalBar[data-peak="true"] {
-  box-shadow: 0 0 6px color-mix(in srgb, var(--brand-gold) 55%, transparent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-interactive) 55%, transparent);
 }
 
 /* Thinking Effort Selector (Segmented Control for <= 4 levels, Hairline Slider for 5+) */
@@ -223,7 +223,7 @@
   top: 0;
   bottom: 0;
   border-radius: 999px;
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   transition: width 180ms var(--ease-out);
 }
 
@@ -252,7 +252,7 @@
 }
 
 .tickMark[data-passed="true"] {
-  background: var(--brand-gold);
+  background: var(--accent-interactive);
   opacity: 1;
 }
 
@@ -265,7 +265,7 @@
   height: 14px;
   border-radius: 999px;
   background: var(--bg-surface-raised);
-  border: 1.5px solid var(--brand-gold);
+  border: 1.5px solid var(--accent-interactive);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
   cursor: grab;
   outline: none;
@@ -280,19 +280,19 @@
   transform: scale(1.1);
   box-shadow:
     0 2px 6px rgba(0, 0, 0, 0.36),
-    0 0 0 3px color-mix(in srgb, var(--brand-gold) 18%, transparent);
+    0 0 0 3px color-mix(in srgb, var(--accent-interactive) 18%, transparent);
 }
 
 .sliderThumb:focus-visible,
 .sliderThumb:has(:focus-visible) {
   box-shadow:
     0 0 0 2px var(--bg-surface),
-    0 0 0 3.5px var(--brand-gold);
+    0 0 0 3.5px var(--accent-interactive);
 }
 
 :global([data-theme="light"]) .sliderThumb {
   background: #ffffff;
-  border-color: var(--brand-gold);
+  border-color: var(--accent-interactive);
   box-shadow: 0 1px 3px rgba(24, 25, 27, 0.16);
 }
 
@@ -304,7 +304,7 @@
     box-shadow 100ms var(--ease-out);
   box-shadow:
     0 2px 8px rgba(0, 0, 0, 0.36),
-    0 0 0 4px color-mix(in srgb, var(--brand-gold) 22%, transparent);
+    0 0 0 4px color-mix(in srgb, var(--accent-interactive) 22%, transparent);
 }
 
 .stopLabels {

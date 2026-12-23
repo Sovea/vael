@@ -1683,7 +1683,7 @@ export function ChatComposer({
         {isDraggingFiles && (
           <div className={attStyles.dropScrim} aria-hidden="true">
             <div className={attStyles.dropScrimInner}>
-              <Paperclip size={14} color="var(--brand-gold)" />
+              <Paperclip size={14} color="var(--accent-interactive)" />
               <span>Drop files to attach</span>
             </div>
           </div>
@@ -1751,7 +1751,9 @@ export function ChatComposer({
                                   ) : isDefault ? (
                                     <span className={styles.dispatchStatusMuted}>Default</span>
                                   ) : null}
-                                  {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                                  {isSelected && (
+                                    <Check size={13} color="var(--accent-interactive)" />
+                                  )}
                                 </span>
                               </div>
                               <div className={styles.dispatchOptionMeta}>
@@ -2355,7 +2357,7 @@ export function ChatComposer({
                                   }}
                                 >
                                   <span className={styles.modelRowMain}>
-                                    <Plus size={13} color="var(--brand-gold)" />
+                                    <Plus size={13} color="var(--accent-interactive)" />
                                     <span className={styles.modelRowName}>
                                       Use custom model <span className="mono">{trimmedQuery}</span>
                                     </span>
@@ -2681,7 +2683,7 @@ export function ChatComposer({
                                   </span>
                                   <span className={ws.repoPickerItemSub}>{sug.badgeText}</span>
                                 </span>
-                                <Plus size={12} color="var(--brand-gold)" />
+                                <Plus size={12} color="var(--accent-interactive)" />
                               </button>
                             ))}
                           </>
@@ -2725,7 +2727,9 @@ export function ChatComposer({
                                           )}
                                         </span>
                                       </span>
-                                      {checked && <Check size={13} color="var(--brand-gold)" />}
+                                      {checked && (
+                                        <Check size={13} color="var(--accent-interactive)" />
+                                      )}
                                     </button>
                                   );
                                 })}
@@ -2774,7 +2778,9 @@ export function ChatComposer({
                                         {!checked && (
                                           <span className={ws.repoAvailHint}>Clone remote</span>
                                         )}
-                                        {checked && <Check size={13} color="var(--brand-gold)" />}
+                                        {checked && (
+                                          <Check size={13} color="var(--accent-interactive)" />
+                                        )}
                                       </span>
                                     </button>
                                   );
@@ -2831,7 +2837,9 @@ export function ChatComposer({
                                         </span>
                                         <span className={ws.repoPickerRight}>
                                           <span className={ws.repoAvailHint}>{ownerNodeName}</span>
-                                          {checked && <Check size={13} color="var(--brand-gold)" />}
+                                          {checked && (
+                                            <Check size={13} color="var(--accent-interactive)" />
+                                          )}
                                         </span>
                                       </button>
                                     );
@@ -2864,7 +2872,7 @@ export function ChatComposer({
                                       <span className={ws.repoPickerItemSub}>{r.summary}</span>
                                     )}
                                   </span>
-                                  {checked && <Check size={13} color="var(--brand-gold)" />}
+                                  {checked && <Check size={13} color="var(--accent-interactive)" />}
                                 </button>
                               );
                             })}
