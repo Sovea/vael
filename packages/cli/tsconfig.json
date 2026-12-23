@@ -4,6 +4,11 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../shared" }, { "path": "../node" }, { "path": "../daemon" }],
+  "references": [
+    { "path": "../shared" },
+    { "path": "../node" },
+    { "path": "../daemon" },
+    { "path": "../bot" }
+  ],
   "include": ["src"]
 }

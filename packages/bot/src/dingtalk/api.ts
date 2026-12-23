@@ -1,0 +1,172 @@
+import { BRAND } from "@vael/shared";
+import { z } from "zod";
+import { type Delivery, MediaUnavailable } from "../channel.js";
+import { CARD_TOPIC, type DingTalkOptions, ROBOT_TOPIC } from "./protocol.js";
+
+const base = "https://api.dingtalk.com/v1.0";
+const maxFileBytes = 25 * 1024 * 1024;
+
+class ApiError extends Error {
+  constructor(readonly status: number) {
+    super(`DingTalk request failed (HTTP ${status})`);
+  }
+}
+
+async function post(path: string, body: unknown, token?: string) {
+  const response = await fetch(base + path, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { "x-acs-dingtalk-access-token": token } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new ApiError(response.status);
+  }
+  return response.json();
+}
+
+export class DingTalkApi {
+  private token?: { value: string; expires: number };
+  constructor(private readonly options: DingTalkOptions) {}
+
+  async streamUrl() {
+    const { clientId, clientSecret, cardTemplate } = this.options;
+    const topics = cardTemplate ? [ROBOT_TOPIC, CARD_TOPIC] : [ROBOT_TOPIC];
+    const { endpoint, ticket } = z
+      .object({ endpoint: z.string().url(), ticket: z.string().min(1) })
+      .parse(
+        await post("/gateway/connections/open", {
+          clientId,
+          clientSecret,
+          ua: `${BRAND.cli}-bot/1`,
+          subscriptions: topics.map((topic) => ({ type: "CALLBACK", topic })),
+        }),
+      );
+    const url = new URL(endpoint);
+    if (
+      url.protocol !== "wss:" ||
+      !url.hostname.endsWith(".dingtalk.com") ||
+      url.username ||
+      url.password
+    )
+      throw new Error("Invalid Stream endpoint.");
+    url.searchParams.set("ticket", ticket);
+    return url;
+  }
+
+  private async authorized(path: string, body: unknown) {
+    if (!this.token || this.token.expires <= Date.now()) {
+      const { accessToken, expireIn } = z
+        .object({ accessToken: z.string().min(1), expireIn: z.number().positive() })
+        .parse(
+          await post("/oauth2/accessToken", {
+            appKey: this.options.clientId,
+            appSecret: this.options.clientSecret,
+          }),
+        );
+      this.token = { value: accessToken, expires: Date.now() + Math.max(0, expireIn - 90) * 1000 };
+    }
+    try {
+      return await post(path, body, this.token.value);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) this.token = undefined;
+      throw error;
+    }
+  }
+
+  async send(message: Delivery) {
+    const { staffId, clientId: robotCode, cardTemplate, warn } = this.options;
+    const { action, text } = message;
+    if (cardTemplate && action?.labels.length === 2) {
+      try {
+        const response = await this.authorized("/card/instances/createAndDeliver", {
+          userIdType: 1,
+          cardTemplateId: cardTemplate,
+          outTrackId: `choice-${action.code}`,
+          callbackType: "STREAM",
+          openSpaceId: `dtv1.card//IM_ROBOT.${staffId}`,
+          imRobotOpenSpaceModel: { supportForward: false },
+          imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode },
+          cardData: { cardParamMap: { text, first: action.labels[0], second: action.labels[1] } },
+        });
+        const card = z
+          .object({
+            success: z.boolean(),
+            result: z
+              .object({ deliverResults: z.array(z.object({ success: z.boolean() })).optional() })
+              .optional(),
+          })
+          .parse(response);
+        if (card.success && !card.result?.deliverResults?.some((r) => !r.success)) return;
+      } catch {
+        // The text fallback carries the same expiring code as the buttons.
+      }
+      warn?.("Interactive card unavailable. Sending numbered choices as text.");
+    }
+    const result = z
+      .object({
+        processQueryKey: z.string().min(1),
+        invalidStaffIdList: z.array(z.string()).nullish(),
+        flowControlledStaffIdList: z.array(z.string()).nullish(),
+      })
+      .parse(
+        await this.authorized("/robot/oToMessages/batchSend", {
+          robotCode,
+          userIds: [staffId],
+          msgKey: "sampleText",
+          msgParam: JSON.stringify({ content: text }),
+        }),
+      );
+    if (result.invalidStaffIdList?.length || result.flowControlledStaffIdList?.length)
+      throw new Error("DingTalk rejected the recipient.");
+  }
+
+  async download(reference: string) {
+    let value: unknown;
+    try {
+      value = await this.authorized("/robot/messageFiles/download", {
+        robotCode: this.options.clientId,
+        downloadCode: reference,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && [400, 403, 404, 410].includes(error.status))
+        throw new MediaUnavailable();
+      throw error;
+    }
+    const source = z.object({ downloadUrl: z.string().url() }).safeParse(value);
+    if (!source.success) throw new MediaUnavailable();
+    const url = new URL(source.data.downloadUrl);
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.port ||
+      ![".dingtalk.com", ".aliyuncs.com", ".alicdn.com"].some((s) => url.hostname.endsWith(s))
+    ) {
+      throw new MediaUnavailable();
+    }
+    // Fetch signed media separately. Do not forward the application token.
+    const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30000) });
+    if (!res.ok || !res.body || Number(res.headers.get("content-length")) > maxFileBytes) {
+      await res.body?.cancel();
+      if (res.status >= 500 || res.status === 429) throw new ApiError(res.status);
+      throw new MediaUnavailable();
+    }
+    const chunks: ArrayBuffer[] = [];
+    let size = 0;
+    for await (const chunk of res.body) {
+      size += chunk.byteLength;
+      if (size > maxFileBytes) throw new MediaUnavailable();
+      chunks.push(chunk.slice().buffer);
+    }
+    if (size === 0) throw new MediaUnavailable();
+    return new Blob(chunks, {
+      type: res.headers.get("content-type") ?? "application/octet-stream",
+    });
+  }
+}

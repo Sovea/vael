@@ -1,0 +1,344 @@
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync } from "node:fs";
+import type {
+  IntegrationCommand,
+  IntegrationEvent,
+  IntegrationEventPage,
+  IntegrationPermission,
+} from "@vael/shared";
+import Database from "better-sqlite3";
+import { type Address, type Delivery, digest, type Incoming } from "./channel.js";
+
+export interface Task {
+  number: number;
+  actor: string;
+  title: string;
+  taskId: string | null;
+  turnId: string | null;
+  state: string;
+}
+type Question = Extract<IntegrationEvent, { kind: "decision.requested" }> | IntegrationPermission;
+export interface Pending {
+  id: string;
+  number: number;
+  actor: string;
+  command: string;
+  media: string | null;
+  busy: number;
+  attempts: number;
+}
+export interface Outgoing {
+  id: string;
+  address: string;
+  payload: string;
+  attempts: number;
+}
+
+export class Store {
+  readonly db: Database.Database;
+
+  constructor(
+    path: string,
+    identity: string,
+    private readonly maxTextBytes?: number,
+  ) {
+    if (path !== ":memory:") {
+      const fd = openSync(
+        path,
+        constants.O_CREAT | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+      try {
+        const info = fstatSync(fd);
+        if (!info.isFile() || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) {
+          throw new Error("Use a private gateway database with mode 0600.");
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+    const db = new Database(path);
+    this.db = db;
+    try {
+      // One consumer owns both the local checkpoint and all pending deliveries.
+      db.pragma("locking_mode = EXCLUSIVE");
+      db.pragma("synchronous = FULL");
+      const existing = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .pluck()
+        .all();
+      if (existing.length && !existing.includes("checkpoint")) {
+        throw new Error("Expected a dedicated gateway database.");
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS checkpoint (
+          id INTEGER PRIMARY KEY CHECK(id = 1), identity TEXT NOT NULL, cursor INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS contacts (
+          actor TEXT PRIMARY KEY, address TEXT NOT NULL, focus INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS tasks (
+          number INTEGER PRIMARY KEY, actor TEXT NOT NULL, title TEXT NOT NULL,
+          taskId TEXT UNIQUE, turnId TEXT, state TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS inbox (
+          id TEXT PRIMARY KEY, number INTEGER, actor TEXT NOT NULL, command TEXT, media TEXT,
+          busy INTEGER NOT NULL DEFAULT 0, attempted INTEGER NOT NULL DEFAULT 0,
+          attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS pending ON inbox(number) WHERE command IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS questions (
+          code TEXT PRIMARY KEY, actor TEXT NOT NULL, number INTEGER NOT NULL,
+          kind TEXT NOT NULL, ref TEXT NOT NULL, details TEXT NOT NULL,
+          UNIQUE(actor, kind, ref)
+        );
+        CREATE TABLE IF NOT EXISTS outbox (
+          id TEXT PRIMARY KEY, actor TEXT NOT NULL, number INTEGER, payload TEXT, code TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0, receipt TEXT
+        );
+        CREATE INDEX IF NOT EXISTS outgoing ON outbox(actor, receipt);
+        CREATE INDEX IF NOT EXISTS delivery_due ON outbox(nextTry) WHERE payload IS NOT NULL;
+      `);
+      db.prepare("INSERT OR IGNORE INTO checkpoint VALUES (1,?,0)").run(identity);
+      if (db.prepare("SELECT 1 FROM checkpoint WHERE identity=?").get(identity) === undefined) {
+        throw new Error("This gateway database belongs to another Hub, client or channel.");
+      }
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  get cursor() {
+    return this.db.prepare("SELECT cursor FROM checkpoint").pluck().get() as number;
+  }
+
+  task(actor: string, number: number) {
+    return this.db.prepare("SELECT * FROM tasks WHERE actor=? AND number=?").get(actor, number) as
+      | Task
+      | undefined;
+  }
+
+  out(actor: string, key: string, text: string, number?: number, action?: Delivery["action"]) {
+    const parts = splitText(text, this.maxTextBytes);
+    for (const [index, part] of parts.entries()) {
+      const id = digest(actor, key, String(index));
+      this.db
+        .prepare("INSERT OR IGNORE INTO outbox(id,actor,number,payload,code) VALUES (?,?,?,?,?)")
+        .run(
+          id,
+          actor,
+          number ?? null,
+          JSON.stringify({ id, text: part, action: parts.length === 1 ? action : undefined }),
+          action?.code ?? null,
+        );
+    }
+  }
+
+  queue(id: string, number: number, command: IntegrationCommand, media?: Incoming["media"]) {
+    this.db
+      .prepare("UPDATE inbox SET number=?,command=?,media=? WHERE id=?")
+      .run(number, JSON.stringify(command), media ? JSON.stringify(media) : null, id);
+  }
+
+  clear(id: string) {
+    this.db.prepare("UPDATE inbox SET command=NULL,media=NULL WHERE id=?").run(id);
+  }
+
+  ready(now: number) {
+    // Controls bypass pending prompts. Only the oldest prompt for each idle task can run.
+    return this.db
+      .prepare(`
+        SELECT i.* FROM inbox i JOIN tasks t USING(number)
+        WHERE i.command IS NOT NULL AND i.nextTry <= ? AND (
+          json_extract(i.command, '$.kind') != 'submit' OR (
+            t.turnId IS NULL AND NOT EXISTS (
+              SELECT 1 FROM inbox prev WHERE prev.number = i.number AND prev.rowid < i.rowid
+                AND prev.command IS NOT NULL AND json_extract(prev.command, '$.kind') = 'submit'
+            )
+          )
+        )
+        ORDER BY json_extract(i.command, '$.kind') = 'submit', i.rowid LIMIT 32
+      `)
+      .all(now) as Pending[];
+  }
+
+  // Let later messages through after eight failures so one invalid delivery
+  // cannot indefinitely block decisions or the results of unrelated tasks.
+  nextDelivery(now: number) {
+    return this.db
+      .prepare(`
+      SELECT o.*, c.address FROM outbox o JOIN contacts c USING(actor)
+      WHERE payload IS NOT NULL AND nextTry <= ? AND NOT EXISTS (
+        SELECT 1 FROM outbox old WHERE old.actor = o.actor AND old.rowid < o.rowid
+          AND old.payload IS NOT NULL AND old.attempts < 8
+      )
+      ORDER BY o.rowid LIMIT 1
+    `)
+      .get(now) as Outgoing | undefined;
+  }
+
+  question(actor: string, code: string) {
+    const data = this.db
+      .prepare("SELECT details FROM questions WHERE actor=? AND code=?")
+      .pluck()
+      .get(actor, code);
+    return typeof data === "string" ? (JSON.parse(data) as Question) : undefined;
+  }
+
+  removeQuestion(actor: string, kind: string, ref: string) {
+    this.db
+      .prepare("DELETE FROM questions WHERE actor=? AND kind=? AND ref=?")
+      .run(actor, kind, ref);
+  }
+
+  pendingQuestions(number: number) {
+    const rows = this.db
+      .prepare("SELECT code,details FROM questions WHERE number=?")
+      .all(number) as { code: string; details: string }[];
+    return rows.map(
+      ({ code, details }) =>
+        this.renderQuestion(number, code, JSON.parse(details) as Question).text,
+    );
+  }
+
+  private ask(task: Task, q: Question) {
+    const perm = "permissionId" in q;
+    const kind = perm ? "permission" : "decision";
+    const ref = perm ? q.permissionId : q.decisionId;
+    const code = randomBytes(8).toString("hex");
+    const created = this.db
+      .prepare("INSERT OR IGNORE INTO questions VALUES (?,?,?,?,?,?)")
+      .run(code, q.actorId, task.number, kind, ref, JSON.stringify(q));
+    if (!created.changes) return;
+    const { labels, text } = this.renderQuestion(task.number, code, q);
+    this.out(q.actorId, `question:${code}`, text, task.number, { code, labels });
+  }
+
+  private renderQuestion(number: number, code: string, q: Question) {
+    const perm = "permissionId" in q;
+    const labels = q.options.map((opt) => opt.label + ("kind" in opt ? ` (${opt.kind})` : ""));
+    const lines = [
+      `#${number} ${perm ? `Permission requested for ${q.toolTitle}` : q.title}`,
+      ...labels.map((label, i) => `${i + 1}. ${label}`),
+    ];
+    if (labels.length) lines.push(`/answer ${code} <number>`);
+    if (!perm && q.allowFreeform) lines.push(`/reply ${code} <text>`);
+    if (!labels.length && perm) lines.push("No one-time choice available. Use /stop to cancel.");
+    return { labels, text: lines.join("\n") };
+  }
+
+  private resolve(q: { actorId: string; taskId: string }) {
+    return this.db
+      .prepare("SELECT * FROM tasks WHERE actor=? AND taskId=?")
+      .get(q.actorId, q.taskId) as Task | undefined;
+  }
+
+  // A committed turn may first become visible in the event feed if the response
+  // to submit was lost. Reconcile by request ID before checkpointing later events.
+  admitted(actor: string, id: string, taskId: string, turnId: string) {
+    const number = this.db
+      .prepare(
+        "SELECT number FROM inbox WHERE actor=? AND id=? AND json_extract(command,'$.kind')='submit'",
+      )
+      .pluck()
+      .get(actor, id);
+    if (typeof number !== "number") return;
+    const task = this.task(actor, number);
+    if (!task || (task.taskId !== null && task.taskId !== taskId))
+      throw new Error("Unexpected turn binding.");
+    this.db
+      .prepare("UPDATE tasks SET taskId=?,turnId=?,state='running' WHERE number=?")
+      .run(taskId, turnId, number);
+    this.out(actor, `receipt:${id}`, `#${number} Started · ${task.title}`, number);
+    this.clear(id);
+  }
+
+  private event(event: IntegrationEvent) {
+    if (event.kind === "turn.started") {
+      this.admitted(event.actorId, event.requestId, event.taskId, event.turnId);
+      return;
+    }
+    const task = this.resolve(event);
+    if (!task) return;
+    const actor = event.actorId;
+    switch (event.kind) {
+      case "decision.requested":
+        if (task.turnId === event.turnId) this.ask(task, event);
+        return;
+      case "decision.answered":
+        this.removeQuestion(actor, "decision", event.decisionId);
+        return;
+      default: {
+        this.db
+          .prepare("DELETE FROM questions WHERE number=? AND json_extract(details,'$.turnId')=?")
+          .run(task.number, event.turnId);
+        const state = event.kind.slice(5);
+        this.db
+          .prepare("UPDATE tasks SET state=?,turnId=NULL WHERE number=? AND turnId=?")
+          .run(state, task.number, event.turnId);
+        this.out(
+          actor,
+          `final:${event.turnId}`,
+          `#${task.number} ${task.title} · ${state}\n${event.text}`,
+          task.number,
+        );
+      }
+    }
+  }
+
+  apply(page: IntegrationEventPage) {
+    this.db.transaction(() => {
+      const after = this.cursor;
+      if (page.cursor < after) throw new Error("Integration cursor moved backwards.");
+      for (const event of page.events) {
+        if (event.seq > after) this.event(event);
+      }
+      // Permission requests are live state. A reconnect can invalidate an old button.
+      const keys = new Set(page.permissions.map((p) => digest(p.actorId, p.permissionId, p.runId)));
+      for (const row of this.db
+        .prepare("SELECT code,details FROM questions WHERE kind='permission'")
+        .all() as { code: string; details: string }[]) {
+        const p = JSON.parse(row.details) as IntegrationPermission;
+        if (!keys.has(digest(p.actorId, p.permissionId, p.runId)))
+          this.db.prepare("DELETE FROM questions WHERE code=?").run(row.code);
+      }
+      for (const p of page.permissions) {
+        const task = this.resolve(p);
+        if (task?.turnId === p.turnId) this.ask(task, p);
+      }
+      this.db
+        .prepare(
+          "UPDATE outbox SET payload=NULL WHERE payload IS NOT NULL AND code IS NOT NULL AND code NOT IN (SELECT code FROM questions)",
+        )
+        .run();
+      this.db.prepare("UPDATE checkpoint SET cursor=?").run(page.cursor);
+    })();
+  }
+
+  contact(actor: string, address: Address) {
+    this.db
+      .prepare("INSERT OR IGNORE INTO contacts(actor,address) VALUES (?,?)")
+      .run(actor, JSON.stringify(address));
+  }
+}
+
+// Split before enqueueing so a retry never resends the already delivered prefix.
+function splitText(text: string, limit?: number) {
+  if (!limit || Buffer.byteLength(text) <= limit) return [text];
+  const parts: string[] = [];
+  let chunk = "",
+    used = 0;
+  for (const char of text) {
+    const bytes = Buffer.byteLength(char);
+    if (used + bytes > limit && chunk) {
+      parts.push(chunk);
+      chunk = "";
+      used = 0;
+    }
+    chunk += char;
+    used += bytes;
+  }
+  if (chunk) parts.push(chunk);
+  return parts;
+}

@@ -5,6 +5,7 @@
     { "path": "packages/node" },
     { "path": "packages/mcp" },
     { "path": "packages/daemon" },
+    { "path": "packages/bot" },
     { "path": "packages/cli" }
   ]
 }

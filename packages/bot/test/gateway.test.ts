@@ -1,0 +1,333 @@
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type {
+  IntegrationCommand,
+  IntegrationEvent,
+  IntegrationPermission,
+  IntegrationReceipt,
+} from "@vael/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  type Address,
+  type Channel,
+  type Delivery,
+  Gateway,
+  HubError,
+  hubOrigin,
+  type Incoming,
+  type Integration,
+} from "../src/index.js";
+
+const address = { tenant: "a", sender: "owner", conversation: "dm" };
+
+class StubHub implements Integration {
+  identity = "hub/pilot";
+  events: IntegrationEvent[] = [];
+  permissions: IntegrationPermission[] = [];
+  commands: IntegrationCommand[] = [];
+  upload = vi.fn(async () => "upload");
+  poll = vi.fn(async (after: number) => ({
+    events: this.events.slice(after),
+    cursor: this.events.length,
+    hasMore: false,
+    permissions: this.permissions,
+  }));
+  execute = vi.fn(async (command: IntegrationCommand): Promise<IntegrationReceipt> => {
+    this.commands.push(command);
+    const taskId = command.taskId ?? `task${this.commands.length}`;
+    const turnId = `turn${this.commands.length}`;
+    const runId = `run${this.commands.length}`;
+    if (command.kind === "submit") {
+      this.events.push({
+        kind: "turn.started",
+        seq: this.events.length + 1,
+        actorId: command.actorId,
+        taskId,
+        turnId,
+        runId,
+        requestId: command.requestId,
+      });
+    }
+    return { taskId, turnId, runId, status: command.kind === "submit" ? "accepted" : "answered" };
+  });
+  origin() {
+    const event = this.events[0];
+    if (!event) throw new Error("Expected a started turn");
+    const { actorId, turnId, taskId, runId } = event;
+    return { actorId, turnId, taskId, runId };
+  }
+  finish() {
+    this.events.push({
+      ...this.origin(),
+      seq: this.events.length + 1,
+      kind: "turn.completed",
+      text: "The result",
+    });
+  }
+}
+
+class StubChannel implements Channel {
+  installation = "test";
+  capabilities = { buttons: true, replies: true };
+  deliveries: Delivery[] = [];
+  start = vi.fn(async () => {});
+  stop = vi.fn();
+  send = vi.fn(async (_to: Address, message: Delivery) => {
+    this.deliveries.push(message);
+    return { messageId: `sent${this.deliveries.length}` };
+  });
+  download = vi.fn(async () => new Blob(["data"]));
+}
+
+describe("Standalone gateway", () => {
+  let dir: string, database: string;
+  let hub: StubHub, channel: StubChannel, gateway: Gateway;
+  let seq: number;
+  function send(text: string, fields: Partial<Incoming> = {}) {
+    gateway.accept({ address, messageId: String(++seq), text, ...fields });
+  }
+  function reopen() {
+    gateway.close();
+    gateway = new Gateway({ hub, channel, database });
+  }
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), "gateway-"));
+    database = path.join(dir, "state.sqlite");
+    seq = 0;
+    hub = new StubHub();
+    channel = new StubChannel();
+    gateway = new Gateway({ hub, channel, database });
+  });
+  afterEach(async () => {
+    vi.useRealTimers();
+    gateway.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("persists routing and deduplication before returning to the channel, including a provisional first task", async () => {
+    send("First", { messageId: "one" });
+    send("Queued");
+    send("Withdraw this");
+    send("/withdraw");
+    send("/new Another");
+    reopen();
+    send("Duplicate", { messageId: "one" });
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "First" }, { prompt: "Another" }]);
+    hub.finish();
+    await gateway.tick();
+    reopen();
+    await gateway.tick();
+    expect(hub.commands[2]).toMatchObject({ taskId: "task1", prompt: "Queued" });
+    send("Current");
+    send("/tasks");
+    send("/status");
+    await gateway.tick();
+    expect(channel.deliveries.some((d) => d.text.includes("* #2 Another"))).toBe(true);
+    expect(channel.deliveries.at(-1)?.text).toContain("#2 Another");
+    expect(channel.deliveries.filter((d) => d.text.includes("The result"))).toHaveLength(1);
+    expect(hub.commands).toHaveLength(3);
+    if (process.platform !== "win32") expect((await stat(database)).mode & 0o077).toBe(0);
+  });
+
+  it("resolves trusted replies within the originating conversation and rejects missing or conflicting references", async () => {
+    send("First");
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    send("/new Second");
+    await gateway.tick();
+    send("Wrong", { replyTo: "gone" });
+    send("#2 Ambiguous", { replyTo: "sent2" });
+    send("Foreign", { address: { ...address, sender: "other" }, replyTo: "sent2" });
+    send("#1 Stolen", { address: { ...address, tenant: "other" } });
+    send("Right", { replyTo: "sent2" });
+    await gateway.tick();
+    expect(hub.commands).toHaveLength(3);
+    expect(hub.commands[2]).toMatchObject({ prompt: "Right", taskId: "task1" });
+  });
+
+  it("restores a lost submit response via the request ID and keeps later events deliverable", async () => {
+    const execute = hub.execute.getMockImplementation();
+    if (!execute) throw new Error("Missing mock");
+    hub.execute.mockImplementationOnce(async (cmd) => {
+      await execute(cmd);
+      hub.finish();
+      throw new Error("Lost response");
+    });
+    send("Work", { media: { reference: "ref", name: "note.txt" } });
+    await gateway.tick();
+    reopen();
+    await gateway.tick();
+    expect(hub.upload).toHaveBeenCalledTimes(1);
+    expect(hub.commands).toMatchObject([{ attachmentIds: ["upload"] }]);
+    expect(channel.deliveries.filter((d) => d.text.includes("The result"))).toHaveLength(1);
+  });
+
+  it("serializes a busy target without delaying another task or sending an attachment twice", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    send("First");
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    hub.execute.mockRejectedValueOnce(new HubError(409, true));
+    send("Next", { media: { reference: "ref", name: "note.txt" } });
+    send("/new Other");
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "First" }, { prompt: "Other" }]);
+    vi.setSystemTime(Date.now() + 4000);
+    reopen();
+    await gateway.tick();
+    expect(hub.commands[2]).toMatchObject({
+      prompt: "Next",
+      taskId: "task1",
+      attachmentIds: ["upload"],
+    });
+    expect(hub.upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins actions to their owner and turn, bypasses queued text and invalidates old permissions", async () => {
+    send("First");
+    await gateway.tick();
+    const origin = hub.origin();
+    hub.permissions = [
+      {
+        ...origin,
+        permissionId: "check",
+        toolTitle: "Read",
+        options: [{ id: "once", label: "Allow", kind: "allow_once" }],
+      },
+    ];
+    hub.events.push({
+      ...origin,
+      kind: "decision.requested",
+      seq: 2,
+      decisionId: "dec",
+      title: "Which?",
+      options: [{ id: "a", label: "A" }],
+      allowFreeform: true,
+    });
+    await gateway.tick();
+    const decision = channel.deliveries[1]?.action?.code;
+    const permission = channel.deliveries[2]?.action?.code;
+    if (!permission || !decision) throw new Error("No action codes");
+    send("ok");
+    send(`/answer ${permission} 1`, { address: { ...address, sender: "stranger" } });
+    send(`/answer ${permission} 2`);
+    send("/stop");
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "First" }, { kind: "cancel", turnId: "turn1" }]);
+    hub.permissions = [];
+    await gateway.tick();
+    send("", { action: { code: permission, choice: 1 } });
+    send(`/reply ${decision} My choice`);
+    await gateway.tick();
+    expect(hub.commands.slice(2)).toMatchObject([
+      { kind: "decide", decisionId: "dec", answerText: "My choice" },
+    ]);
+    send(`/answer ${decision} 1`);
+    await gateway.tick();
+    expect(hub.commands).toHaveLength(3);
+  });
+
+  it("recovers an unsent result after restart and refuses to release the outbox on revocation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    send("First");
+    await gateway.tick();
+    channel.send.mockRejectedValueOnce(new Error("offline"));
+    hub.finish();
+    await gateway.tick();
+    reopen();
+    vi.setSystemTime(Date.now() + 2000);
+    hub.poll.mockRejectedValueOnce(new HubError(401));
+    await expect(gateway.tick()).rejects.toThrow("401");
+    expect(channel.deliveries).toHaveLength(1);
+    await gateway.tick();
+    expect(channel.deliveries[1]?.text).toContain("The result");
+  });
+
+  it("checks for withdrawals that arrive between two submissions in the same cycle", async () => {
+    send("First");
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    send("/new Other");
+    send("#1 Withdraw this");
+    const execute = hub.execute.getMockImplementation();
+    if (!execute) throw new Error("Missing mock");
+    hub.execute.mockImplementationOnce(async (cmd) => {
+      send("/use #1");
+      send("/withdraw");
+      return execute(cmd);
+    });
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "First" }, { prompt: "Other" }]);
+  });
+
+  it("retries only the unsent UTF-8 parts of long results", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    Object.assign(channel.capabilities, { maxTextBytes: 32 });
+    reopen();
+    send("First");
+    await gateway.tick();
+    channel.deliveries = [];
+    const sendPart = channel.send.getMockImplementation();
+    if (!sendPart) throw new Error("Missing mock");
+    channel.send
+      .mockImplementationOnce(sendPart)
+      .mockRejectedValueOnce(new Error("Lost connection"));
+    const text = "😀".repeat(25);
+    hub.events.push({ ...hub.origin(), seq: 2, kind: "turn.completed", text });
+    await gateway.tick();
+    expect(channel.deliveries).toHaveLength(1);
+    reopen();
+    vi.setSystemTime(Date.now() + 2000);
+    await gateway.tick();
+    const parts = channel.deliveries.map((d) => d.text);
+    expect(parts.every((part) => Buffer.byteLength(part) <= 32)).toBe(true);
+    expect(parts.join("")).toBe(`#1 First · completed\n${text}`);
+  });
+
+  it("answers only the exact pending one-time permission even after switching tasks", async () => {
+    send("First");
+    await gateway.tick();
+    hub.permissions = [
+      {
+        ...hub.origin(),
+        permissionId: "once",
+        toolTitle: "Read a file",
+        options: [{ id: "deny", kind: "reject_once", label: "Reject" }],
+      },
+    ];
+    await gateway.tick();
+    const code = channel.deliveries.at(-1)?.action?.code;
+    if (!code) throw new Error("Missing action");
+    send("/new Second");
+    send("", { messageId: "card", action: { code, choice: 1 } });
+    send("", { messageId: "card", action: { code, choice: 1 } });
+    hub.permissions = [];
+    await gateway.tick();
+    expect(hub.commands.slice(1)).toMatchObject([
+      {
+        kind: "permission",
+        taskId: "task1",
+        permissionId: "once",
+        runId: "run1",
+        optionId: "deny",
+      },
+      { kind: "submit", prompt: "Second" },
+    ]);
+  });
+
+  it("binds the database to one installation and rejects insecure remote origins", () => {
+    gateway.close();
+    channel.installation = "different";
+    expect(() => new Gateway({ database, hub, channel })).toThrow("another Hub");
+    channel.installation = "test";
+    gateway = new Gateway({ database, hub, channel });
+    expect(() => hubOrigin("http://remote:80")).toThrow("HTTPS");
+    expect(() => hubOrigin("https://user:password@example.com")).toThrow("HTTPS");
+    expect(hubOrigin("http://127.0.0.1:10350/")).toEqual("http://127.0.0.1:10350");
+  });
+});

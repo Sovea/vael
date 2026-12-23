@@ -1,0 +1,212 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { IntegrationCommand } from "@vael/shared";
+import {
+  type Address,
+  type Channel,
+  type Delivery,
+  digest,
+  HubError,
+  type Incoming,
+  type Integration,
+  MediaUnavailable,
+} from "./channel.js";
+import { accept } from "./router.js";
+import { type Pending, Store } from "./store.js";
+
+export interface GatewayOptions {
+  database: string;
+  channel: Channel;
+  hub: Integration;
+  warn?: (message: string) => void;
+}
+
+export class Gateway {
+  private readonly store: Store;
+  private ticking = false;
+  constructor(private readonly options: GatewayOptions) {
+    this.store = new Store(
+      options.database,
+      digest(options.hub.identity, options.channel.installation),
+      options.channel.capabilities.maxTextBytes,
+    );
+  }
+
+  // This synchronous commit is the channel's ACK boundary.
+  accept(message: Incoming) {
+    accept(this.store, this.options.channel.installation, message);
+  }
+
+  private async dispatch(item: Pending) {
+    const { hub, channel } = this.options;
+    const store = this.store;
+    const { db } = store;
+    const task = store.task(item.actor, item.number);
+    if (!task) throw new Error("Unknown task binding.");
+    const command = JSON.parse(item.command) as IntegrationCommand;
+    const announce = (text: string) =>
+      store.out(item.actor, `receipt:${item.id}`, `#${item.number} ${text}`, item.number);
+    // A withdrawal can arrive while another task in the ready batch is in flight.
+    if (
+      !db.prepare("UPDATE inbox SET attempted=1 WHERE id=? AND command IS NOT NULL").run(item.id)
+        .changes
+    )
+      return;
+    try {
+      if (command.kind === "submit") {
+        if (task.taskId) command.taskId = task.taskId;
+        if (item.media) {
+          if (!channel.download) throw new HubError(415);
+          const media = JSON.parse(item.media) as NonNullable<Incoming["media"]>;
+          const file = await channel.download(media.reference);
+          command.attachmentIds = [await hub.upload(item.actor, file, media.name)];
+          db.prepare("UPDATE inbox SET command=?,media=NULL WHERE id=?").run(
+            JSON.stringify(command),
+            item.id,
+          );
+        }
+      }
+      const receipt = await hub.execute(command);
+      db.transaction(() => {
+        if (command.kind === "submit") {
+          store.admitted(item.actor, item.id, receipt.taskId, receipt.turnId);
+          return;
+        }
+        if (command.kind === "decide")
+          store.removeQuestion(item.actor, "decision", command.decisionId);
+        if (command.kind === "permission")
+          store.removeQuestion(item.actor, "permission", command.permissionId);
+        announce(command.kind === "cancel" ? "Cancellation requested." : "Answer recorded.");
+        store.clear(item.id);
+      })();
+    } catch (error) {
+      if (error instanceof HubError && error.status === 401) throw error;
+      // Retry the same request. A turn.started event can settle a lost response.
+      if (
+        !(error instanceof MediaUnavailable) &&
+        (!(error instanceof HubError) ||
+          error.status === 429 ||
+          error.status >= 500 ||
+          error.status === 408)
+      ) {
+        db.prepare("UPDATE inbox SET attempts=attempts+1,nextTry=? WHERE id=?").run(
+          Date.now() + 1000 * 2 ** Math.min(6, item.attempts),
+          item.id,
+        );
+        if (item.attempts === 0)
+          store.out(
+            item.actor,
+            `retry:${item.id}`,
+            `#${item.number} Waiting for confirmation. Retrying automatically.`,
+            item.number,
+          );
+        this.options.warn?.("Command delivery failed. Retrying the same request.");
+        return;
+      }
+      db.transaction(() => {
+        if (
+          error instanceof HubError &&
+          error.status === 409 &&
+          command.kind === "submit" &&
+          task.taskId &&
+          error.busy
+        ) {
+          db.prepare("UPDATE inbox SET busy=1,attempted=0,nextTry=? WHERE id=?").run(
+            Date.now() + 3000,
+            item.id,
+          );
+          if (!item.busy)
+            store.out(
+              item.actor,
+              item.id,
+              `#${item.number} Queued until the task is idle.`,
+              item.number,
+            );
+          return;
+        }
+        if (!task.taskId) {
+          db.prepare("UPDATE tasks SET state='rejected' WHERE number=?").run(item.number);
+          db.prepare("UPDATE inbox SET command=NULL,media=NULL WHERE number=?").run(item.number);
+          announce(
+            "Could not start. Check the integration grant, node and attachments. Use /new to try again.",
+          );
+        } else {
+          announce(
+            command.kind === "submit"
+              ? "Could not submit this message. Check the task and attachments."
+              : "This action is no longer available.",
+          );
+        }
+        store.clear(item.id);
+      })();
+    }
+  }
+
+  private async deliver() {
+    const { channel, warn } = this.options;
+    const { db } = this.store;
+    for (let i = 0; i < 16; i++) {
+      const delivery = this.store.nextDelivery(Date.now());
+      if (!delivery) break;
+      const message = JSON.parse(delivery.payload) as Delivery;
+      if (!channel.capabilities.buttons) delete message.action;
+      try {
+        const receipt = await channel.send(JSON.parse(delivery.address) as Address, message);
+        db.prepare("UPDATE outbox SET payload=NULL,receipt=? WHERE id=?").run(
+          channel.capabilities.replies ? (receipt.messageId ?? null) : null,
+          delivery.id,
+        );
+      } catch {
+        const retryIn = 1000 * 2 ** Math.min(8, delivery.attempts);
+        db.prepare("UPDATE outbox SET attempts=attempts+1,nextTry=? WHERE id=?").run(
+          Date.now() + retryIn,
+          delivery.id,
+        );
+        warn?.("Channel delivery failed. Retrying from the durable outbox.");
+      }
+    }
+  }
+
+  async tick() {
+    if (this.ticking) throw new Error("A gateway cycle is already running.");
+    this.ticking = true;
+    try {
+      for (const item of this.store.ready(Date.now())) await this.dispatch(item);
+      // Poll also validates revocation before releasing any stored replies.
+      for (let n = 0; n < 8; n++) {
+        const page = await this.options.hub.poll(this.store.cursor);
+        this.store.apply(page);
+        if (!page.hasMore) break;
+      }
+      await this.deliver();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  async run(signal: AbortSignal) {
+    const { channel, warn } = this.options;
+    try {
+      await channel.start((message) => this.accept(message));
+      let failures = 0;
+      while (!signal.aborted) {
+        try {
+          await this.tick();
+          failures = 0;
+        } catch (error) {
+          if (error instanceof HubError && (error.status === 401 || error.status === 403))
+            throw error;
+          failures++;
+          warn?.("Gateway cycle failed. Retrying without discarding pending messages.");
+        }
+        await sleep(Math.min(30000, 1000 * 2 ** failures), undefined, { signal }).catch(() => {});
+      }
+    } finally {
+      channel.stop();
+      this.close();
+    }
+  }
+
+  close() {
+    this.store.db.close();
+  }
+}

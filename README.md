@@ -40,6 +40,7 @@ It starts `vael-node` in the background and prints a machine URL, a one-time pai
 
 ## Core Capabilities
 
+- **[Bot gateway](docs/bot.md)** lets a private DingTalk conversation or a local terminal start and follow tasks, answer decisions and receive results with scoped credentials.
 - **Task-First & Repo-Less Launch**: Start a task from plain intent and mount repositories on demand into isolated Git worktrees with per-repo locks and port slots.
 - **Multi-Repo Context & Skills**: Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and skills across mounted repos, projecting collision-free `<repo>--<skill>` symlinks.
 - **46+ ACP Agents**: Integrates coding agents (`claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, etc.) via `@agentclientprotocol/sdk` and the Official ACP Registry.
@@ -57,7 +58,8 @@ packages/
 ├── node/     # Worktree engine, workspace projection, ACP runner, node server/client
 ├── mcp/      # vael-mcp stdio bridge for agent orchestration tools
 ├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP + WS)
-├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent)
+├── bot/      # Standalone gateway, durable message queues, mock and DingTalk adapters
+├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent, bot)
 └── web/      # React 19 + Vite Mission Control UI
 ```
 

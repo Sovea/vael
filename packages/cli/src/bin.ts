@@ -66,6 +66,7 @@ import {
 } from "@vael/shared";
 import { Command } from "commander";
 import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
+import { registerBotCommands } from "./bot.js";
 import { VaelHttpClient } from "./client.js";
 import {
   assertPostRestartHealth,
@@ -370,6 +371,8 @@ function createProgram(): Command {
       humanFormatter();
     }
   };
+
+  registerBotCommands(program, getClient, printOutput);
 
   // --- daemon ---
   const daemonCmd = program

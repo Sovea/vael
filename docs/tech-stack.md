@@ -17,7 +17,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 ## ADR-002: Persistence & Transactional Guarantees
 
-- **Decision**: **SQLite (`better-sqlite3` in WAL mode) + Drizzle ORM + explicit numbered SQL migrations** exclusively on the Control Plane (`vaeld`). Execution nodes (`vael-node`) do not depend on SQLite.
+- **Decision**: **SQLite (`better-sqlite3` in WAL mode) + Drizzle ORM + explicit numbered SQL migrations** on the Control Plane (`vaeld`). Execution nodes (`vael-node`) do not depend on SQLite. A standalone bot gateway uses its own private SQLite file for routing and message delivery. It accesses all control-plane state through HTTP.
 - **Invariants**:
   1. Always enable `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;`, and `PRAGMA busy_timeout = 5000;`.
   2. Business state mutations, `events(seq)` insertions, and `outbox_commands` dispatches MUST commit inside the same synchronous SQLite transaction.
@@ -63,7 +63,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
   - **Diff & Streaming Markdown (Zero Tailwind)**: **`@pierre/diffs`** for the collapsible multi-repo Git Diff Inspector (virtualized, Unified/Split, Shiki highlighting) and **`@pierre/words`** (WASM incremental parser with native CJK support, isolated behind `<MarkdownView>`), sharing `@pierre/highlights`.
   - **State Management**: **Zustand** store consuming `/ws/client` monotonic event streams with fine-grained subscriptions.
   - **No Native Shell**: The UI ships as an installable PWA. OS integration uses standard Web platform APIs only: the Badging API for attention counts, browser notifications, and Service Worker Web Push. (An earlier thin Electron shell was removed: it was never packaged and duplicated what the PWA already provides.)
-  - **Notifications & Extensibility**: Core notifications stay strictly client-native (browser + Web Push). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
+  - **Notifications & Extensibility**: Browser notifications use Web Push. The [bot gateway](bot.md) runs in a separate process and polls the scoped Integration API for turn events and permissions. Platform SDKs and credentials stay in channel adapters.
   - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers and mobile devices over Tailscale share one exact UI codebase.
 
 ---

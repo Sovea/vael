@@ -8,7 +8,7 @@ import { build as rolldownBuild } from "rolldown";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(repoRoot, "dist-pkg");
 
-const INTERNAL_PACKAGES = ["shared", "node", "mcp", "daemon", "cli"];
+const INTERNAL_PACKAGES = ["shared", "node", "mcp", "daemon", "bot", "cli"];
 const NODE_BUILTINS = new Set(builtinModules);
 
 function readJson(filePath) {
@@ -141,6 +141,7 @@ async function main() {
   if (existsSync(readmePath)) {
     cpSync(readmePath, path.join(outDir, "README.md"));
   }
+  cpSync(path.join(repoRoot, "docs/bot.md"), path.join(outDir, "docs/bot.md"));
 
   const outPkg = {
     name: pkgName,
@@ -149,7 +150,7 @@ async function main() {
     type: "module",
     engines: rootPkg.engines ?? { node: ">=22.0.0" },
     bin: binManifest,
-    files: ["bin", "brand.json", "dist", "web", "README.md"],
+    files: ["bin", "brand.json", "dist", "web", "docs/bot.md", "README.md"],
     dependencies: Object.fromEntries(
       Object.entries(mergedDeps).sort(([a], [b]) => a.localeCompare(b)),
     ),

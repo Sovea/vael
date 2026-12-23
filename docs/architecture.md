@@ -46,7 +46,7 @@ Every Orchestrator change is checked against these principles:
 - No built-in test runner, E2E framework, or heavyweight code-review engine (only a lightweight `artifacts` evidence slot).
 - No static multi-stage YAML workflow editor or rigid gate DSL.
 - No vector database or embedding index (SQLite metadata + keyword search is instant and transparent for tens to hundreds of repositories).
-- No built-in IM integrations (Telegram, Slack, Feishu, etc.) inside `vaeld` core; non-core integrations belong in future out-of-process Event/RPC plugins subscribing to `/ws/client`.
+- IM adapters live in the separate [bot gateway](bot.md). The gateway uses a scoped, versioned HTTP contract at `/api/integrations/v1` and owns channel delivery independently of the Web client.
 - No full IDE file-tree editor or full-featured multi-pane terminal multiplexer (Vael provides a cross-repo Diff Inspector and an integrated per-worktree terminal).
 - No full Actor P2P Mailbox routing engine in v1 (start with a clean RPC spawn tree while reserving `runs.alias` for purely additive v2 mailbox evolution).
 
@@ -306,7 +306,7 @@ The bridge exposes the following tools, registered in `packages/mcp/src/server.t
   - **Unified Right Inspector Drawer**: Collapsible right-hand inspector housing the Cross-Repo Git Diff viewer (`@pierre/diffs`), Workspace panel (mounted worktrees, discovered `AGENTS.md`/`CLAUDE.md` & projected `<repo>--<skill>` entries, port leases, integrated terminal), and Activity panel (artifacts & event log).
 - **Client-First Notifications** (standard Web platform APIs, no native shell):
   1. **App Badge**: The installed PWA badges the number of tasks needing a decision plus pending tool approvals (Badging API) without stealing focus.
-  2. **High-Signal Client Notifications**: Fires only on `decision.requested` and `run.failed`, as browser notifications or Service Worker Web Push; clicking a push notification focuses the exact task. External IM notifications stay outside core for future out-of-process plugins.
+  2. **High-Signal Client Notifications**: Fires only on `decision.requested` and `run.failed`, as browser notifications or Service Worker Web Push; clicking a push notification focuses the exact task. The separate bot gateway consumes scoped turn events and live permission snapshots.
 
 ---
 

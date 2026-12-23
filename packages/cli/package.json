@@ -13,6 +13,7 @@
     }
   },
   "dependencies": {
+    "@vael/bot": "workspace:*",
     "@vael/daemon": "workspace:*",
     "@vael/node": "workspace:*",
     "@vael/shared": "workspace:*",
