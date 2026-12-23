@@ -8,6 +8,8 @@ export function DraftTaskView() {
   const selectTask = useVaelStore((s) => s.selectTask);
   const draftSeedRepos = useVaelStore((s) => s.draftSeedRepos);
   const consumeDraftSeedRepos = useVaelStore((s) => s.consumeDraftSeedRepos);
+  const draftSeedNodeId = useVaelStore((s) => s.draftSeedNodeId);
+  const consumeDraftSeedNodeId = useVaelStore((s) => s.consumeDraftSeedNodeId);
   const draftSeedPrompt = useVaelStore((s) => s.draftSeedPrompt);
   const consumeDraftSeedPrompt = useVaelStore((s) => s.consumeDraftSeedPrompt);
 
@@ -47,6 +49,8 @@ export function DraftTaskView() {
           onPrefillConsumed={consumeDraftSeedPrompt}
           prefillRepos={draftSeedRepos}
           onPrefillReposConsumed={consumeDraftSeedRepos}
+          prefillNodeId={draftSeedNodeId}
+          onPrefillNodeConsumed={consumeDraftSeedNodeId}
           onSubmit={handleStartTask}
         />
       </div>

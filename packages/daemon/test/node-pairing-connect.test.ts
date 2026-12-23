@@ -1,6 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   LocalInProcessNode,
   MockProviderAdapter,
@@ -11,6 +13,21 @@ import type { ExchangeHubPairingCodeResult, HubPairingCodeRecord, NodeRecord } f
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
+
+const execFileAsync = promisify(execFile);
+
+async function initTempGitRepo(dir: string, remoteUrl?: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await execFileAsync("git", ["init", "-b", "main"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.email", "test@vael.dev"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.name", "Vael Test"], { cwd: dir });
+  await writeFile(path.join(dir, "README.md"), "# demo\n", "utf8");
+  await execFileAsync("git", ["add", "."], { cwd: dir });
+  await execFileAsync("git", ["commit", "-m", "init"], { cwd: dir });
+  if (remoteUrl) {
+    await execFileAsync("git", ["remote", "add", "origin", remoteUrl], { cwd: dir });
+  }
+}
 
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
@@ -332,5 +349,75 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
     });
     await expect(revokedClient.connect()).rejects.toThrow(/401|Authentication failed/);
     await revokedClient.disconnect();
+  });
+
+  it("mounts remote-backed repos on the task's preferredNodeId instead of drifting to another node's local checkout", async () => {
+    const bareOrigin = path.join(tmpRoot, "origin.git");
+    await mkdir(bareOrigin, { recursive: true });
+    await execFileAsync("git", ["init", "--bare", "-b", "main"], { cwd: bareOrigin });
+
+    const localCheckout = path.join(tmpRoot, "shared-service");
+    await initTempGitRepo(localCheckout, bareOrigin);
+    await execFileAsync("git", ["push", "-u", "origin", "main"], { cwd: localCheckout });
+
+    const localOnlyDir = path.join(tmpRoot, "local-only-app");
+    await initTempGitRepo(localOnlyDir);
+
+    nodeServer = new VaelNodeServer({
+      nodeId: "node_gpu_target",
+      name: "gpu-target",
+      dataDir: remoteDataDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableMockAgent: true,
+    });
+    const nodeBound = await nodeServer.start();
+    const pairCode = nodeServer.issuePairingCode();
+
+    const localNode = new LocalInProcessNode({
+      dataDir: hubDataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    cp = new VaelControlPlane({
+      dataDir: hubDataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+    });
+    server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const hubBound = await server.start();
+
+    const connectRes = await fetch(`${hubBound.url}/api/nodes/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: nodeBound.advertiseUrl,
+        pairingCode: pairCode.code,
+      }),
+    });
+    expect(connectRes.status).toBe(201);
+    await waitUntil(() => cp?.getNode("node_gpu_target").status === "online");
+
+    // Register both repos on node_local (one has a remoteUrl, one is local-only)
+    await cp.registerLocalOrRemoteRepo({ localPath: localCheckout, nodeId: "node_local" });
+    await cp.registerLocalOrRemoteRepo({ localPath: localOnlyDir, nodeId: "node_local" });
+
+    // Task explicitly targeting node_gpu_target should mount remote-backed repo on node_gpu_target via bare_pool
+    const gpuTask = await cp.createTask({
+      title: "Run on GPU box",
+      preferredNodeId: "node_gpu_target",
+      autoStart: false,
+    });
+    const remoteMount = await cp.mountTaskRepo(gpuTask.id, {
+      repoRef: "shared-service",
+      fetchRemote: false,
+    });
+    expect(remoteMount.nodeId).toBe("node_gpu_target");
+
+    // Local-only repo with no remoteUrl still falls back to its local owner node cleanly
+    const fallbackMount = await cp.mountTaskRepo(gpuTask.id, {
+      repoRef: "local-only-app",
+      fetchRemote: false,
+    });
+    expect(fallbackMount.nodeId).toBe("node_local");
   });
 });

@@ -486,11 +486,18 @@ export class TaskService extends ControlPlaneService {
       const localLocations = repo.locations.filter(
         (l) => l.sourceMode === "local" && l.localPath && this.ctx.executors.has(l.nodeId),
       );
-      const localLoc =
-        localLocations.find((l) => l.nodeId === task.preferredNodeId) ?? localLocations[0];
-      const targetNodeId = this.services.nodes.resolveTargetNodeId(
-        input.nodeId ?? localLoc?.nodeId ?? task.preferredNodeId,
+      const preferredLocalLoc = task.preferredNodeId
+        ? localLocations.find((l) => l.nodeId === task.preferredNodeId)
+        : undefined;
+      const preferredCanUseBarePool = Boolean(
+        task.preferredNodeId && this.ctx.executors.has(task.preferredNodeId) && repo.remoteUrl,
       );
+      const inferredNodeId =
+        preferredLocalLoc?.nodeId ??
+        (preferredCanUseBarePool ? task.preferredNodeId : undefined) ??
+        localLocations[0]?.nodeId ??
+        task.preferredNodeId;
+      const targetNodeId = this.services.nodes.resolveTargetNodeId(input.nodeId ?? inferredNodeId);
       const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
 
       const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);

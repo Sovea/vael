@@ -322,6 +322,15 @@
   padding: 0 2px;
 }
 
+.activeFilterChips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
 .activeFilterChip {
   display: inline-flex;
   align-items: center;
@@ -334,6 +343,31 @@
   border: 1px solid var(--border-subtle);
   font-size: 11px;
   color: var(--text-primary);
+}
+
+.machineBeaconSm {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--status-closed);
+}
+
+.machineBeaconSm[data-state="online"] {
+  background: var(--status-review);
+}
+
+.machineBeaconSm[data-state="draining"] {
+  background: var(--brand-gold);
+}
+
+.machineBeaconSm[data-state="error"] {
+  background: var(--status-failed);
+}
+
+.machineBeaconSm[data-state="offline"] {
+  background: transparent;
+  border: 1.5px solid var(--text-muted);
 }
 
 .activeFilterLabel {
@@ -358,8 +392,8 @@
 }
 
 .filterPopup {
-  width: 244px;
-  max-height: min(440px, 72vh);
+  width: 256px;
+  max-height: min(480px, 76vh);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -387,6 +421,10 @@
   border-radius: var(--radius-sm);
   background: var(--bg-canvas);
   border: 1px solid var(--border-hairline);
+}
+
+.segmentedGroup[data-cols="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .segmentedBtn {
@@ -611,13 +649,28 @@
 .taskRowMeta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding-left: 14px;
   font-size: 11.5px;
   color: var(--text-muted);
+  min-width: 0;
+}
+
+.taskRowMetaClip {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.taskRowMachine {
+  color: var(--text-muted);
+  opacity: 0.88;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
 }
 
 .taskDot {

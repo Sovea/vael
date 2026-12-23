@@ -30,6 +30,7 @@ import {
   setSavedAuthToken,
   vaelApi,
 } from "../api/client.js";
+import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   isWebPushSubscribedInSession,
   syncBrowserAppBadge,
@@ -56,7 +57,7 @@ export type NavSection =
 
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
-export type SidebarGroupBy = "status" | "repo";
+export type SidebarGroupBy = "status" | "repo" | "machine";
 export type TerminalDockMode = "right" | "bottom";
 
 export interface UiPreferences {
@@ -160,7 +161,9 @@ function loadUiPreferences(): UiPreferences {
           ? parsed.diffDefaultStyle
           : defaults.diffDefaultStyle,
       sidebarGroupBy:
-        parsed.sidebarGroupBy === "repo" || parsed.sidebarGroupBy === "status"
+        parsed.sidebarGroupBy === "repo" ||
+        parsed.sidebarGroupBy === "status" ||
+        parsed.sidebarGroupBy === "machine"
           ? parsed.sidebarGroupBy
           : defaults.sidebarGroupBy,
       sidebarCollapsed:
@@ -504,6 +507,7 @@ interface VaelStoreState {
   selectedTaskId: string | null;
   draftMode: boolean;
   draftSeedRepos: string[];
+  draftSeedNodeId: string | null;
   draftSeedPrompt: string | null;
   selectedProviderNodeId: string | null;
   uiPreferences: UiPreferences;
@@ -515,6 +519,8 @@ interface VaelStoreState {
   settings: GlobalSettings;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
+  agentsByNode: Record<string, AgentCatalogEntry[]>;
+  loadingAgentsByNode: Record<string, boolean>;
   profiles: AgentProfile[];
   probeResults: Record<string, AgentProbeResult>;
   agentProgress: Record<string, AgentSetupProgress>;
@@ -550,18 +556,23 @@ interface VaelStoreState {
   setActiveInspectorTab: (tabId: string | null) => void;
   resetInspectorTabs: () => void;
   setNav: (nav: NavSection) => void;
-  openSettings: (tab?: SettingsTab) => void;
+  openSettings: (tab?: SettingsTab, options?: { providerNodeId?: string | null }) => void;
   selectTask: (
     taskId: string | null,
     options?: { runId?: string | null; replace?: boolean },
   ) => void;
   clearTargetRunId: () => void;
   syncFromBrowserLocation: () => void;
-  openNewTaskDraft: () => void;
+  openNewTaskDraft: (options?: { repos?: string[]; nodeId?: string | null }) => void;
   openNewTaskDraftWithRepos: (repoSlugs: string[]) => void;
   consumeDraftSeedRepos: () => void;
+  consumeDraftSeedNodeId: () => void;
   consumeDraftSeedPrompt: () => void;
   setSelectedProviderNodeId: (nodeId: string | null) => Promise<void>;
+  loadAgentsForNode: (
+    nodeId: string,
+    options?: { force?: boolean; refreshRegistry?: boolean },
+  ) => Promise<AgentCatalogEntry[]>;
   clearError: () => void;
 
   bootstrap: () => Promise<void>;
@@ -663,6 +674,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
+  draftSeedNodeId: null,
   draftSeedPrompt: initialSharedPrompt,
   selectedProviderNodeId: null,
   uiPreferences: initialUiPreferences,
@@ -682,6 +694,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
   nodes: [],
   agents: [],
+  agentsByNode: {},
+  loadingAgentsByNode: {},
   profiles: [],
   probeResults: {},
   agentProgress: {},
@@ -861,13 +875,22 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
-  openSettings(tab = "providers") {
+  openSettings(tab = "providers", options) {
     syncRoute({
       nav: "settings",
       settingsTab: tab,
       selectedTaskId: get().selectedTaskId,
       draftMode: false,
     });
+    if (tab === "providers" && options && options.providerNodeId !== undefined) {
+      set({
+        nav: "settings",
+        settingsTab: tab,
+        selectedProviderNodeId: options.providerNodeId,
+      });
+      void get().refreshAgents(false, options.providerNodeId ?? undefined);
+      return;
+    }
     set({ nav: "settings", settingsTab: tab });
   },
 
@@ -918,7 +941,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
-  openNewTaskDraft() {
+  openNewTaskDraft(options) {
     syncRoute({
       nav: "tasks",
       settingsTab: get().settingsTab,
@@ -929,26 +952,21 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       nav: "tasks",
       selectedTaskId: null,
       draftMode: true,
+      ...(options?.repos ? { draftSeedRepos: options.repos } : {}),
+      ...(options?.nodeId !== undefined ? { draftSeedNodeId: options.nodeId } : {}),
     });
   },
 
   openNewTaskDraftWithRepos(repoSlugs) {
-    syncRoute({
-      nav: "tasks",
-      settingsTab: get().settingsTab,
-      selectedTaskId: null,
-      draftMode: true,
-    });
-    set({
-      nav: "tasks",
-      selectedTaskId: null,
-      draftMode: true,
-      draftSeedRepos: repoSlugs,
-    });
+    get().openNewTaskDraft({ repos: repoSlugs });
   },
 
   consumeDraftSeedRepos() {
     set({ draftSeedRepos: [] });
+  },
+
+  consumeDraftSeedNodeId() {
+    set({ draftSeedNodeId: null });
   },
 
   consumeDraftSeedPrompt() {
@@ -958,6 +976,42 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async setSelectedProviderNodeId(nodeId) {
     set({ selectedProviderNodeId: nodeId });
     await get().refreshAgents(false, nodeId ?? undefined);
+  },
+
+  async loadAgentsForNode(nodeId, options) {
+    const existing = get().agentsByNode[nodeId];
+    if (existing && !options?.force && !options?.refreshRegistry) {
+      return existing;
+    }
+    const targetNode = get().nodes.find((n) => n.id === nodeId);
+    if (targetNode && targetNode.status !== "online") {
+      return existing ?? [];
+    }
+    set((s) => ({
+      loadingAgentsByNode: { ...s.loadingAgentsByNode, [nodeId]: true },
+    }));
+    try {
+      const { agents } = await vaelApi.listAgents(Boolean(options?.refreshRegistry), nodeId);
+      set((s) => {
+        const nextByNode = { ...s.agentsByNode, [nodeId]: agents };
+        const nextLoading = { ...s.loadingAgentsByNode };
+        delete nextLoading[nodeId];
+        const activeProviderNode = s.selectedProviderNodeId ?? resolveDefaultOnlineNodeId(s.nodes);
+        return {
+          agentsByNode: nextByNode,
+          loadingAgentsByNode: nextLoading,
+          ...(activeProviderNode === nodeId ? { agents } : {}),
+        };
+      });
+      return agents;
+    } catch {
+      set((s) => {
+        const nextLoading = { ...s.loadingAgentsByNode };
+        delete nextLoading[nodeId];
+        return { loadingAgentsByNode: nextLoading };
+      });
+      return get().agentsByNode[nodeId] ?? [];
+    }
   },
 
   clearError() {
@@ -1099,9 +1153,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         "replace",
       );
 
+      const defaultOnlineNodeId = resolveDefaultOnlineNodeId(nodesRes.nodes);
+      const initialAgentsByNode: Record<string, AgentCatalogEntry[]> = defaultOnlineNodeId
+        ? { [defaultOnlineNodeId]: agentsRes.agents }
+        : {};
+
       set({
         tasks: mergedTasks,
         agents: agentsRes.agents,
+        agentsByNode: initialAgentsByNode,
         nodes: nodesRes.nodes,
         selectedTaskId: nextSelected,
         draftMode: nextDraftMode,
@@ -1111,6 +1171,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         errorBanner: null,
       });
       syncAppBadge(mergedTasks, get().pendingPermissions.length);
+
+      // Silently hydrate per-node agent catalogs for other online machines so Draft switching is instant
+      for (const n of nodesRes.nodes) {
+        if (n.status === "online" && n.id !== defaultOnlineNodeId) {
+          void get().loadAgentsForNode(n.id);
+        }
+      }
 
       // Load active task detail if not already preloaded in critical batch, plus active task events
       if (nextSelected) {
@@ -1501,7 +1568,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   async refreshAgents(forceRegistryRefresh = false, nodeId?: string) {
     const targetNode = nodeId ?? get().selectedProviderNodeId ?? undefined;
     const { agents } = await vaelApi.listAgents(forceRegistryRefresh, targetNode);
-    set({ agents });
+    const cacheNodeId = targetNode ?? resolveDefaultOnlineNodeId(get().nodes);
+    set((s) => ({
+      agents,
+      ...(cacheNodeId ? { agentsByNode: { ...s.agentsByNode, [cacheNodeId]: agents } } : {}),
+    }));
   },
 
   async refreshProfiles() {
@@ -1886,7 +1957,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               agentProgress: { ...s.agentProgress, [prog.agentId]: prog },
             }));
             if (prog.stage === "completed") {
-              void get().refreshAgents(false, get().selectedProviderNodeId ?? undefined);
+              void get().refreshAgents(
+                false,
+                prog.nodeId ?? get().selectedProviderNodeId ?? undefined,
+              );
               setTimeout(() => {
                 set((s) => {
                   const cur = s.agentProgress[prog.agentId];
@@ -1989,8 +2063,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               scheduleRefresh();
             } else if (ev.type.startsWith("node.")) {
               void get().refreshNodes();
+              if (ev.nodeId && (ev.type === "node.online" || ev.type === "node.registered")) {
+                void get().loadAgentsForNode(ev.nodeId, { force: true });
+              }
             } else if (ev.type.startsWith("agent.")) {
-              void get().refreshAgents(false);
+              void get().refreshAgents(false, ev.nodeId ?? undefined);
             } else if (ev.type.startsWith("profile.")) {
               void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {

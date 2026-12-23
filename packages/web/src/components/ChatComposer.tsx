@@ -22,8 +22,8 @@ import {
   MessageSquare,
   Paperclip,
   Plus,
+  RefreshCw,
   Search,
-  Server,
   Settings2,
   Shield,
   Sparkles,
@@ -34,6 +34,13 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
+import {
+  classifyRepoForMachine,
+  getMachineBeaconState,
+  getMachineTopologyLabel,
+  getNodeLocalRepoCount,
+  resolveDefaultOnlineNodeId,
+} from "../lib/machines.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useVaelStore } from "../store/vael-store.js";
@@ -136,14 +143,18 @@ export function ChatComposer({
   initialPermissionMode,
   mountedRepos = [],
   preferredCwdScope,
+  targetNodeId,
+  taskMachineMissing = false,
   activeRunId = null,
   busy = false,
   prefillPrompt,
   prefillAttachments,
   prefillRepos,
+  prefillNodeId,
   onPrefillConsumed,
   onPrefillAttachmentsConsumed,
   onPrefillReposConsumed,
+  onPrefillNodeConsumed,
   onRequestMountRepo,
   onOpenMountPicker,
   onToggleInspector,
@@ -156,14 +167,18 @@ export function ChatComposer({
   initialPermissionMode?: PermissionMode | null;
   mountedRepos?: TaskRepoRecord[];
   preferredCwdScope?: string | null;
+  targetNodeId?: string | null;
+  taskMachineMissing?: boolean;
   activeRunId?: string | null;
   busy?: boolean;
   prefillPrompt?: string | null;
   prefillAttachments?: AttachmentRecord[] | null;
   prefillRepos?: string[];
+  prefillNodeId?: string | null;
   onPrefillConsumed?: () => void;
   onPrefillAttachmentsConsumed?: () => void;
   onPrefillReposConsumed?: () => void;
+  onPrefillNodeConsumed?: () => void;
   onRequestMountRepo?: (repoSlug: string) => Promise<void>;
   onOpenMountPicker?: () => void;
   onToggleInspector?: () => void;
@@ -171,7 +186,11 @@ export function ChatComposer({
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
-  const agents = useVaelStore((s) => s.agents);
+  const globalAgents = useVaelStore((s) => s.agents);
+  const agentsByNode = useVaelStore((s) => s.agentsByNode);
+  const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
+  const loadAgentsForNode = useVaelStore((s) => s.loadAgentsForNode);
+  const refreshNodes = useVaelStore((s) => s.refreshNodes);
   const profiles = useVaelStore((s) => s.profiles);
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
@@ -184,15 +203,6 @@ export function ChatComposer({
   const openSettings = useVaelStore((s) => s.openSettings);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
 
-  // Strictly show ONLY configured & enabled providers and enabled profiles in the composer
-  const enabledProviders = useMemo(() => agents.filter((a) => a.configured && a.enabled), [agents]);
-  const enabledProfiles = useMemo(
-    () =>
-      profiles.filter((p) => p.enabled && enabledProviders.some((prov) => prov.id === p.agentId)),
-    [profiles, enabledProviders],
-  );
-  const onlineNodes = useMemo(() => nodes.filter((n) => n.status === "online"), [nodes]);
-
   const [prompt, setPrompt] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
@@ -202,6 +212,13 @@ export function ChatComposer({
   const [optionValues, setOptionValues] = useState<Record<string, string>>({});
   const [cwdScope, setCwdScope] = useState<string>(".");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [nodePickerOpen, setNodePickerOpen] = useState(false);
+  const [reconnectingNode, setReconnectingNode] = useState(false);
+  const [pendingSwitchRepo, setPendingSwitchRepo] = useState<{
+    repoSlug: string;
+    ownerNodeId: string;
+    ownerNodeName: string;
+  } | null>(null);
   const [savePresetOpen, setSavePresetOpen] = useState(false);
   const [savePresetName, setSavePresetName] = useState("");
   const [savePresetUseFor, setSavePresetUseFor] = useState("");
@@ -224,6 +241,82 @@ export function ChatComposer({
   const [error, setError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const defaultOnlineNodeId = useMemo(() => resolveDefaultOnlineNodeId(nodes), [nodes]);
+  const effectiveNodeId = useMemo(() => {
+    if (mode === "reply") {
+      return targetNodeId ?? defaultOnlineNodeId;
+    }
+    if (selectedNodeId && nodes.some((n) => n.id === selectedNodeId)) {
+      return selectedNodeId;
+    }
+    return defaultOnlineNodeId ?? nodes[0]?.id ?? null;
+  }, [mode, targetNodeId, selectedNodeId, nodes, defaultOnlineNodeId]);
+
+  const effectiveNode = useMemo(
+    () => (effectiveNodeId ? (nodes.find((n) => n.id === effectiveNodeId) ?? null) : null),
+    [effectiveNodeId, nodes],
+  );
+
+  const sortedNodesForPicker = useMemo(() => {
+    const rank = (status: string) => (status === "online" ? 0 : status === "draining" ? 1 : 2);
+    return [...nodes].sort((a, b) => {
+      if (a.id === defaultOnlineNodeId && b.id !== defaultOnlineNodeId) return -1;
+      if (b.id === defaultOnlineNodeId && a.id !== defaultOnlineNodeId) return 1;
+      const diff = rank(a.status) - rank(b.status);
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name);
+    });
+  }, [nodes, defaultOnlineNodeId]);
+
+  // Clear explicit selection if the node was unpaired
+  useEffect(() => {
+    if (selectedNodeId && !nodes.some((n) => n.id === selectedNodeId)) {
+      setSelectedNodeId("");
+    }
+  }, [selectedNodeId, nodes]);
+
+  // Hydrate agent catalog for the active target machine when online
+  useEffect(() => {
+    if (!effectiveNodeId || !effectiveNode || effectiveNode.status !== "online") return;
+    if (agentsByNode[effectiveNodeId]) return;
+    void loadAgentsForNode(effectiveNodeId);
+  }, [effectiveNodeId, effectiveNode, agentsByNode, loadAgentsForNode]);
+
+  const isLoadingNodeAgents = Boolean(
+    effectiveNodeId &&
+      effectiveNode?.status === "online" &&
+      loadingAgentsByNode[effectiveNodeId] &&
+      !agentsByNode[effectiveNodeId],
+  );
+
+  const agents = useMemo(() => {
+    if (effectiveNodeId && agentsByNode[effectiveNodeId]) {
+      return agentsByNode[effectiveNodeId];
+    }
+    if (!effectiveNodeId || effectiveNodeId === defaultOnlineNodeId) {
+      return globalAgents;
+    }
+    return [];
+  }, [effectiveNodeId, agentsByNode, defaultOnlineNodeId, globalAgents]);
+
+  // Strictly show ONLY configured & enabled providers and enabled profiles for the target machine
+  const enabledProviders = useMemo(() => agents.filter((a) => a.configured && a.enabled), [agents]);
+  const enabledProfiles = useMemo(
+    () =>
+      profiles.filter((p) => p.enabled && enabledProviders.some((prov) => prov.id === p.agentId)),
+    [profiles, enabledProviders],
+  );
+
+  const isTargetNodeOffline = Boolean(
+    (effectiveNode && effectiveNode.status === "offline") ||
+      (mode === "reply" && taskMachineMissing),
+  );
+  const isTargetNodeDraining = Boolean(effectiveNode && effectiveNode.status === "draining");
+  const isExplicitlyTargeted = Boolean(
+    mode === "draft" && selectedNodeId && selectedNodeId !== defaultOnlineNodeId,
+  );
+  const showDispatchBar = mode === "draft" && nodes.length >= 2;
 
   const editorRef = useRef<ComposerEditorHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -543,6 +636,30 @@ export function ChatComposer({
       focusIfFinePointer(editorRef.current);
     }
   }, [prefillRepos, onPrefillReposConsumed]);
+
+  useEffect(() => {
+    if (prefillNodeId && nodes.some((n) => n.id === prefillNodeId)) {
+      setSelectedNodeId(prefillNodeId);
+      onPrefillNodeConsumed?.();
+    } else if (prefillNodeId && nodes.length > 0) {
+      onPrefillNodeConsumed?.();
+    }
+  }, [prefillNodeId, nodes, onPrefillNodeConsumed]);
+
+  async function handleReconnectTargetNode() {
+    if (!effectiveNode || reconnectingNode) return;
+    setReconnectingNode(true);
+    setError(null);
+    try {
+      await vaelApi.reconnectNode(effectiveNode.id);
+      await refreshNodes();
+      void loadAgentsForNode(effectiveNode.id, { force: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReconnectingNode(false);
+    }
+  }
 
   const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
   const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
@@ -943,16 +1060,36 @@ export function ChatComposer({
             r.name.toLowerCase().includes(q) ||
             r.summary.toLowerCase().includes(q),
         )
-        .map((r) => ({
-          section: "Repositories",
-          kind: "repo",
-          key: `repo:${r.id}`,
-          token: `@${r.slug}`,
-          title: `@${r.slug}`,
-          subtitle: r.summary || r.defaultBranch,
-          badge: "repo",
-          repoSlugs: [r.slug],
-        }));
+        .map((r) => {
+          const info = classifyRepoForMachine(r, effectiveNodeId, nodes);
+          const availabilityOrder =
+            info.availability === "local" ? 0 : info.availability === "remote_clone" ? 1 : 2;
+          const locationNote =
+            nodes.length >= 2 && effectiveNode
+              ? info.availability === "local"
+                ? `On ${effectiveNode.name}`
+                : info.availability === "remote_clone"
+                  ? "Clone remote"
+                  : info.localNodes[0]
+                    ? `Only on ${info.localNodes[0].name}`
+                    : "repo"
+              : "repo";
+          return {
+            order: availabilityOrder,
+            candidate: {
+              section: "Repositories",
+              kind: "repo" as const,
+              key: `repo:${r.id}`,
+              token: `@${r.slug}`,
+              title: `@${r.slug}`,
+              subtitle: r.summary || r.defaultBranch,
+              badge: locationNote,
+              repoSlugs: [r.slug],
+            },
+          };
+        })
+        .sort((a, b) => a.order - b.order)
+        .map((item) => item.candidate);
 
       const taskItems: TriggerCandidate[] = tasks
         .filter((t) => !(mode === "reply" && selectedTaskId && t.id === selectedTaskId))
@@ -1087,6 +1224,9 @@ export function ChatComposer({
     mode,
     onOpenMountPicker,
     onToggleInspector,
+    effectiveNodeId,
+    effectiveNode,
+    nodes,
   ]);
 
   const handleTriggerChange = useCallback((match: ComposerTriggerMatch | null) => {
@@ -1213,6 +1353,8 @@ export function ChatComposer({
       hasUploading ||
       hasFailed ||
       !activeProvider ||
+      isTargetNodeOffline ||
+      isTargetNodeDraining ||
       submitting ||
       busy
     ) {
@@ -1233,7 +1375,7 @@ export function ChatComposer({
         providerOptions: optionValues,
         cwdScope,
         role: "lead",
-        nodeId: selectedNodeId || undefined,
+        nodeId: effectiveNodeId || undefined,
         initialRepos: selectedRepos.map((slug) => {
           const override = selectedRepoBases[slug];
           if (!override || (!override.baseRef && override.fetchRemote === undefined)) {
@@ -1325,13 +1467,68 @@ export function ChatComposer({
     [repos, normalizedRepoSearch],
   );
 
+  const groupedReposForPicker = useMemo(() => {
+    const local: typeof filteredReposForPicker = [];
+    const remoteClone: typeof filteredReposForPicker = [];
+    const otherLocalOnly: Array<{
+      repo: (typeof filteredReposForPicker)[number];
+      ownerNodeId: string;
+      ownerNodeName: string;
+    }> = [];
+    for (const r of filteredReposForPicker) {
+      const info = classifyRepoForMachine(r, effectiveNodeId, nodes);
+      if (info.availability === "local") {
+        local.push(r);
+      } else if (info.availability === "remote_clone") {
+        remoteClone.push(r);
+      } else {
+        const owner = info.localNodes[0];
+        if (owner) {
+          otherLocalOnly.push({
+            repo: r,
+            ownerNodeId: owner.id,
+            ownerNodeName: owner.name,
+          });
+        } else {
+          remoteClone.push(r);
+        }
+      }
+    }
+    return { local, remoteClone, otherLocalOnly };
+  }, [filteredReposForPicker, effectiveNodeId, nodes]);
+
+  const incompatibleStagedRepos = useMemo(() => {
+    if (mode !== "draft" || nodes.length < 2 || !effectiveNodeId) return [];
+    const out: Array<{ slug: string; ownerNodeId: string; ownerNodeName: string }> = [];
+    for (const slug of selectedRepos) {
+      const repo = repos.find((r) => r.slug === slug);
+      if (!repo) continue;
+      const info = classifyRepoForMachine(repo, effectiveNodeId, nodes);
+      if (info.availability === "other_local_only" && info.localNodes[0]) {
+        out.push({
+          slug,
+          ownerNodeId: info.localNodes[0].id,
+          ownerNodeName: info.localNodes[0].name,
+        });
+      }
+    }
+    return out;
+  }, [mode, nodes, effectiveNodeId, selectedRepos, repos]);
+
+  const effectiveNodeLocalRepoCount = useMemo(
+    () => (effectiveNodeId ? getNodeLocalRepoCount(effectiveNodeId, repos) : 0),
+    [effectiveNodeId, repos],
+  );
+
   const capsuleModelLabel = activeProfile
     ? activeProfile.name
     : activeProvider
       ? resolveModelDisplayName(activeProvider, selectedModel)
-      : isProviderLocked
-        ? `${selectedAgentId} (disabled)`
-        : "Select model";
+      : isLoadingNodeAgents
+        ? "Loading models…"
+        : isProviderLocked
+          ? `${selectedAgentId} (disabled)`
+          : "Select model";
 
   const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
   const hasErroredAttachments = attachments.some((a) => a.status === "error");
@@ -1341,6 +1538,8 @@ export function ChatComposer({
       !hasUploadingAttachments &&
       !hasErroredAttachments &&
       activeProvider &&
+      !isTargetNodeOffline &&
+      !isTargetNodeDraining &&
       !submitting &&
       !busy,
   );
@@ -1484,20 +1683,238 @@ export function ChatComposer({
             </div>
           </div>
         )}
-        {bootstrapped && enabledProviders.length === 0 && (
-          <div className={styles.composerBanner}>
+        {showDispatchBar && effectiveNode && (
+          <div
+            className={styles.dispatchBar}
+            data-targeted={isExplicitlyTargeted ? "true" : "false"}
+          >
+            <div className={styles.dispatchLeft}>
+              <span className={styles.dispatchLabel}>Run on</span>
+              <Popover.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
+                <Popover.Trigger
+                  className={styles.dispatchTrigger}
+                  aria-label="Choose target machine"
+                >
+                  <span
+                    className={styles.machineDot}
+                    data-state={getMachineBeaconState(effectiveNode)}
+                  />
+                  <span className={styles.dispatchMachineName}>{effectiveNode.name}</span>
+                  <ChevronDown size={11} className={styles.dispatchChevron} />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
+                    <Popover.Popup
+                      className={styles.dispatchPopup}
+                      initialFocus={skipTouchInitialFocus}
+                    >
+                      <div className={styles.dispatchList}>
+                        {sortedNodesForPicker.map((node) => {
+                          const isSelected = node.id === effectiveNode.id;
+                          const isDefault = node.id === defaultOnlineNodeId;
+                          const localCount = getNodeLocalRepoCount(node.id, repos);
+                          const cachedNodeAgents = agentsByNode[node.id];
+                          const configuredCount = cachedNodeAgents
+                            ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
+                            : null;
+                          return (
+                            <button
+                              key={node.id}
+                              type="button"
+                              className={styles.dispatchOption}
+                              data-selected={isSelected ? "true" : "false"}
+                              data-offline={node.status === "offline" ? "true" : "false"}
+                              onClick={() => {
+                                setSelectedNodeId(node.id);
+                                setPendingSwitchRepo(null);
+                                setNodePickerOpen(false);
+                              }}
+                            >
+                              <div className={styles.dispatchOptionTop}>
+                                <span className={styles.dispatchOptionIdentity}>
+                                  <span
+                                    className={styles.machineDot}
+                                    data-state={getMachineBeaconState(node)}
+                                  />
+                                  <span className={styles.dispatchOptionName}>{node.name}</span>
+                                </span>
+                                <span className={styles.dispatchOptionRight}>
+                                  {node.status === "offline" ? (
+                                    <span className={styles.dispatchStatusMuted}>Offline</span>
+                                  ) : node.status === "draining" ? (
+                                    <span className={styles.dispatchStatusWarn}>Draining</span>
+                                  ) : isDefault ? (
+                                    <span className={styles.dispatchStatusMuted}>Default</span>
+                                  ) : null}
+                                  {isSelected && <Check size={13} color="var(--brand-gold)" />}
+                                </span>
+                              </div>
+                              <div className={styles.dispatchOptionMeta}>
+                                <span>{getMachineTopologyLabel(node)}</span>
+                                <span>
+                                  {localCount === 0
+                                    ? "No local repos"
+                                    : `${localCount} ${localCount === 1 ? "repo" : "repos"}`}
+                                </span>
+                                {configuredCount !== null && (
+                                  <span>
+                                    {configuredCount}{" "}
+                                    {configuredCount === 1 ? "provider" : "providers"}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className={styles.dispatchFooter}>
+                        <button
+                          type="button"
+                          className={styles.dispatchManageBtn}
+                          onClick={() => {
+                            setNodePickerOpen(false);
+                            openSettings("nodes");
+                          }}
+                        >
+                          Manage machines
+                        </button>
+                      </div>
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
+            </div>
+
+            <div className={styles.dispatchReadout}>
+              <span>
+                {effectiveNodeLocalRepoCount === 0
+                  ? "No local repos"
+                  : `${effectiveNodeLocalRepoCount} local ${effectiveNodeLocalRepoCount === 1 ? "repo" : "repos"}`}
+              </span>
+              <span className={styles.dispatchArch}>
+                {effectiveNode.os} {effectiveNode.arch}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {mode === "reply" && taskMachineMissing ? (
+          <div className={styles.composerBanner} data-tone="error">
             <span className={ui.row} style={{ gap: 6 }}>
-              <AlertCircle size={14} />
-              No coding agent provider is configured yet.
+              <AlertCircle size={14} color="var(--status-failed)" />
+              This task&apos;s machine is no longer linked.
             </span>
             <button
               type="button"
-              className={`${ui.btn} ${ui.btnPrimary}`}
+              className={ui.btn}
               style={{ padding: "4px 10px", fontSize: 12 }}
-              onClick={() => openSettings("providers")}
+              onClick={() => openSettings("nodes")}
             >
-              Configure provider
+              Open Machines
             </button>
+          </div>
+        ) : isTargetNodeOffline && effectiveNode ? (
+          <div className={styles.composerBanner} data-tone="error">
+            <span className={ui.row} style={{ gap: 6 }}>
+              <AlertCircle size={14} color="var(--status-failed)" />
+              {mode === "draft"
+                ? `${effectiveNode.name} is offline. Reconnect it or choose another machine to start.`
+                : `${effectiveNode.name} is offline. Reconnect to send new messages.`}
+            </span>
+            {effectiveNode.connectionMode === "hub_outbound" ? (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reconnectingNode}
+                onClick={() => void handleReconnectTargetNode()}
+              >
+                <RefreshCw size={12} />
+                <span>{reconnectingNode ? "Reconnecting…" : "Reconnect"}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() => openSettings("nodes")}
+              >
+                View machine
+              </button>
+            )}
+          </div>
+        ) : isTargetNodeDraining && effectiveNode ? (
+          <div className={styles.composerBanner}>
+            <span className={ui.row} style={{ gap: 6 }}>
+              <AlertCircle size={14} color="var(--brand-gold)" />
+              {effectiveNode.name} is draining and not accepting new runs.
+            </span>
+            <button
+              type="button"
+              className={ui.btn}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => openSettings("nodes")}
+            >
+              Open Machines
+            </button>
+          </div>
+        ) : (
+          bootstrapped &&
+          !isLoadingNodeAgents &&
+          enabledProviders.length === 0 && (
+            <div className={styles.composerBanner}>
+              <span className={ui.row} style={{ gap: 6 }}>
+                <AlertCircle size={14} />
+                {nodes.length >= 2 && effectiveNode
+                  ? `No providers configured on ${effectiveNode.name}.`
+                  : "No coding agent provider is configured yet."}
+              </span>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() =>
+                  openSettings("providers", {
+                    providerNodeId: effectiveNode?.id ?? null,
+                  })
+                }
+              >
+                Configure providers
+              </button>
+            </div>
+          )
+        )}
+
+        {incompatibleStagedRepos.length > 0 && effectiveNode && (
+          <div className={styles.composerBanner}>
+            <span style={{ fontSize: 12 }}>
+              <span className="mono">{incompatibleStagedRepos[0]?.slug}</span> is only available on{" "}
+              <strong>{incompatibleStagedRepos[0]?.ownerNodeName}</strong>.
+            </span>
+            <span className={ui.row} style={{ gap: 6 }}>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "3px 9px", fontSize: 11.5 }}
+                onClick={() => {
+                  const first = incompatibleStagedRepos[0];
+                  if (first) setSelectedNodeId(first.ownerNodeId);
+                }}
+              >
+                Switch to {incompatibleStagedRepos[0]?.ownerNodeName}
+              </button>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                onClick={() => {
+                  const first = incompatibleStagedRepos[0];
+                  if (first) toggleInitialRepo(first.slug);
+                }}
+              >
+                Remove
+              </button>
+            </span>
           </div>
         )}
 
@@ -1550,12 +1967,21 @@ export function ChatComposer({
                 override?.baseRef && isNonDefaultBaseRef(override.baseRef, repo?.defaultBranch),
               );
               const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
+              const repoAvailability =
+                repo && nodes.length >= 2
+                  ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
+                  : "local";
 
               return (
                 <span
                   key={slug}
                   className={ws.stagedChip}
                   data-custom-base={isCustomBase ? "true" : "false"}
+                  title={
+                    repoAvailability === "remote_clone" && effectiveNode
+                      ? `Will clone from remote on ${effectiveNode.name}`
+                      : undefined
+                  }
                 >
                   <span className={ws.stagedChipSlug}>
                     <FolderGit2 size={11} color="var(--ref-repo-fg)" />
@@ -1592,7 +2018,7 @@ export function ChatComposer({
                             repoRef={repo?.id ?? slug}
                             repoLabel={slug}
                             selectedRef={override?.baseRef}
-                            nodeId={selectedNodeId || undefined}
+                            nodeId={effectiveNodeId || undefined}
                             fetchRemote={effectiveFetch}
                             onFetchRemoteChange={(next) =>
                               setSelectedRepoBases((prev) => ({
@@ -1666,30 +2092,6 @@ export function ChatComposer({
 
         <div className={styles.composerFooter}>
           <div className={styles.composerControls}>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              hidden
-              onChange={(e) => {
-                const picked = Array.from(e.target.files ?? []);
-                if (picked.length > 0) {
-                  enqueueFiles(picked, "upload");
-                }
-                e.target.value = "";
-              }}
-            />
-            <button
-              type="button"
-              className={attStyles.attachTriggerBtn}
-              aria-label="Attach images or files"
-              title="Attach images or files (or paste / drop)"
-              disabled={submitting || busy}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Paperclip size={14} />
-            </button>
-
             {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
             <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
               <Popover.Trigger
@@ -1784,7 +2186,9 @@ export function ChatComposer({
                           title="Manage providers"
                           onClick={() => {
                             setPickerOpen(false);
-                            openSettings("providers");
+                            openSettings("providers", {
+                              providerNodeId: effectiveNode?.id ?? null,
+                            });
                           }}
                         >
                           <Settings2 size={15} />
@@ -2139,28 +2543,6 @@ export function ChatComposer({
                             <Plus size={11} /> Save preset
                           </button>
                         )}
-
-                        {mode === "draft" && onlineNodes.length > 1 && (
-                          <VaelSelect
-                            variant="pill"
-                            ariaLabel="Target Execution Node"
-                            prefix={<Server size={12} />}
-                            value={selectedNodeId}
-                            onChange={setSelectedNodeId}
-                            options={[
-                              {
-                                value: "",
-                                label: "Auto machine",
-                                description: "Route to preferred online node",
-                              },
-                              ...onlineNodes.map((n) => ({
-                                value: n.id,
-                                label: n.name,
-                                description: `${n.os} · ${n.arch}`,
-                              })),
-                            ]}
-                          />
-                        )}
                       </div>
                     </div>
 
@@ -2231,7 +2613,10 @@ export function ChatComposer({
                 open={repoPickerOpen}
                 onOpenChange={(open) => {
                   setRepoPickerOpen(open);
-                  if (!open) setRepoSearch("");
+                  if (!open) {
+                    setRepoSearch("");
+                    setPendingSwitchRepo(null);
+                  }
                 }}
               >
                 <Popover.Trigger className={styles.contextTrigger}>
@@ -2295,30 +2680,221 @@ export function ChatComposer({
                           </>
                         )}
 
-                        <div className={ws.repoPickerSection}>
-                          <span>Repositories</span>
-                          <span className="mono">{filteredReposForPicker.length}</span>
-                        </div>
-                        {filteredReposForPicker.map((r) => {
-                          const checked = selectedRepos.includes(r.slug);
-                          return (
-                            <button
-                              key={r.id}
-                              type="button"
-                              className={ws.repoPickerItem}
-                              data-selected={checked ? "true" : "false"}
-                              onClick={() => toggleInitialRepo(r.slug)}
-                            >
-                              <span className={ws.repoPickerItemText}>
-                                <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
-                                {r.summary && (
-                                  <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                        {nodes.length >= 2 && effectiveNode ? (
+                          <>
+                            {groupedReposForPicker.local.length > 0 && (
+                              <>
+                                <div className={ws.repoPickerSection}>
+                                  <span>On {effectiveNode.name}</span>
+                                  <span className="mono">{groupedReposForPicker.local.length}</span>
+                                </div>
+                                {groupedReposForPicker.local.map((r) => {
+                                  const checked = selectedRepos.includes(r.slug);
+                                  return (
+                                    <button
+                                      key={r.id}
+                                      type="button"
+                                      className={ws.repoPickerItem}
+                                      data-selected={checked ? "true" : "false"}
+                                      onClick={() => {
+                                        setPendingSwitchRepo(null);
+                                        toggleInitialRepo(r.slug);
+                                      }}
+                                    >
+                                      <span className={ws.repoPickerItemLeading}>
+                                        <span
+                                          className={ws.repoAvailDot}
+                                          data-kind="local"
+                                          aria-hidden="true"
+                                        />
+                                        <span className={ws.repoPickerItemText}>
+                                          <span className={`${ws.repoPickerItemName} mono`}>
+                                            {r.slug}
+                                          </span>
+                                          {r.summary && (
+                                            <span className={ws.repoPickerItemSub}>
+                                              {r.summary}
+                                            </span>
+                                          )}
+                                        </span>
+                                      </span>
+                                      {checked && <Check size={13} color="var(--brand-gold)" />}
+                                    </button>
+                                  );
+                                })}
+                              </>
+                            )}
+
+                            {groupedReposForPicker.remoteClone.length > 0 && (
+                              <>
+                                <div className={ws.repoPickerSection}>
+                                  <span>Remote clone on {effectiveNode.name}</span>
+                                  <span className="mono">
+                                    {groupedReposForPicker.remoteClone.length}
+                                  </span>
+                                </div>
+                                {groupedReposForPicker.remoteClone.map((r) => {
+                                  const checked = selectedRepos.includes(r.slug);
+                                  return (
+                                    <button
+                                      key={r.id}
+                                      type="button"
+                                      className={ws.repoPickerItem}
+                                      data-selected={checked ? "true" : "false"}
+                                      onClick={() => {
+                                        setPendingSwitchRepo(null);
+                                        toggleInitialRepo(r.slug);
+                                      }}
+                                    >
+                                      <span className={ws.repoPickerItemLeading}>
+                                        <span
+                                          className={ws.repoAvailDot}
+                                          data-kind="remote"
+                                          aria-hidden="true"
+                                        />
+                                        <span className={ws.repoPickerItemText}>
+                                          <span className={`${ws.repoPickerItemName} mono`}>
+                                            {r.slug}
+                                          </span>
+                                          {r.summary && (
+                                            <span className={ws.repoPickerItemSub}>
+                                              {r.summary}
+                                            </span>
+                                          )}
+                                        </span>
+                                      </span>
+                                      <span className={ws.repoPickerRight}>
+                                        {!checked && (
+                                          <span className={ws.repoAvailHint}>Clone remote</span>
+                                        )}
+                                        {checked && <Check size={13} color="var(--brand-gold)" />}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </>
+                            )}
+
+                            {groupedReposForPicker.otherLocalOnly.length > 0 && (
+                              <>
+                                <div className={ws.repoPickerSection}>
+                                  <span>Only on other machines</span>
+                                  <span className="mono">
+                                    {groupedReposForPicker.otherLocalOnly.length}
+                                  </span>
+                                </div>
+                                {groupedReposForPicker.otherLocalOnly.map(
+                                  ({ repo: r, ownerNodeId, ownerNodeName }) => {
+                                    const checked = selectedRepos.includes(r.slug);
+                                    return (
+                                      <button
+                                        key={r.id}
+                                        type="button"
+                                        className={ws.repoPickerItem}
+                                        data-selected={checked ? "true" : "false"}
+                                        onClick={() => {
+                                          if (checked) {
+                                            toggleInitialRepo(r.slug);
+                                            setPendingSwitchRepo(null);
+                                          } else {
+                                            setPendingSwitchRepo({
+                                              repoSlug: r.slug,
+                                              ownerNodeId,
+                                              ownerNodeName,
+                                            });
+                                          }
+                                        }}
+                                      >
+                                        <span className={ws.repoPickerItemLeading}>
+                                          <span
+                                            className={ws.repoAvailDot}
+                                            data-kind="other"
+                                            aria-hidden="true"
+                                          />
+                                          <span className={ws.repoPickerItemText}>
+                                            <span className={`${ws.repoPickerItemName} mono`}>
+                                              {r.slug}
+                                            </span>
+                                            {r.summary && (
+                                              <span className={ws.repoPickerItemSub}>
+                                                {r.summary}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </span>
+                                        <span className={ws.repoPickerRight}>
+                                          <span className={ws.repoAvailHint}>{ownerNodeName}</span>
+                                          {checked && <Check size={13} color="var(--brand-gold)" />}
+                                        </span>
+                                      </button>
+                                    );
+                                  },
                                 )}
-                              </span>
-                              {checked && <Check size={13} color="var(--brand-gold)" />}
-                            </button>
-                          );
-                        })}
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <div className={ws.repoPickerSection}>
+                              <span>Repositories</span>
+                              <span className="mono">{filteredReposForPicker.length}</span>
+                            </div>
+                            {filteredReposForPicker.map((r) => {
+                              const checked = selectedRepos.includes(r.slug);
+                              return (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  className={ws.repoPickerItem}
+                                  data-selected={checked ? "true" : "false"}
+                                  onClick={() => toggleInitialRepo(r.slug)}
+                                >
+                                  <span className={ws.repoPickerItemText}>
+                                    <span className={`${ws.repoPickerItemName} mono`}>
+                                      {r.slug}
+                                    </span>
+                                    {r.summary && (
+                                      <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                    )}
+                                  </span>
+                                  {checked && <Check size={13} color="var(--brand-gold)" />}
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+
+                        {pendingSwitchRepo && (
+                          <div className={ws.repoSwitchConfirm}>
+                            <div className={ws.repoSwitchConfirmText}>
+                              <span className="mono">{pendingSwitchRepo.repoSlug}</span> is only
+                              available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>.
+                              Switch machine to attach it?
+                            </div>
+                            <div className={ws.repoSwitchConfirmActions}>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnGhost}`}
+                                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                onClick={() => setPendingSwitchRepo(null)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnPrimary}`}
+                                style={{ padding: "3px 9px", fontSize: 11.5 }}
+                                onClick={() => {
+                                  setSelectedNodeId(pendingSwitchRepo.ownerNodeId);
+                                  addInitialRepos([pendingSwitchRepo.repoSlug]);
+                                  setPendingSwitchRepo(null);
+                                }}
+                              >
+                                Switch &amp; attach
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {selectedRepos.length > 0 && (
                           <button
@@ -2383,6 +2959,30 @@ export function ChatComposer({
                 ]}
               />
             )}
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                if (picked.length > 0) {
+                  enqueueFiles(picked, "upload");
+                }
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              className={attStyles.attachTriggerBtn}
+              aria-label="Attach images or files"
+              title="Attach images or files (or paste / drop)"
+              disabled={submitting || busy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip size={14} />
+            </button>
           </div>
 
           <div className={styles.composerActions}>

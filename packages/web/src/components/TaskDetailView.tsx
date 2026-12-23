@@ -34,6 +34,7 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -68,6 +69,11 @@ import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { ApiError, vaelApi } from "../api/client.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
+import {
+  getMachineBeaconState,
+  getMachineTopologyLabel,
+  getTaskPrimaryNodeId,
+} from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
@@ -1517,6 +1523,8 @@ const RunTurn = memo(function RunTurn({
   agentById,
   agentNameById,
   profileNameById,
+  taskPrimaryNodeId,
+  nodeNameById,
   skillPathByNamespacedName,
   knownFileRefs,
   mountedSlugs,
@@ -1553,6 +1561,8 @@ const RunTurn = memo(function RunTurn({
   agentById: Map<string, AgentCatalogEntry>;
   agentNameById: Map<string, string>;
   profileNameById: Map<string, string>;
+  taskPrimaryNodeId: string | null;
+  nodeNameById: Map<string, string>;
   skillPathByNamespacedName: Map<string, string>;
   knownFileRefs: ReadonlySet<string>;
   mountedSlugs: readonly string[];
@@ -1670,6 +1680,10 @@ const RunTurn = memo(function RunTurn({
 
   const isStreaming = run.status === "running" || run.status === "starting";
   const isDelegatedChild = Boolean(run.parentRunId);
+  const crossMachineName =
+    taskPrimaryNodeId && run.nodeId && run.nodeId !== taskPrimaryNodeId
+      ? (nodeNameById.get(run.nodeId) ?? run.nodeId)
+      : null;
   const durationLabel = formatRunDuration(run);
   const tokenLabel = formatRunTokens(run.tokenUsage);
   const optionEntries = Object.entries(run.providerOptions ?? {});
@@ -1759,6 +1773,9 @@ const RunTurn = memo(function RunTurn({
                 <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
                   {run.cwdScope}
                 </span>
+              )}
+              {crossMachineName && (
+                <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
               )}
               {run.routingSource !== "legacy" && (
                 <span className={styles.routingTag} title={routingTooltip}>
@@ -2077,6 +2094,9 @@ const RunTurn = memo(function RunTurn({
             >
               {primarySpeakerLabel}
             </strong>
+            {crossMachineName && (
+              <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
+            )}
             {run.status !== "completed" && (
               <span
                 className={ui.badge}
@@ -2224,6 +2244,9 @@ export function TaskDetailView({
   const targetRunNonce = useVaelStore((s) => s.targetRunNonce);
   const clearTargetRunId = useVaelStore((s) => s.clearTargetRunId);
   const settings = useVaelStore((s) => s.settings);
+  const nodes = useVaelStore((s) => s.nodes);
+  const refreshNodes = useVaelStore((s) => s.refreshNodes);
+  const openSettings = useVaelStore((s) => s.openSettings);
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
@@ -2253,7 +2276,34 @@ export function TaskDetailView({
   }, [task.mounts, repos, tasks, globalSkills, agents]);
 
   const [copiedTaskLink, setCopiedTaskLink] = useState(false);
+  const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
+  const [reconnectingHost, setReconnectingHost] = useState(false);
+  const [hostActionError, setHostActionError] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
+
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
+  const primaryNodeId = useMemo(() => getTaskPrimaryNodeId(task), [task]);
+  const primaryNode = primaryNodeId ? (nodeById.get(primaryNodeId) ?? null) : null;
+  const taskMachineMissing = Boolean(primaryNodeId && nodes.length > 0 && !primaryNode);
+  const showHeaderHost =
+    nodes.length >= 2 ||
+    taskMachineMissing ||
+    Boolean(primaryNode && primaryNode.status !== "online");
+
+  async function handleReconnectPrimaryHost() {
+    if (!primaryNode || reconnectingHost) return;
+    setReconnectingHost(true);
+    setHostActionError(null);
+    try {
+      await vaelApi.reconnectNode(primaryNode.id);
+      await refreshNodes();
+    } catch (err) {
+      setHostActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReconnectingHost(false);
+    }
+  }
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [selectedSquadKey, setSelectedSquadKey] = useState<string>("all");
   const [repoRef, setRepoRef] = useState("");
@@ -3709,6 +3759,8 @@ export function TaskDetailView({
             agentById={agentById}
             agentNameById={agentNameById}
             profileNameById={profileNameById}
+            taskPrimaryNodeId={primaryNodeId}
+            nodeNameById={nodeNameById}
             skillPathByNamespacedName={skillPathByNamespacedName}
             knownFileRefs={knownFileRefs}
             mountedSlugs={activeMountSlugs}
@@ -3768,6 +3820,8 @@ export function TaskDetailView({
       seekingOnRunId,
       loadedRunsById,
       lastRun,
+      primaryNodeId,
+      nodeNameById,
       task.id,
       describeAdviserError,
       renderAdviserActivity,
@@ -3890,6 +3944,116 @@ export function TaskDetailView({
               >
                 {task.title}
               </button>
+            )}
+
+            {showHeaderHost && (
+              <Popover.Root
+                open={hostPopoverOpen}
+                onOpenChange={(open) => {
+                  setHostPopoverOpen(open);
+                  if (open) setHostActionError(null);
+                }}
+              >
+                <Popover.Trigger
+                  className={styles.headerHostBtn}
+                  data-state={getMachineBeaconState(primaryNode)}
+                  title={
+                    primaryNode
+                      ? `Running on ${primaryNode.name} (${primaryNode.status})`
+                      : "Task machine is no longer linked"
+                  }
+                >
+                  <span
+                    className={styles.machineDot}
+                    data-state={getMachineBeaconState(primaryNode)}
+                  />
+                  <span className={styles.headerHostName}>
+                    {primaryNode ? primaryNode.name : "Unlinked machine"}
+                  </span>
+                  <ChevronDown size={11} className={styles.headerHostChevron} />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
+                    <Popover.Popup
+                      className={styles.hostStatusPopup}
+                      initialFocus={skipTouchInitialFocus}
+                    >
+                      <div className={styles.hostStatusHead}>
+                        <span className={styles.hostStatusTitle}>
+                          <span
+                            className={styles.machineDot}
+                            data-state={getMachineBeaconState(primaryNode)}
+                          />
+                          <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
+                        </span>
+                        <span className={styles.hostStatusLabel}>
+                          {primaryNode
+                            ? primaryNode.status === "online"
+                              ? "Online"
+                              : primaryNode.status === "draining"
+                                ? "Draining"
+                                : "Offline"
+                            : "Unlinked"}
+                        </span>
+                      </div>
+
+                      {primaryNode ? (
+                        <div className={styles.hostStatusMeta}>
+                          <span>{getMachineTopologyLabel(primaryNode)}</span>
+                          <span className="mono">
+                            {primaryNode.os} {primaryNode.arch}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className={styles.hostStatusNote}>
+                          The machine originally assigned to this task is no longer paired with this
+                          hub.
+                        </div>
+                      )}
+
+                      {primaryNode?.endpointUrl && (
+                        <div className={`${styles.hostStatusEndpoint} mono`}>
+                          {primaryNode.endpointUrl}
+                        </div>
+                      )}
+
+                      {(hostActionError || primaryNode?.lastError) && (
+                        <div className={styles.hostStatusError}>
+                          {hostActionError ?? primaryNode?.lastError}
+                        </div>
+                      )}
+
+                      <div className={styles.hostStatusActions}>
+                        {primaryNode &&
+                          primaryNode.status === "offline" &&
+                          primaryNode.connectionMode === "hub_outbound" && (
+                            <button
+                              type="button"
+                              className={ui.btn}
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              disabled={reconnectingHost}
+                              onClick={() => void handleReconnectPrimaryHost()}
+                            >
+                              <RefreshCw size={12} />
+                              <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          onClick={() => {
+                            setHostPopoverOpen(false);
+                            openSettings("nodes");
+                          }}
+                        >
+                          Open in Machines
+                        </button>
+                      </div>
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
             )}
           </div>
 
@@ -4169,6 +4333,7 @@ export function TaskDetailView({
                         <BranchPickerPanel
                           repoRef={quickMountBranchRepo.id}
                           repoLabel={quickMountBranchRepo.slug}
+                          nodeId={primaryNodeId ?? undefined}
                           excludeTaskId={task.id}
                           fetchRemote={quickMountFetchRemote}
                           onFetchRemoteChange={setQuickMountFetchRemote}
@@ -4533,6 +4698,8 @@ export function TaskDetailView({
                 }
                 mountedRepos={activeMounts}
                 preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
+                targetNodeId={primaryNodeId}
+                taskMachineMissing={taskMachineMissing}
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}

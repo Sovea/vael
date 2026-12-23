@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { getMachineBeaconState } from "../lib/machines.js";
 import {
   type InspectorPreviewPayload,
   type InspectorTabInstance,
@@ -97,6 +98,7 @@ export function TaskInspectorDrawer({
   onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
   const events = useVaelStore((s) => s.events);
+  const nodes = useVaelStore((s) => s.nodes);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const terminalDock = useVaelStore((s) => s.uiPreferences.terminalDock);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -481,110 +483,148 @@ export function TaskInspectorDrawer({
                 <code className="mono">vael_mount_repo</code>.
               </span>
             ) : (
-              task.mounts.map((m) => (
-                <div
-                  key={m.id}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                    paddingTop: 8,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <div className={ui.rowBetween}>
-                    <div className={ui.row}>
-                      <span
-                        className={ui.badge}
-                        data-tone={m.status === "mounted" ? "active" : "closed"}
-                      >
-                        {m.status}
-                      </span>
-                      <strong className="mono">{m.mountSlug}</strong>
-                    </div>
-                    <span className={ui.monoChip}>
-                      <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                      {m.branchName}
-                    </span>
-                  </div>
-                  <span
-                    className="mono"
+              task.mounts.map((m) => {
+                const mountNode = nodes.find((n) => n.id === m.nodeId) ?? null;
+                const beaconState = getMachineBeaconState(mountNode);
+                return (
+                  <div
+                    key={m.id}
                     style={{
-                      fontSize: 11,
-                      color: "var(--text-muted)",
-                      wordBreak: "break-all",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      paddingTop: 8,
+                      borderTop: "1px solid var(--border-subtle)",
                     }}
                   >
-                    {m.nodeId} · {m.worktreePath}
-                  </span>
-                  {(m.discoveredInstructions.length > 0 || m.discoveredSkills.length > 0) && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
-                      {m.discoveredInstructions.length > 0 && (
-                        <div className={ui.row} style={{ gap: 4 }}>
-                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            Instructions:
-                          </span>
-                          {m.discoveredInstructions.map((inst) => (
-                            <button
-                              key={inst}
-                              type="button"
-                              className={ui.monoChip}
-                              style={{ cursor: "pointer" }}
-                              title={`Open ${inst}`}
-                              onClick={() => openFileInPreview({ path: inst })}
-                            >
-                              {inst}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {m.discoveredSkills.length > 0 && (
-                        <div className={ui.row} style={{ gap: 4 }}>
-                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            Projected skills:
-                          </span>
-                          {m.discoveredSkills.map((sk) => (
-                            <button
-                              key={sk.namespacedName}
-                              type="button"
-                              className={ui.monoChip}
-                              style={{ cursor: "pointer" }}
-                              title={sk.description || `Open ${sk.skillFilePath}`}
-                              onClick={() => openFileInPreview({ path: sk.skillFilePath })}
-                            >
-                              {sk.namespacedName}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                    <div className={ui.rowBetween}>
+                      <div className={ui.row}>
+                        <span
+                          className={ui.badge}
+                          data-tone={m.status === "mounted" ? "active" : "closed"}
+                        >
+                          {m.status}
+                        </span>
+                        <strong className="mono">{m.mountSlug}</strong>
+                      </div>
+                      <span className={ui.monoChip}>
+                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                        {m.branchName}
+                      </span>
                     </div>
-                  )}
-                  {m.status === "mounted" && !isClosed && (
-                    <div className={ui.row}>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        title={`Open integrated terminal in repos/${m.mountSlug}`}
-                        onClick={() => onOpenTerminalInScope(`repos/${m.mountSlug}`, m.mountSlug)}
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        fontSize: 11.5,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <span
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: "50%",
+                            display: "inline-block",
+                            background:
+                              beaconState === "online"
+                                ? "var(--status-review)"
+                                : beaconState === "draining"
+                                  ? "var(--brand-gold)"
+                                  : beaconState === "error"
+                                    ? "var(--status-failed)"
+                                    : "transparent",
+                            border:
+                              beaconState === "offline" ? "1.5px solid var(--text-muted)" : "none",
+                          }}
+                        />
+                        <span>{mountNode?.name ?? m.nodeId}</span>
+                      </span>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          wordBreak: "break-all",
+                        }}
                       >
-                        <Terminal size={12} /> Shell
-                      </button>
-                      {!isClosed && (
+                        {m.worktreePath}
+                      </span>
+                    </div>
+                    {(m.discoveredInstructions.length > 0 || m.discoveredSkills.length > 0) && (
+                      <div
+                        style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
+                      >
+                        {m.discoveredInstructions.length > 0 && (
+                          <div className={ui.row} style={{ gap: 4 }}>
+                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              Instructions:
+                            </span>
+                            {m.discoveredInstructions.map((inst) => (
+                              <button
+                                key={inst}
+                                type="button"
+                                className={ui.monoChip}
+                                style={{ cursor: "pointer" }}
+                                title={`Open ${inst}`}
+                                onClick={() => openFileInPreview({ path: inst })}
+                              >
+                                {inst}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {m.discoveredSkills.length > 0 && (
+                          <div className={ui.row} style={{ gap: 4 }}>
+                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              Projected skills:
+                            </span>
+                            {m.discoveredSkills.map((sk) => (
+                              <button
+                                key={sk.namespacedName}
+                                type="button"
+                                className={ui.monoChip}
+                                style={{ cursor: "pointer" }}
+                                title={sk.description || `Open ${sk.skillFilePath}`}
+                                onClick={() => openFileInPreview({ path: sk.skillFilePath })}
+                              >
+                                {sk.namespacedName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {m.status === "mounted" && !isClosed && (
+                      <div className={ui.row}>
                         <button
                           type="button"
-                          className={`${ui.btn} ${ui.btnGhost}`}
-                          style={{ color: "var(--status-failed)", fontSize: 12 }}
-                          disabled={unmountingSlug === m.mountSlug}
-                          onClick={() => void handleUnmount(m.mountSlug)}
+                          className={ui.btn}
+                          title={`Open integrated terminal in repos/${m.mountSlug}`}
+                          onClick={() => onOpenTerminalInScope(`repos/${m.mountSlug}`, m.mountSlug)}
                         >
-                          <Trash2 size={12} />
-                          {unmountingSlug === m.mountSlug ? "Unmounting..." : "Unmount"}
+                          <Terminal size={12} /> Shell
                         </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))
+                        {!isClosed && (
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnGhost}`}
+                            style={{ color: "var(--status-failed)", fontSize: 12 }}
+                            disabled={unmountingSlug === m.mountSlug}
+                            onClick={() => void handleUnmount(m.mountSlug)}
+                          >
+                            <Trash2 size={12} />
+                            {unmountingSlug === m.mountSlug ? "Unmounting..." : "Unmount"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
 
@@ -592,11 +632,14 @@ export function TaskInspectorDrawer({
             <strong>Port Leases & Container</strong>
             <div className={ui.row}>
               <span className={ui.monoChip}>{task.id}</span>
-              {task.portLeases.map((l) => (
-                <span key={`${l.nodeId}:${l.slotId}`} className={ui.monoChip}>
-                  {l.nodeId} · ports {l.portBase}–{l.portEnd}
-                </span>
-              ))}
+              {task.portLeases.map((l) => {
+                const leaseNodeName = nodes.find((n) => n.id === l.nodeId)?.name ?? l.nodeId;
+                return (
+                  <span key={`${l.nodeId}:${l.slotId}`} className={ui.monoChip}>
+                    {leaseNodeName} ports {l.portBase}–{l.portEnd}
+                  </span>
+                );
+              })}
             </div>
           </div>
         </div>

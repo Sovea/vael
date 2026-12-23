@@ -73,6 +73,398 @@
   font-size: 12.5px;
 }
 
+.composerBanner[data-tone="error"] {
+  border-left-color: var(--status-failed);
+  background: var(--status-failed-bg);
+}
+
+/* Signature Multi-Machine Dispatch Bar (integrated top strip in Draft Composer) */
+.dispatchBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 37px;
+  padding: 5px 14px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-hairline);
+  border-left: 2.5px solid transparent;
+  transition: border-color 140ms var(--ease-out);
+}
+
+.dispatchBar[data-targeted="true"] {
+  border-left-color: var(--brand-gold);
+}
+
+.dispatchLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.dispatchLabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.dispatchTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 8px 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 580;
+  letter-spacing: -0.01em;
+  min-width: 0;
+  max-width: 240px;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+
+.dispatchTrigger:hover,
+.dispatchTrigger[data-popup-open] {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+}
+
+.dispatchTrigger:focus-visible {
+  outline: none;
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.dispatchMachineName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dispatchChevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 160ms var(--ease-out);
+}
+
+.dispatchTrigger[data-popup-open] .dispatchChevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
+}
+
+.machineDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--status-closed);
+}
+
+.machineDot[data-state="online"] {
+  background: var(--status-review);
+}
+
+.machineDot[data-state="draining"] {
+  background: var(--brand-gold);
+}
+
+.machineDot[data-state="error"] {
+  background: var(--status-failed);
+}
+
+.machineDot[data-state="offline"] {
+  background: transparent;
+  border: 1.5px solid var(--text-muted);
+}
+
+.dispatchReadout {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dispatchArch {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dispatchPopup {
+  width: min(304px, calc(100vw - 24px));
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  overflow: hidden;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+}
+
+.dispatchList {
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.dispatchOption {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 8px 9px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 100ms var(--ease-out);
+}
+
+.dispatchOption:hover {
+  background: var(--bg-surface-hover);
+}
+
+.dispatchOption[data-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.dispatchOption[data-offline="true"] {
+  opacity: 0.72;
+}
+
+.dispatchOptionTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dispatchOptionIdentity {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.dispatchOptionName {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dispatchOptionRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dispatchStatusMuted {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.dispatchStatusWarn {
+  font-size: 11px;
+  color: var(--brand-gold);
+}
+
+.dispatchOptionMeta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 14px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.dispatchFooter {
+  border-top: 1px solid var(--border-hairline);
+  padding: 5px;
+}
+
+.dispatchManageBtn {
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 6px 9px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 100ms var(--ease-out),
+    color 100ms var(--ease-out);
+}
+
+.dispatchManageBtn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+/* Task Detail Header Host Identity & Status Popover */
+.headerHostBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 520;
+  max-width: 180px;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.headerHostBtn:hover,
+.headerHostBtn[data-popup-open] {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.headerHostBtn[data-state="offline"],
+.headerHostBtn[data-state="error"] {
+  color: var(--status-failed);
+}
+
+.headerHostName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.headerHostChevron {
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+
+.hostStatusPopup {
+  width: min(286px, calc(100vw - 24px));
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  padding: 12px 13px;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.hostStatusHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hostStatusTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.hostStatusLabel {
+  font-size: 11.5px;
+  font-weight: 520;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.hostStatusMeta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hostStatusEndpoint {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.hostStatusNote {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.hostStatusError {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border-left: 2px solid var(--status-failed);
+  background: var(--status-failed-bg);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.hostStatusActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Cross-Machine Delegated Run Marker (shown ONLY when run.nodeId differs from task host) */
+.crossMachineTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 520;
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .dispatchArch {
+    display: none;
+  }
+}
+
 .composerEditorShell {
   position: relative;
   width: 100%;

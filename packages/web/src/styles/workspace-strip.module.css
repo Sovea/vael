@@ -577,6 +577,74 @@
   white-space: nowrap;
 }
 
+.repoPickerItemLeading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.repoAvailDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.repoAvailDot[data-kind="local"] {
+  background: var(--status-review);
+}
+
+.repoAvailDot[data-kind="remote"] {
+  background: transparent;
+  border: 1.5px solid var(--text-muted);
+}
+
+.repoAvailDot[data-kind="other"] {
+  background: transparent;
+  border: 1.5px dashed var(--text-muted);
+  opacity: 0.72;
+}
+
+.repoPickerRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.repoAvailHint {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.repoSwitchConfirm {
+  margin: 4px 2px 2px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--brand-gold);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.repoSwitchConfirmText {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.repoSwitchConfirmActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 /* Structured Workspace Mount Event Card in Timeline */
 .mountEventCard {
   display: flex;
