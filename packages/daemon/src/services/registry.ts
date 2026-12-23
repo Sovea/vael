@@ -3,6 +3,7 @@ import { AttachmentService } from "./attachment-service.js";
 import type { ControlPlaneContext } from "./context.js";
 import { CounselService } from "./counsel-service.js";
 import { DecisionService } from "./decision-service.js";
+import { IntegrationService } from "./integration-service.js";
 import { NodeRegistry } from "./node-registry.js";
 import { OrchestrationStatsService } from "./orchestration-stats.js";
 import { OutboxDispatcher } from "./outbox-dispatcher.js";
@@ -15,6 +16,7 @@ import { TaskService } from "./task-service.js";
 
 /** Every control-plane service, keyed by the accessor used in `this.services.<key>`. */
 export interface ServiceRegistry {
+  readonly integrations: IntegrationService;
   readonly nodes: NodeRegistry;
   readonly agents: AgentCatalogService;
   readonly repos: RepoService;
@@ -32,6 +34,7 @@ export interface ServiceRegistry {
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
   return {
+    integrations: new IntegrationService(ctx),
     nodes: new NodeRegistry(ctx),
     agents: new AgentCatalogService(ctx),
     repos: new RepoService(ctx),

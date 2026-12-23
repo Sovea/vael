@@ -209,6 +209,7 @@ export class RunService extends ControlPlaneService {
       ...(input.lastNodeEventSeq !== undefined ? { lastNodeEventSeq: input.lastNodeEventSeq } : {}),
     });
 
+    if (row.integrationTurnId) this.dismissPendingDecisionsInTx(row, input.now);
     const taskRow = this.ctx.db
       .select({ status: tasks.status })
       .from(tasks)
@@ -805,10 +806,12 @@ export class RunService extends ControlPlaneService {
           deltaContextMd = internalOptions.initialDeltaContextMd;
         }
 
+        internalOptions?.beforeRunInsertInTx?.();
         this.ctx.db
           .insert(runs)
           .values({
             id: runId,
+            integrationTurnId: internalOptions?.integrationTurnId,
             taskId,
             nodeId,
             parentRunId: input.parentRunId ?? null,
@@ -988,6 +991,9 @@ export class RunService extends ControlPlaneService {
 
       return { runId, nodeId };
     });
+
+    // Scoped callers receive a durable admission receipt. Delivery failures are turn events.
+    if (internalOptions?.integrationTurnId) return this.getRun(admission.runId);
 
     // Deliver now (the commit already kicked delivery; this waits for the first attempt) so
     // callers still see deterministic dispatch failures as errors. Transient failures (node
@@ -1202,7 +1208,7 @@ export class RunService extends ControlPlaneService {
           `[${BRAND.name} Read-Only Mode] Non-mutating run: ${BRAND.name} hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.`,
         );
       }
-      if (!input.parentRunId && settings.delegationPolicy !== "manual") {
+      if (!run.integrationTurnId && !input.parentRunId && settings.delegationPolicy !== "manual") {
         const caps = await this.services.agents.listOrchestrationCapabilities();
         const guidance = this.services.prompts.buildOrchestratorGuidanceFromCaps(caps, {
           agentId: effectiveAgentId,
@@ -1224,9 +1230,10 @@ export class RunService extends ControlPlaneService {
       prefixBlocks.push(referencedSkillsBlock);
     }
 
-    const referencedTasksBlock = isAdviser
-      ? null
-      : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
+    const referencedTasksBlock =
+      isAdviser || run.integrationTurnId
+        ? null
+        : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
     }
@@ -1304,6 +1311,10 @@ export class RunService extends ControlPlaneService {
       );
     }
 
+    if (run.integrationTurnId) {
+      this.services.integrations.assertDispatchAllowed(run.integrationTurnId, taskId, nodeId);
+      if (!this.isDispatchCurrent(runId, dispatchId)) return;
+    }
     if (executor.startRun) {
       // Detached asynchronous execution on WS execution node (survives hub restarts)
       await executor.startRun(runRequest);
@@ -1735,6 +1746,8 @@ export class RunService extends ControlPlaneService {
                     ? "failed"
                     : "completed";
 
+          if (fresh.integrationTurnId && nextStatus === "cancelled")
+            this.dismissPendingDecisionsInTx(fresh, now);
           const isSuspended =
             nextStatus === "waiting_decision" || nextStatus === "waiting_children";
           const emptyCounselError = "The adviser finished without a reply.";
@@ -1799,7 +1812,7 @@ export class RunService extends ControlPlaneService {
               this.services.counsel.recordAnswerInTx(runId, counselAnswer, now);
             } else if (!fresh.parentRunId) {
               this.services.counsel.recordWeighingInTx(runId, finalTranscript, now);
-              if (fresh.readOnly === 0) {
+              if (!fresh.integrationTurnId && fresh.readOnly === 0) {
                 this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
                 autoReviewRunId = runId;
               }
@@ -1868,7 +1881,7 @@ export class RunService extends ControlPlaneService {
   }
 
   handleNodePermissionRequest(
-    _nodeId: string,
+    nodeId: string,
     runId: string,
     dispatchId: string,
     req: PendingPermissionRequest,
@@ -1878,6 +1891,15 @@ export class RunService extends ControlPlaneService {
     if (!current || (dispatchId && current.currentDispatchId !== dispatchId)) {
       return;
     }
+    if (
+      req.runId !== runId ||
+      req.taskId !== current.taskId ||
+      req.nodeId !== current.nodeId ||
+      current.nodeId !== nodeId ||
+      !isLiveRunStatus(current.status) ||
+      (current.integrationTurnId && !dispatchId)
+    )
+      return;
     this.pendingPermissions.set(req.requestId, req);
     this.ctx.emitTransient("vael.permissionRequest", req);
     this.ctx.dispatchPushAsync({
@@ -2024,7 +2046,7 @@ export class RunService extends ControlPlaneService {
     if (this.autoResumedRunIds.has(runId)) return;
     this.autoResumedRunIds.add(runId);
     const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!row?.interruptedReason) return;
+    if (!row?.interruptedReason || row.integrationTurnId) return;
     // Avoid infinite auto-resume loops: do not auto-resume a run that was itself already an auto-retry of an interrupted run
     if (row.retriedFromRunId) {
       const prev = this.ctx.db.select().from(runs).where(eq(runs.id, row.retriedFromRunId)).get();
@@ -2254,6 +2276,67 @@ export class RunService extends ControlPlaneService {
     };
   }
 
+  private dismissPendingDecisionsInTx(run: typeof runs.$inferSelect, now: number): void {
+    const { db } = this.ctx;
+    const dismissed = db
+      .update(decisions)
+      .set({ status: "dismissed", answeredAt: now })
+      .where(and(eq(decisions.runId, run.id), eq(decisions.status, "pending")))
+      .run();
+    if (!dismissed.changes) return;
+    const pending = db
+      .select({ id: decisions.id })
+      .from(decisions)
+      .where(and(eq(decisions.taskId, run.taskId), eq(decisions.status, "pending")))
+      .get();
+    if (!pending) this.ctx.transitionTaskInTx(run.taskId, "active");
+  }
+
+  /** The caller holds the task lock. Settle all members of a scoped turn before waking any waiters. */
+  cancelInTx(run: typeof runs.$inferSelect, preserveDecisionResume = false): void {
+    const runId = run.id;
+    const now = Date.now();
+    const transcriptJson = this.transcriptForSettlement(run);
+    const tx = this.ctx.uow.requireTx();
+    this.ctx.transitionRunInTx(run, "cancelled", {
+      ...terminalRunPatch("cancelled", now),
+      transcriptJson,
+    });
+    if (!preserveDecisionResume) {
+      if (run.integrationTurnId) this.dismissPendingDecisionsInTx(run, now);
+      this.ctx.db
+        .update(decisions)
+        .set({ resumePending: 0 })
+        .where(and(eq(decisions.runId, runId), eq(decisions.resumePending, 1)))
+        .run();
+    }
+    this.ctx.insertEventInTx({
+      taskId: run.taskId,
+      runId,
+      nodeId: run.nodeId,
+      type: "run.cancelled",
+      payload: {
+        runId,
+        ...(preserveDecisionResume && run.integrationTurnId
+          ? { preserveDecisionResume: true }
+          : {}),
+      },
+      now,
+    });
+    // Stop the agent through the outbox: delivered right after commit, or once an
+    // offline node reconnects.
+    const cancelPayload: CancelRunCommandPayload = { runId };
+    tx.enqueue({
+      nodeId: run.nodeId,
+      taskId: run.taskId,
+      runId,
+      commandType: "cancel_run",
+      payload: cancelPayload,
+      now,
+    });
+    tx.afterCommit(() => this.releaseRunResources(run));
+  }
+
   async cancelRun(
     runId: string,
     options?: { preserveDecisionResume?: boolean },
@@ -2268,41 +2351,7 @@ export class RunService extends ControlPlaneService {
       // Terminal runs are immutable: cancelling an already settled run is a no-op.
       if (!run || isTerminalRunStatus(run.status)) return null;
 
-      const now = Date.now();
-      const transcriptJson = this.transcriptForSettlement(run);
-      this.ctx.uow.run((tx) => {
-        this.ctx.transitionRunInTx(run, "cancelled", {
-          ...terminalRunPatch("cancelled", now),
-          transcriptJson,
-        });
-        if (!options?.preserveDecisionResume) {
-          this.ctx.db
-            .update(decisions)
-            .set({ resumePending: 0 })
-            .where(and(eq(decisions.runId, runId), eq(decisions.resumePending, 1)))
-            .run();
-        }
-        this.ctx.insertEventInTx({
-          taskId: run.taskId,
-          runId,
-          nodeId: run.nodeId,
-          type: "run.cancelled",
-          payload: { runId },
-          now,
-        });
-        // Stop the agent through the outbox: delivered right after commit, or once an
-        // offline node reconnects.
-        const cancelPayload: CancelRunCommandPayload = { runId };
-        tx.enqueue({
-          nodeId: run.nodeId,
-          taskId: run.taskId,
-          runId,
-          commandType: "cancel_run",
-          payload: cancelPayload,
-          now,
-        });
-        tx.afterCommit(() => this.releaseRunResources(run));
-      });
+      this.ctx.uow.run(() => this.cancelInTx(run, options?.preserveDecisionResume));
       return run;
     });
 

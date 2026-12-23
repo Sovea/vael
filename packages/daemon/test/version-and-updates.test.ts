@@ -60,6 +60,8 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           name TEXT NOT NULL,
           applied_at INTEGER NOT NULL
         );
+        CREATE TABLE runs (id TEXT PRIMARY KEY);
+        INSERT INTO runs (id) VALUES ('legacy-run');
         CREATE TABLE nodes (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -100,6 +102,10 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
 
       const res = runMigrations(sqlite, { dbPath });
       expect(res.appliedCount).toBeGreaterThanOrEqual(1);
+      expect(
+        sqlite.prepare("SELECT integration_turn_id FROM runs WHERE id='legacy-run'").get(),
+      ).toEqual({ integration_turn_id: null });
+      expect(runMigrations(sqlite).appliedCount).toBe(0);
       expect(res.backupPath).not.toBeNull();
       const files = await readdir(tmpRoot);
       expect(files.some((f) => f.startsWith("upgrade.db.bak-v30-"))).toBe(true);

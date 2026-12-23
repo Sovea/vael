@@ -116,7 +116,13 @@ export class TaskService extends ControlPlaneService {
 
   // --- Tasks ---
 
-  async createTask(input: CreateTaskInput): Promise<TaskDetail> {
+  async createTask(
+    input: CreateTaskInput,
+    internal?: {
+      taskId: string;
+      afterTaskInsertInTx: () => void;
+    },
+  ): Promise<TaskDetail> {
     if (input.clientRequestId) {
       const cached = this.ctx.db
         .select()
@@ -168,7 +174,7 @@ export class TaskService extends ControlPlaneService {
         ? this.services.agents.resolveNodeForProfile(undefined, initialProfile.nodeTags)
         : this.services.nodes.resolveTargetNodeId(undefined);
     const executor = this.services.nodes.getOnlineExecutor(nodeId);
-    const taskId = createTaskId();
+    const taskId = internal?.taskId ?? createTaskId();
     const now = Date.now();
 
     let lease!: PortLease;
@@ -192,6 +198,7 @@ export class TaskService extends ControlPlaneService {
 
       lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
 
+      internal?.afterTaskInsertInTx();
       if (input.clientRequestId) {
         this.ctx.db
           .insert(idempotencyKeys)

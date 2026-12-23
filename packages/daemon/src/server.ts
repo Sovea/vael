@@ -22,6 +22,7 @@ import {
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   HUB_CAPABILITIES,
+  INTEGRATION_API,
   isProtocolCompatible,
   isVaelError,
   type JsonRpcErrorResponse,
@@ -75,6 +76,7 @@ import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { registerIntegrationAdmin, registerIntegrationRoutes } from "./integration-routes.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { UpdateService } from "./services/update-service.js";
@@ -224,7 +226,7 @@ export class VaelServer {
 
   private authenticateMcpHeader(
     authHeader: string | undefined,
-    options?: { allowAdviser?: boolean },
+    options?: { allowAdviser?: boolean; allowIntegration?: boolean },
   ): RunTokenClaims {
     const token = (authHeader ?? "").replace(/^Bearer\s+/i, "").trim();
     if (!token) {
@@ -236,11 +238,16 @@ export class VaelServer {
     if (!options?.allowAdviser && this.controlPlane.isAdviserRun(claims.runId)) {
       throw new VaelError("UNAUTHORIZED", `Advisers cannot use ${BRAND.name} tools`);
     }
+    if (!options?.allowIntegration && this.controlPlane.integrations.turnForRun(claims.runId)) {
+      throw new VaelError("FORBIDDEN", "Tool unavailable to integration runs");
+    }
     return claims;
   }
 
   private buildHttpApp(): Hono {
     const app = new Hono();
+
+    registerIntegrationRoutes(app, this.controlPlane.integrations, this.authToken);
 
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
     // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
@@ -263,6 +270,8 @@ export class VaelServer {
       await next();
     });
 
+    registerIntegrationAdmin(app, this.controlPlane.integrations, this.authToken);
+
     app.get("/api/auth/status", (c) => {
       const authRequired = Boolean(this.authToken);
       const authenticated =
@@ -276,6 +285,22 @@ export class VaelServer {
     app.post("/api/ws-tickets", (c) => c.json(this.wsTickets.issue(), 201));
 
     app.onError((err, c) => {
+      // Executor and Git errors can contain local paths, credentials and provider output.
+      const integration =
+        c.req.path.startsWith(`${INTEGRATION_API}/`) || c.req.path === "/api/integration-clients";
+      if (
+        integration &&
+        !(err instanceof ZodError) &&
+        (!isVaelError(err) || err.httpStatus >= 500)
+      ) {
+        const code = isVaelError(err) ? err.code : "INTERNAL_ERROR";
+        const status = isVaelError(err) ? err.httpStatus : 500;
+        this.controlPlane.logger.error({ err }, "Integration request failed");
+        return c.json(
+          { error: { code, message: "Integration request failed" } },
+          status as 500 | 503,
+        );
+      }
       if (isVaelError(err)) {
         return c.json({ error: err.toJSON() }, err.httpStatus as 400 | 401 | 404 | 409 | 500 | 503);
       }
@@ -969,19 +994,26 @@ export class VaelServer {
     });
 
     app.post("/api/mcp/spawn-run", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
+        allowIntegration: true,
+      });
       const body = StartRunInputSchema.parse({
         ...(await c.req.json()),
         parentRunId: claims.runId,
         triggerKind: "delegation",
       });
-      const run = await this.controlPlane.startRun(claims.taskId, body);
+      const run = this.controlPlane.integrations.turnForRun(claims.runId)
+        ? await this.controlPlane.integrations.spawn(claims, body)
+        : await this.controlPlane.startRun(claims.taskId, body);
       return c.json({ run }, 201);
     });
 
     app.post("/api/mcp/wait-runs", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
+        allowIntegration: true,
+      });
       const body = WaitRunsInputSchema.parse(await c.req.json());
+      this.controlPlane.verifyDispatchFence(claims.runId, claims.dispatchId);
       const result = this.controlPlane.waitForRuns(claims.taskId, claims.runId, body);
       return c.json(result);
     });
@@ -1060,8 +1092,11 @@ export class VaelServer {
     });
 
     app.post("/api/mcp/request-decision", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
+      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
+        allowIntegration: true,
+      });
       const body = RequestDecisionInputSchema.parse(await c.req.json());
+      this.controlPlane.verifyDispatchFence(claims.runId, claims.dispatchId);
       const result = this.controlPlane.requestDecision(claims.taskId, claims.runId, body);
       return c.json(result, 201);
     });
@@ -1079,7 +1114,11 @@ export class VaelServer {
     app.get("/api/mcp/attachments/:id", async (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
         allowAdviser: true,
+        allowIntegration: true,
       });
+      const turnId = this.controlPlane.integrations.turnForRun(claims.runId);
+      if (turnId && this.controlPlane.getAttachment(c.req.param("id")).runId !== claims.runId)
+        throw new VaelError("FORBIDDEN", "Attachment outside this run");
       const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"), {
         requiredTaskId: claims.taskId,
       });

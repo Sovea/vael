@@ -8,14 +8,50 @@ import type {
   WaitRunsInput,
 } from "@vael/shared";
 import { createPrefixedId, VaelError } from "@vael/shared";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
-import { decisions, runs, tasks } from "../db/index.js";
+import { and, asc, desc, eq, getTableColumns, inArray, isNull } from "drizzle-orm";
+import { decisions, events, runs, tasks } from "../db/index.js";
 import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import { continuationInput, parseJsonArray } from "./support.js";
 
 export class DecisionService extends ControlPlaneService {
   // --- Async Suspend & Reactive Wakeup for Delegated Child Runs ---
+
+  // A scoped worker keeps its unique alias through decision resumes and nested wakeups.
+  // Follow that lane so a suspended child's replacement must itself finish before we wake.
+  private waitTargets(parent: typeof runs.$inferSelect, ids: string[]) {
+    const targets = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.taskId, parent.taskId), inArray(runs.id, ids)))
+      .all();
+    if (!parent.integrationTurnId) return targets;
+    if (
+      targets.length !== ids.length ||
+      targets.some(
+        (r) => r.integrationTurnId !== parent.integrationTurnId || r.parentRunId !== parent.id,
+      )
+    )
+      throw new VaelError("FORBIDDEN", "Only direct children of this turn can be awaited");
+    const turnId = parent.integrationTurnId;
+    return targets.map(
+      (child) =>
+        this.ctx.db
+          .select(getTableColumns(runs))
+          .from(runs)
+          .innerJoin(events, and(eq(events.runId, runs.id), eq(events.type, "run.started")))
+          .where(
+            and(
+              eq(runs.integrationTurnId, turnId),
+              eq(runs.parentRunId, parent.id),
+              eq(runs.alias, child.alias),
+            ),
+          )
+          .orderBy(desc(events.seq))
+          .limit(1)
+          .get() ?? child,
+    );
+  }
 
   waitForRuns(
     taskId: string,
@@ -44,12 +80,9 @@ export class DecisionService extends ControlPlaneService {
       throw new VaelError("NOT_FOUND", `Parent run '${parentRunId}' not found in task '${taskId}'`);
     }
 
-    const targets = this.ctx.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.taskId, taskId), inArray(runs.id, uniqueRunIds)))
-      .all();
-
+    if (parent.integrationTurnId && !isLiveRunStatus(parent.status))
+      throw new VaelError("CONFLICT", "Parent is no longer live");
+    const targets = this.waitTargets(parent, uniqueRunIds);
     if (targets.length !== uniqueRunIds.length) {
       const found = new Set(targets.map((r) => r.id));
       const missing = uniqueRunIds.filter((id) => !found.has(id));
@@ -142,11 +175,7 @@ export class DecisionService extends ControlPlaneService {
         const waitIds = parseJsonArray(parent.waitingForRunIdsJson);
         if (waitIds.length === 0) continue;
 
-        const children = this.ctx.db
-          .select()
-          .from(runs)
-          .where(and(eq(runs.taskId, taskId), inArray(runs.id, waitIds)))
-          .all();
+        const children = this.waitTargets(parent, waitIds);
         if (children.length < waitIds.length) continue;
         if (!children.every((c) => terminal.has(c.status))) continue;
 
@@ -173,6 +202,8 @@ export class DecisionService extends ControlPlaneService {
             taskId,
             continuationInput(parent, "child_wakeup", resumePrompt),
             {
+              integrationTurnId: parent.integrationTurnId,
+              suppressHandoff: Boolean(parent.integrationTurnId),
               // Claim the wait in the same commit as the new run and start command.
               afterRunInsertInTx: (resumedRunId, now) => {
                 this.ctx.transitionRunInTx(parent, "completed", terminalRunPatch("completed", now));
@@ -209,6 +240,16 @@ export class DecisionService extends ControlPlaneService {
     const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!run || run.taskId !== taskId) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found in task '${taskId}'`);
+    }
+
+    if (
+      run.integrationTurnId &&
+      (!isLiveRunStatus(run.status) ||
+        input.options.some((o) => o.id.length > 256) ||
+        new Set(input.options.map((o) => o.id)).size !== input.options.length ||
+        (!input.options.length && !input.allowFreeform))
+    ) {
+      throw new VaelError("VALIDATION_ERROR", "Invalid integration decision");
     }
 
     const decisionId = createPrefixedId("dec");
@@ -440,6 +481,8 @@ export class DecisionService extends ControlPlaneService {
         taskId,
         continuationInput(originalRun, "decision_resume", answerLines.join("\n")),
         {
+          integrationTurnId: originalRun.integrationTurnId,
+          suppressHandoff: Boolean(originalRun.integrationTurnId),
           afterRunInsertInTx: (_resumeId, now) => {
             if (originalRun.status === "waiting_decision") {
               this.ctx.transitionRunInTx(

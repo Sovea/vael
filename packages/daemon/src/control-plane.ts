@@ -198,6 +198,10 @@ export class VaelControlPlane {
     return this.ctx.services;
   }
 
+  get integrations() {
+    return this.services.integrations;
+  }
+
   getRuntimeHealth(): {
     mode: "hub-only" | "embedded";
     draining: boolean;

@@ -167,7 +167,41 @@ export const providerSessions = sqliteTable(
   ],
 );
 
+export const integrationClients = sqliteTable("integration_clients", {
+  id: text("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  configJson: text("config_json").notNull(),
+  repoIdsJson: text("repo_ids_json").notNull(),
+  createdAt: integer("created_at").notNull(),
+  revokedAt: integer("revoked_at"),
+});
+
+export const integrationTurns = sqliteTable("integration_turns", {
+  id: text("id").primaryKey(),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => integrationClients.id),
+  actorId: text("actor_id").notNull(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id),
+  requestId: text("request_id").notNull(),
+  inputHash: text("input_hash").notNull(),
+  firstRunId: text("first_run_id"),
+});
+
+export const integrationAttachments = sqliteTable("integration_attachments", {
+  attachmentId: text("attachment_id")
+    .primaryKey()
+    .references(() => attachments.id, { onDelete: "cascade" }),
+  clientId: text("client_id")
+    .notNull()
+    .references(() => integrationClients.id),
+  actorId: text("actor_id").notNull(),
+});
+
 export const runs = sqliteTable("runs", {
+  integrationTurnId: text("integration_turn_id").references(() => integrationTurns.id),
   id: text("id").primaryKey(),
   taskId: text("task_id")
     .notNull()

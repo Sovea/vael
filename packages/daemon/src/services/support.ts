@@ -93,6 +93,9 @@ export function hashRunToken(token: string): string {
 }
 
 export interface StartRunInternalOptions {
+  /** Set only by scoped admission, delegation and durable continuations. */
+  integrationTurnId?: string | null;
+  beforeRunInsertInTx?: () => void;
   forkFromSessionId?: string | null;
   forkCursorId?: string | null;
   forkFallbackContextMd?: string | null;

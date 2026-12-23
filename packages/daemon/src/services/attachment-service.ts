@@ -67,12 +67,15 @@ export class AttachmentService extends ControlPlaneService {
     return map;
   }
 
-  async createAttachment(input: {
-    buffer: Buffer;
-    name?: string;
-    mimeType?: string;
-    source?: AttachmentSource;
-  }): Promise<AttachmentRecord> {
+  async createAttachment(
+    input: {
+      buffer: Buffer;
+      name?: string;
+      mimeType?: string;
+      source?: AttachmentSource;
+    },
+    afterInsertInTx?: (id: string) => void,
+  ): Promise<AttachmentRecord> {
     if (input.buffer.byteLength === 0) {
       throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
     }
@@ -98,25 +101,34 @@ export class AttachmentService extends ControlPlaneService {
     await writeFile(fullPath, input.buffer);
 
     const now = Date.now();
-    this.ctx.db
-      .insert(attachments)
-      .values({
-        id,
-        taskId: null,
-        runId: null,
-        kind,
-        source,
-        name: safeName,
-        mimeType,
-        sizeBytes: input.buffer.byteLength,
-        sha256,
-        storageRelPath,
-        workspaceRelPath: null,
-        lineCount,
-        previewText,
-        createdAt: now,
-      })
-      .run();
+    try {
+      this.ctx.uow.run(() => {
+        this.ctx.db
+          .insert(attachments)
+          .values({
+            id,
+            taskId: null,
+            runId: null,
+            kind,
+            source,
+            name: safeName,
+            mimeType,
+            sizeBytes: input.buffer.byteLength,
+            sha256,
+            storageRelPath,
+            workspaceRelPath: null,
+            lineCount,
+            previewText,
+            createdAt: now,
+          })
+          .run();
+
+        afterInsertInTx?.(id);
+      });
+    } catch (err) {
+      await unlink(fullPath).catch(() => {});
+      throw err;
+    }
 
     // Opportunistically clean up expired abandoned uploads in the background
     void this.pruneOrphanAttachments().catch(() => {});

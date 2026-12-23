@@ -746,6 +746,39 @@ ALTER TABLE nodes ADD COLUMN detected_system_proxy TEXT;
 ALTER TABLE task_repos ADD COLUMN mount_mode TEXT NOT NULL DEFAULT 'worktree';
 `,
   },
+  {
+    version: 34,
+    name: "034_integration_clients",
+    sql: `
+CREATE TABLE integration_clients (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  config_json TEXT NOT NULL,
+  repo_ids_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+CREATE TABLE integration_turns (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES integration_clients(id),
+  actor_id TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  request_id TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  first_run_id TEXT,
+  UNIQUE (client_id, request_id)
+);
+CREATE INDEX integration_turns_task ON integration_turns(task_id);
+ALTER TABLE runs ADD COLUMN integration_turn_id TEXT REFERENCES integration_turns(id);
+
+CREATE TABLE integration_attachments (
+  attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL REFERENCES integration_clients(id),
+  actor_id TEXT NOT NULL
+);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

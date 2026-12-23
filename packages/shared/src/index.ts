@@ -3,6 +3,7 @@ export * from "./counsel.js";
 export * from "./domain.js";
 export * from "./errors.js";
 export * from "./ids.js";
+export * from "./integrations.js";
 export * from "./model-family.js";
 export * from "./pairing.js";
 export * from "./protocol.js";
