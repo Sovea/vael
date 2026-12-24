@@ -34,8 +34,24 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
+import {
+  beginOptimisticComposerSubmit,
+  type DraftRepoBaseOverride,
+  deleteComposerRetryFile,
+  EMPTY_COMPOSER_DRAFT,
+  finalizeComposerSubmitSuccess,
+  getComposerDraft,
+  getComposerRetryFile,
+  patchComposerDraft,
+  restoreComposerSubmitFailure,
+  revokeComposerAttachmentResources,
+  saveComposerRetryFile,
+  subscribeComposerDrafts,
+  updateComposerDraft,
+  updateComposerDraftAttachments,
+} from "../lib/composer-drafts.js";
 import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
 import {
   classifyRepoForMachine,
@@ -147,6 +163,8 @@ interface TriggerCandidate {
 
 export function ChatComposer({
   mode,
+  draftKey = null,
+  optimisticClear = true,
   initialAgentId,
   initialModel,
   initialPermissionMode,
@@ -171,6 +189,8 @@ export function ChatComposer({
   onCancelRun,
 }: {
   mode: "draft" | "reply";
+  draftKey?: string | null;
+  optimisticClear?: boolean;
   initialAgentId?: string | null;
   initialModel?: string | null;
   initialPermissionMode?: PermissionMode | null;
@@ -191,7 +211,7 @@ export function ChatComposer({
   onRequestMountRepo?: (repoSlug: string) => Promise<void>;
   onOpenMountPicker?: () => void;
   onToggleInspector?: () => void;
-  onSubmit: (payload: ChatComposerSubmitPayload) => Promise<void>;
+  onSubmit: (payload: ChatComposerSubmitPayload) => Promise<boolean | undefined> | Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -212,15 +232,21 @@ export function ChatComposer({
   const openSettings = useVaelStore((s) => s.openSettings);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
 
-  const [prompt, setPrompt] = useState("");
+  const persistedDraft = useSyncExternalStore(
+    subscribeComposerDrafts,
+    () => getComposerDraft(draftKey),
+    () => EMPTY_COMPOSER_DRAFT,
+  );
+
+  const [localPrompt, setLocalPrompt] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("default");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
   const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [optionValues, setOptionValues] = useState<Record<string, string>>({});
-  const [cwdScope, setCwdScope] = useState<string>(".");
-  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [localCwdScope, setLocalCwdScope] = useState<string>(".");
+  const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string>("");
   const [nodePickerOpen, setNodePickerOpen] = useState(false);
   const [reconnectingNode, setReconnectingNode] = useState(false);
   const [pendingSwitchRepo, setPendingSwitchRepo] = useState<{
@@ -232,9 +258,9 @@ export function ChatComposer({
   const [savePresetName, setSavePresetName] = useState("");
   const [savePresetUseFor, setSavePresetUseFor] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
-  const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
-  const [selectedRepoBases, setSelectedRepoBases] = useState<
-    Record<string, { mountMode?: MountMode; baseRef?: string; fetchRemote?: boolean }>
+  const [localSelectedRepos, setLocalSelectedRepos] = useState<string[]>([]);
+  const [localSelectedRepoBases, setLocalSelectedRepoBases] = useState<
+    Record<string, DraftRepoBaseOverride>
   >({});
   const [openBranchPickerSlug, setOpenBranchPickerSlug] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -246,10 +272,132 @@ export function ChatComposer({
   const [repoSearch, setRepoSearch] = useState("");
   const [triggerState, setTriggerState] = useState<ComposerTriggerMatch | null>(null);
   const [triggerIdx, setTriggerIdx] = useState(0);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [localAttachments, setLocalAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const prompt = draftKey ? persistedDraft.prompt : localPrompt;
+  const rawCwdScope = draftKey ? persistedDraft.cwdScope : localCwdScope;
+  const cwdScope =
+    mode === "reply" &&
+    rawCwdScope !== "." &&
+    mountedRepos.length > 0 &&
+    !mountedRepos.some((m) => `repos/${m.mountSlug}` === rawCwdScope)
+      ? "."
+      : rawCwdScope;
+  const selectedNodeId = draftKey ? persistedDraft.selectedNodeId : localSelectedNodeId;
+  const selectedRepos = draftKey ? persistedDraft.selectedRepos : localSelectedRepos;
+  const selectedRepoBases = draftKey ? persistedDraft.selectedRepoBases : localSelectedRepoBases;
+  const submitting = draftKey ? persistedDraft.submitting : localSubmitting;
+  const error = draftKey ? persistedDraft.error : localError;
+  const attachments = draftKey ? persistedDraft.attachments : localAttachments;
+
+  const setPrompt = useCallback(
+    (next: string) => {
+      if (draftKey) {
+        patchComposerDraft(draftKey, { prompt: next });
+      } else {
+        setLocalPrompt(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setCwdScope = useCallback(
+    (next: string) => {
+      if (draftKey) {
+        patchComposerDraft(draftKey, { cwdScope: next });
+      } else {
+        setLocalCwdScope(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setSelectedNodeId = useCallback(
+    (next: string) => {
+      if (draftKey) {
+        patchComposerDraft(draftKey, { selectedNodeId: next });
+      } else {
+        setLocalSelectedNodeId(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setSelectedRepos = useCallback(
+    (next: string[] | ((prev: string[]) => string[])) => {
+      if (draftKey) {
+        updateComposerDraft(draftKey, (prev) => {
+          const resolved = typeof next === "function" ? next(prev.selectedRepos) : next;
+          if (resolved === prev.selectedRepos) return prev;
+          return { ...prev, selectedRepos: resolved, updatedAt: Date.now() };
+        });
+      } else {
+        setLocalSelectedRepos(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setSelectedRepoBases = useCallback(
+    (
+      next:
+        | Record<string, DraftRepoBaseOverride>
+        | ((prev: Record<string, DraftRepoBaseOverride>) => Record<string, DraftRepoBaseOverride>),
+    ) => {
+      if (draftKey) {
+        updateComposerDraft(draftKey, (prev) => {
+          const resolved = typeof next === "function" ? next(prev.selectedRepoBases) : next;
+          if (resolved === prev.selectedRepoBases) return prev;
+          return { ...prev, selectedRepoBases: resolved, updatedAt: Date.now() };
+        });
+      } else {
+        setLocalSelectedRepoBases(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setSubmitting = useCallback(
+    (next: boolean) => {
+      if (draftKey) {
+        patchComposerDraft(draftKey, { submitting: next });
+      } else {
+        setLocalSubmitting(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setError = useCallback(
+    (next: string | null) => {
+      if (draftKey) {
+        patchComposerDraft(draftKey, { error: next });
+      } else {
+        setLocalError(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const setAttachments = useCallback(
+    (
+      next:
+        | ComposerAttachmentItem[]
+        | ((prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[]),
+    ) => {
+      if (draftKey) {
+        updateComposerDraftAttachments(draftKey, (prev) =>
+          typeof next === "function" ? next(prev) : next,
+        );
+      } else {
+        setLocalAttachments(next);
+      }
+    },
+    [draftKey],
+  );
 
   const defaultOnlineNodeId = useMemo(() => resolveDefaultOnlineNodeId(nodes), [nodes]);
   const effectiveNodeId = useMemo(() => {
@@ -280,10 +428,10 @@ export function ChatComposer({
 
   // Clear explicit selection if the node was unpaired
   useEffect(() => {
-    if (selectedNodeId && !nodes.some((n) => n.id === selectedNodeId)) {
+    if (nodes.length > 0 && selectedNodeId && !nodes.some((n) => n.id === selectedNodeId)) {
       setSelectedNodeId("");
     }
-  }, [selectedNodeId, nodes]);
+  }, [selectedNodeId, nodes, setSelectedNodeId]);
 
   // Hydrate agent catalog for the active target machine when online
   useEffect(() => {
@@ -335,29 +483,28 @@ export function ChatComposer({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
+  const mountedRef = useRef(true);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
   attachmentsRef.current = attachments;
-  const attachmentFileMapRef = useRef<Map<string, { file: File; source: AttachmentSource }>>(
-    new Map(),
-  );
 
-  // Revoke any local object URLs on unmount
+  // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      for (const item of attachmentsRef.current) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      mountedRef.current = false;
+      if (!draftKey) {
+        revokeComposerAttachmentResources(attachmentsRef.current);
       }
-      attachmentFileMapRef.current.clear();
     };
-  }, []);
+  }, [draftKey]);
 
   // Preload existing attachments when editing an earlier turn ("Edit from here")
   useEffect(() => {
     if (!prefillAttachments) return;
     setAttachments((prev) => {
-      for (const item of prev) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      }
+      revokeComposerAttachmentResources(prev);
       return prefillAttachments.map((rec) => ({
         localId: `prefill:${rec.id}`,
         name: rec.name,
@@ -375,44 +522,58 @@ export function ChatComposer({
       }));
     });
     onPrefillAttachmentsConsumed?.();
-  }, [prefillAttachments, onPrefillAttachmentsConsumed]);
+  }, [prefillAttachments, onPrefillAttachmentsConsumed, setAttachments]);
 
-  const uploadItem = useCallback(async (localId: string, file: File, source: AttachmentSource) => {
-    try {
-      const { attachment } = await vaelApi.uploadAttachment(file, {
-        name: file.name || undefined,
-        source,
-      });
-      if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
-        seedAttachmentBlobUrl(attachment.id, file);
+  const uploadItem = useCallback(
+    async (localId: string, file: File, source: AttachmentSource) => {
+      const targetDraftKey = draftKey;
+      const applyUpdate = (
+        updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[],
+      ) => {
+        if (targetDraftKey) {
+          updateComposerDraftAttachments(targetDraftKey, updater);
+        } else if (mountedRef.current) {
+          setLocalAttachments(updater);
+        }
+      };
+
+      try {
+        const { attachment } = await vaelApi.uploadAttachment(file, {
+          name: file.name || undefined,
+          source,
+        });
+        if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
+          seedAttachmentBlobUrl(attachment.id, file);
+        }
+        applyUpdate((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  name: attachment.name,
+                  mimeType: attachment.mimeType,
+                  sizeBytes: attachment.sizeBytes,
+                  kind: attachment.kind,
+                  lineCount: attachment.lineCount ?? item.lineCount,
+                  previewText: attachment.previewText ?? item.previewText,
+                  status: "ready",
+                  record: attachment,
+                  error: null,
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Upload failed";
+        applyUpdate((prev) =>
+          prev.map((item) =>
+            item.localId === localId ? { ...item, status: "error", error: message } : item,
+          ),
+        );
       }
-      setAttachments((prev) =>
-        prev.map((item) =>
-          item.localId === localId
-            ? {
-                ...item,
-                name: attachment.name,
-                mimeType: attachment.mimeType,
-                sizeBytes: attachment.sizeBytes,
-                kind: attachment.kind,
-                lineCount: attachment.lineCount ?? item.lineCount,
-                previewText: attachment.previewText ?? item.previewText,
-                status: "ready",
-                record: attachment,
-                error: null,
-              }
-            : item,
-        ),
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Upload failed";
-      setAttachments((prev) =>
-        prev.map((item) =>
-          item.localId === localId ? { ...item, status: "error", error: message } : item,
-        ),
-      );
-    }
-  }, []);
+    },
+    [draftKey],
+  );
 
   const enqueueFiles = useCallback(
     (incoming: File[], source: AttachmentSource) => {
@@ -445,7 +606,7 @@ export function ChatComposer({
         const previewUrl =
           isImage && file.type !== "image/svg+xml" ? URL.createObjectURL(normalizedFile) : null;
 
-        attachmentFileMapRef.current.set(localId, { file: normalizedFile, source });
+        saveComposerRetryFile(localId, normalizedFile, source);
         newItems.push({
           localId,
           name: displayName,
@@ -469,7 +630,7 @@ export function ChatComposer({
         void uploadItem(job.localId, job.file, job.source);
       }
     },
-    [uploadItem],
+    [uploadItem, setAttachments, setError],
   );
 
   const handlePasteFiles = useCallback(
@@ -503,7 +664,7 @@ export function ChatComposer({
         .join("\n")
         .slice(0, 180);
 
-      attachmentFileMapRef.current.set(localId, { file, source: "pasted_text" });
+      saveComposerRetryFile(localId, file, "pasted_text");
       setAttachments((prev) => [
         ...prev,
         {
@@ -524,19 +685,22 @@ export function ChatComposer({
       ]);
       void uploadItem(localId, file, "pasted_text");
     },
-    [uploadItem],
+    [uploadItem, setAttachments, setError],
   );
 
-  const handleRemoveAttachment = useCallback((localId: string) => {
-    const target = attachmentsRef.current.find((a) => a.localId === localId);
-    if (!target) return;
-    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    attachmentFileMapRef.current.delete(localId);
-    setAttachments((prev) => prev.filter((a) => a.localId !== localId));
-    if (target.record && target.record.taskId === null && target.record.runId === null) {
-      void vaelApi.discardAttachment(target.record.id).catch(() => {});
-    }
-  }, []);
+  const handleRemoveAttachment = useCallback(
+    (localId: string) => {
+      const target = attachmentsRef.current.find((a) => a.localId === localId);
+      if (!target) return;
+      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      deleteComposerRetryFile(localId);
+      setAttachments((prev) => prev.filter((a) => a.localId !== localId));
+      if (target.record && target.record.taskId === null && target.record.runId === null) {
+        void vaelApi.discardAttachment(target.record.id).catch(() => {});
+      }
+    },
+    [setAttachments],
+  );
 
   const handleExpandPastedText = useCallback(
     (localId: string) => {
@@ -550,7 +714,7 @@ export function ChatComposer({
 
   const handleRetryAttachment = useCallback(
     (localId: string) => {
-      const saved = attachmentFileMapRef.current.get(localId);
+      const saved = getComposerRetryFile(localId);
       if (!saved) return;
       setAttachments((prev) =>
         prev.map((item) =>
@@ -559,7 +723,7 @@ export function ChatComposer({
       );
       void uploadItem(localId, saved.file, saved.source);
     },
-    [uploadItem],
+    [uploadItem, setAttachments],
   );
 
   useEffect(() => {
@@ -567,7 +731,7 @@ export function ChatComposer({
       setCwdScope(preferredCwdScope);
       focusIfFinePointer(editorRef.current);
     }
-  }, [preferredCwdScope]);
+  }, [preferredCwdScope, setCwdScope]);
 
   useEffect(() => {
     const sticky = loadStickySelection();
@@ -640,7 +804,7 @@ export function ChatComposer({
       onPrefillConsumed?.();
       focusIfFinePointer(editorRef.current);
     }
-  }, [prefillPrompt, onPrefillConsumed]);
+  }, [prefillPrompt, onPrefillConsumed, setPrompt]);
 
   useEffect(() => {
     if (prefillRepos && prefillRepos.length > 0) {
@@ -648,7 +812,7 @@ export function ChatComposer({
       onPrefillReposConsumed?.();
       focusIfFinePointer(editorRef.current);
     }
-  }, [prefillRepos, onPrefillReposConsumed]);
+  }, [prefillRepos, onPrefillReposConsumed, setSelectedRepos]);
 
   useEffect(() => {
     if (prefillNodeId && nodes.some((n) => n.id === prefillNodeId)) {
@@ -662,7 +826,7 @@ export function ChatComposer({
     } else if (prefillNodeId && nodes.length > 0) {
       onPrefillNodeConsumed?.();
     }
-  }, [prefillNodeId, nodes, repos, onPrefillNodeConsumed]);
+  }, [prefillNodeId, nodes, repos, onPrefillNodeConsumed, setSelectedNodeId, setSelectedRepoBases]);
 
   function handleSelectTargetNode(nextNodeId: string) {
     setSelectedNodeId(nextNodeId);
@@ -1383,6 +1547,7 @@ export function ChatComposer({
       hasUploading ||
       hasFailed ||
       !activeProvider ||
+      activeRunId ||
       isTargetNodeOffline ||
       isTargetNodeDraining ||
       (mode === "draft" && incompatibleStagedRepos.length > 0) ||
@@ -1391,63 +1556,138 @@ export function ChatComposer({
     ) {
       return;
     }
-    setSubmitting(true);
-    setError(null);
+
+    const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
+    const payload: ChatComposerSubmitPayload = {
+      prompt: trimmed,
+      attachmentIds: readyAttachmentIds,
+      profileId: activeProfile?.id,
+      agentId: activeProvider.id,
+      model: selectedModel || "default",
+      permissionMode: readOnlyMode ? "ask" : permissionMode,
+      readOnly: readOnlyMode,
+      providerOptions: optionValues,
+      cwdScope,
+      role: "lead",
+      nodeId: effectiveNodeId || undefined,
+      initialRepos: selectedRepos.map((slug) => {
+        const override = selectedRepoBases[slug];
+        const repo = repos.find((r) => r.slug === slug);
+        const isLocalOnTarget = repo
+          ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability === "local"
+          : false;
+        const sanitizedMountMode: MountMode | undefined =
+          override?.mountMode === "direct" && (!isLocalOnTarget || !nodeSupportsDirect)
+            ? undefined
+            : override?.mountMode;
+        if (
+          !override ||
+          (!sanitizedMountMode && !override.baseRef && override.fetchRemote === undefined)
+        ) {
+          return slug;
+        }
+        return {
+          repoRef: slug,
+          mountMode: sanitizedMountMode,
+          baseRef: sanitizedMountMode === "direct" ? undefined : override.baseRef,
+          fetchRemote: override.fetchRemote,
+        };
+      }),
+    };
+
     setTriggerState(null);
-    try {
-      const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
-      await onSubmit({
-        prompt: trimmed,
-        attachmentIds: readyAttachmentIds,
-        profileId: activeProfile?.id,
-        agentId: activeProvider.id,
-        model: selectedModel || "default",
-        permissionMode: readOnlyMode ? "ask" : permissionMode,
-        readOnly: readOnlyMode,
-        providerOptions: optionValues,
-        cwdScope,
-        role: "lead",
-        nodeId: effectiveNodeId || undefined,
-        initialRepos: selectedRepos.map((slug) => {
-          const override = selectedRepoBases[slug];
-          const repo = repos.find((r) => r.slug === slug);
-          const isLocalOnTarget = repo
-            ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability === "local"
-            : false;
-          const sanitizedMountMode: MountMode | undefined =
-            override?.mountMode === "direct" && (!isLocalOnTarget || !nodeSupportsDirect)
-              ? undefined
-              : override?.mountMode;
-          if (
-            !override ||
-            (!sanitizedMountMode && !override.baseRef && override.fetchRemote === undefined)
-          ) {
-            return slug;
-          }
-          return {
-            repoRef: slug,
-            mountMode: sanitizedMountMode,
-            baseRef: sanitizedMountMode === "direct" ? undefined : override.baseRef,
-            fetchRemote: override.fetchRemote,
-          };
-        }),
+
+    if (optimisticClear && draftKey) {
+      const targetDraftKey = draftKey;
+      const snapshot = beginOptimisticComposerSubmit(targetDraftKey, {
+        clearRepos: mode === "draft",
       });
       editorRef.current?.clear();
-      setPrompt("");
-      for (const item of attachments) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      }
-      attachmentFileMapRef.current.clear();
-      setAttachments([]);
       if (mode === "draft") {
-        setSelectedRepos([]);
-        setSelectedRepoBases({});
         setOpenBranchPickerSlug(null);
       }
+      try {
+        await onSubmit(payload);
+        finalizeComposerSubmitSuccess(targetDraftKey, snapshot);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const { restored } = restoreComposerSubmitFailure(targetDraftKey, snapshot, message, {
+          restoreRepos: mode === "draft",
+        });
+        if (restored && mountedRef.current) {
+          editorRef.current?.setText(snapshot.prompt);
+        }
+      }
+      return;
+    }
+
+    if (optimisticClear) {
+      const snapshotPrompt = prompt;
+      const snapshotAttachments = attachments;
+      const snapshotRepos = selectedRepos;
+      const snapshotRepoBases = selectedRepoBases;
+      setLocalSubmitting(true);
+      setLocalError(null);
+      editorRef.current?.clear();
+      setLocalPrompt("");
+      setLocalAttachments([]);
+      if (mode === "draft") {
+        setLocalSelectedRepos([]);
+        setLocalSelectedRepoBases({});
+        setOpenBranchPickerSlug(null);
+      }
+      try {
+        await onSubmit(payload);
+        revokeComposerAttachmentResources(snapshotAttachments);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (mountedRef.current) {
+          setLocalError(message);
+          if (promptRef.current.length === 0 && attachmentsRef.current.length === 0) {
+            setLocalPrompt(snapshotPrompt);
+            setLocalAttachments(snapshotAttachments);
+            editorRef.current?.setText(snapshotPrompt);
+            if (mode === "draft") {
+              setLocalSelectedRepos(snapshotRepos);
+              setLocalSelectedRepoBases(snapshotRepoBases);
+            }
+          } else {
+            revokeComposerAttachmentResources(snapshotAttachments);
+          }
+        } else {
+          revokeComposerAttachmentResources(snapshotAttachments);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setLocalSubmitting(false);
+        }
+      }
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const outcome = await onSubmit(payload);
+      if (outcome !== false && mountedRef.current) {
+        editorRef.current?.clear();
+        setPrompt("");
+        revokeComposerAttachmentResources(attachments);
+        setAttachments([]);
+        if (mode === "draft") {
+          setSelectedRepos([]);
+          setSelectedRepoBases({});
+          setOpenBranchPickerSlug(null);
+        }
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -1563,6 +1803,7 @@ export function ChatComposer({
       !hasUploadingAttachments &&
       !hasErroredAttachments &&
       activeProvider &&
+      !activeRunId &&
       !isTargetNodeOffline &&
       !isTargetNodeDraining &&
       !hasIncompatibleRepos &&
@@ -1994,6 +2235,7 @@ export function ChatComposer({
 
         <ComposerEditor
           ref={editorRef}
+          initialText={prompt}
           minRows={mode === "draft" ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}

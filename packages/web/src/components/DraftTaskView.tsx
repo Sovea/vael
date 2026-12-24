@@ -1,5 +1,6 @@
 import { BRAND } from "@vael/shared";
 import { vaelApi } from "../api/client.js";
+import { NEW_TASK_DRAFT_KEY } from "../lib/composer-drafts.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
@@ -45,6 +46,8 @@ export function DraftTaskView() {
         </div>
 
         <ChatComposer
+          key={NEW_TASK_DRAFT_KEY}
+          draftKey={NEW_TASK_DRAFT_KEY}
           mode="draft"
           prefillPrompt={draftSeedPrompt}
           onPrefillConsumed={consumeDraftSeedPrompt}

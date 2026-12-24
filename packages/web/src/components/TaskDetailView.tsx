@@ -69,6 +69,7 @@ import {
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { ApiError, vaelApi } from "../api/client.js";
+import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import {
@@ -1715,7 +1716,8 @@ const RunTurn = memo(function RunTurn({
     };
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
-  const isStreaming = run.status === "running" || run.status === "starting";
+  const isStreaming =
+    run.status === "queued" || run.status === "running" || run.status === "starting";
   const assistantTextForCopy = useMemo(
     () =>
       blocks
@@ -2335,18 +2337,6 @@ const RunTurn = memo(function RunTurn({
   );
 });
 
-interface SquadMember {
-  key: string;
-  alias: string;
-  role: string;
-  agentId: string;
-  model: string;
-  cwdScope: string;
-  nodeId: string;
-  isActive: boolean;
-  turnCount: number;
-}
-
 export function TaskDetailView({
   task,
   sidebarCollapsed,
@@ -2446,7 +2436,6 @@ export function TaskDetailView({
     }
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
-  const [selectedSquadKey, setSelectedSquadKey] = useState<string>("all");
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2721,7 +2710,8 @@ export function TaskDetailView({
   const activeRun =
     task.runs.find(
       (r) =>
-        (r.status === "running" || r.status === "starting") && !isSideRunTrigger(r.triggerKind),
+        (r.status === "queued" || r.status === "running" || r.status === "starting") &&
+        !isSideRunTrigger(r.triggerKind),
     ) ?? null;
   // Mirrors the daemon's single-active rule for the Lead lane: findings wait until its turn ends.
   const leadBusy = task.runs.some(
@@ -2831,47 +2821,6 @@ export function TaskDetailView({
     return map;
   }, [profiles]);
 
-  const squadMembers = useMemo<SquadMember[]>(() => {
-    const map = new Map<string, SquadMember>();
-    for (const r of task.runs) {
-      // Advisers appear on their counsel card, not as members of the conversation.
-      if (r.triggerKind === "counsel") continue;
-      const key = `${r.alias}:${r.agentId}:${r.model}:${r.cwdScope}`;
-      const existing = map.get(key);
-      const running = r.status === "running" || r.status === "starting";
-      if (existing) {
-        existing.turnCount += 1;
-        existing.isActive = existing.isActive || running;
-      } else {
-        map.set(key, {
-          key,
-          alias: r.alias,
-          role: r.role,
-          agentId: r.agentId,
-          model: r.model,
-          cwdScope: r.cwdScope,
-          nodeId: r.nodeId,
-          isActive: running,
-          turnCount: 1,
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [task.runs]);
-
-  useEffect(() => {
-    if (selectedSquadKey !== "all" && !squadMembers.some((m) => m.key === selectedSquadKey)) {
-      setSelectedSquadKey("all");
-    }
-  }, [squadMembers, selectedSquadKey]);
-
-  const visibleRuns = useMemo(() => {
-    if (selectedSquadKey === "all") return task.runs;
-    return task.runs.filter(
-      (r) => `${r.alias}:${r.agentId}:${r.model}:${r.cwdScope}` === selectedSquadKey,
-    );
-  }, [task.runs, selectedSquadKey]);
-
   const eventsByRun = useMemo(() => {
     const map = new Map<string, VaelEvent[]>();
     for (const ev of events) {
@@ -2899,7 +2848,7 @@ export function TaskDetailView({
     return map;
   }, [task.runs]);
 
-  const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
+  const hasMoreRuns = Boolean(task.hasMoreRuns);
   const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
 
   const { scrubberItems, earlierTopLevelCount } = useMemo<{
@@ -2910,14 +2859,14 @@ export function TaskDetailView({
     for (const item of task.runIndex ?? []) {
       if (item.retriedFromRunId) supersededIds.add(item.retriedFromRunId);
     }
-    for (const r of visibleRuns) {
+    for (const r of task.runs) {
       if (r.retriedFromRunId) supersededIds.add(r.retriedFromRunId);
     }
 
-    const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
+    const topLevelRuns = task.runs.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
 
     let earlierCount = 0;
-    if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
+    if (task.runIndex && task.runIndex.length > 0) {
       let unloadedTopLevel = 0;
       for (const entry of task.runIndex) {
         if (!entry.parentRunId && !supersededIds.has(entry.id) && !loadedRunsById.has(entry.id)) {
@@ -2949,7 +2898,8 @@ export function TaskDetailView({
       const hasPendingReview = turnsWithPendingReview.has(run.id);
       const hasPendingCounsel = turnsWithPendingCounsel.has(run.id);
       const isFailed = run.status === "failed" || run.status === "cancelled";
-      const isActive = run.status === "running" || run.status === "starting";
+      const isActive =
+        run.status === "queued" || run.status === "running" || run.status === "starting";
       const agentName = agentNameById.get(run.agentId) ?? run.agentId;
       const profileName = run.profileId
         ? (profileNameById.get(run.profileId) ?? run.profileId)
@@ -2995,10 +2945,9 @@ export function TaskDetailView({
 
     return { scrubberItems: items, earlierTopLevelCount: earlierCount };
   }, [
-    selectedSquadKey,
     task.runIndex,
     loadedRunsById,
-    visibleRuns,
+    task.runs,
     hasMoreRuns,
     remainingOlderCount,
     decisionsByRun,
@@ -3071,6 +3020,7 @@ export function TaskDetailView({
     setPendingRewindConfirm(null);
     setPendingUndoConfirm(null);
     setRewindError(null);
+    setPreferredCwdScope(null);
   }, [task.id]);
 
   useEffect(() => {
@@ -3180,7 +3130,9 @@ export function TaskDetailView({
     [refreshTasks],
   );
 
-  async function handleSendMessage(payload: ChatComposerSubmitPayload) {
+  async function handleSendMessage(
+    payload: ChatComposerSubmitPayload,
+  ): Promise<boolean | undefined> {
     if (editingTurn) {
       let preview = editingTurn.preview;
       if (!preview) {
@@ -3189,7 +3141,7 @@ export function TaskDetailView({
           preview = res.preview;
         } catch (err) {
           setRewindError(err instanceof Error ? err.message : String(err));
-          return;
+          return false;
         }
       }
 
@@ -3202,7 +3154,7 @@ export function TaskDetailView({
 
       if (isSimpleLatestRetry) {
         await executeRewindSubmit(editingTurn.run, payload, false);
-        return;
+        return true;
       }
 
       setPendingRewindConfirm({
@@ -3211,7 +3163,7 @@ export function TaskDetailView({
         payload,
         restoreCode: Boolean(preview.checkpointId && preview.hasCodeChanges),
       });
-      return;
+      return false;
     }
 
     isFollowingBottomRef.current = true;
@@ -3233,6 +3185,7 @@ export function TaskDetailView({
       reuseSession: true,
     });
     await refreshTasks();
+    return true;
   }
 
   async function handleCancelRun(runId: string) {
@@ -3302,7 +3255,7 @@ export function TaskDetailView({
     const standaloneMounts: VaelEvent[] = [];
 
     for (const ev of mountEvents) {
-      const ownerRun = ev.runId ? visibleRuns.find((r) => r.id === ev.runId) : undefined;
+      const ownerRun = ev.runId ? task.runs.find((r) => r.id === ev.runId) : undefined;
       if (ownerRun) {
         const list = byRun.get(ownerRun.id) ?? [];
         list.push(ev);
@@ -3312,7 +3265,7 @@ export function TaskDetailView({
       }
     }
 
-    const groupedChains = groupRunsIntoTimelineTree(visibleRuns);
+    const groupedChains = groupRunsIntoTimelineTree(task.runs);
     const items: Array<
       | {
           kind: "run";
@@ -3340,14 +3293,12 @@ export function TaskDetailView({
       });
       if (!chain.run.parentRunId) prevTopLevelRun = chain.run;
     }
-    if (selectedSquadKey === "all") {
-      for (const ev of standaloneMounts) {
-        items.push({ kind: "mount_event", ts: ev.createdAt, event: ev });
-      }
+    for (const ev of standaloneMounts) {
+      items.push({ kind: "mount_event", ts: ev.createdAt, event: ev });
     }
     items.sort((a, b) => a.ts - b.ts);
     return { timelineItems: items, mountEventsByRunId: byRun };
-  }, [visibleRuns, mountEvents, selectedSquadKey]);
+  }, [task.runs, mountEvents]);
 
   // Deterministically detect a true head-prepend render so Virtua receives shift={true}
   // ONLY on the exact commit where older turns are inserted at index 0 (never during fetch/loading).
@@ -4068,6 +4019,7 @@ export function TaskDetailView({
     setCloseWarning(null);
     try {
       await vaelApi.closeTask(task.id, mode, mode === "killed", force);
+      deleteComposerDraft(task.id);
       openNewTaskDraft();
       onTaskClosed?.();
       await refreshTasks();
@@ -4083,7 +4035,7 @@ export function TaskDetailView({
 
   const taskPermissions = pendingPermissions.filter((p) => p.taskId === task.id);
 
-  const renderedRunIds = new Set(visibleRuns.map((r) => r.id));
+  const renderedRunIds = new Set(task.runs.map((r) => r.id));
   const knownRunIds = new Set([
     ...task.runs.map((r) => r.id),
     ...(task.runIndex ?? []).map((r) => r.id),
@@ -4852,37 +4804,6 @@ export function TaskDetailView({
         )}
       </header>
 
-      {/* Multi-Brain Squad Strip */}
-      {squadMembers.length > 1 && (
-        <div className={styles.squadStrip}>
-          <button
-            type="button"
-            className={styles.squadPill}
-            data-active={selectedSquadKey === "all"}
-            onClick={() => setSelectedSquadKey("all")}
-          >
-            All ({task.runs.filter((r) => r.triggerKind !== "counsel").length})
-          </button>
-          {squadMembers.map((m) => (
-            <button
-              key={m.key}
-              type="button"
-              className={styles.squadPill}
-              data-active={selectedSquadKey === m.key}
-              onClick={() => setSelectedSquadKey(m.key)}
-            >
-              <span
-                className={styles.statusDot}
-                data-status={m.isActive ? "auth_required" : "ready"}
-              />
-              <span>{m.alias}</span>
-              <span style={{ opacity: 0.72 }}>{agentNameById.get(m.agentId) ?? m.agentId}</span>
-              {m.cwdScope !== "." && <span className="mono">{m.cwdScope}</span>}
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Editorial Conversation Timeline */}
       <div ref={timelineViewportRef} className={styles.timelineViewport}>
         <TimelineScrubber
@@ -4935,7 +4856,7 @@ export function TaskDetailView({
               </div>
             ) : (
               <Virtualizer
-                key={`${task.id}:${selectedSquadKey}`}
+                key={task.id}
                 ref={virtualizerRef}
                 scrollRef={timelineScrollRef}
                 data={timelineItems}
@@ -5081,6 +5002,9 @@ export function TaskDetailView({
                 </div>
               )}
               <ChatComposer
+                key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
+                draftKey={editingTurn ? null : task.id}
+                optimisticClear={!editingTurn}
                 mode="reply"
                 initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
                 initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}

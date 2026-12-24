@@ -183,7 +183,11 @@ function serializeRootToPrompt(): string {
   return paragraphs.map((p) => p.getTextContent()).join("\n");
 }
 
-function hydrateRootFromPrompt(text: string, catalog: PromptReferenceCatalog): void {
+function hydrateRootFromPrompt(
+  text: string,
+  catalog: PromptReferenceCatalog,
+  options?: { selectEnd?: boolean },
+): void {
   const root = $getRoot();
   root.clear();
   const lines = text.split("\n");
@@ -209,7 +213,9 @@ function hydrateRootFromPrompt(text: string, catalog: PromptReferenceCatalog): v
     }
     root.append(p);
   }
-  root.selectEnd();
+  if (options?.selectEnd !== false) {
+    root.selectEnd();
+  }
 }
 
 function detectTriggerInSelection(): ComposerTriggerMatch | null {
@@ -603,6 +609,7 @@ function ComposerBridgePlugin({
 }
 
 export interface ComposerEditorProps {
+  initialText?: string;
   placeholder: string;
   minRows?: 2 | 3;
   catalog: PromptReferenceCatalog;
@@ -619,6 +626,7 @@ export interface ComposerEditorProps {
 export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorProps>(
   function ComposerEditor(
     {
+      initialText = "",
       placeholder,
       minRows = 2,
       catalog,
@@ -638,6 +646,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     catalogRef.current = catalog;
     const triggerOpenRef = useRef(triggerOpen);
     triggerOpenRef.current = triggerOpen;
+    const initialTextRef = useRef(initialText);
 
     useImperativeHandle(
       ref,
@@ -658,6 +667,13 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       () => ({
         namespace: "VaelComposer",
         nodes: [ReferenceNode],
+        editorState: initialTextRef.current
+          ? () => {
+              hydrateRootFromPrompt(initialTextRef.current, catalogRef.current, {
+                selectEnd: false,
+              });
+            }
+          : undefined,
         onError: (err: Error) => {
           console.error("[VaelComposer]", err);
         },

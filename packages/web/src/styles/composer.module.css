@@ -2567,45 +2567,7 @@
   justify-content: space-between;
 }
 
-/* Multi-Brain Squad Strip & Cross-Model Delta Sync Divider */
-.squadStrip {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 7px 22px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-canvas);
-  overflow-x: auto;
-  flex-shrink: 0;
-}
-
-.squadPill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 520;
-  white-space: nowrap;
-  transition:
-    background 110ms var(--ease-out),
-    color 110ms var(--ease-out);
-}
-
-.squadPill:hover {
-  background: var(--bg-surface-hover);
-  color: var(--text-primary);
-}
-
-.squadPill[data-active="true"] {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-card);
-}
+/* Cross-Model Delta Sync Divider */
 
 .handoffDivider {
   display: flex;
@@ -2824,10 +2786,6 @@
   .headerDesktopViewBtn,
   .headerDivider {
     display: none;
-  }
-
-  .squadStrip {
-    padding: 6px 12px;
   }
 
   .timelineScroll {

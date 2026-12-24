@@ -136,8 +136,8 @@ describe("groupRunsIntoTimelineTree", () => {
       "run_grandchild",
     );
 
-    // Filtered squad view (parent not present) keeps the child visible at top level
-    const filteredTree = groupRunsIntoTimelineTree([child]);
-    expect(filteredTree.map((n) => n.rootRunId)).toEqual(["run_child"]);
+    // Orphaned child (e.g. parent outside pagination window) stays visible at top level
+    const orphanedTree = groupRunsIntoTimelineTree([child]);
+    expect(orphanedTree.map((n) => n.rootRunId)).toEqual(["run_child"]);
   });
 });

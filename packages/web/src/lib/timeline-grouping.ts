@@ -44,8 +44,8 @@ export function groupRetryChains(runs: readonly RunRecord[]): Array<[RunRecord, 
  *
  * - Adviser (`counsel`) runs are excluded because they render on `CounselCard`.
  * - Review (`review`) runs stay top-level because they evaluate commits after a turn finishes.
- * - Delegated children whose parent is not in `runs` (e.g. when filtering to one subagent in
- *   the squad strip or across a pagination boundary) remain top-level.
+ * - Delegated children whose parent is not in `runs` (e.g. across a pagination boundary)
+ *   remain top-level.
  */
 export function groupRunsIntoTimelineTree(runs: readonly RunRecord[]): GroupedRunChain[] {
   const filtered = runs.filter((r) => r.triggerKind !== "counsel");
