@@ -96,9 +96,12 @@ export function accept(
     const focus = (number: number | null) =>
       db.prepare("UPDATE contacts SET focus=? WHERE actor=?").run(number, actor);
     let task = selected ? store.task(actor, selected) : undefined;
+    if (message.replyTo !== undefined && !task) return reply(unknown);
     if (body === "/tasks") {
       const tasks = db
-        .prepare("SELECT * FROM tasks WHERE actor=? ORDER BY number DESC LIMIT 30")
+        .prepare(
+          "SELECT * FROM tasks WHERE actor=? AND state!='deleted' ORDER BY number DESC LIMIT 30",
+        )
         .all(actor) as Task[];
       return reply(
         tasks

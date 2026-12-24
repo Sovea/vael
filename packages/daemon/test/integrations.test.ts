@@ -63,8 +63,8 @@ describe("Scoped integration HTTP API", () => {
   }
   const command = (input: unknown, token = bearer) =>
     request(`${INTEGRATION_API}/commands`, token, input);
-  async function accepted(input: unknown) {
-    const res = await command(input);
+  async function accepted(input: unknown, token = bearer) {
+    const res = await command(input, token);
     const data = await res.json();
     expect(res.status, JSON.stringify(data)).toBe(200);
     return IntegrationReceiptSchema.parse(data);
@@ -221,6 +221,12 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("keeps turn ownership across archive and reopen and removes it on task deletion", async () => {
+    const other = "other-client";
+    await request(admin, hub, {
+      ...grant,
+      id: "other",
+      tokenHash: createHash("sha256").update(other).digest("hex"),
+    });
     const first = await accepted(submit);
     const { taskId } = first;
     await cp.waitForRun(String(first.runId));
@@ -231,7 +237,24 @@ describe("Scoped integration HTTP API", () => {
 
     expect(await cp.deleteTask(taskId)).toEqual({ deleted: true, taskId });
     expect((await command({ ...submit, taskId, requestId: "three" })).status).toBe(404);
-    expect((await poll()).events).toEqual([]);
+    const legacy = await poll();
+    expect(legacy.events).toEqual([]);
+    expect(legacy).not.toHaveProperty("deletedTaskIds");
+    const url = `${INTEGRATION_API}/events?deleted=1&after=0`;
+    expect(await (await request(url, other)).json()).not.toHaveProperty("deletedTaskIds");
+    const page = IntegrationEventPageSchema.parse(await (await request(url)).json());
+    expect(page.deletedTaskIds).toEqual([taskId]);
+    expect(page.cursor).toBe(legacy.cursor);
+    const watched = await request(
+      `${INTEGRATION_API}/events?deleted=1&live=1&watch=&after=${page.cursor}`,
+    );
+    expect(await watched.json()).not.toHaveProperty("deletedTaskIds");
+    cp.stop();
+    await start();
+    expect((await command(submit)).status).toBe(404);
+    expect(cp.listTasks()).toEqual([]);
+    const independent = await accepted(submit, other);
+    await cp.waitForRun(String(independent.runId));
   });
 
   it("rechecks the grant if it is revoked between admission and node dispatch", async () => {

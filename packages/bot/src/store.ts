@@ -176,9 +176,9 @@ export class Store {
   }
 
   task(actor: string, number: number) {
-    return this.db.prepare("SELECT * FROM tasks WHERE actor=? AND number=?").get(actor, number) as
-      | Task
-      | undefined;
+    return this.db
+      .prepare("SELECT * FROM tasks WHERE actor=? AND number=? AND state!='deleted'")
+      .get(actor, number) as Task | undefined;
   }
 
   out(actor: string, key: string, text: string, number?: number, action?: Delivery["action"]) {
@@ -446,6 +446,28 @@ export class Store {
     }
   }
 
+  private retireTask(taskId: string) {
+    const { db } = this;
+    const task = db
+      .prepare("SELECT * FROM tasks WHERE taskId=? AND state!='deleted'")
+      .get(taskId) as Task | undefined;
+    if (!task) return;
+    const { actor, number, turnId } = task;
+    // Reserve the number so a stale #N or quoted reply can never target another topic.
+    db.prepare("UPDATE tasks SET title='',turnId=NULL,state='deleted' WHERE number=?").run(number);
+    db.prepare("UPDATE contacts SET focus=NULL WHERE actor=? AND focus=?").run(actor, number);
+    db.prepare(
+      "UPDATE inbox SET command=NULL,media=NULL WHERE number=? AND command IS NOT NULL",
+    ).run(number);
+    db.prepare("UPDATE outbox SET payload=NULL,receipt=NULL WHERE number=?").run(number);
+    db.prepare("DELETE FROM questions WHERE number=?").run(number);
+    // Settle an existing preview without announcing historical deletions in chat.
+    if (!turnId || task.state === "web_only") return;
+    db.prepare("DELETE FROM reply_cards WHERE turnId=? AND disabled=1").run(turnId);
+    if (db.prepare("SELECT 1 FROM reply_cards WHERE turnId=?").get(turnId))
+      this.finish(task, turnId, "Task deleted.", "cancelled");
+  }
+
   apply(page: IntegrationEventPage) {
     this.db.transaction(() => {
       const after = this.cursor;
@@ -453,6 +475,7 @@ export class Store {
       for (const event of page.events) {
         if (event.seq > after) this.event(event);
       }
+      for (const taskId of page.deletedTaskIds ?? []) this.retireTask(taskId);
       // Permission requests are live state. A reconnect can invalidate an old button.
       const keys = new Set(page.permissions.map((p) => digest(p.actorId, p.permissionId, p.runId)));
       for (const row of this.db

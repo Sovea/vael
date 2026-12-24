@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
+import { CreateTaskInputSchema, type InitialRepoMountSpec } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 
@@ -38,6 +39,12 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
   let repoDir: string;
   let cp: VaelControlPlane;
 
+  function createMockTask(title: string, repo: InitialRepoMountSpec) {
+    return cp.createTask(
+      CreateTaskInputSchema.parse({ title, defaultAgentId: "mock", initialRepos: [repo] }),
+    );
+  }
+
   beforeEach(async () => {
     tmpRoot = await mkdtemp(path.join(os.tmpdir(), "vael-reopen-delete-"));
     dataDir = path.join(tmpRoot, "vael-data");
@@ -61,11 +68,7 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
 
   it("reopens an archived direct-mount task and falls back to worktree if local checkout is occupied", async () => {
     const repo = await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
-    const taskA = await cp.createTask({
-      title: "Direct task A",
-      defaultAgentId: "mock",
-      initialRepos: [repo.slug],
-    });
+    const taskA = await createMockTask("Direct task A", repo.slug);
     expect(taskA.mounts[0]?.mountMode).toBe("direct");
 
     // Archive task A -> releases local direct lock, leaves local repo files untouched
@@ -74,11 +77,7 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
     expect(await readFile(path.join(repoDir, "README.md"), "utf8")).toBe("# Sample\n");
 
     // Task B now acquires the freed direct lock
-    const taskB = await cp.createTask({
-      title: "Direct task B",
-      defaultAgentId: "mock",
-      initialRepos: [repo.slug],
-    });
+    const taskB = await createMockTask("Direct task B", repo.slug);
     expect(taskB.mounts[0]?.mountMode).toBe("direct");
 
     // Reopen task A while task B holds direct -> gracefully falls back to worktree
@@ -103,6 +102,7 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
     const run = await cp.startRun(taskB.id, {
       agentId: "mock",
       prompt: "Continue after reopen",
+      reuseSession: true,
       cwdScope: ".",
       providerOptions: {},
     });
@@ -112,10 +112,9 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
 
   it("re-attaches preserved branch when reopening an archived worktree task, and handles missing or discarded branches", async () => {
     const repo = await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
-    const task = await cp.createTask({
-      title: "Worktree task",
-      defaultAgentId: "mock",
-      initialRepos: [{ repoRef: repo.slug, mountMode: "worktree" }],
+    const task = await createMockTask("Worktree task", {
+      repoRef: repo.slug,
+      mountMode: "worktree",
     });
     const mount = task.mounts[0];
     expect(mount?.mountMode).toBe("worktree");
@@ -172,14 +171,11 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
       buffer: Buffer.from("hello attachment", "utf8"),
     });
 
-    const task = await cp.createTask({
-      title: "Delete me",
-      defaultAgentId: "mock",
-      initialRepos: [repo.slug],
-    });
+    const task = await createMockTask("Delete me", repo.slug);
     const run = await cp.startRun(task.id, {
       agentId: "mock",
       prompt: "run with attachment",
+      reuseSession: true,
       attachmentIds: [uploaded.id],
       cwdScope: ".",
       providerOptions: {},

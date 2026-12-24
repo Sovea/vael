@@ -47,7 +47,6 @@ import {
   decisions,
   events,
   idempotencyKeys,
-  integrationTurns,
   nodeRepos,
   nodes,
   outboxCommands,
@@ -2064,7 +2063,7 @@ export class TaskService extends ControlPlaneService {
         this.ctx.db.delete(outboxCommands).where(eq(outboxCommands.taskId, taskId)).run();
         this.ctx.db.delete(providerSessions).where(eq(providerSessions.taskId, taskId)).run();
         this.ctx.db.delete(runs).where(eq(runs.taskId, taskId)).run();
-        this.ctx.db.delete(integrationTurns).where(eq(integrationTurns.taskId, taskId)).run();
+        const integrationClientId = this.services.integrations.deleteTaskTurnsInTx(taskId, now);
         this.ctx.db.delete(taskRepos).where(eq(taskRepos.taskId, taskId)).run();
         this.ctx.db
           .update(portSlots)
@@ -2087,7 +2086,7 @@ export class TaskService extends ControlPlaneService {
         this.ctx.insertEventInTx({
           taskId: null,
           type: "task.deleted",
-          payload: { taskId },
+          payload: { taskId, ...(integrationClientId && { integrationClientId }) },
           now,
         });
       });

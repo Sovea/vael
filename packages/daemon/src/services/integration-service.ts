@@ -20,6 +20,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } f
 import {
   decisions,
   events,
+  idempotencyKeys,
   integrationAttachments,
   integrationClients,
   integrationTurns,
@@ -39,6 +40,10 @@ import { hashRunToken, parseJsonArray, parseStringRecord, type RunTokenClaims } 
 
 type Submit = Extract<IntegrationCommand, { kind: "submit" }>;
 type ClientRow = typeof integrationClients.$inferSelect;
+
+function deletedRequestKey(clientId: string, requestId: string) {
+  return `integration:deleted:${hashRunToken(JSON.stringify([clientId, requestId]))}`;
+}
 
 function clientView(row: ClientRow): IntegrationClient {
   return IntegrationClientSchema.parse({
@@ -108,7 +113,13 @@ export class IntegrationService extends ControlPlaneService {
       return page;
     };
     const page = read();
-    if (!page.live?.length || page.hasMore || page.events.length || page.liveRevision !== revision)
+    if (
+      !page.live?.length ||
+      page.hasMore ||
+      page.events.length ||
+      page.deletedTaskIds?.length ||
+      page.liveRevision !== revision
+    )
       return page;
     await this.waitForReply(page.live, signal);
     // Never release an earlier snapshot after a wait. Recheck the grant and current actors.
@@ -282,6 +293,26 @@ export class IntegrationService extends ControlPlaneService {
     return mounted;
   }
 
+  /** A task belongs to one grant. Keep only opaque retry keys after removing its turns. */
+  deleteTaskTurnsInTx(taskId: string, now: number) {
+    const { db } = this.ctx;
+    const turns = db
+      .delete(integrationTurns)
+      .where(eq(integrationTurns.taskId, taskId))
+      .returning({ clientId: integrationTurns.clientId, requestId: integrationTurns.requestId })
+      .all();
+    for (const { clientId, requestId } of turns) {
+      db.insert(idempotencyKeys)
+        .values({
+          key: deletedRequestKey(clientId, requestId),
+          responseJson: "null",
+          createdAt: now,
+        })
+        .run();
+    }
+    return turns[0]?.clientId;
+  }
+
   private async submit(client: IntegrationClient, input: Submit): Promise<IntegrationReceipt> {
     const { db } = this.ctx;
     const { actorId, requestId } = input;
@@ -315,6 +346,17 @@ export class IntegrationService extends ControlPlaneService {
         runId: prior.firstRunId,
         status: "accepted",
       };
+
+    // A lost admission response must not let a retry recreate a deleted task.
+    if (
+      !prior &&
+      db
+        .select({ key: idempotencyKeys.key })
+        .from(idempotencyKeys)
+        .where(eq(idempotencyKeys.key, deletedRequestKey(clientId, requestId)))
+        .get()
+    )
+      throw new VaelError("NOT_FOUND", "Task not found");
 
     const taskId = prior?.taskId ?? input.taskId ?? createTaskId();
     const turnId = prior?.id ?? randomUUID();
@@ -719,6 +761,13 @@ export class IntegrationService extends ControlPlaneService {
       permissions: [],
     };
     for (const { seq, runId, taskId, type, payload } of scanned) {
+      if (type === "task.deleted") {
+        if (payload.integrationClientId === clientId && typeof payload.taskId === "string") {
+          page.deletedTaskIds ??= [];
+          page.deletedTaskIds.push(payload.taskId);
+        }
+        continue;
+      }
       if (
         !runId ||
         !taskId ||

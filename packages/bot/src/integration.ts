@@ -66,7 +66,7 @@ export async function connectHub(
       );
     },
     async poll(after, live, watch) {
-      const query = new URLSearchParams({ after: String(after) });
+      const query = new URLSearchParams({ after: String(after), deleted: "1" });
       if (live) query.set("live", "1");
       if (live && watch !== undefined) query.set("watch", watch);
       return IntegrationEventPageSchema.parse(await request(`/events?${query}`));

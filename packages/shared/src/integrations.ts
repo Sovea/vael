@@ -109,6 +109,8 @@ export const IntegrationEventPageSchema = z.strictObject({
   cursor: z.number().int().nonnegative(),
   hasMore: z.boolean(),
   events: z.array(IntegrationEventSchema),
+  /** Opt-in deletions in this cursor range. A deleted task has no remaining run events. */
+  deletedTaskIds: z.array(key).optional(),
   permissions: z.array(IntegrationPermissionSchema),
   live: z.array(IntegrationLiveSchema).optional(),
   /** Only returned to watchers. Independent of the durable event cursor. */

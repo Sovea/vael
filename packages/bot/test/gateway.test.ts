@@ -29,13 +29,15 @@ const address = { tenant: "a", sender: "owner", conversation: "dm" };
 class StubHub implements Integration {
   identity = "hub/pilot";
   events: IntegrationEvent[] = [];
+  deletedTaskIds?: string[];
   permissions: IntegrationPermission[] = [];
   live: IntegrationLive[] = [];
   commands: IntegrationCommand[] = [];
   upload = vi.fn(async () => "upload");
-  poll = vi.fn(async (after: number, live?: boolean) => ({
+  poll = vi.fn<Integration["poll"]>(async (after, live) => ({
     live: live ? this.live : undefined,
     events: this.events.slice(after),
+    deletedTaskIds: this.deletedTaskIds,
     cursor: this.events.length,
     hasMore: false,
     permissions: this.permissions,
@@ -218,6 +220,19 @@ describe("Standalone gateway", () => {
       await advance();
       expect(channel.send).not.toHaveBeenCalled();
     });
+    it("closes the current preview once when the Hub deletes a task before settlement", async () => {
+      await advance();
+      const trackId = channel.deliveries[0]?.card?.trackId;
+      expect(trackId).toBeTruthy();
+      hub.deletedTaskIds = ["task1"];
+      hub.live = [];
+      await advance();
+      reopen();
+      await advance();
+      expect(channel.deliveries).toHaveLength(2);
+      expect(channel.deliveries[1]?.card).toMatchObject({ trackId, phase: "cancelled" });
+    });
+
     it("streams replacement text on one card with progress hidden and still closes it", async () => {
       response.progress = false;
       await advance();
@@ -562,6 +577,28 @@ describe("Standalone gateway", () => {
     await gateway.tick();
     expect(hub.commands[1]).toMatchObject({ taskId: "task1", prompt: "What failed?" });
     expect(channel.deliveries.map((d) => d.text)).toEqual(["The result", text]);
+  });
+
+  it("drops deleted topics and queued work without redirecting old references after restart", async () => {
+    send("First");
+    await gateway.tick();
+    send("Queued");
+    await gateway.tick();
+    hub.deletedTaskIds = ["task1"];
+    await gateway.tick();
+    hub.deletedTaskIds = undefined;
+    reopen();
+    send("New message");
+    await gateway.tick();
+    send("#1 Stale");
+    send("Quoted", { replyTo: "sent1" });
+    send("/status");
+    send("/tasks");
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "First" }, { prompt: "New message" }]);
+    expect(hub.commands[1]?.taskId).toBeUndefined();
+    expect(channel.deliveries.at(-2)?.text).toContain("0 waiting");
+    expect(channel.deliveries.at(-1)?.text).toBe("* #2 New message · running");
   });
 
   it("starts a new topic without an empty task and preserves the selection on a late answer", async () => {
