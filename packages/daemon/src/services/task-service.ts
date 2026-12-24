@@ -1,6 +1,7 @@
 import path from "node:path";
 import type {
   ArtifactRecord,
+  BotTaskOrigin,
   CloseTaskInput,
   CreateTaskInput,
   CreateTerminalInput,
@@ -35,6 +36,7 @@ import type {
 import { createPrefixedId, createTaskId, portRangeForSlot, slugify, VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { readBotOrigin } from "../bot-origin.js";
 import {
   artifacts,
   attachments,
@@ -120,6 +122,7 @@ export class TaskService extends ControlPlaneService {
     input: CreateTaskInput,
     internal?: {
       taskId: string;
+      botOrigin?: BotTaskOrigin;
       afterTaskInsertInTx: () => void;
     },
   ): Promise<TaskDetail> {
@@ -184,6 +187,7 @@ export class TaskService extends ControlPlaneService {
         .insert(tasks)
         .values({
           id: taskId,
+          botOriginJson: internal?.botOrigin ? JSON.stringify(internal.botOrigin) : null,
           title: resolvedTitle,
           specMd: resolvedSpecMd,
           status: "active",
@@ -1757,7 +1761,9 @@ export class TaskService extends ControlPlaneService {
   }
 
   private mapTaskRow(row: typeof tasks.$inferSelect): TaskRecord {
+    const botOrigin = readBotOrigin(row.botOriginJson);
     return {
+      ...(botOrigin ? { botOrigin } : {}),
       id: row.id,
       title: row.title,
       specMd: row.specMd,

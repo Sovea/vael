@@ -17,6 +17,9 @@ export function registerBotRoutes(app: Hono, service: BotService, authenticated:
     bodyLimit({ maxSize: 16 * 1024 }),
   );
   app.get(BOT_API, (c) => c.json(service.list()));
+  app.get(`${BOT_API}/tasks/:taskId/turns`, (c) =>
+    c.json({ turns: service.taskTurns(c.req.param("taskId")) }),
+  );
   app.post(`${BOT_API}/scan`, (c) => c.json(service.beginRegistration(), 201));
   app.get(`${BOT_API}/scan/:id`, (c) => c.json(service.registration.get(c.req.param("id"))));
   app.delete(`${BOT_API}/scan/:id`, (c) => {

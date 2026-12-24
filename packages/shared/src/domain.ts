@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BotTaskOriginSchema } from "./bots.js";
 import { defaultNodeProxyPublicConfig, NodeProxyPublicConfigSchema } from "./proxy.js";
 import { UpdateStrategySchema } from "./version.js";
 
@@ -396,6 +397,7 @@ export const ArtifactRecordSchema = z.object({
 export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
 
 export const TaskRecordSchema = z.object({
+  botOrigin: BotTaskOriginSchema.optional(),
   id: z.string(),
   title: z.string(),
   specMd: z.string(),

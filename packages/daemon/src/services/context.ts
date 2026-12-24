@@ -262,7 +262,17 @@ export class ControlPlaneContext {
     }
 
     if (!title) return;
+    const botTask =
+      ev.taskId &&
+      this.db
+        .select({ origin: tasks.botOriginJson })
+        .from(tasks)
+        .where(eq(tasks.id, ev.taskId))
+        .get()?.origin;
     this.dispatchPushAsync({
+      ...(botTask && ev.taskId
+        ? { url: `/?view=settings&tab=bots&inbox=1&topic=${encodeURIComponent(ev.taskId)}` }
+        : {}),
       title,
       body,
       taskId: ev.taskId ?? null,

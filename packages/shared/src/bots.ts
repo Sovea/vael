@@ -40,7 +40,28 @@ export interface BotOwner {
   sender: string;
   name: string;
 }
+
+export const BotTaskOriginSchema = z.object({
+  connectionId: z.string().min(1),
+  channel: z.string().min(1),
+  botLabel: z.string().min(1),
+  conversationId: z.string().min(1),
+  chatName: z.string().optional(),
+  chatKind: z.enum(["group", "direct"]).optional(),
+});
+export type BotTaskOrigin = z.infer<typeof BotTaskOriginSchema>;
+
+export interface BotConversationTurn {
+  id: string;
+  prompt: string;
+  createdAt: number;
+  reply?: string;
+  completedAt?: number;
+  status: string;
+}
+
 export interface BotChat {
+  conversationId?: string;
   id: string;
   kind: "group" | "direct";
   name: string;

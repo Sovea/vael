@@ -3,6 +3,7 @@ import {
   type BotAction,
   type BotConnect,
   type BotConnection,
+  type BotConversationTurn,
   type BotList,
   type BotPairing,
   type BotPolicy,
@@ -10,18 +11,21 @@ import {
   type BotWorkerConfig,
   BRAND,
   type IntegrationClient,
+  RunTranscriptSchema,
   VaelError,
 } from "@vael/shared";
-import { botActor, botInstallation } from "@vael/shared/bot-identity";
+import { botConversationId, botInstallation } from "@vael/shared/bot-identity";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { eq } from "drizzle-orm";
 import { BotVault } from "../bot-credentials.js";
+import { backfillPairedChat, pairedChat, readBotOrigin } from "../bot-origin.js";
 import { BotRegistration } from "../bot-registration.js";
 import { type BindEvent, BotRuntime } from "../bot-runtime.js";
-import { botConnections } from "../db/index.js";
+import { botConnections, tasks } from "../db/index.js";
+import { extractFinalAssistantText } from "../review-policy.js";
 import { ControlPlaneService } from "./base.js";
 import type { ControlPlaneContext } from "./context.js";
-import { hashRunToken } from "./support.js";
+import { hashRunToken, parseJsonRecord } from "./support.js";
 
 type BotState = Pick<BotConnection, "label" | "clientId" | "channel" | "owner" | "chats"> & {
   paused: boolean;
@@ -179,6 +183,10 @@ export class BotService extends ControlPlaneService {
     if (session?.pending && session.pending.expiresAt <= Date.now()) session.pending = undefined;
     return {
       ...data,
+      chats: record.chats.map((chat) => ({
+        ...chat,
+        conversationId: pairedChat(record, chat)?.origin.conversationId,
+      })),
       policy: policyOf(client),
       defaultLeadAgentId,
       reused: Boolean(data.grantId && data.grantId !== data.id),
@@ -202,6 +210,10 @@ export class BotService extends ControlPlaneService {
     }
     return claims;
   }
+  hasConnections() {
+    return !!this.ctx.db.select({ id: botConnections.id }).from(botConnections).limit(1).get();
+  }
+
   list(): BotList {
     const grants = this.services.integrations.list();
     const clients = this.ctx.db.select().from(botConnections).all();
@@ -219,6 +231,66 @@ export class BotService extends ControlPlaneService {
         policy: policyOf(client),
       })),
     };
+  }
+
+  taskTurns(taskId: string): BotConversationTurn[] {
+    const { db } = this.ctx;
+    const task = db
+      .select({ origin: tasks.botOriginJson })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .get();
+    const origin = readBotOrigin(task?.origin);
+    if (!origin) throw new VaelError("NOT_FOUND", "Bot task not found.");
+
+    // A resumed source is marked completed even when its text was only intermediate.
+    // Pick the last lead by admission sequence before reading any transcript. A rewind
+    // must never cause the source's intermediate text to become the final reply.
+    type Row = Pick<BotConversationTurn, "id" | "prompt" | "createdAt" | "status"> & {
+      clientId: string;
+      actorId: string;
+      endedAt: number | null;
+      transcript: string | null;
+    };
+    const rows = this.ctx.sqlite
+      .prepare<{ taskId: string }, Row>(`
+        WITH leads AS (
+          SELECT r.integration_turn_id AS turn_id, MIN(e.seq) AS first_seq, MAX(e.seq) AS last_seq
+          FROM events e JOIN runs r ON r.id = e.run_id AND r.task_id = e.task_id
+          WHERE e.task_id = @taskId AND e.type = 'run.started'
+            AND r.integration_turn_id IS NOT NULL AND r.role = 'lead' AND r.parent_run_id IS NULL
+            AND r.trigger_kind IN ('user', 'decision_resume', 'child_wakeup')
+          GROUP BY r.integration_turn_id
+          HAVING COUNT(r.superseded_by_rewind_id) = 0
+        )
+        SELECT t.id, t.client_id AS clientId, t.actor_id AS actorId,
+               original.prompt, original.created_at AS createdAt, latest.status,
+               latest.ended_at AS endedAt,
+               CASE WHEN latest.status = 'completed' THEN latest.transcript_json END AS transcript
+        FROM leads
+        JOIN integration_turns t ON t.id = leads.turn_id AND t.task_id = @taskId
+        JOIN events started ON started.seq = leads.first_seq AND started.run_id = t.first_run_id
+        JOIN runs original ON original.id = started.run_id AND original.trigger_kind = 'user'
+        JOIN events last ON last.seq = leads.last_seq
+        JOIN runs latest ON latest.id = last.run_id
+        ORDER BY leads.first_seq
+      `)
+      .iterate({ taskId });
+
+    const turns: BotConversationTurn[] = [];
+    for (const { id, clientId, actorId, prompt, createdAt, status, endedAt, transcript } of rows) {
+      if (botConversationId(origin.connectionId, clientId, actorId) !== origin.conversationId)
+        continue;
+      const turn: BotConversationTurn = { id, prompt, createdAt, status };
+      if (endedAt !== null) turn.completedAt = endedAt;
+      if (transcript) {
+        const parsed = RunTranscriptSchema.safeParse(parseJsonRecord(transcript)).data;
+        const reply = extractFinalAssistantText(parsed ?? null);
+        if (reply) turn.reply = reply;
+      }
+      turns.push(turn);
+    }
+    return turns;
   }
 
   beginRegistration() {
@@ -296,16 +368,16 @@ export class BotService extends ControlPlaneService {
       .where(eq(botConnections.grantId, grantId))
       .get();
     if (!row) return;
-    const { channel, clientId, paused, owner, chats } = stateOf(row);
-    if (!owner) return; // A draft cannot change the rights of a pre-existing foreground client.
-    const { sender, tenant } = owner;
-    const installation = botInstallation(channel, clientId, tenant, sender);
-    if (
-      paused ||
-      !chats.some((c) => !c.paused && botActor(installation, tenant, sender, c.id) === actor)
-    ) {
-      throw new VaelError("FORBIDDEN", "This chat is not active.", { reason: "chat_inactive" });
+    const record = stateOf(row);
+    if (!record.owner) return; // A draft cannot change the rights of a pre-existing foreground client.
+    if (!record.paused) {
+      for (const chat of record.chats) {
+        if (chat.paused) continue;
+        const pairing = pairedChat(record, chat);
+        if (pairing?.actorId === actor) return pairing.origin;
+      }
     }
+    throw new VaelError("FORBIDDEN", "This chat is not active.", { reason: "chat_inactive" });
   }
 
   private approve(record: RecordState, pending: BotPairing, policy?: BotPolicy) {
@@ -345,6 +417,11 @@ export class BotService extends ControlPlaneService {
     record.owner ??= owner;
     record.chats.push({ ...chat, paused: false });
     this.save(record);
+    if (record.grantId !== record.id) {
+      for (const { id: taskId } of backfillPairedChat(this.ctx.sqlite, record, chat)) {
+        this.ctx.insertEventInTx({ taskId, type: "task.updated", payload: { taskId } });
+      }
+    }
   }
 
   async act(id: string, input: BotAction) {

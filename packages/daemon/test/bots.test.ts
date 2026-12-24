@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import {
   BOT_API,
   type BotConnection,
@@ -20,6 +21,9 @@ import {
   type BotWorkerInput,
   BRAND,
   INTEGRATION_API,
+  IntegrationReceiptSchema,
+  type TaskDetail,
+  TaskDetailSchema,
 } from "@vael/shared";
 import { botActor, botInstallation } from "@vael/shared/bot-identity";
 import Database from "better-sqlite3";
@@ -120,6 +124,292 @@ describe("Managed bot connections", () => {
     expect((await act({ action: "approve", requestId })).status).toBe(200);
     return view();
   }
+
+  function registerMock() {
+    const mock = new MockProviderAdapter();
+    const node = new LocalInProcessNode({
+      dataDir,
+      mockAdapter: mock,
+      registryUrl: "http://127.0.0.1:1/offline",
+    });
+    cp.registerNodeExecutor(node);
+    return { mock, node };
+  }
+
+  async function submit(
+    prompt: string,
+    taskId?: string,
+    token = config.active?.token,
+    actor = actorId,
+  ) {
+    const response = await request(
+      `${INTEGRATION_API}/commands`,
+      {
+        kind: "submit",
+        requestId: randomUUID(),
+        actorId: actor,
+        prompt,
+        taskId,
+      },
+      token,
+    );
+    const data = await response.json();
+    expect(response.status, JSON.stringify(data)).toBe(200);
+    const receipt = IntegrationReceiptSchema.parse(data);
+    const run = await cp.waitForRun(String(receipt.runId));
+    return { ...receipt, run };
+  }
+
+  const turnsUrl = (taskId: string) => `${BOT_API}/tasks/${taskId}/turns`;
+
+  it("commits the verified origin with task.created and retains it after unbind, disconnect and restart", async () => {
+    const { node } = registerMock();
+    const bot = await paired();
+    const conversationId = bot.chats[0]?.conversationId;
+    expect(conversationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(conversationId).not.toBe(actorId);
+    const expected = {
+      connectionId: id,
+      channel: connect.channel,
+      botLabel: bot.label,
+      conversationId,
+      chatName: chat.name,
+      chatKind: chat.kind,
+    };
+    let snapshot: TaskDetail | undefined;
+    const unsubscribe = cp.subscribe((event) => {
+      if (event.type === "task.created") snapshot = cp.getClientEventSnapshot(event)?.task;
+    });
+    vi.spyOn(node, "ensureTaskWorkspace").mockRejectedValueOnce(new Error("offline"));
+    const command = { kind: "submit", requestId: "first", actorId, prompt: "Question" };
+    const url = `${INTEGRATION_API}/commands`;
+    const token = config.active?.token;
+    expect((await request(url, { ...command, botOrigin: expected }, token)).status).toBe(400);
+    expect((await request(url, command, token)).status).toBe(500);
+    unsubscribe();
+    expect(TaskDetailSchema.parse(snapshot).botOrigin).toEqual(expected);
+    const taskId = String(snapshot?.id);
+    expect(cp.listTasks(undefined, { summary: true }).map((t) => t.botOrigin)).toEqual([expected]);
+    expect(await (await request(turnsUrl(taskId))).json()).toEqual({ turns: [] });
+    const receipt = IntegrationReceiptSchema.parse(
+      await (await request(url, command, token)).json(),
+    );
+    expect(receipt.taskId).toBe(taskId);
+    await cp.waitForRun(String(receipt.runId));
+    expect((await request(turnsUrl(taskId), undefined, token)).status).toBe(401);
+    expect((await new VaelServer(cp).app.request(turnsUrl(taskId))).status).toBe(403);
+    const created = await request("/api/tasks", { title: "Web", botOrigin: expected });
+    const { task } = (await created.json()) as { task: TaskDetail };
+    expect(task).not.toHaveProperty("botOrigin");
+    expect((await request(turnsUrl(task.id))).status).toBe(404);
+    expect((await request(turnsUrl("missing"))).status).toBe(404);
+    await act({ action: "pauseChat", chatId: chat.id });
+    expect((await view()).chats[0]?.conversationId).toBe(conversationId);
+    await act({ action: "unbind", chatId: chat.id });
+    expect((await view()).chats).toEqual([]);
+    expect(cp.getTask(taskId).botOrigin).toEqual(expected);
+    await act({ action: "disconnect" });
+    cp.stop();
+    start();
+    expect((await list()).connections).toEqual([]);
+    expect(cp.getTask(taskId).botOrigin).toEqual(expected);
+    expect(cp.listTasks()).toHaveLength(2);
+    expect(await (await request(turnsUrl(taskId))).json()).toMatchObject({
+      turns: [{ id: receipt.turnId, prompt: command.prompt }],
+    });
+  });
+
+  it("upgrades only verified actors on a reused grant, including paused chats", async () => {
+    registerMock();
+    for (const [clientId, token] of [
+      ["pilot", grantToken],
+      ["other", "other-token"],
+    ] as const) {
+      cp.integrations.grant({
+        id: clientId,
+        label: "Existing",
+        tokenHash: hashRunToken(token),
+        readOnly: true,
+        permissionMode: "ask",
+        initialRepos: [],
+      });
+    }
+    const dir = `${dataDir}-bots`;
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(path.join(dir, "pilot.token"), grantToken, { mode: 0o600 });
+    const historical = await submit("Historical", undefined, grantToken);
+    const other = await submit("Other grant", undefined, "other-token");
+    const unrelated = await submit("Other actor", undefined, grantToken, "unrelated");
+    expect(cp.listTasks().every((task) => !task.botOrigin)).toBe(true);
+    expect((await request(turnsUrl(historical.taskId))).status).toBe(404);
+
+    const bot = await paired("pilot");
+    const expected = {
+      connectionId: bot.id,
+      channel: bot.channel,
+      botLabel: bot.label,
+      chatName: chat.name,
+      chatKind: chat.kind,
+      conversationId: bot.chats[0]?.conversationId,
+    };
+    expect(bot.id).not.toBe(bot.grantId);
+    expect(cp.getTask(historical.taskId).botOrigin).toEqual(expected);
+    const current = await submit("Managed");
+    const broken = await submit("Broken first run link");
+    cp.sqlite
+      .prepare("UPDATE integration_turns SET first_run_id = ? WHERE id = ?")
+      .run(other.run.id, broken.turnId);
+    expect(cp.getTask(current.taskId).botOrigin).toEqual(expected);
+    callback({ type: "bind", messageId: "dm", owner, chat: dm });
+    await act({ action: "approve", requestId: (await view()).pending?.requestId });
+    const directActor = botActor(installation, owner.tenant, owner.sender, dm.id);
+    const removed = await submit("Removed", undefined, grantToken, directActor);
+    const directOrigin = cp.getTask(removed.taskId).botOrigin;
+    expect(directOrigin?.conversationId).toBe((await view()).chats[1]?.conversationId);
+    expect(directOrigin?.conversationId).not.toBe(expected.conversationId);
+    await act({ action: "unbind", chatId: dm.id });
+    await act({ action: "pauseChat", chatId: chat.id });
+    await act({ action: "pause" });
+    expect(cp.getTask(removed.taskId).botOrigin).toEqual(directOrigin);
+
+    // Reopen the real persisted pairing and turns as a v35 database.
+    cp.sqlite.exec(`
+      ALTER TABLE tasks DROP COLUMN bot_origin_json;
+      DELETE FROM _vael_migrations WHERE version = 36;
+    `);
+    cp.stop();
+    start();
+    expect((await view()).chats[0]).toMatchObject({
+      paused: true,
+      conversationId: expected.conversationId,
+    });
+    expect(cp.listTasks(undefined, { summary: true })).toHaveLength(6);
+    for (const { taskId, turnId } of [historical, current]) {
+      expect(cp.getTask(taskId).botOrigin).toEqual(expected);
+      expect(await (await request(turnsUrl(taskId))).json()).toMatchObject({
+        turns: [{ id: turnId }],
+      });
+    }
+    for (const { taskId } of [removed, other, unrelated, broken]) {
+      expect(cp.getTask(taskId)).not.toHaveProperty("botOrigin");
+      expect((await request(turnsUrl(taskId))).status).toBe(404);
+    }
+    expect((await act({ action: "disconnect" })).status).toBe(200);
+    expect(cp.getTask(historical.taskId).botOrigin).toEqual(expected);
+  });
+
+  it("projects only original prompts and final lead replies for this task across decision resumes", async () => {
+    const { mock } = registerMock();
+    await paired();
+    mock.setHandler(async ({ request: run, onEvent }) => {
+      cp.requestDecision(run.taskId, run.runId, {
+        title: "Private question",
+        contextMd: "",
+        options: [],
+        allowFreeform: true,
+      });
+      await onEvent({ kind: "delta", channel: "assistant", text: "intermediate" });
+      await onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const first = await submit("First");
+    const { taskId } = first;
+    const url = turnsUrl(taskId);
+    const initial = { id: first.turnId, prompt: "First", createdAt: first.run.createdAt };
+    expect(await (await request(url)).json()).toEqual({
+      turns: [{ ...initial, status: "waiting_decision" }],
+    });
+    mock.setHandler(async ({ onEvent }) => {
+      await onEvent({ kind: "delta", channel: "thought", text: "private thought" });
+      await onEvent({ kind: "delta", channel: "assistant", text: "working" });
+      await onEvent({
+        kind: "tool_use",
+        toolCallId: "private",
+        name: "tool",
+        input: "private input",
+      });
+      await onEvent({
+        kind: "tool_result",
+        toolCallId: "private",
+        status: "completed",
+        output: "private output",
+      });
+      await onEvent({ kind: "delta", channel: "assistant", text: "Final" });
+      await onEvent({ kind: "finished", stopReason: "end_turn", summary: "private summary" });
+    });
+    const decision = cp.listDecisions(taskId)[0];
+    const { resumedRun } = await cp.respondDecision(String(decision?.id), {
+      answerText: "private answer",
+    });
+    const final = await cp.waitForRun(String(resumedRun?.id));
+    const completed = {
+      ...initial,
+      status: "completed",
+      completedAt: final.endedAt,
+      reply: "Final",
+    };
+    mock.setHandler(null);
+    for (const child of [true, false]) {
+      const run = await cp.startRun(
+        taskId,
+        {
+          prompt: child ? "Child" : "Web",
+          agentId: "mock",
+          cwdScope: ".",
+          providerOptions: {},
+          reuseSession: false,
+          ...(child ? { role: "worker", parentRunId: first.run.id } : {}),
+        },
+        child ? { integrationTurnId: first.turnId } : undefined,
+      );
+      await cp.waitForRun(run.id);
+    }
+    await submit("Different task");
+    const next = await submit("Second", taskId);
+    const response = await request(url);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toEqual({
+      turns: [
+        completed,
+        {
+          id: next.turnId,
+          prompt: "Second",
+          createdAt: next.run.createdAt,
+          status: "completed",
+          completedAt: next.run.endedAt,
+          reply: next.run.transcript?.assistantText.trim(),
+        },
+      ],
+    });
+    cp.sqlite
+      .prepare("UPDATE runs SET superseded_by_rewind_id = 'rewind' WHERE id = ?")
+      .run(next.run.id);
+    expect(await (await request(url)).json()).toEqual({ turns: [completed] });
+    cp.sqlite
+      .prepare("UPDATE runs SET superseded_by_rewind_id = 'rewind' WHERE id = ?")
+      .run(final.id);
+    expect(await (await request(url)).json()).toEqual({ turns: [] });
+  });
+
+  it("omits partial text and provider errors for failed turns", async () => {
+    const { mock } = registerMock();
+    await paired();
+    mock.setHandler(async ({ onEvent }) => {
+      await onEvent({ kind: "delta", channel: "assistant", text: "Partial output" });
+      await onEvent({ kind: "error", message: "Private provider failure" });
+    });
+    const { taskId, turnId, run } = await submit("Try");
+    expect(await (await request(turnsUrl(taskId))).json()).toEqual({
+      turns: [
+        {
+          id: turnId,
+          prompt: "Try",
+          createdAt: run.createdAt,
+          completedAt: run.endedAt,
+          status: "failed",
+        },
+      ],
+    });
+  });
 
   it("rejects open Hubs, non-admin bearers and malformed input before launching", async () => {
     const open = new VaelServer(cp);

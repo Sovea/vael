@@ -747,7 +747,10 @@ export class VaelServer {
       const rawStatus = c.req.query("status");
       const status = rawStatus ? TaskStatusSchema.parse(rawStatus) : undefined;
       const summary = c.req.query("summary") === "true";
-      return c.json({ tasks: this.controlPlane.listTasks(status, { summary }) });
+      return c.json({
+        tasks: this.controlPlane.listTasks(status, { summary }),
+        ...(summary ? { hasBotConnections: this.controlPlane.bots.hasConnections() } : {}),
+      });
     });
 
     app.post("/api/tasks", async (c) => {

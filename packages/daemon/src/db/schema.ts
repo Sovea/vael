@@ -97,6 +97,7 @@ export const repoEdges = sqliteTable(
 );
 
 export const tasks = sqliteTable("tasks", {
+  botOriginJson: text("bot_origin_json"),
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   specMd: text("spec_md").notNull(),

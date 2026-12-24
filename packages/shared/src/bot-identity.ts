@@ -17,3 +17,8 @@ export function botActor(
 ) {
   return digest(installation, tenant, sender, conversation);
 }
+
+/** Public join key scoped to a managed connection, independent of its live pairing state. */
+export function botConversationId(connectionId: string, grantId: string, actorId: string) {
+  return digest(connectionId, grantId, actorId);
+}

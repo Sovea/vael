@@ -1,8 +1,10 @@
 import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
+import { backfillBotOrigins } from "../bot-origin.js";
 
 interface Migration {
+  backfill?: (sqlite: Database.Database) => void;
   version: number;
   name: string;
   sql: string;
@@ -791,6 +793,12 @@ CREATE TABLE bot_connections (
 );
 `,
   },
+  {
+    version: 36,
+    name: "036_task_bot_origin",
+    sql: "ALTER TABLE tasks ADD COLUMN bot_origin_json TEXT;",
+    backfill: backfillBotOrigins,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;
@@ -855,6 +863,7 @@ export function runMigrations(
   for (const migration of pending) {
     const applyTx = sqlite.transaction(() => {
       sqlite.exec(migration.sql);
+      migration.backfill?.(sqlite);
       sqlite
         .prepare("INSERT INTO _vael_migrations (version, name, applied_at) VALUES (?, ?, ?)")
         .run(migration.version, migration.name, Date.now());

@@ -243,7 +243,7 @@ export class IntegrationService extends ControlPlaneService {
         JSON.stringify(clientView(fresh)) !== JSON.stringify(client)
       )
         throw new VaelError("CONFLICT", "The grant changed. Submit the message again.");
-      this.services.bots.assertActor(clientId, actorId);
+      return this.services.bots.assertActor(clientId, actorId);
     };
     const prior = db
       .select()
@@ -271,7 +271,7 @@ export class IntegrationService extends ControlPlaneService {
         .run();
     };
     return this.ctx.withTaskLock(taskId, async () => {
-      assertCurrent();
+      const botOrigin = assertCurrent();
       if (input.taskId) this.assertOwner(clientId, actorId, taskId);
       for (const id of input.attachmentIds ?? []) {
         const owned = db
@@ -307,7 +307,7 @@ export class IntegrationService extends ControlPlaneService {
             profileId: client.profileId,
             preferredNodeId: client.nodeId,
           }),
-          { taskId, afterTaskInsertInTx: reserve },
+          { taskId, botOrigin, afterTaskInsertInTx: reserve },
         );
       }
       this.assertIdle(taskId);
