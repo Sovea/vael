@@ -101,7 +101,7 @@ export function ManageBot({
             </button>
           )}
         </div>
-        <AccessSummary policy={bot.policy} />
+        <AccessSummary policy={bot.policy} defaultLeadAgentId={bot.defaultLeadAgentId} />
         {bot.reused && (
           <p className={styles.note}>Permissions are fixed by the existing grant {bot.grantId}.</p>
         )}

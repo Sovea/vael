@@ -32,14 +32,14 @@ describe("Scoped integration HTTP API", () => {
   let mock: MockProviderAdapter;
   let node: LocalInProcessNode;
 
-  async function start() {
+  async function start(enableMockAgent = true) {
     mock = new MockProviderAdapter();
     node = new LocalInProcessNode({
       dataDir,
       mockAdapter: mock,
       registryUrl: "http://127.0.0.1:1/offline",
     });
-    cp = new VaelControlPlane({ dataDir, localNode: node, enableMockAgent: true });
+    cp = new VaelControlPlane({ dataDir, localNode: node, enableMockAgent });
     await cp.start();
     server = new VaelServer(cp, { authToken: hub });
   }
@@ -99,6 +99,29 @@ describe("Scoped integration HTTP API", () => {
     expect((await request(`${INTEGRATION_API}/events`)).status).toBe(401);
   });
 
+  it("rejects a missing default lead before allocating a task and picks up a saved default without reconnecting", async () => {
+    cp.stop();
+    await start(false);
+    const workspace = vi.spyOn(node, "ensureTaskWorkspace");
+    const res = await command(submit);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: { code: "VALIDATION_ERROR", details: { reason: "lead_unconfigured" } },
+    });
+    expect(cp.listTasks()).toHaveLength(0);
+    expect(workspace).not.toHaveBeenCalled();
+    cp.updateSettings({ defaultLeadAgentId: "mock", defaultLeadModel: "configured" });
+    const receipt = await accepted(submit);
+    const run = await cp.waitForRun(String(receipt.runId));
+    expect(run).toMatchObject({ agentId: "mock", model: "configured", readOnly: true });
+    expect(cp.listTasks()).toHaveLength(1);
+    cp.updateSettings({ defaultLeadAgentId: "" });
+    expect(await accepted(submit)).toEqual(receipt);
+    const next = await accepted({ ...submit, requestId: "two", taskId: receipt.taskId });
+    await cp.waitForRun(String(next.runId));
+    expect(mock.traces).toHaveLength(2);
+  });
+
   it("rechecks the grant if it is revoked between admission and node dispatch", async () => {
     const first = await accepted(submit);
     await cp.waitForRun(String(first.runId));
@@ -155,6 +178,8 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("pins registered repo, node and profile while overriding automatic permissions", async () => {
+    cp.stop();
+    await start(false);
     const localPath = path.join(dataDir, "source");
     await mkdir(localPath);
     await execGit(["init", "-b", "main"], localPath);

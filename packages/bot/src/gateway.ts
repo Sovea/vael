@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { IntegrationCommand } from "@vael/shared";
+import { BOT_LEAD_SETUP, type IntegrationCommand } from "@vael/shared";
 import {
   type Address,
   type Channel,
@@ -18,6 +18,20 @@ export interface GatewayOptions {
   channel: Channel;
   hub: Integration;
   warn?: (message: string) => void;
+}
+
+// Replies may be visible to an entire group. Never relay a raw Hub error or reason.
+function startFailure(error: unknown) {
+  if (error instanceof MediaUnavailable)
+    return "Could not download the attachment. Send it again with /new.";
+  if (error instanceof HubError) {
+    if (error.reason === "lead_unconfigured")
+      return `No lead provider configured. ${BOT_LEAD_SETUP} Then send /new <prompt>.`;
+    if (error.status === 413 || error.status === 415)
+      return "Attachment rejected. Check its size and type, then resend it with /new.";
+    return `Could not start (HTTP ${error.status}). Check the bot's execution access and retry with /new <prompt>.`;
+  }
+  return "Could not start. Try again with /new <prompt>.";
 }
 
 export class Gateway {
@@ -98,7 +112,11 @@ export class Gateway {
       if (error instanceof HubError && error.status === 401) throw error;
       // A Hub-side pause can win the race with the local access update. Keep
       // the original request ID and any earlier uncertain attempt intact.
-      if (error instanceof HubError && error.status === 403 && (error.chatInactive || !allowed())) {
+      if (
+        error instanceof HubError &&
+        error.status === 403 &&
+        (error.reason === "chat_inactive" || !allowed())
+      ) {
         db.prepare("UPDATE inbox SET attempted=?,nextTry=? WHERE id=?").run(
           item.attempted,
           Date.now() + 2000,
@@ -134,7 +152,7 @@ export class Gateway {
           error.status === 409 &&
           command.kind === "submit" &&
           task.taskId &&
-          error.busy
+          error.reason === "task_busy"
         ) {
           db.prepare("UPDATE inbox SET busy=1,attempted=0,nextTry=? WHERE id=?").run(
             Date.now() + 3000,
@@ -152,9 +170,7 @@ export class Gateway {
         if (!task.taskId) {
           db.prepare("UPDATE tasks SET state='rejected' WHERE number=?").run(item.number);
           db.prepare("UPDATE inbox SET command=NULL,media=NULL WHERE number=?").run(item.number);
-          announce(
-            "Could not start. Check the integration grant, node and attachments. Use /new to try again.",
-          );
+          announce(startFailure(error));
         } else {
           announce(
             command.kind === "submit"

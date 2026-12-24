@@ -14,6 +14,14 @@ Use a running, authenticated Hub with a configured lead agent. Bind the Hub to l
 
 Codes and pending requests expire after five minutes. A code identifies a pairing request and cannot start work. Refreshing the code invalidates the previous request. Pairing requests are transient across Hub restarts. Approved chats, permissions and pauses persist.
 
+### When a connection test passes but a task cannot start
+
+The test checks message delivery without running an agent. Unless the bot has an agent preset, new tasks use the Hub's **Default Lead Provider**. The provider you last used in the browser can differ from this setting.
+
+Open **Settings → Providers → Defaults**, choose a provider available on the bot's execution machine, select a model and click **Save Defaults**. This changes the Hub default for other new tasks too. To limit the choice to a bot with editable access, select an **Agent preset** under **Bots → Execution access → Edit** instead. Reused grants keep their original policy.
+
+Check **Settings → Bots** or `vael bot status`. After correcting the configuration, mention the robot in the group and send `/new Reply with OK`. The new task uses the saved settings immediately, without a restart or another pairing.
+
 ### Connect with a previous grant
 
 The local CLI verifies the live Hub's PID and port before using a persisted administrator credential. Explicit `--url`, `--token`, `VAEL_URL` and `VAEL_AUTH_TOKEN` take precedence. If authentication fails, check those overrides and `vael daemon status`. Bot management requires bearer authentication even on loopback. A failed authentication check happens before `bot grant` creates a token file.

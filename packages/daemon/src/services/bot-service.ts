@@ -168,7 +168,11 @@ export class BotService extends ControlPlaneService {
     };
   }
 
-  private view(record: RecordState, clients = this.services.integrations.list()): BotConnection {
+  private view(
+    record: RecordState,
+    clients = this.services.integrations.list(),
+    defaultLeadAgentId = this.services.agents.defaultLeadAgentId(),
+  ): BotConnection {
     const { paused, identityOrigin: _, ...data } = record;
     const session = this.sessions.get(data.id);
     const client = clients.find((c) => c.id === record.grantId);
@@ -176,6 +180,7 @@ export class BotService extends ControlPlaneService {
     return {
       ...data,
       policy: policyOf(client),
+      defaultLeadAgentId,
       reused: Boolean(data.grantId && data.grantId !== data.id),
       status: paused ? "paused" : (session?.runtime.status ?? "error"),
       issue: paused ? undefined : session?.runtime.issue,
@@ -204,9 +209,10 @@ export class BotService extends ControlPlaneService {
     const candidates = grants.some((g) => g.revokedAt === null && !linked.has(g.id))
       ? [...this.reusable(clients).values()]
       : [];
+    const defaultLeadAgentId = this.services.agents.defaultLeadAgentId();
     return {
       scanAvailable: Boolean(this.endpoint && this.registration.available),
-      connections: clients.map((row) => this.view(stateOf(row), grants)),
+      connections: clients.map((row) => this.view(stateOf(row), grants, defaultLeadAgentId)),
       reusable: candidates.map(({ client }) => ({
         id: client.id,
         label: client.label,

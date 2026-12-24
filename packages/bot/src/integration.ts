@@ -46,7 +46,7 @@ export async function connectHub(
         error?: { details?: { reason?: string } };
       } | null;
       const reason = detail?.error?.details?.reason;
-      throw new HubError(response.status, reason === "task_busy", reason === "chat_inactive");
+      throw new HubError(response.status, typeof reason === "string" ? reason : undefined);
     }
     return response.json();
   }

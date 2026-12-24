@@ -646,12 +646,12 @@ export class RunService extends ControlPlaneService {
         profile?.agentId?.trim() ||
         parentRun?.agentId?.trim() ||
         task.defaultAgentId?.trim() ||
-        settings.defaultLeadAgentId.trim() ||
-        (this.ctx.enableMockAgent ? "mock" : "");
+        this.services.agents.defaultLeadAgentId(settings);
       if (!resolvedAgentId) {
         throw new VaelError(
           "VALIDATION_ERROR",
           "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
+          { reason: "lead_unconfigured" },
         );
       }
       const effectiveAgentId = resolvedAgentId;

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { IntegrationGrantInputSchema, IntegrationIdSchema } from "./integrations.js";
 
 export const BOT_API = "/api/bots";
+export const BOT_LEAD_SETUP = "Set the Default Lead Provider in Settings → Providers → Defaults.";
 const key = z.string().trim().min(1).max(512);
 export const BotPolicySchema = IntegrationGrantInputSchema.pick({
   profileId: true,
@@ -60,6 +61,8 @@ export interface BotConnection {
   grantId?: string;
   reused: boolean;
   policy: BotPolicy;
+  /** Empty when the Hub has no default. Older Hubs omit this field. */
+  defaultLeadAgentId?: string;
   owner?: BotOwner;
   chats: (BotChat & { paused: boolean })[];
   pending?: BotPairing;

@@ -458,6 +458,9 @@ p.notice {
   text-align: end;
   font-weight: 570;
 }
+:is(.review, .manage) .facts + .warning {
+  margin-top: 10px;
+}
 .review > :where(div) > .link {
   display: flex;
   margin: 8px 0 0 auto;

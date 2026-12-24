@@ -113,6 +113,19 @@ function BotFrame({
   );
 }
 
+function ConnectionBadge({ bot }: { bot: BotConnection }) {
+  const needsLead =
+    bot.status === "online" && bot.owner && !bot.policy.profileId && bot.defaultLeadAgentId === "";
+  return (
+    <small
+      data-status={bot.pending || needsLead ? "pending" : bot.status}
+      className={styles.status}
+    >
+      {bot.pending ? "Review request" : needsLead ? "Needs provider" : statusLabel[bot.status]}
+    </small>
+  );
+}
+
 function BotListView({
   bots,
   select,
@@ -139,9 +152,7 @@ function BotListView({
               {bot.chats.length === 1 ? "chat" : "chats"}
             </small>
           </span>
-          <small data-status={bot.pending ? "pending" : bot.status} className={styles.status}>
-            {bot.pending ? "Review request" : statusLabel[bot.status]}
-          </small>
+          <ConnectionBadge bot={bot} />
           <ChevronRight size={16} />
         </button>
       ))}

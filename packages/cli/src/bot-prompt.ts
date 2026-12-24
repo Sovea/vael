@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import {
+  BOT_LEAD_SETUP,
   type BotConnection,
   type BotList,
   type BotPolicy,
@@ -111,6 +112,8 @@ function bindingInstructions(bot: BotConnection) {
 function heading(bot: BotConnection) {
   console.log(`\n${field(bot.label)}  ·  ${field(bot.id)}  ·  ${bot.status}`);
   console.log(`DingTalk app  ${field(bot.clientId)}`);
+  if (!bot.policy.profileId && bot.defaultLeadAgentId === "")
+    console.log(`New tasks cannot start. ${BOT_LEAD_SETUP}`);
 }
 
 function pendingRequest(bot: BotConnection) {

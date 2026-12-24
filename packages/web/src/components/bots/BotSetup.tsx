@@ -301,7 +301,10 @@ export function ReviewRequest({
         )}
       </div>
       <div>
-        <AccessSummary policy={editable ? policy : bot.policy} />
+        <AccessSummary
+          policy={editable ? policy : bot.policy}
+          defaultLeadAgentId={bot.defaultLeadAgentId}
+        />
         {editable && (
           <button
             className={styles.link}

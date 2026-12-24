@@ -221,6 +221,17 @@ it("requires an explicit action to replace a policy and defaults to read-only", 
   ]);
 });
 
+it("warns when an online bot needs a default lead unless it uses a preset", () => {
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const shown = () => log.mock.calls.flat().join("\n");
+  showConnection({ ...paired, defaultLeadAgentId: "" });
+  expect(shown()).toContain("Default Lead Provider");
+  log.mockClear();
+  showConnection({ ...paired, defaultLeadAgentId: "test-provider" });
+  showConnection({ ...paired, defaultLeadAgentId: "", policy: { ...policy, profileId: "preset" } });
+  expect(shown()).not.toContain("Default Lead Provider");
+});
+
 it("reports an expired code without polling or displaying it again", async () => {
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const poll = vi.fn(async () => draft);

@@ -285,7 +285,16 @@ describe("Managed DingTalk gateway", () => {
     );
     await expect(
       hub.execute({ kind: "submit", actorId: "actor", requestId: "request", prompt: "Hi" }),
-    ).rejects.toMatchObject({ status: 403, chatInactive: true });
+    ).rejects.toMatchObject({ status: 403, reason: "chat_inactive" });
+    fetch.mockResolvedValueOnce(
+      Response.json(
+        { error: { message: "private details", details: { reason: "lead_unconfigured" } } },
+        { status: 400 },
+      ),
+    );
+    await expect(
+      hub.execute({ kind: "submit", actorId: "actor", requestId: "request", prompt: "Hi" }),
+    ).rejects.toMatchObject({ status: 400, reason: "lead_unconfigured" });
   });
 
   it.each([false, true])(

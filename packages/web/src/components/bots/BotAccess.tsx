@@ -1,12 +1,19 @@
-import type { BotPolicy } from "@vael/shared";
+import { BOT_LEAD_SETUP, type BotPolicy } from "@vael/shared";
 import { useState } from "react";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 
-export function AccessSummary({ policy }: { policy: BotPolicy }) {
+export function AccessSummary({
+  policy,
+  defaultLeadAgentId,
+}: {
+  policy: BotPolicy;
+  defaultLeadAgentId?: string;
+}) {
   const profiles = useVaelStore((s) => s.profiles);
-  const lead = useVaelStore((s) => s.settings.defaultLeadAgentId);
+  const savedLead = useVaelStore((s) => s.settings.defaultLeadAgentId);
+  const lead = defaultLeadAgentId ?? savedLead.trim();
   const nodes = useVaelStore((s) => s.nodes);
   const repos = useVaelStore((s) => s.repos);
   const preset = profiles.find((p) => p.id === policy.profileId);
@@ -14,16 +21,25 @@ export function AccessSummary({ policy }: { policy: BotPolicy }) {
   const mounted = policy.initialRepos.map((id) => repos.find((repo) => repo.id === id)?.slug ?? id);
 
   return (
-    <dl className={styles.facts}>
-      <dt>Agent</dt>
-      <dd>{preset?.name ?? policy.profileId ?? (lead ? `${lead} (default)` : "Default lead")}</dd>
-      <dt>Machine</dt>
-      <dd>{machine?.name ?? policy.nodeId ?? "Automatic"}</dd>
-      <dt>Repositories</dt>
-      <dd>{mounted.join(", ") || "None"}</dd>
-      <dt>File access</dt>
-      <dd>{policy.readOnly ? "Read-only" : "Ask before edits"}</dd>
-    </dl>
+    <>
+      <dl className={styles.facts}>
+        <dt>Agent</dt>
+        <dd>
+          {preset?.name ?? policy.profileId ?? (lead ? `${lead} (default)` : "Not configured")}
+        </dd>
+        <dt>Machine</dt>
+        <dd>{machine?.name ?? policy.nodeId ?? "Automatic"}</dd>
+        <dt>Repositories</dt>
+        <dd>{mounted.join(", ") || "None"}</dd>
+        <dt>File access</dt>
+        <dd>{policy.readOnly ? "Read-only" : "Ask before edits"}</dd>
+      </dl>
+      {!policy.profileId && !lead && (
+        <p className={styles.warning} role="status">
+          New tasks cannot start. {BOT_LEAD_SETUP}
+        </p>
+      )}
+    </>
   );
 }
 

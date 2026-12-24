@@ -255,7 +255,7 @@ describe("Standalone gateway", () => {
       send("First");
       hub.execute.mockImplementationOnce(async () => {
         if (!pending) channel.allows = () => false;
-        throw new HubError(403, false, pending);
+        throw new HubError(403, pending ? "chat_inactive" : undefined);
       });
       await gateway.tick();
       expect(channel.send).not.toHaveBeenCalled();
@@ -267,6 +267,29 @@ describe("Standalone gateway", () => {
       expect(hub.execute.mock.calls[0]?.[0]).toEqual(hub.execute.mock.calls[1]?.[0]);
     },
   );
+
+  it("explains missing lead configuration and allows a new group task after setup", async () => {
+    const group = { address: { ...address, conversation: "group" } };
+    hub.execute.mockRejectedValueOnce(new HubError(400, "lead_unconfigured"));
+    send("Hello", group);
+    await gateway.tick();
+    const text = channel.deliveries[0]?.text;
+    expect(text).toContain("Default Lead Provider");
+    expect(text).toContain("Settings → Providers → Defaults");
+    expect(text).toContain("/new");
+    expect(text).not.toMatch(/attachment|grant/);
+    send("/new Hello again", group);
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "Hello again" }]);
+  });
+
+  it("does not repeat arbitrary Hub error details in a chat", async () => {
+    hub.execute.mockRejectedValueOnce(new HubError(409, "private-data"));
+    send("First");
+    await gateway.tick();
+    expect(channel.deliveries[0]?.text).toContain("HTTP 409");
+    expect(channel.deliveries[0]?.text).not.toContain("private-data");
+  });
 
   it("restores a lost submit response via the request ID and keeps later events deliverable", async () => {
     const execute = hub.execute.getMockImplementation();
@@ -291,7 +314,7 @@ describe("Standalone gateway", () => {
     await gateway.tick();
     hub.finish();
     await gateway.tick();
-    hub.execute.mockRejectedValueOnce(new HubError(409, true));
+    hub.execute.mockRejectedValueOnce(new HubError(409, "task_busy"));
     send("Next", { media: { reference: "ref", name: "note.txt" } });
     send("/new Other");
     await gateway.tick();

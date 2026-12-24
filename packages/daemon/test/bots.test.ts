@@ -52,8 +52,8 @@ describe("Managed bot connections", () => {
   let delivery = true;
   const launch = vi.spyOn(processApi, "launchBot");
 
-  function start(endpoint = origin) {
-    cp = new VaelControlPlane({ dataDir, disableLocalNode: true, enableMockAgent: true });
+  function start(endpoint = origin, enableMockAgent = true) {
+    cp = new VaelControlPlane({ dataDir, disableLocalNode: true, enableMockAgent });
     server = new VaelServer(cp, { authToken: admin });
     cp.bots.start(endpoint);
   }
@@ -133,6 +133,15 @@ describe("Managed bot connections", () => {
     expect(await bad.text()).not.toContain(connect.clientSecret);
     expect(launch).not.toHaveBeenCalled();
     expect((await request()).headers.get("cache-control")).toContain("no-store");
+  });
+
+  it("reports the current default lead independently of channel status", async () => {
+    cp.stop();
+    start(origin, false);
+    expect(await paired()).toMatchObject({ status: "online", defaultLeadAgentId: "" });
+    cp.updateSettings({ defaultLeadAgentId: "test-provider" });
+    expect(await view()).toMatchObject({ status: "online", defaultLeadAgentId: "test-provider" });
+    expect(launch).toHaveBeenCalledOnce();
   });
 
   it("tokens remain private, pairing is one-time and a failed approval rolls back", async () => {

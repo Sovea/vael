@@ -291,6 +291,13 @@ export class IntegrationService extends ControlPlaneService {
           throw new VaelError("CONFLICT", "Attachment already bound");
       }
 
+      // A browser's last provider selection is not a Hub default. Reject before
+      // reserving a new task, port lease or workspace. Follow-ups can use the task's lead.
+      if (!input.taskId && !client.profileId && !this.services.agents.defaultLeadAgentId())
+        throw new VaelError("VALIDATION_ERROR", "No default lead provider configured.", {
+          reason: "lead_unconfigured",
+        });
+
       // Persist the reservation with task.created, before any workspace I/O. A retry can
       // finish missing mounts and admission without allocating a second workspace.
       if (!input.taskId && !prior) {

@@ -244,6 +244,10 @@ export class AgentCatalogService extends ControlPlaneService {
     }
   }
 
+  defaultLeadAgentId(settings = this.getSettings()): string {
+    return settings.defaultLeadAgentId.trim() || (this.ctx.enableMockAgent ? "mock" : "");
+  }
+
   updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
     const merged = GlobalSettingsSchema.parse({
       ...this.getSettings(),

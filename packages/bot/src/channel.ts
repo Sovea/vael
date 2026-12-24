@@ -54,8 +54,7 @@ export interface Integration {
 export class HubError extends Error {
   constructor(
     readonly status: number,
-    readonly busy = false,
-    readonly chatInactive = false,
+    readonly reason?: string,
   ) {
     super(`Integration API returned HTTP ${status}`);
   }
