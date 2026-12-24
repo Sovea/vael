@@ -646,7 +646,7 @@ describe("Vael M5 Universal Models Orchestrator (Profiles, Wait/Wakeup & Tag Rou
       const autoGuidance = previewAuto.preview.promptPreview;
       expect(autoGuidance).toContain(`[${BRAND.name} Orchestrator]`);
       expect(autoGuidance).toContain("A second opinion from another model family");
-      expect(autoGuidance).toContain(`${BRAND.name} has them reviewed by a different model family`);
+      expect(autoGuidance).not.toContain("reviewed by a different model family");
       expect(autoGuidance).not.toContain("Routing rules");
       expect(autoGuidance).not.toContain("Ready Providers");
       expect(autoGuidance.split("\n").length).toBeLessThanOrEqual(10);

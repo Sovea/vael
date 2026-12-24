@@ -739,7 +739,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     defaultMountMode: "direct",
     defaultBaseStrategy: "remote_default",
     fetchRemoteOnMount: true,
-    autoReview: true,
     counselEnabled: false,
   },
   systemUpdate: null,

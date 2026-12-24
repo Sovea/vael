@@ -729,7 +729,6 @@ export class VaelControlPlane {
 
   listOrchestrationCapabilities(): Promise<{
     delegationPolicy: DelegationPolicy;
-    autoReview: boolean;
     onlineNodeCount: number;
     profiles: AgentProfile[];
     readyAgents: OrchestratorReadyAgent[];

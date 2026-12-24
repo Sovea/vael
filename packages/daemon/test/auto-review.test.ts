@@ -2,12 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
-import {
-  BRAND,
-  CreateTaskInputSchema,
-  type OrchestratorReadyAgent,
-  StartRunInputSchema,
-} from "@vael/shared";
+import { BRAND, type OrchestratorReadyAgent } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -64,7 +59,7 @@ function mockReadyAgents(cp: VaelControlPlane, readyAgents: OrchestratorReadyAge
   });
 }
 
-describe("Automatic cross-family review", () => {
+describe("On-demand cross-family review", () => {
   let tmpRoot: string;
   let dataDir: string;
   let repoDir: string;
@@ -80,57 +75,7 @@ describe("Automatic cross-family review", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("recovers a pending automatic review once when the daemon stops before review admission", async () => {
-    function createHub() {
-      const localNode = new LocalInProcessNode({
-        dataDir,
-        mockAdapter: new MockProviderAdapter(),
-        registryUrl: "http://127.0.0.1:1/unreachable",
-      });
-      const hub = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
-      mockReadyAgents(hub, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
-      return { hub, localNode };
-    }
-    const { hub, localNode } = createHub();
-    await hub.start();
-    let taskId: string;
-    try {
-      const repo = hub.registerRepo({ localPath: repoDir, slug: "api" });
-      const task = await hub.createTask({
-        title: "Restart",
-        defaultAgentId: "mock",
-        defaultModel: "gpt-6",
-      });
-      taskId = task.id;
-      const mount = await hub.mountTaskRepo(taskId, { repoRef: repo.id, fetchRemote: false });
-      await writeFile(path.join(mount.worktreePath, "app.ts"), "export const version = 2;\n");
-      await execGit(["commit", "-am", "Change version"], mount.worktreePath);
-      let attempted = false;
-      localNode.getMountGitStatus = async () => {
-        attempted = true;
-        throw new Error("Node unavailable");
-      };
-      const lead = await hub.startRun(taskId, { prompt: "Update version" });
-      await hub.waitForRun(lead.id);
-      await waitUntil(() => attempted);
-      expect(hub.getTask(taskId).reviews).toHaveLength(0);
-    } finally {
-      hub.stop();
-    }
-    const { hub: restarted } = createHub();
-    try {
-      await restarted.start();
-      const review = restarted.getTask(taskId).reviews[0];
-      if (!review) throw new Error("Expected a recovered review");
-      await restarted.waitForRun(review.runId);
-      await restarted.reconcileNode();
-      expect(restarted.getTask(taskId).reviews).toHaveLength(1);
-    } finally {
-      restarted.stop();
-    }
-  });
-
-  it("reviews a turn's new commits on another family and lets the user hand findings to the Lead", async () => {
+  it("never triggers reviews automatically on turn completion, and runs cross-family review when requested manually", async () => {
     let worktreePath = "";
     let leadTurns = 0;
     const reviewRequests: Array<{ model: string; readOnly: boolean; prompt: string }> = [];
@@ -201,8 +146,20 @@ describe("Automatic cross-family review", () => {
       });
       worktreePath = mount.worktreePath;
 
-      await cp.startRun(task.id, { prompt: "Add a feature flag", agentId: "mock", model: "gpt-6" });
+      const leadRun = await cp.startRun(task.id, {
+        prompt: "Add a feature flag",
+        agentId: "mock",
+        model: "gpt-6",
+      });
+      await cp.waitForRun(leadRun.id);
+      await new Promise((r) => setTimeout(r, 150));
 
+      // No automatic review is triggered after the Lead finishes committing.
+      expect(cp.getTask(task.id).reviews).toHaveLength(0);
+      expect(reviewRequests).toHaveLength(0);
+
+      // Explicitly requesting a manual review runs read-only on the other model family.
+      const started = await cp.startReview(task.id, { mountSlug: "api" });
       await waitUntil(() => {
         const t = cp.getTask(task.id);
         return t.reviews.length === 1 && t.reviews[0]?.verdict !== null;
@@ -210,8 +167,9 @@ describe("Automatic cross-family review", () => {
       let detail = cp.getTask(task.id);
       const review = detail.reviews[0];
       expect(review).toMatchObject({
+        id: started.id,
         mountSlug: "api",
-        trigger: "auto",
+        trigger: "manual",
         baseRef: "main",
         commitCount: 1,
         reviewerFamily: "anthropic",
@@ -222,7 +180,6 @@ describe("Automatic cross-family review", () => {
         outcome: "pending",
       });
 
-      // The review ran read-only on the other family, with the commits and diff in its prompt
       expect(reviewRequests).toHaveLength(1);
       expect(reviewRequests[0]?.model).toBe("claude-opus-5");
       expect(reviewRequests[0]?.readOnly).toBe(true);
@@ -242,16 +199,14 @@ describe("Automatic cross-family review", () => {
       expect(reviewRun?.parentRunId).toBe(detail.runs[0]?.id);
       expect(reviewRun?.routingReason).toContain("Anthropic, a different family from OpenAI");
 
-      // Nothing new since the review: a manual request is refused
+      // Nothing new since the review: a duplicate manual request is refused
       await expect(cp.startReview(task.id, { mountSlug: "api" })).rejects.toThrow(
         "No new commits in 'api' since the last review.",
       );
 
-      // A turn without commits does not trigger another review, and the Lead never sees the
-      // review through the context delta
+      // A turn without commits does not leak review findings through the context delta
       await cp.startRun(task.id, { prompt: "Anything else?", agentId: "mock", model: "gpt-6" });
       await waitUntil(() => leadTurns === 2);
-      // The Lead's session is busy, so the findings have to wait for its turn to end
       await expect(cp.handReviewToLead(review?.id ?? "")).rejects.toThrow(
         "The Lead is still working",
       );
@@ -293,7 +248,7 @@ describe("Automatic cross-family review", () => {
     }
   });
 
-  it("does not review automatically when disabled and keeps a needs-decision task untouched", async () => {
+  it("leaves a needs-decision task status untouched during a manual review", async () => {
     let worktreePath = "";
     const mockAdapter = new MockProviderAdapter();
     mockAdapter.setHandler(async (ctx) => {
@@ -324,7 +279,6 @@ describe("Automatic cross-family review", () => {
     mockReadyAgents(cp, [readyAgent("mock", "claude-opus-5", ["claude-opus-5"])]);
 
     try {
-      cp.updateSettings({ autoReview: false });
       await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
       const task = await cp.createTask({ title: "B", specMd: "" });
       const mount = await cp.mountTaskRepo(task.id, {
@@ -334,12 +288,11 @@ describe("Automatic cross-family review", () => {
       });
       worktreePath = mount.worktreePath;
 
-      await cp.startRun(task.id, { prompt: "Add b", agentId: "mock", model: "gpt-6" });
-      await waitUntil(() => cp.getTask(task.id).runs.every((r) => r.status === "completed"));
+      const lead = await cp.startRun(task.id, { prompt: "Add b", agentId: "mock", model: "gpt-6" });
+      await cp.waitForRun(lead.id);
       await new Promise((r) => setTimeout(r, 150));
       expect(cp.getTask(task.id).reviews).toHaveLength(0);
 
-      // A manual review still works, and starting it leaves the task status alone
       (
         cp as unknown as { sqlite: { prepare: (sql: string) => { run: (id: string) => void } } }
       ).sqlite
@@ -354,111 +307,4 @@ describe("Automatic cross-family review", () => {
       cp.stop();
     }
   });
-
-  it.each(["completed", "failed"] as const)(
-    "coalesces overlapping edits after the first review has %s",
-    async (outcome) => {
-      const mockAdapter = new MockProviderAdapter();
-      const localNode = new LocalInProcessNode({
-        dataDir,
-        mockAdapter,
-        registryUrl: "http://127.0.0.1:1/unreachable",
-      });
-      const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
-      await cp.start();
-      let release = () => {};
-      const hold = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let turns = 0;
-      let reviews = 0;
-      mockReadyAgents(cp, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
-      try {
-        await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
-        const task = await cp.createTask(
-          CreateTaskInputSchema.parse({
-            title: "Test overlap",
-            defaultAgentId: "mock",
-            defaultModel: "gpt-6",
-          }),
-        );
-        const { worktreePath } = await cp.mountTaskRepo(task.id, {
-          repoRef: "api",
-          fetchRemote: false,
-        });
-        mockAdapter.setHandler(async (ctx) => {
-          if (ctx.request.alias === "review:api") {
-            reviews++;
-            if (reviews === 1) {
-              await hold;
-              if (outcome === "failed") {
-                await ctx.onEvent({ kind: "error", message: "Reviewer interrupted" });
-                return;
-              }
-            }
-            await ctx.onEvent({ kind: "delta", channel: "assistant", text: "VERDICT: clean" });
-          } else {
-            turns++;
-            await writeFile(path.join(worktreePath, "new.txt"), String(turns));
-            await execGit(["add", "."], worktreePath);
-            await execGit(["commit", "-m", `Change ${turns}`], worktreePath);
-          }
-          await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
-        });
-        await cp.startRun(
-          task.id,
-          StartRunInputSchema.parse({ prompt: "First", agentId: "mock", model: "gpt-6" }),
-        );
-        await waitUntil(() => reviews === 1);
-        const first = cp.getTask(task.id).reviews[0];
-        if (!first) throw new Error("Expected a running review");
-        const edit = async (prompt: string) => {
-          const run = await cp.startRun(
-            task.id,
-            StartRunInputSchema.parse({ prompt, agentId: "mock", model: "gpt-6" }),
-          );
-          await waitUntil(() =>
-            cp
-              .listEvents({ runId: first.runId })
-              .some(
-                (event) =>
-                  event.type === "review.deferred" && event.payload.triggerRunId === run.id,
-              ),
-          );
-          return run;
-        };
-        await edit("Second");
-        const last = await edit("Third");
-        expect(cp.getTask(task.id).reviews).toHaveLength(1);
-        await expect(cp.startReview(task.id, { mountSlug: "api" })).rejects.toThrow(
-          /already running/,
-        );
-        const headBeforeRelease = (await execGit(["rev-parse", "--short", "HEAD"], worktreePath))
-          .stdout;
-        release();
-        await waitUntil(
-          () =>
-            cp
-              .getTask(task.id)
-              .reviews.some((r) => r.headSha === headBeforeRelease && r.completedAt !== null),
-          3000,
-        );
-
-        const detail = cp.getTask(task.id);
-        expect(detail.reviews).toHaveLength(2);
-        expect(cp.getRun(first.runId).status).toBe(outcome);
-        const followUp = detail.reviews[1];
-        expect(followUp).toMatchObject({
-          trigger: "auto",
-          baseRef: outcome === "completed" ? first.headSha : first.baseRef,
-          headSha: headBeforeRelease,
-          commitCount: outcome === "completed" ? 2 : 3,
-        });
-        expect(detail.runs.find((run) => run.id === followUp?.runId)?.parentRunId).toBe(last.id);
-      } finally {
-        release();
-        cp.stop();
-      }
-    },
-  );
 });

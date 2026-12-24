@@ -2,7 +2,12 @@ import type { ReviewRecord, RunRecord, RunStatus } from "@vael/shared";
 
 /** A finished review whose findings still wait for the user to hand them over or dismiss them. */
 export function reviewNeedsDecision(review: ReviewRecord): boolean {
-  return review.verdict !== null && review.verdict !== "clean" && review.outcome === "pending";
+  return (
+    review.verdict !== null &&
+    review.verdict !== "clean" &&
+    review.outcome === "pending" &&
+    Boolean(review.findings?.trim())
+  );
 }
 
 const LIVE_REVIEW_STATUSES: readonly RunStatus[] = ["queued", "starting", "running"];

@@ -891,8 +891,6 @@ export const GlobalSettingsSchema = z.object({
   defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
   defaultMountMode: MountModeSchema.default("direct"),
   fetchRemoteOnMount: z.boolean().default(true),
-  /** Review new commits with a different model family when a top-level turn ends. */
-  autoReview: z.boolean().default(true),
   /** Experimental: allow seeking independent multi-model counsel on Lead answers. */
   counselEnabled: z.boolean().default(false),
 });

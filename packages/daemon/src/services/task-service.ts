@@ -1930,7 +1930,6 @@ export class TaskService extends ControlPlaneService {
     });
 
     await this.services.decisions.recoverContinuations(nodeId);
-    await this.services.reviews.recoverPendingReviews(nodeId);
     return result;
   }
 }

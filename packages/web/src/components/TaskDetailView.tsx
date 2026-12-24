@@ -83,6 +83,11 @@ import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
 import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
 import {
+  chainContainsRunId,
+  type GroupedRunChain,
+  groupRunsIntoTimelineTree,
+} from "../lib/timeline-grouping.js";
+import {
   type InspectorPreviewPayload,
   type InspectorToolId,
   useVaelStore,
@@ -1184,35 +1189,6 @@ function RunErrorCard({
   );
 }
 
-function groupRetryChains(runs: RunRecord[]): Array<[RunRecord, ...RunRecord[]]> {
-  const byId = new Map<string, RunRecord>();
-  for (const r of runs) byId.set(r.id, r);
-
-  const rootOf = (r: RunRecord): string => {
-    let curr = r;
-    const seen = new Set<string>([curr.id]);
-    while (curr.retriedFromRunId && byId.has(curr.retriedFromRunId)) {
-      const parent = byId.get(curr.retriedFromRunId);
-      if (!parent || seen.has(parent.id)) break;
-      seen.add(parent.id);
-      curr = parent;
-    }
-    return curr.id;
-  };
-
-  const groups = new Map<string, [RunRecord, ...RunRecord[]]>();
-  for (const r of runs) {
-    const key = rootOf(r);
-    const existing = groups.get(key);
-    if (existing) {
-      existing.push(r);
-    } else {
-      groups.set(key, [r]);
-    }
-  }
-  return Array.from(groups.values());
-}
-
 type TimelineDisplaySegment =
   | { kind: "text"; key: string; text: string }
   | {
@@ -1344,6 +1320,7 @@ function ActivityCluster({
 function RunTranscriptTimeline({
   blocks,
   runMountEvents,
+  delegatedChildren,
   isStreaming,
   idlePlaceholder,
   onOpenFile,
@@ -1355,6 +1332,7 @@ function RunTranscriptTimeline({
 }: {
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
+  delegatedChildren?: React.ReactNode;
   isStreaming: boolean;
   idlePlaceholder: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
@@ -1427,7 +1405,7 @@ function RunTranscriptTimeline({
     };
   }, [segments, runMountEvents.length]);
 
-  if (segments.length === 0 && runMountEvents.length === 0) {
+  if (segments.length === 0 && runMountEvents.length === 0 && !delegatedChildren) {
     return isStreaming ? (
       <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{idlePlaceholder}</span>
     ) : null;
@@ -1509,6 +1487,8 @@ function RunTranscriptTimeline({
           </div>
         ))}
 
+      {delegatedChildren && <div className={styles.delegationStack}>{delegatedChildren}</div>}
+
       {finalTextSegment && (
         <MarkdownView
           content={finalTextSegment.text}
@@ -1532,6 +1512,7 @@ function withoutWeighingLines(blocks: RunTranscriptBlock[]): RunTranscriptBlock[
 
 const RunTurn = memo(function RunTurn({
   attempts,
+  delegatedChildren,
   review,
   handedReview,
   weighedCounsel,
@@ -1570,6 +1551,7 @@ const RunTurn = memo(function RunTurn({
   onOpenInspectorTool,
 }: {
   attempts: [RunRecord, ...RunRecord[]];
+  delegatedChildren?: readonly GroupedRunChain[];
   review: ReviewRecord | null;
   /** The review whose findings this turn received through "Hand to Lead". */
   handedReview: ReviewRecord | null;
@@ -1762,6 +1744,50 @@ const RunTurn = memo(function RunTurn({
   const showHandoffDivider = !isDelegatedChild && brainChanged;
   const hideSyntheticUserTurn = isSyntheticSystemResumeRun(run);
 
+  const renderedDelegatedChildren =
+    delegatedChildren && delegatedChildren.length > 0
+      ? delegatedChildren.map((child) => (
+          <RunTurn
+            key={child.rootRunId}
+            attempts={child.attempts}
+            delegatedChildren={child.delegatedChildren}
+            review={null}
+            handedReview={null}
+            weighedCounsel={null}
+            canActOnReview={canActOnReview}
+            leadBusy={leadBusy}
+            onHandReview={onHandReview}
+            onDismissReview={onDismissReview}
+            onShowRun={onShowRun}
+            prevRun={null}
+            rewindRecord={null}
+            canUndoRewind={false}
+            undoingRewind={false}
+            eventsByRun={eventsByRun}
+            mountEventsByRunId={mountEventsByRunId}
+            decisionsByRun={decisionsByRun}
+            primaryPendingDecisionId={primaryPendingDecisionId}
+            agentById={agentById}
+            agentNameById={agentNameById}
+            profileNameById={profileNameById}
+            taskPrimaryNodeId={taskPrimaryNodeId}
+            nodeNameById={nodeNameById}
+            skillPathByNamespacedName={skillPathByNamespacedName}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={mountedSlugs}
+            promptCatalog={promptCatalog}
+            canRetry={canRetry}
+            canEditFromHere={false}
+            onRetryRun={onRetryRun}
+            onEditFromHere={onEditFromHere}
+            onUndoRewind={onUndoRewind}
+            onOpenFile={onOpenFile}
+            onOpenToolOutput={onOpenToolOutput}
+            onOpenInspectorTool={onOpenInspectorTool}
+          />
+        ))
+      : null;
+
   if (run.triggerKind === "review") {
     return (
       <ReviewTurn
@@ -1887,6 +1913,7 @@ const RunTurn = memo(function RunTurn({
             <RunTranscriptTimeline
               blocks={blocks}
               runMountEvents={runMountEvents}
+              delegatedChildren={renderedDelegatedChildren}
               isStreaming={isStreaming}
               idlePlaceholder="Working..."
               onOpenFile={handleOpenRunFile}
@@ -2215,6 +2242,7 @@ const RunTurn = memo(function RunTurn({
         <RunTranscriptTimeline
           blocks={blocks}
           runMountEvents={runMountEvents}
+          delegatedChildren={renderedDelegatedChildren}
           isStreaming={isStreaming}
           idlePlaceholder="Thinking..."
           onOpenFile={handleOpenRunFile}
@@ -3209,8 +3237,7 @@ export function TaskDetailView({
       }
     }
 
-    // Advisers are shown on the card under the answer they are about.
-    const groupedChains = groupRetryChains(visibleRuns.filter((r) => r.triggerKind !== "counsel"));
+    const groupedChains = groupRunsIntoTimelineTree(visibleRuns);
     const items: Array<
       | {
           kind: "run";
@@ -3218,24 +3245,25 @@ export function TaskDetailView({
           rootRunId: string;
           run: RunRecord;
           attempts: [RunRecord, ...RunRecord[]];
+          delegatedChildren: GroupedRunChain[];
           prevRun: RunRecord | null;
         }
       | { kind: "mount_event"; ts: number; event: VaelEvent }
     > = [];
-    // Delegated and review runs sit between top-level turns; a change of agent or model is only
+    // Review runs sit between top-level turns; a change of agent or model is only
     // meaningful between top-level turns, so children never count as the previous turn.
     let prevTopLevelRun: RunRecord | null = null;
     for (const chain of groupedChains) {
-      const latest = chain[chain.length - 1] ?? chain[0];
       items.push({
         kind: "run",
-        ts: chain[0].createdAt,
-        rootRunId: chain[0].id,
-        run: latest,
-        attempts: chain,
+        ts: chain.ts,
+        rootRunId: chain.rootRunId,
+        run: chain.run,
+        attempts: chain.attempts,
+        delegatedChildren: chain.delegatedChildren,
         prevRun: prevTopLevelRun,
       });
-      if (!latest.parentRunId) prevTopLevelRun = latest;
+      if (!chain.run.parentRunId) prevTopLevelRun = chain.run;
     }
     if (selectedSquadKey === "all") {
       for (const ev of standaloneMounts) {
@@ -3631,7 +3659,7 @@ export function TaskDetailView({
           ? (requested.parentRunId ?? requestedRunId)
           : requestedRunId;
       const idx = timelineItems.findIndex(
-        (it) => it.kind === "run" && it.attempts.some((a) => a.id === runId),
+        (it) => it.kind === "run" && chainContainsRunId(it, runId),
       );
       if (idx === -1) return false;
       const matched = timelineItems[idx];
@@ -3828,6 +3856,7 @@ export function TaskDetailView({
         >
           <RunTurn
             attempts={item.attempts}
+            delegatedChildren={item.delegatedChildren}
             review={reviewsByRunId.get(run.id) ?? null}
             handedReview={reviewsByHandedRunId.get(run.id) ?? null}
             weighedCounsel={counselByWeighedRunId.get(run.id) ?? null}
