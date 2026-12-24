@@ -211,7 +211,7 @@ function Preview({ settings, bot }: { settings: BotPreferences; bot: BotConnecti
           ) : (
             <>
               Enable <code>AICard.Instance.Write</code> in DingTalk to update one card. Providers
-              that don’t identify answer text show progress until the final reply.
+              that don’t label final answers may show draft text before a tool call.
             </>
           )}
         </p>

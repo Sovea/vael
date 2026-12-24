@@ -218,16 +218,25 @@ describe("Standalone gateway", () => {
       await advance();
       expect(channel.send).not.toHaveBeenCalled();
     });
-    it("can suppress progress while allowing verified text and still closes a started card", async () => {
+    it("streams replacement text on one card with progress hidden and still closes it", async () => {
       response.progress = false;
       await advance();
       expect(channel.send).not.toHaveBeenCalled();
       hub.live = [{ ...hub.origin(), startedAt: 1, state: "writing", text: "partial" }];
       await advance();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "tools" }];
+      await advance();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "writing", text: "replacement" }];
+      await advance();
       response.streaming = "off";
       hub.events.push({ ...hub.origin(), kind: "turn.cancelled", seq: 2, text: "private" });
       await advance();
-      expect(channel.deliveries.map((m) => m.card?.text)).toEqual(["partial", "Stopped."]);
+      expect(channel.deliveries.map((m) => m.card?.text)).toEqual([
+        "partial",
+        "replacement",
+        "Stopped.",
+      ]);
+      expect(new Set(channel.deliveries.map((m) => m.card?.trackId)).size).toBe(1);
       expect(channel.deliveries.at(-1)?.card?.phase).toBe("cancelled");
     });
     it("backs off after card scope denial without marking the group unavailable", async () => {

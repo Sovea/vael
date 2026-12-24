@@ -89,18 +89,26 @@ function updateIntegrationLive(ctx: RunIngestionContext, ev: NormalizedRunEvent)
   if (ev.kind === "usage" || ev.kind === "cursor") return;
   if (ev.kind === "tool_use" || ev.kind === "tool_result") {
     ctx.integrationLive = { state: "tools" };
-  } else if (
-    ev.kind === "delta" &&
-    ev.channel === "assistant" &&
-    ev.phase === "final_answer" &&
-    typeof ev.text === "string"
-  ) {
-    const previous = ctx.integrationLive?.text ?? "";
-    const text = previous + ev.text.slice(0, 64_000 - previous.length);
-    ctx.integrationLive = { state: "writing", ...(text && { text }) };
-  } else {
+    return;
+  }
+  if (ev.kind !== "delta" || ev.channel !== "assistant" || typeof ev.text !== "string") {
+    ctx.integrationLive = undefined;
+    return;
+  }
+
+  // A provider may start tagging messages mid-run. Discard the untagged draft
+  // and require explicit final answers for the rest of this dispatch.
+  if (ev.phase !== undefined && !ctx.integrationRequiresPhase) {
+    ctx.integrationRequiresPhase = true;
     ctx.integrationLive = undefined;
   }
+  if (ctx.integrationRequiresPhase && ev.phase !== "final_answer") {
+    ctx.integrationLive = undefined;
+    return;
+  }
+  const previous = ctx.integrationLive?.text ?? "";
+  const text = previous + ev.text.slice(0, 64_000 - previous.length);
+  ctx.integrationLive = { state: "writing", ...(text && { text }) };
 }
 
 export class RunService extends ControlPlaneService {

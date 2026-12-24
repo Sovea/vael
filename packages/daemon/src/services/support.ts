@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { requestsBotReplyPhases } from "@vael/node";
 import type {
   AgentAuthMethod,
   AgentConfigOption,
@@ -56,7 +57,8 @@ export interface RunIngestionContext {
   agentId: string;
   model: string;
   transcript: TranscriptAccumulator;
-  /** Dispatch-local only. Never reconstruct answer provenance from the transcript or journal. */
+  /** A recovered dispatch can retain its phase requirement, never its preview text. */
+  integrationRequiresPhase: boolean;
   integrationLive?: Pick<IntegrationLive, "state" | "text">;
   /** Highest node event seq folded into `transcript` (durable or still buffered). */
   lastSeenNodeSeq: number;
@@ -81,6 +83,8 @@ export function createRunIngestionContext(
   return {
     ...base,
     transcript,
+    integrationRequiresPhase:
+      requestsBotReplyPhases(base.agentId) || transcript.hasAssistantPhases(),
     lastSeenNodeSeq,
     journalPending: [],
     journalPendingChars: 0,

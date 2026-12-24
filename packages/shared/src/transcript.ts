@@ -185,6 +185,10 @@ export class TranscriptAccumulator {
     return acc;
   }
 
+  hasAssistantPhases(): boolean {
+    return this.blocks.some((block) => block.kind === "text" && block.phase !== undefined);
+  }
+
   getFallbackSummary(): string {
     return this.lastDeltaChunks.join("").trim().slice(0, 1000);
   }

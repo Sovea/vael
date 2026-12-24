@@ -410,13 +410,9 @@ describe("Scoped integration HTTP API", () => {
     expect(cp.getRun(String(next.runId))).toMatchObject({ readOnly: true, permissionMode: "ask" });
   });
 
-  it("opts in to bounded, dispatch-scoped final answer previews without advancing the durable cursor", async () => {
-    const other = "second-bearer";
-    await request(admin, hub, {
-      ...grant,
-      id: "second",
-      tokenHash: createHash("sha256").update(other).digest("hex"),
-    });
+  async function startLiveRun(agentId: string) {
+    cp.updateSettings({ defaultLeadAgentId: agentId });
+    vi.spyOn(node.acpAdapter, "execute").mockImplementation((ctx) => mock.execute(ctx));
     const ready = Promise.withResolvers<NodeExecuteRunRequest>();
     const done = Promise.withResolvers<void>();
     mock.setHandler(async ({ request, onEvent }) => {
@@ -426,14 +422,9 @@ describe("Scoped integration HTTP API", () => {
     });
     const turn = await accepted(submit);
     const r = await ready.promise;
+    expect(r.agentId).toBe(agentId);
     const emit = (event: NormalizedRunEvent, dispatchId = r.dispatchId) =>
       cp.handleNodeRunEvent(node.descriptor.id, r.runId, dispatchId, event);
-    const delta = {
-      kind: "delta",
-      channel: "assistant",
-      phase: "final_answer",
-      text: "Hello",
-    } as const;
     const base = {
       actorId,
       taskId: turn.taskId,
@@ -441,6 +432,91 @@ describe("Scoped integration HTTP API", () => {
       runId: r.runId,
       startedAt: cp.getRun(r.runId).startedAt,
     };
+    const finish = async () => {
+      done.resolve();
+      await cp.waitForRun(r.runId);
+    };
+    return { base, emit, finish };
+  }
+
+  it("streams assistant chunks without phase labels and replaces the draft after tools", async () => {
+    const { base, emit, finish } = await startLiveRun("antigravity-acp");
+    const delta = { kind: "delta", channel: "assistant" } as const;
+    try {
+      await emit({ ...delta, text: "stale", phase: "commentary" }, "stale");
+      await emit({ kind: "delta", channel: "thought", text: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      await emit({ ...delta, text: "Checking" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "Checking" }]);
+      await emit({ kind: "tool_use", toolCallId: "call", name: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
+      await emit({
+        kind: "tool_result",
+        toolCallId: "call",
+        status: "completed",
+        output: "private",
+      });
+      expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
+      await emit({ ...delta, text: "**Hello" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "**Hello" }]);
+      await emit({ kind: "usage", outputTokens: 3 });
+      await emit({ ...delta, text: " world**" });
+      expect((await livePage()).live).toEqual([
+        { ...base, state: "writing", text: "**Hello world**" },
+      ]);
+    } finally {
+      await finish();
+    }
+    expect((await poll()).events.at(-1)).toMatchObject({
+      kind: "turn.completed",
+      text: "**Hello world**",
+    });
+  });
+
+  it.each(["commentary", "final_answer"] as const)(
+    "requires explicit answers after a late %s label, even after tools and recovery",
+    async (phase) => {
+      const { base, emit, finish } = await startLiveRun("other-acp");
+      const delta = { kind: "delta", channel: "assistant" } as const;
+      try {
+        await emit({ ...delta, text: "Draft" });
+        await emit({ ...delta, text: "Answer", phase });
+        expect((await livePage()).live).toEqual([
+          phase === "final_answer"
+            ? { ...base, state: "writing", text: "Answer" }
+            : { ...base, state: "working" },
+        ]);
+        await emit({ kind: "tool_use", toolCallId: "call", name: "private" });
+        await emit({ ...delta, text: "private" });
+        expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+        await emit({ ...delta, text: "Revised", phase: "final_answer" });
+        expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "Revised" }]);
+        // biome-ignore lint/complexity/useLiteralKeys: Drop private run state without stopping the test node.
+        cp["services"].runs.dispose();
+        await cp.getRunLiveSnapshot(base.runId);
+        expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+        await emit({ ...delta, text: "private" });
+        expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      } finally {
+        await finish();
+      }
+    },
+  );
+
+  it("opts in to bounded, dispatch-scoped Codex final answer previews without advancing the durable cursor", async () => {
+    const other = "second-bearer";
+    await request(admin, hub, {
+      ...grant,
+      id: "second",
+      tokenHash: createHash("sha256").update(other).digest("hex"),
+    });
+    const { base, emit, finish } = await startLiveRun("codex-acp");
+    const delta = {
+      kind: "delta",
+      channel: "assistant",
+      phase: "final_answer",
+      text: "Hello",
+    } as const;
     try {
       const page = await poll();
       expect(page).not.toHaveProperty("live");
@@ -448,6 +524,8 @@ describe("Scoped integration HTTP API", () => {
       await emit({ ...delta, text: "private" }, "stale");
       await emit({ ...delta, channel: "thought", text: "private" });
       await emit({ kind: "delta", channel: "assistant", text: "intermediate" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      await emit({ ...delta, phase: "commentary", text: "private" });
       expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
       await emit(delta);
       await emit({ ...delta, text: " world" });
@@ -478,8 +556,7 @@ describe("Scoped integration HTTP API", () => {
       await emit({ ...delta, channel: "thought", text: "private" });
       expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
     } finally {
-      done.resolve();
-      await cp.waitForRun(r.runId);
+      await finish();
     }
     expect((await livePage()).live).toEqual([]);
   });

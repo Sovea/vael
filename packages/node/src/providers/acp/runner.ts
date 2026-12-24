@@ -288,6 +288,11 @@ interface ActiveAuthFlow {
   cancelled: boolean;
 }
 
+/** Keep phase negotiation and the Hub's first-chunk delivery policy in sync. */
+export function requestsBotReplyPhases(agentId: string): boolean {
+  return agentId === "codex-acp";
+}
+
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
   readonly id = "acp";
   private readonly registry: AcpRegistryManager;
@@ -340,7 +345,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         clientCapabilities: {
           // Codex ACP gates message phases on the AIR metadata dialect. Keep
           // our own clientInfo and request none of its optional UI extensions.
-          ...(ctx.request.botReplyPhases && ctx.request.agentId === "codex-acp"
+          ...(ctx.request.botReplyPhases && requestsBotReplyPhases(ctx.request.agentId)
             ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } }
             : {}),
           session: {
