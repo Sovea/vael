@@ -20,7 +20,13 @@ import type {
   StartAgentAuthInput,
   UpsertAgentProfileInput,
 } from "@vael/shared";
-import { createPrefixedId, GlobalSettingsSchema, slugify, VaelError } from "@vael/shared";
+import {
+  createPrefixedId,
+  GlobalSettingsSchema,
+  sanitizeStoredAcpOptions,
+  slugify,
+  VaelError,
+} from "@vael/shared";
 import { and, asc, eq } from "drizzle-orm";
 import { agentProfiles, nodeAgentConfigs, vaelSettings } from "../db/index.js";
 import { ControlPlaneService } from "./base.js";
@@ -316,8 +322,9 @@ export class AgentCatalogService extends ControlPlaneService {
       const argsOverride = cfg.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
       const customModels = parseJsonArray(cfg.customModelsJson);
       const discoveredModels = parseJsonArray(cfg.discoveredModelsJson);
-      const defaultOptions = parseStringRecord(cfg.defaultOptionsJson);
+      const rawDefaultOptions = parseStringRecord(cfg.defaultOptionsJson);
       const configOptions = parseConfigOptions(cfg.discoveredOptionsJson);
+      const defaultOptions = sanitizeStoredAcpOptions(rawDefaultOptions, configOptions).options;
       const commands = parseSlashCommands(cfg.commandsJson);
       const mergedModels: string[] = [];
       for (const m of [...discoveredModels, ...customModels, ...entry.models]) {
@@ -622,6 +629,14 @@ export class AgentCatalogService extends ControlPlaneService {
 
     if (cfg) {
       const now = Date.now();
+      const nextConfigOptions =
+        result.configOptions && result.configOptions.length > 0
+          ? result.configOptions
+          : parseConfigOptions(cfg.discoveredOptionsJson);
+      const cleanedDefaults = sanitizeStoredAcpOptions(
+        parseStringRecord(cfg.defaultOptionsJson),
+        nextConfigOptions,
+      );
       this.ctx.uow.run(() => {
         this.ctx.db
           .update(nodeAgentConfigs)
@@ -632,6 +647,9 @@ export class AgentCatalogService extends ControlPlaneService {
               result.configOptions && result.configOptions.length > 0
                 ? JSON.stringify(result.configOptions)
                 : cfg.discoveredOptionsJson,
+            ...(cleanedDefaults.changed
+              ? { defaultOptionsJson: JSON.stringify(cleanedDefaults.options) }
+              : {}),
             commandsJson:
               result.commands && result.commands.length > 0
                 ? JSON.stringify(result.commands)

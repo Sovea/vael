@@ -598,4 +598,58 @@ rl.on("line", (line) => {
       cp.stop();
     }
   });
+
+  it("reconciles deprecated ACP options on startRun while refusing to silently downgrade explicit restrictive modes", async () => {
+    const mockAdapter = new MockProviderAdapter();
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      mockAdapter,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+    });
+    const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
+    await cp.start();
+
+    try {
+      cp.configureAgent("mock", {
+        enabled: true,
+        defaultModel: "gpt-5.3-codex",
+        defaultOptions: { mode: "default", thought_level: "high", stale_key: "legacy" },
+      });
+
+      // Probe discovers mock's real configOptions (`mode` allows default/plan, `thought_level` allows low/medium/high)
+      await cp.probeAgent("mock");
+
+      // Stale default key is pruned from catalog read & persisted defaults
+      const listed = (await cp.listAgents()).find((a) => a.id === "mock");
+      expect(listed?.defaultOptions).toEqual({ mode: "default", thought_level: "high" });
+
+      // Stale permissive mode ("yolo") from an old client falls back cleanly to agent's valid default ("default")
+      const task = await cp.createTask({
+        prompt: "Check option reconciliation",
+        defaultAgentId: "mock",
+        defaultModel: "gpt-5.3-codex",
+        providerOptions: { mode: "yolo", thought_level: "medium", "fast-mode": "fast" },
+        autoStart: true,
+      });
+      const firstRunId = task.runs[0]?.id ?? "";
+      await cp.waitForRun(firstRunId);
+      expect(task.runs[0]?.providerOptions).toEqual({ mode: "default", thought_level: "medium" });
+      expect(mockAdapter.traces[0]?.providerOptions).toEqual({
+        mode: "default",
+        thought_level: "medium",
+      });
+
+      // Explicit deprecated restrictive mode ("read-only") is rejected rather than silently escalated to "default"
+      await expect(
+        cp.startRun(task.id, {
+          prompt: "Do not modify files",
+          agentId: "mock",
+          model: "gpt-5.3-codex",
+          providerOptions: { mode: "read-only" },
+        }),
+      ).rejects.toThrow(/mode.*read-only.*restrictive mode cannot be silently downgraded/i);
+    } finally {
+      cp.stop();
+    }
+  });
 });

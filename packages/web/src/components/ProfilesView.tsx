@@ -2,6 +2,7 @@ import { Switch } from "@base-ui/react/switch";
 import {
   type AgentProfile,
   type DelegationPolicy,
+  isValidAcpOptionValue,
   mcpToolName,
   type OrchestratorPreview,
   type PermissionMode,
@@ -585,7 +586,11 @@ export function ProfilesView() {
                   </div>
 
                   {nonModelConfigOptions.map((opt) => {
-                    const currentVal = draft.providerOptions[opt.id] ?? "__inherit__";
+                    const storedVal = draft.providerOptions[opt.id];
+                    const currentVal = storedVal ?? "__inherit__";
+                    const isDeprecated = Boolean(
+                      storedVal && !isValidAcpOptionValue(opt, storedVal),
+                    );
                     return (
                       <div key={opt.id} className={ui.field}>
                         <span className={ui.fieldLabel}>{opt.name}</span>
@@ -602,6 +607,9 @@ export function ProfilesView() {
                           }}
                           options={[
                             { value: "__inherit__", label: "Provider default" },
+                            ...(isDeprecated && storedVal
+                              ? [{ value: storedVal, label: `${storedVal} (deprecated)` }]
+                              : []),
                             ...opt.options.map((o) => ({ value: o.value, label: o.name })),
                           ]}
                         />
