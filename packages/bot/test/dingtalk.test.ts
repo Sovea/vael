@@ -760,7 +760,7 @@ describe("DingTalk replies", () => {
     },
   );
   it.each([undefined, group.conversationId])(
-    "delivers a static surface and updates only bound data in %s",
+    "separates progress from the answer and settles the original surface in %s",
     async (groupId) => {
       const fetch = mockFetch(oauth, ok, {
         success: true,
@@ -784,10 +784,30 @@ describe("DingTalk replies", () => {
       expect(created[groupId ? "imGroupOpenDeliverModel" : "imRobotOpenDeliverModel"]).toEqual({
         robotCode: "app",
       });
-      expect(
-        created.a2uiMessages.map((s: string) => JSON.parse(s))[2].updateComponents.components[0],
-      ).toEqual({ id: "root", component: "Markdown", content: { path: "/body" } });
-      expect(created.a2uiAnnotations[0].type).toBe("artifact");
+      const frames = created.a2uiMessages.map((s: string) => JSON.parse(s));
+      expect(frames[1].updateDataModel.value).toMatchObject({
+        body: "",
+        status: "Checking",
+        showStatus: true,
+        showBody: false,
+      });
+      expect(frames[2].updateComponents.components).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "root",
+            component: "Column",
+            children: ["status", "history", "body"],
+          }),
+          expect.objectContaining({
+            id: "body",
+            component: "Markdown",
+            content: { path: "/body" },
+          }),
+        ]),
+      );
+      expect(created.a2uiAnnotations).toEqual([
+        { surfaceId: "reply", componentId: "body", type: "artifact" },
+      ]);
       expect(put?.[1]?.method).toBe("PUT");
       const updated = body(put?.[1]);
       expect(updated).toMatchObject({
@@ -795,7 +815,8 @@ describe("DingTalk replies", () => {
         outTrackId: "track",
         outUpdateId: "answer",
       });
-      expect(updated.a2uiMessages).toHaveLength(1);
+      expect(updated.a2uiMessages).toHaveLength(2);
+      expect(JSON.parse(updated.a2uiMessages[1]).updateComponents.components[0].id).toBe("root");
       expect(JSON.parse(updated.a2uiMessages[0]).updateDataModel.value.body).toBe(reply.text);
       expect(updated.openSpaceId).toBeUndefined();
       expect(updated.summary).toBeUndefined();
@@ -803,6 +824,73 @@ describe("DingTalk replies", () => {
       expect(updated.imRobotOpenSpaceModel).toBeUndefined();
     },
   );
+  it("updates only data during streaming and clears a draft without showing hidden progress", () => {
+    const frame = (phase: "writing" | "tools", text: string, progress = true) => {
+      const result = cardRequest(
+        {
+          ...card,
+          create: false,
+          phase,
+          text,
+          progress,
+          activity: [{ kind: "edit", status: "completed" }],
+        },
+        "rev",
+        "app",
+        staffId,
+      );
+      expect(result.a2uiMessages).toHaveLength(1);
+      return JSON.parse(result.a2uiMessages[0] ?? "{}").updateDataModel.value;
+    };
+    expect(frame("writing", "draft")).toMatchObject({
+      body: "draft",
+      showStatus: false,
+      showActivity: true,
+      steps: "Edit · finished",
+    });
+    expect(frame("tools", "Using tools…", false)).toMatchObject({
+      body: "",
+      showStatus: false,
+      showActivity: false,
+      steps: "",
+    });
+    expect(frame("writing", "revised", false)).toMatchObject({
+      body: "revised",
+      showBody: true,
+      showActivity: false,
+    });
+  });
+  it("only accepts confirmed direct choices for the matching card, actor and installation", () => {
+    const code = "0123456789abcdef";
+    const owner = { ...options, cardTemplate: undefined };
+    const event = (choice: unknown) =>
+      JSON.stringify({
+        actionData: { a2uiAction: { name: "confirm_decision", context: { code, choice } } },
+      });
+    const payload = { ...callback, content: event(["2"]), outTrackId: `decision-${code}` };
+    const accept = vi.fn();
+    for (const patch of [
+      { userId: "someone" },
+      { corpId: "other" },
+      { outTrackId: "decision-aaaaaaaaaaaaaaaa" },
+      { userIdType: 2 },
+      { openSpaceId: "dtv1.card//im_group.group" },
+      { content: event(["1", "2"]) },
+      { content: event([]) },
+      { content: event(["0"]) },
+      { content: JSON.stringify({ action: { name: "allow", context: { code, choice: ["1"] } } }) },
+    ])
+      handleFrame(owner, frame(CARD_TOPIC, { ...payload, ...patch }), accept);
+    handleFrame({ ...owner, direct: false }, frame(CARD_TOPIC, payload), accept);
+    expect(accept).not.toHaveBeenCalled();
+    handleFrame(owner, frame(CARD_TOPIC, payload), accept);
+    expect(accept).toHaveBeenCalledWith({
+      address: mailbox(owner),
+      messageId: `card:decision-${code}`,
+      text: "",
+      action: { code, choice: 2, decisionOnly: true },
+    });
+  });
   it("distinguishes explicit rejection from ambiguous acceptance and fences a paused chat after OAuth", async () => {
     const fail = {
       success: true,

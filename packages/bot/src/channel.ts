@@ -10,6 +10,7 @@ import type {
   IntegrationLive,
   IntegrationReceipt,
 } from "@vael/shared";
+import type { ReplyBlock, ReplyContent } from "./content.js";
 
 // A channel authenticates the sender and supplies identifiers scoped to its installation.
 // Never persist a webhook, access token or user-controlled destination here.
@@ -25,7 +26,7 @@ export interface Incoming {
   text: string;
   replyTo?: string;
   media?: { reference: string; name: string };
-  action?: { code: string; choice: number };
+  action?: { code: string; choice: number; decisionOnly?: boolean };
 }
 /** Returning false acknowledges a callback without refreshing its session. */
 export type Accept = (message: Incoming) => boolean | undefined;
@@ -41,6 +42,12 @@ export interface ReplyCard extends ReplyPart {
   create?: boolean;
   phase: IntegrationLive["state"] | "completed" | "failed" | "cancelled";
   multipart?: boolean;
+  blocks?: ReplyBlock[];
+  activity?: IntegrationLive["activity"];
+  progress?: boolean;
+  decision?:
+    | { title: string; labels: string[]; code: string; freeform: boolean }
+    | { closed: true };
 }
 
 /** A definitive refusal. Timeouts and ambiguous responses must never trigger a second post. */
@@ -64,16 +71,26 @@ export class GroupDeliveryError extends Error {
   }
 }
 
+export interface PresentationCapabilities {
+  editable: boolean;
+  tables?: boolean;
+  code?: boolean;
+  details?: boolean;
+  decisions?: { maxChoices: number; maxLabelLength: number };
+}
+
 export interface Channel {
   readonly installation: string;
-  readonly capabilities: { buttons: boolean; replies: boolean; maxTextBytes?: number };
-  renderReply?(text: string, format: BotResponse["format"]): ReplyPart[];
-  /** Omit on channels without editable replies. Return undefined if the full answer cannot fit. */
-  renderCard?(
-    text: string,
-    format: BotResponse["format"],
-    verbatim?: boolean,
-  ): ReplyPart | undefined;
+  readonly capabilities: Partial<PresentationCapabilities> & {
+    buttons: boolean;
+    replies: boolean;
+    maxTextBytes?: number;
+  };
+  /** Rich delivery and verified callbacks can differ between rooms on one installation. */
+  presentation?(to: Address): Partial<PresentationCapabilities>;
+  renderReply?(content: ReplyContent, format: BotResponse["format"]): ReplyPart[];
+  /** Return undefined if the full answer cannot fit. */
+  renderCard?(content: ReplyContent, format: BotResponse["format"]): ReplyPart | undefined;
   /** Check current access for both incoming messages and persisted work. */
   allows?(address: Address): boolean;
   /** Return only currently authorized groups. A membership check must never post. */

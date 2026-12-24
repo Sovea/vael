@@ -84,6 +84,24 @@ const Callback = z.object({
 const Selection = z.object({
   cardPrivateData: z.object({ actionIds: z.tuple([z.enum(["1", "2"])]) }),
 });
+const DecisionCallback = Callback.extend({
+  outTrackId: z.string().regex(/^decision-[0-9a-f]{16}$/),
+  openSpaceId: key.optional(),
+});
+const DecisionEvent = z.object({
+  name: z.literal("confirm_decision"),
+  context: z.object({
+    code: z.string().regex(/^[0-9a-f]{16}$/),
+    choice: z.tuple([z.string().regex(/^[1-6]$/)]),
+  }),
+});
+const DecisionAction = z.union([
+  z
+    .object({ actionData: z.object({ a2uiAction: DecisionEvent }) })
+    .transform((v) => v.actionData.a2uiAction),
+  z.object({ a2uiAction: DecisionEvent }).transform((v) => v.a2uiAction),
+  z.object({ action: DecisionEvent }).transform((v) => v.action),
+]);
 
 function decode(source: string): unknown {
   try {
@@ -121,6 +139,28 @@ function displayName(label: string | null | undefined, fallback: string) {
 function incoming(options: StreamOptions, topic: string, data: unknown): Incoming | undefined {
   const enrolled = "corpId" in options;
   // Cards are issued only in direct conversations. Callbacks lack a reliable group ID.
+  if (topic === CARD_TOPIC && enrolled && options.direct !== false) {
+    const parsed = DecisionCallback.safeParse(data);
+    if (parsed.success) {
+      const card = parsed.data;
+      if (
+        card.corpId !== options.corpId ||
+        card.userId !== options.staffId ||
+        (card.openSpaceId && card.openSpaceId !== `dtv1.card//im_robot.${options.staffId}`)
+      )
+        return;
+      const event = DecisionAction.safeParse(decode(card.content));
+      if (!event.success) return;
+      const { code, choice } = event.data.context;
+      if (card.outTrackId !== `decision-${code}`) return;
+      return {
+        address: mailbox(options),
+        messageId: `card:${card.outTrackId}`,
+        text: "",
+        action: { code, choice: Number(choice[0]), decisionOnly: true },
+      };
+    }
+  }
   if (topic === CARD_TOPIC && enrolled && options.direct !== false && options.cardTemplate) {
     const result = Callback.safeParse(data);
     if (!result.success) return;

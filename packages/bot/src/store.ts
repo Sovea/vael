@@ -6,6 +6,7 @@ import type {
   IntegrationCommand,
   IntegrationEvent,
   IntegrationEventPage,
+  IntegrationLive,
   IntegrationPermission,
 } from "@vael/shared";
 import Database from "better-sqlite3";
@@ -19,6 +20,8 @@ import {
   type ReplyPart,
 } from "./channel.js";
 
+import { presentation, presentFinal, splitText } from "./presentation.js";
+
 export interface Task {
   number: number;
   actor: string;
@@ -27,7 +30,10 @@ export interface Task {
   turnId: string | null;
   state: string;
 }
-type Question = Extract<IntegrationEvent, { kind: "decision.requested" }> | IntegrationPermission;
+type Question = (
+  | Extract<IntegrationEvent, { kind: "decision.requested" }>
+  | IntegrationPermission
+) & { cardIssued?: boolean };
 export interface Pending {
   id: string;
   number: number;
@@ -52,8 +58,7 @@ export class Store {
   constructor(
     path: string,
     identity: string,
-    private readonly maxTextBytes?: number,
-    private readonly channel?: Pick<Channel, "allows" | "renderReply" | "renderCard">,
+    private readonly channel: Channel,
     readonly response?: () => BotResponse | undefined,
   ) {
     if (path !== ":memory:") {
@@ -76,7 +81,7 @@ export class Store {
     try {
       // Filter before both queue limits without persisting the channel's policy.
       db.function("contact_allowed", (address: string) =>
-        !channel?.allows || channel.allows(JSON.parse(address) as Address) ? 1 : 0,
+        !channel.allows || channel.allows(JSON.parse(address) as Address) ? 1 : 0,
       );
       // One consumer owns both the local checkpoint and all pending deliveries.
       db.pragma("locking_mode = EXCLUSIVE");
@@ -185,7 +190,7 @@ export class Store {
     this.enqueue(
       actor,
       key,
-      splitText(text, this.maxTextBytes).map((text) => ({ text })),
+      splitText(text, this.channel.capabilities.maxTextBytes).map((text) => ({ text })),
       number,
       action,
     );
@@ -284,10 +289,77 @@ export class Store {
     return typeof data === "string" ? (JSON.parse(data) as Question) : undefined;
   }
 
-  removeQuestion(actor: string, kind: string, ref: string) {
-    this.db
-      .prepare("DELETE FROM questions WHERE actor=? AND kind=? AND ref=?")
-      .run(actor, kind, ref);
+  removeQuestion(
+    actor: string,
+    kind: string,
+    ref: string,
+    result?: { expired?: boolean; optionId?: string },
+  ) {
+    const row = this.db
+      .prepare(
+        "DELETE FROM questions WHERE actor=? AND kind=? AND ref=? RETURNING number,code,details",
+      )
+      .get(actor, kind, ref) as { number: number; code: string; details: string } | undefined;
+    if (!row || kind !== "decision") return false;
+    const question = JSON.parse(row.details) as Question;
+    if (!question.cardIssued) return false;
+    const label = question.options.find((option) => option.id === result?.optionId)?.label;
+    const text = result?.expired
+      ? "This question is closed."
+      : label
+        ? `Selected “${label}”.`
+        : "Answer recorded.";
+    this.enqueue(actor, `close:${row.code}`, [{ text }], row.number, undefined, {
+      text,
+      trackId: `decision-${row.code}`,
+      phase: result?.expired ? "cancelled" : "completed",
+      decision: { closed: true },
+    });
+    return true;
+  }
+
+  private closeQuestions(task: Task, turnId: string) {
+    for (const row of this.db
+      .prepare(
+        "SELECT ref,kind FROM questions WHERE number=? AND json_extract(details,'$.turnId')=?",
+      )
+      .all(task.number, turnId) as { kind: string; ref: string }[]) {
+      this.removeQuestion(task.actor, row.kind, row.ref, { expired: true });
+    }
+  }
+
+  // A restart after a lost POST acknowledgement must only update the reserved card.
+  reserveCard(id: string, card: ReplyCard) {
+    this.db.transaction(() => {
+      this.db
+        .prepare("UPDATE outbox SET payload=json_remove(payload,'$.card.create') WHERE id=?")
+        .run(id);
+      if (card.decision && !("closed" in card.decision)) {
+        this.db
+          .prepare(
+            "UPDATE questions SET details=json_set(details,'$.cardIssued',json('true')) WHERE code=? AND kind='decision'",
+          )
+          .run(card.decision.code);
+      }
+    })();
+  }
+
+  rejectCard(id: string, card: ReplyCard) {
+    this.db.transaction(() => {
+      if (card.decision && "closed" in card.decision) {
+        this.discardDelivery(id);
+        return;
+      }
+      if (card.decision)
+        this.db
+          .prepare("UPDATE questions SET details=json_remove(details,'$.cardIssued') WHERE code=?")
+          .run(card.decision.code);
+      this.db
+        .prepare(
+          "UPDATE outbox SET payload=json_remove(payload,'$.card'),attempts=0,nextTry=0 WHERE id=?",
+        )
+        .run(id);
+    })();
   }
 
   pendingQuestions(number: number) {
@@ -310,21 +382,42 @@ export class Store {
       .prepare("INSERT OR IGNORE INTO questions VALUES (?,?,?,?,?,?)")
       .run(code, q.actorId, task.number, kind, ref, JSON.stringify(q));
     if (!created.changes) return;
-    const { labels, text } = this.renderQuestion(task.number, code, q);
-    this.out(q.actorId, `question:${code}`, text, task.number, { code, labels });
+    const { title, labels, text } = this.renderQuestion(task.number, code, q);
+    const parts = splitText(text, this.channel.capabilities.maxTextBytes).map((text) => ({ text }));
+    const limits = presentation(this.channel, this.destination(q.actorId)).decisions;
+    const rich =
+      !perm &&
+      limits !== undefined &&
+      parts.length === 1 &&
+      labels.length > 0 &&
+      labels.length <= limits.maxChoices &&
+      labels.every((label) => label.trim() && label.length <= limits.maxLabelLength) &&
+      this.response?.()?.format !== "plain";
+    const card: ReplyCard | undefined = rich
+      ? {
+          trackId: `decision-${code}`,
+          create: true,
+          phase: "waiting",
+          text,
+          decision: { code, title, labels, freeform: q.allowFreeform },
+        }
+      : undefined;
+    this.enqueue(q.actorId, `question:${code}`, parts, task.number, { code, labels }, card);
   }
 
   private renderQuestion(number: number, code: string, q: Question) {
     const perm = "permissionId" in q;
     const labels = q.options.map((opt) => opt.label + ("kind" in opt ? ` (${opt.kind})` : ""));
-    const lines = [
-      this.withTopic(q.actorId, number, perm ? `Permission requested for ${q.toolTitle}` : q.title),
-      ...labels.map((label, i) => `${i + 1}. ${label}`),
-    ];
+    const title = this.withTopic(
+      q.actorId,
+      number,
+      perm ? `Permission requested for ${q.toolTitle}` : q.title,
+    );
+    const lines = [title, ...labels.map((label, i) => `${i + 1}. ${label}`)];
     if (labels.length) lines.push(`/answer ${code} <number>`);
     if (!perm && q.allowFreeform) lines.push(`/reply ${code} <text>`);
     if (!labels.length && perm) lines.push("No one-time choice available. Use /stop to cancel.");
-    return { labels, text: lines.join("\n") };
+    return { title, labels, text: lines.join("\n") };
   }
 
   // Only a reply to a different topic needs context. Never strip or rewrite model output.
@@ -364,11 +457,21 @@ export class Store {
     this.clear(id);
   }
 
+  private destination(actor: string) {
+    const address = this.db
+      .prepare("SELECT address FROM contacts WHERE actor=?")
+      .pluck()
+      .get(actor);
+    if (typeof address !== "string") throw new Error("Missing contact");
+    return JSON.parse(address) as Address;
+  }
+
   private finish(
     task: Task,
     turnId: string,
     text: string,
     phase: "completed" | "failed" | "cancelled",
+    activity?: IntegrationLive["activity"],
   ) {
     const { actor, number } = task;
     const row = this.db
@@ -378,21 +481,16 @@ export class Store {
       .get(turnId, actor) as
       | { trackId: string; format: BotResponse["format"]; disabled: number }
       | undefined;
-    const format = row?.format ?? this.response?.()?.format ?? "auto";
-    const body = this.withTopic(actor, number, text);
-    const parts: ReplyPart[] =
-      this.channel?.renderReply?.(body, format) ??
-      splitText(body, this.maxTextBytes).map((text) => ({ text }));
-    let card: ReplyCard | undefined;
-    if (row && !row.disabled && parts[0]) {
-      const full = this.channel?.renderCard?.(body, format);
-      // An oversized answer keeps its first segment on the card. Avoid
-      // interpreting a verbatim code block as markup on a Markdown surface.
-      const [first] = parts;
-      const segment =
-        full ?? (first.format ? first : this.channel?.renderCard?.(first.text, format, true));
-      if (segment) card = { trackId: row.trackId, phase, ...segment, multipart: !full };
-    }
+    const { parts, card } = presentFinal(this.channel, {
+      to: this.destination(actor),
+      actor,
+      turnId,
+      phase,
+      activity,
+      existing: row,
+      text: this.withTopic(actor, number, text),
+      settings: this.response?.(),
+    });
     // Store the final update and a normal multipart fallback in one transaction.
     this.enqueue(actor, `final:${turnId}`, parts, number, undefined, card);
   }
@@ -416,9 +514,7 @@ export class Store {
         // An abandoned request can still be admitted by the Hub after removal.
         // Only the locally admitted, matching turn may produce an answer.
         if (task.turnId !== event.turnId) return;
-        this.db
-          .prepare("DELETE FROM questions WHERE number=? AND json_extract(details,'$.turnId')=?")
-          .run(task.number, event.turnId);
+        this.closeQuestions(task, event.turnId);
         const state = event.kind.slice(5);
         this.db
           .prepare("UPDATE tasks SET state=?,turnId=NULL WHERE number=? AND turnId=?")
@@ -441,6 +537,7 @@ export class Store {
             : event.kind === "turn.cancelled"
               ? "cancelled"
               : "completed",
+          event.activity,
         );
       }
     }
@@ -460,6 +557,7 @@ export class Store {
       "UPDATE inbox SET command=NULL,media=NULL WHERE number=? AND command IS NOT NULL",
     ).run(number);
     db.prepare("UPDATE outbox SET payload=NULL,receipt=NULL WHERE number=?").run(number);
+    if (turnId && task.state !== "web_only") this.closeQuestions(task, turnId);
     db.prepare("DELETE FROM questions WHERE number=?").run(number);
     // Settle an existing preview without announcing historical deletions in chat.
     if (!turnId || task.state === "web_only") return;
@@ -503,24 +601,4 @@ export class Store {
       .prepare("INSERT OR IGNORE INTO contacts(actor,address) VALUES (?,?)")
       .run(actor, JSON.stringify(address));
   }
-}
-
-// Split before enqueueing so a retry never resends the already delivered prefix.
-function splitText(text: string, limit?: number) {
-  if (!limit || Buffer.byteLength(text) <= limit) return [text];
-  const parts: string[] = [];
-  let chunk = "",
-    used = 0;
-  for (const char of text) {
-    const bytes = Buffer.byteLength(char);
-    if (used + bytes > limit && chunk) {
-      parts.push(chunk);
-      chunk = "";
-      used = 0;
-    }
-    chunk += char;
-    used += bytes;
-  }
-  if (chunk) parts.push(chunk);
-  return parts;
 }

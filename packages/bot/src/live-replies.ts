@@ -1,6 +1,8 @@
 import type { BotConnection, BotResponse, IntegrationLive } from "@vael/shared";
 import { type Address, CardRejected, type Channel, digest, type ReplyCard } from "./channel.js";
+import { parseReply } from "./content.js";
 import type { GroupHealth } from "./group-health.js";
+import { presentation, replyId } from "./presentation.js";
 import type { Store } from "./store.js";
 
 type Status = NonNullable<BotConnection["cardStatus"]>;
@@ -20,6 +22,22 @@ const progress = {
   waiting: "Waiting for your response…",
 };
 
+function statusText(snapshot: IntegrationLive) {
+  if (snapshot.state === "tools") {
+    const running = snapshot.activity?.findLast((tool) => tool.status === "running");
+    if (running)
+      return {
+        read: "Reading…",
+        edit: "Editing…",
+        search: "Searching…",
+        execute: "Running a command…",
+        fetch: "Fetching data…",
+        tool: progress.tools,
+      }[running.kind];
+  }
+  return progress[snapshot.state];
+}
+
 // Snapshots are replaceable. Keep only a fence and a digest on disk, never a
 // transcript of partial replies. Terminal updates go through the durable outbox.
 export class LiveReplies {
@@ -36,9 +54,19 @@ export class LiveReplies {
   get enabled() {
     return (
       !!this.channel.renderCard &&
+      this.channel.capabilities.editable !== false &&
       this.store.response?.()?.streaming !== "off" &&
-      Date.now() >= this.retryAfter
+      this.available
     );
+  }
+
+  get available() {
+    return Date.now() >= this.retryAfter;
+  }
+
+  confirmed() {
+    this.retryAfter = 0;
+    this.setStatus("available");
   }
 
   private setStatus(status: Status) {
@@ -77,6 +105,18 @@ export class LiveReplies {
         .get(actorId, taskId, turnId) as Target | undefined;
       // A reset may clear an existing draft. It must never create an empty card.
       if (!target || (clear && !target.trackId)) continue;
+      // The question is already a visible prompt. Don't bury it under a new status card.
+      if (
+        !target.trackId &&
+        state === "waiting" &&
+        db
+          .prepare("SELECT 1 FROM questions WHERE actor=? AND json_extract(details,'$.turnId')=?")
+          .get(actorId, turnId)
+      )
+        continue;
+      const address = JSON.parse(target.address) as Address;
+      const caps = presentation(this.channel, address);
+      if (!caps.editable) continue;
       if (target.nextTry && target.nextTry > now) {
         due = Math.min(due, target.nextTry);
         continue;
@@ -84,14 +124,24 @@ export class LiveReplies {
       const format = target.format ?? settings?.format ?? "auto";
       const part = clear
         ? { text: "" }
-        : this.channel.renderCard?.(answer ?? progress[state], format);
+        : this.channel.renderCard?.(parseReply(answer ?? statusText(snapshot)), format);
       if (!part) continue;
-      const signature = digest(clear ? "clear" : state, part.text);
+      const showProgress = settings?.progress !== false;
+      const activity =
+        showProgress && format !== "plain" && caps.details ? snapshot.activity : undefined;
+      const signature = digest(state, part.text, JSON.stringify([showProgress, activity]));
       if (target.signature === signature) continue;
-      const trackId = target.trackId ?? digest(this.channel.installation, actorId, turnId);
+      const trackId = target.trackId ?? replyId(this.channel, actorId, turnId);
       const revision = (target.revision ?? 0) + 1;
       const id = digest(trackId, String(revision), signature);
-      const card: ReplyCard = { ...part, trackId, phase: state, create: !target.trackId };
+      const card: ReplyCard = {
+        ...part,
+        trackId,
+        phase: state,
+        create: !target.trackId,
+        progress: showProgress,
+        ...(activity && { activity }),
+      };
       // Commit before POST. If the process dies after sending, only PUT is
       // allowed on recovery, even if no creation acknowledgement was received.
       // Advance the revision only after acknowledgement. A repeated snapshot
@@ -105,7 +155,7 @@ export class LiveReplies {
         now + 5000,
       );
       try {
-        await this.groups.send(JSON.parse(target.address) as Address, {
+        await this.groups.send(address, {
           id,
           text: part.text,
           card,
@@ -116,7 +166,7 @@ export class LiveReplies {
           now + 900,
           turnId,
         );
-        this.setStatus("available");
+        this.confirmed();
       } catch (error) {
         if (error instanceof CardRejected) {
           db.prepare("UPDATE reply_cards SET disabled=1 WHERE turnId=?").run(turnId);

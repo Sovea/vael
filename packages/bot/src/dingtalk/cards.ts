@@ -2,6 +2,8 @@ import { BRAND } from "@vael/shared";
 import { z } from "zod";
 import { CardRejected, type ReplyCard } from "../channel.js";
 
+import { cardLayout } from "./layout.js";
+
 const flow = {
   working: "PROCESSING",
   tools: "EXECUTING",
@@ -15,7 +17,27 @@ const surfaceId = "reply";
 const version = "v1.0";
 const catalogId = "https://dingtalk.com/card/a2ui/catalogs/public/catalog.json";
 
-// The layout is trusted static data. Only a bound string value changes between frames.
+function cardMessages(card: ReplyCard, compact = false): string[] {
+  const { value, components } = cardLayout(card, compact);
+  const terminal = ["completed", "cancelled", "failed"].includes(card.phase);
+  const messages: string[] = [];
+  if (card.create)
+    messages.push(JSON.stringify({ version, createSurface: { surfaceId, catalogId } }));
+  // On an ambiguous first decision post, never reset the user's selection.
+  if (card.decision && !card.create && !("closed" in card.decision)) {
+    messages.push(
+      JSON.stringify({ version, updateDataModel: { surfaceId, path: "/body", value: value.body } }),
+    );
+  } else {
+    messages.push(JSON.stringify({ version, updateDataModel: { surfaceId, path: "/", value } }));
+  }
+  if (card.create || (terminal && !card.decision))
+    messages.push(JSON.stringify({ version, updateComponents: { surfaceId, components } }));
+  if (messages.reduce((n, m) => n + Buffer.byteLength(m), 0) <= 256 * 1024) return messages;
+  if (!compact && terminal) return cardMessages(card, true);
+  throw new CardRejected("unavailable");
+}
+
 export function cardRequest(
   card: ReplyCard,
   id: string,
@@ -24,22 +46,12 @@ export function cardRequest(
   group?: string,
 ) {
   const common = { outTrackId: card.trackId, flowStatus: flow[card.phase] };
-  const data = JSON.stringify({
-    version,
-    updateDataModel: { surfaceId, path: "/", value: { body: card.text } },
-  });
-  if (!card.create) {
-    return { ...common, outUpdateId: id, a2uiMessages: [data] };
-  }
+  const a2uiMessages = cardMessages(card);
+  if (!card.create) return { ...common, outUpdateId: id, a2uiMessages };
   // DingTalk caches the conversation preview separately from the fallback text.
   // Neither can depend on the first frame, which may be progress or partial output.
   const summary = group ? `${BRAND.name} · AI reply` : "AI reply";
   const space = { supportForward: false, lastMessageI18n: { EN_US: summary, ZH_CN: summary } };
-  const binding = { path: "/body" };
-  const root =
-    card.format === "markdown"
-      ? { id: "root", component: "Markdown", content: binding }
-      : { id: "root", component: "Text", text: binding };
   return {
     ...common,
     protocolVersion: "1.0",
@@ -56,12 +68,9 @@ export function cardRequest(
           imRobotOpenSpaceModel: space,
           imRobotOpenDeliverModel: { robotCode },
         }),
-    a2uiMessages: [
-      JSON.stringify({ version, createSurface: { surfaceId, catalogId } }),
-      data,
-      JSON.stringify({ version, updateComponents: { surfaceId, components: [root] } }),
-    ],
-    a2uiAnnotations: [{ surfaceId, componentId: "root", type: "artifact" }],
+    ...(card.decision && { callbackType: "STREAM" }),
+    a2uiMessages,
+    a2uiAnnotations: [{ surfaceId, componentId: "body", type: "artifact" }],
   };
 }
 

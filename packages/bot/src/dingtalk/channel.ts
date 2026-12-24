@@ -4,6 +4,7 @@ import WebSocket from "ws";
 import {
   type Accept,
   type Address,
+  CardRejected,
   type Delivery,
   GroupDeliveryError,
   type ManagedChannel,
@@ -28,7 +29,7 @@ function recipient({ tenant, sender }: Pick<BotOwner, "tenant" | "sender">, chat
 }
 
 export class DingTalkChannel implements ManagedChannel {
-  readonly capabilities: { buttons: boolean; replies: false; maxTextBytes: number };
+  readonly capabilities: ManagedChannel["capabilities"];
   readonly renderCard = renderCard;
   readonly renderReply = renderReply;
   private readonly api: DingTalkApi;
@@ -74,11 +75,24 @@ export class DingTalkChannel implements ManagedChannel {
       };
     }
     this.capabilities = {
+      editable: true,
+      tables: true,
+      code: true,
+      details: true,
       buttons: Boolean(cardTemplate),
       replies: false,
       maxTextBytes: messageBytes,
     };
     this.api = new DingTalkApi(options);
+  }
+
+  presentation(to: Address) {
+    return {
+      decisions:
+        !this.options.cardTemplate && destination(this.options, to)?.kind === "direct"
+          ? { maxChoices: 6, maxLabelLength: 64 }
+          : undefined,
+    };
   }
 
   private reportOnline() {
@@ -257,6 +271,7 @@ export class DingTalkChannel implements ManagedChannel {
     if (this.stopped || !target) throw new Error("Recipient outside this installation.");
     const allowed = () => this.allows(to) && (!current || current());
     if (message.card) {
+      if (message.card.decision && target.kind !== "direct") throw new CardRejected("unavailable");
       await this.api.sendCard(
         message.card,
         message.id,

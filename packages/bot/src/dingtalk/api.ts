@@ -145,8 +145,9 @@ export class DingTalkApi {
   constructor(private readonly options: DingTalkApp) {}
 
   async streamUrl() {
-    const { clientId, clientSecret, cardTemplate } = this.options;
-    const topics = cardTemplate ? [ROBOT_TOPIC, CARD_TOPIC] : [ROBOT_TOPIC];
+    const { clientId, clientSecret } = this.options;
+    // Managed connections can acquire a direct chat after this socket opens.
+    const topics = [ROBOT_TOPIC, CARD_TOPIC];
     const { endpoint, ticket } = z
       .object({ endpoint: z.string().url(), ticket: z.string().min(1) })
       .parse(

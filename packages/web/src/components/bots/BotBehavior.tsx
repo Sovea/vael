@@ -139,7 +139,8 @@ function Preview({ settings, bot }: { settings: BotPreferences; bot: BotConnecti
     professional: "Release checks passed",
     friendly: "All clear to ship!",
   }[style];
-  const issue = streaming && (bot.cardStatus === "permission" || bot.cardStatus === "unavailable");
+  const issue =
+    (streaming || rich) && (bot.cardStatus === "permission" || bot.cardStatus === "unavailable");
   return (
     <aside className={styles.preview} aria-label="Local reply preview">
       <div className={styles.previewHead}>
@@ -199,15 +200,19 @@ function Preview({ settings, bot }: { settings: BotPreferences; bot: BotConnecti
           {delivery(bot, settings)}
         </strong>
         <p>
-          {!streaming ? (
-            "DingTalk receives the complete answer when the task finishes."
-          ) : bot.cardStatus === "permission" ? (
+          {issue && bot.cardStatus === "permission" ? (
             <>
               Allow <code>AICard.Instance.Write</code> in DingTalk. Until then, the bot sends the
               full reply when ready.
             </>
-          ) : bot.cardStatus === "unavailable" ? (
-            "DingTalk declined the card. The bot will send a final reply and try streaming again later."
+          ) : issue ? (
+            "DingTalk declined the card. The bot will send ordinary messages and try cards again later."
+          ) : !streaming ? (
+            rich ? (
+              "Only the final answer is sent. Tables and code can still appear in a card."
+            ) : (
+              "DingTalk receives the complete answer when the task finishes."
+            )
           ) : (
             <>
               Enable <code>AICard.Instance.Write</code> in DingTalk to update one card. Providers
@@ -224,7 +229,7 @@ export function BehaviorEditor({ bot, busy, onAction }: EditorProps) {
   const switchId = useId();
   const [draft, setDraft] = useState(() => bot.preferences ?? defaults);
   const { response } = draft;
-  const streaming = response.streaming === "auto";
+  const canShowProgress = response.streaming === "auto" || response.format !== "plain";
   return (
     <form
       className={styles.editor}
@@ -284,15 +289,20 @@ export function BehaviorEditor({ bot, busy, onAction }: EditorProps) {
               }
             />
           </div>
-          <label htmlFor={switchId} className={styles.switch} data-disabled={!streaming}>
+          <label htmlFor={switchId} className={styles.switch} data-disabled={!canShowProgress}>
             <span>
-              Show progress <small>Show a status before the answer arrives.</small>
+              Show progress{" "}
+              <small>
+                {response.streaming === "auto"
+                  ? "Show status and recent tool activity on cards."
+                  : "Include recent tool activity on result cards."}
+              </small>
             </span>
             <Switch.Root
               id={switchId}
               className={ui.switchRoot}
-              disabled={!streaming || busy}
-              checked={streaming && response.progress}
+              disabled={!canShowProgress || busy}
+              checked={canShowProgress && response.progress}
               onCheckedChange={(progress) =>
                 setDraft({ ...draft, response: { ...response, progress } })
               }

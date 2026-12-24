@@ -35,6 +35,7 @@ export function accept(
       const code = action?.code ?? answer?.[2] ?? "";
       const q = store.question(actor, code);
       if (!q || message.media || message.replyTo !== undefined) return reply(expired);
+      if (action?.decisionOnly && (!q.cardIssued || !("decisionId" in q))) return reply(expired);
       const number = db
         .prepare("SELECT number FROM tasks WHERE actor=? AND taskId=?")
         .pluck()

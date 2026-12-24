@@ -81,6 +81,7 @@ class StubChannel implements Channel {
   capabilities = { buttons: true, replies: true };
   renderCard?: Channel["renderCard"];
   renderReply?: Channel["renderReply"];
+  presentation?: Channel["presentation"];
   allows?: (address: Address) => boolean;
   groups?: () => Address[];
   checkMembership = vi.fn(async (_to: Address): Promise<Membership> => "present");
@@ -143,8 +144,11 @@ describe("Standalone gateway", () => {
       vi.useFakeTimers();
       status.mockClear();
       channel.groups = () => [group];
-      channel.renderCard = (text) => ({ text, format: "markdown" });
-      channel.renderReply = (text) => [{ text: text.slice(0, 4) }, { text: text.slice(4) }];
+      channel.renderCard = ({ source: text }) => ({ text, format: "markdown" });
+      channel.renderReply = ({ source: text }) => [
+        { text: text.slice(0, 4) },
+        { text: text.slice(4) },
+      ];
       gateway.close();
       gateway = new Gateway({
         hub,
@@ -161,6 +165,81 @@ describe("Standalone gateway", () => {
       vi.advanceTimersByTime(1100);
       return gateway.tick();
     }
+    const table = "|Name|Result|\n|--|--|\n|Test|Passed|";
+    function complete(text: string) {
+      hub.events.push({
+        ...hub.origin(),
+        kind: "turn.completed",
+        seq: 2,
+        text,
+        activity: [{ kind: "read", status: "completed" }],
+      });
+    }
+    it.each(["auto", "off"] as const)(
+      "creates a rich result without a preview with streaming %s",
+      async (streaming) => {
+        response.streaming = streaming;
+        channel.presentation = () => ({ editable: false, tables: true, details: true });
+        await advance();
+        expect(channel.deliveries).toHaveLength(0);
+        complete(table);
+        await gateway.tick();
+        expect(channel.deliveries).toHaveLength(1);
+        expect(channel.deliveries[0]?.card).toMatchObject({
+          create: true,
+          phase: "completed",
+          activity: [{ kind: "read", status: "completed" }],
+          blocks: [{ kind: "table", columns: ["Name", "Result"], rows: [["Test", "Passed"]] }],
+        });
+      },
+    );
+    it("never adds a card for a fast short answer", async () => {
+      channel.presentation = () => ({ editable: true, tables: true, code: true });
+      channel.renderReply = ({ source }) => [{ text: source }];
+      complete("Yes.");
+      await gateway.tick();
+      expect(channel.deliveries).toEqual([expect.objectContaining({ text: "Yes." })]);
+      expect(channel.deliveries[0]).not.toHaveProperty("card");
+    });
+    it("honors plain replies even with native tables and respects per-chat edit support", async () => {
+      response.format = "plain";
+      channel.presentation = (to) => ({
+        editable: to.conversation === address.conversation,
+        tables: true,
+      });
+      await advance();
+      complete(table);
+      await gateway.tick();
+      expect(channel.deliveries.map((m) => m.text).join("")).toBe(table);
+      expect(channel.deliveries.every((m) => !m.card)).toBe(true);
+    });
+    it("reserves a final-only card before sending, recovers by update and omits progress", async () => {
+      vi.useFakeTimers();
+      response.progress = false;
+      channel.presentation = () => ({ editable: true, tables: true, details: true });
+      channel.send.mockRejectedValueOnce(new Error("lost response"));
+      complete(table);
+      await gateway.tick();
+      reopen();
+      await advance();
+      const [post, put] = channel.send.mock.calls.map(([, d]) => d);
+      expect(post?.card?.create).toBe(true);
+      expect(post?.card?.activity).toBeUndefined();
+      expect(put?.id).toBe(post?.id);
+      expect(put?.card?.trackId).toBe(post?.card?.trackId);
+      expect(put?.card?.create).toBeFalsy();
+      expect(channel.deliveries).toHaveLength(1);
+    });
+    it("does not post a new card after a definite refusal and sends all fallback chunks", async () => {
+      channel.presentation = () => ({ editable: true, tables: true });
+      channel.send.mockRejectedValueOnce(new CardRejected("permission"));
+      complete(table);
+      await gateway.tick();
+      await gateway.tick();
+      expect(channel.deliveries.map((m) => m.text).join("")).toBe(table);
+      expect(channel.send).toHaveBeenCalledTimes(3);
+      expect(status).toHaveBeenCalledWith("permission");
+    });
     it("updates one card through a resume and restart, then discards multipart backups atomically", async () => {
       await gateway.tick();
       expect(channel.deliveries).toEqual([]);
@@ -320,7 +399,8 @@ describe("Standalone gateway", () => {
     });
     it("settles an oversized answer with a first segment on the card and delivers every suffix once", async () => {
       await advance();
-      channel.renderCard = (text) => (text.length > 5 ? undefined : { text, format: "markdown" });
+      channel.renderCard = ({ source: text }) =>
+        text.length > 5 ? undefined : { text, format: "markdown" };
       hub.finish();
       await advance();
       reopen();
@@ -355,6 +435,108 @@ describe("Standalone gateway", () => {
       reopen();
       await advance();
       expect(channel.deliveries.slice(1).map((row) => row.text)).toEqual(["The ", "result"]);
+    });
+  });
+
+  describe("Decision cards", () => {
+    async function ask(to = address) {
+      channel.presentation = (to) => ({
+        editable: true,
+        decisions:
+          to.conversation === address.conversation
+            ? { maxChoices: 6, maxLabelLength: 64 }
+            : undefined,
+      });
+      send("Check", { address: to });
+      await gateway.tick();
+      hub.events.push({
+        ...hub.origin(),
+        kind: "decision.requested",
+        seq: 2,
+        decisionId: "verify",
+        title: "Which check?",
+        options: [
+          { id: "db", label: "Database" },
+          { id: "unit", label: "Unit tests" },
+        ],
+        allowFreeform: true,
+      });
+      await gateway.tick();
+      const message = channel.deliveries[0];
+      if (!message?.action) throw new Error("Expected a decision");
+      return message.action.code;
+    }
+    it("allows a single choice after restart and closes the original card upon confirmation", async () => {
+      const code = await ask();
+      expect(channel.deliveries[0]?.card).toMatchObject({
+        create: true,
+        trackId: `decision-${code}`,
+        decision: { labels: ["Database", "Unit tests"], freeform: true },
+      });
+      reopen();
+      const choice = { action: { code, choice: 2, decisionOnly: true }, messageId: "choice" };
+      send("", { ...choice, address: group });
+      send("", choice);
+      send("", choice);
+      await gateway.tick();
+      expect(hub.commands.slice(1)).toMatchObject([
+        { kind: "decide", decisionId: "verify", optionId: "unit" },
+      ]);
+      expect(channel.deliveries.at(-1)?.card).toMatchObject({
+        trackId: `decision-${code}`,
+        text: "Selected “Unit tests”.",
+        phase: "completed",
+        decision: { closed: true },
+      });
+      send(`/answer ${code} 1`);
+      await gateway.tick();
+      expect(hub.commands).toHaveLength(2);
+    });
+    it("closes the controls without sending an extra waiting or deleted message", async () => {
+      const code = await ask();
+      channel.renderCard = ({ source }) => ({ text: source });
+      hub.live = [{ ...hub.origin(), state: "waiting", startedAt: 1 }];
+      await gateway.tick();
+      expect(channel.deliveries).toHaveLength(1);
+      hub.deletedTaskIds = ["task1"];
+      await gateway.tick();
+      expect(channel.deliveries).toHaveLength(2);
+      expect(channel.deliveries[1]?.card).toMatchObject({
+        trackId: `decision-${code}`,
+        phase: "cancelled",
+        decision: { closed: true },
+      });
+    });
+    it("locks a card on an external answer and refuses stale actions", async () => {
+      const code = await ask();
+      hub.events.push({ ...hub.origin(), kind: "decision.answered", seq: 3, decisionId: "verify" });
+      await gateway.tick();
+      expect(channel.deliveries[1]?.card?.decision).toEqual({ closed: true });
+      send("", { action: { code, choice: 1, decisionOnly: true } });
+      await gateway.tick();
+      expect(hub.commands).toHaveLength(1);
+    });
+    it("does not issue decision cards to groups and only accepts their command fallback", async () => {
+      const code = await ask(group);
+      expect(channel.deliveries[0]?.card).toBeUndefined();
+      send("", { address: group, action: { code, choice: 1, decisionOnly: true } });
+      await gateway.tick();
+      expect(hub.commands).toHaveLength(1);
+      send(`/answer ${code} 1`, { address: group });
+      await gateway.tick();
+      expect(hub.commands.at(-1)).toMatchObject({ kind: "decide", optionId: "db" });
+    });
+    it("keeps commands usable when cards are rejected without issuing a later close", async () => {
+      channel.send.mockRejectedValueOnce(new CardRejected("permission"));
+      const code = await ask();
+      expect(channel.deliveries[0]?.card).toBeUndefined();
+      send("", { action: { code, choice: 1, decisionOnly: true } });
+      await gateway.tick();
+      expect(hub.commands).toHaveLength(1);
+      send(`/reply ${code} Later`);
+      await gateway.tick();
+      expect(hub.commands.at(-1)).toMatchObject({ kind: "decide", answerText: "Later" });
+      expect(channel.deliveries.every((m) => !m.card)).toBe(true);
     });
   });
 

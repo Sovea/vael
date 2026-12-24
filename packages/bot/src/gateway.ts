@@ -59,7 +59,6 @@ export class Gateway {
     this.store = new Store(
       options.database,
       digest(options.hub.identity, options.channel.installation),
-      options.channel.capabilities.maxTextBytes,
       options.channel,
       options.response,
     );
@@ -125,11 +124,15 @@ export class Gateway {
           store.admitted(item.actor, item.id, receipt.taskId, receipt.turnId);
           return;
         }
-        if (command.kind === "decide")
-          store.removeQuestion(item.actor, "decision", command.decisionId);
+        const closed =
+          command.kind === "decide" &&
+          store.removeQuestion(item.actor, "decision", command.decisionId, {
+            optionId: command.optionId,
+          });
         if (command.kind === "permission")
           store.removeQuestion(item.actor, "permission", command.permissionId);
-        announce(command.kind === "cancel" ? "Cancellation requested." : "Answer recorded.");
+        if (!closed)
+          announce(command.kind === "cancel" ? "Cancellation requested." : "Answer recorded.");
         store.clear(item.id);
       })();
     } catch (error) {
@@ -221,8 +224,16 @@ export class Gateway {
       const { batch, ...message } = JSON.parse(delivery.payload) as Delivery & { batch?: string };
       if (!channel.capabilities.buttons) delete message.action;
       const address = JSON.parse(delivery.address) as Address;
+      if (message.card?.create) {
+        if (!this.live.available) {
+          this.store.rejectCard(delivery.id, message.card);
+          continue;
+        }
+        this.store.reserveCard(delivery.id, message.card);
+      }
       try {
         const receipt = await this.groups.send(address, message);
+        if (message.card) this.live.confirmed();
         if (message.card && !message.card.multipart) {
           this.store.discardDelivery(delivery.id, batch);
           continue;
@@ -234,9 +245,7 @@ export class Gateway {
       } catch (error) {
         if (message.card && error instanceof CardRejected) {
           this.live.rejected(error);
-          db.prepare(
-            "UPDATE outbox SET payload=json_remove(payload,'$.card'),attempts=0,nextTry=0 WHERE id=?",
-          ).run(delivery.id);
+          this.store.rejectCard(delivery.id, message.card);
           continue;
         }
         if (
