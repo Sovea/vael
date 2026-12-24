@@ -40,7 +40,7 @@ It starts `vael-node` in the background and prints a machine URL, a one-time pai
 
 ## Core Capabilities
 
-- **[Bot gateway](docs/bot.md)** lets an authorized owner start and follow tasks, answer decisions and receive results from a local terminal, DingTalk direct messages or @mentions in selected DingTalk groups.
+- **[Bot connections](docs/bot.md)** pair a DingTalk group or direct chat from **Settings → Bots** or `vael bot connect dingtalk`. The Hub runs the gateway in the background. Only the approved owner can start tasks and respond to approvals.
 - **Task-First & Repo-Less Launch**: Start a task from plain intent and mount repositories on demand into isolated Git worktrees with per-repo locks and port slots.
 - **Multi-Repo Context & Skills**: Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and skills across mounted repos, projecting collision-free `<repo>--<skill>` symlinks.
 - **46+ ACP Agents**: Integrates coding agents (`claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, etc.) via `@agentclientprotocol/sdk` and the Official ACP Registry.

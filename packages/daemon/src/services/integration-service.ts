@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type BotPolicy,
   CreateTaskInputSchema,
   createTaskId,
   type IntegrationClient,
@@ -36,6 +37,8 @@ type ClientRow = typeof integrationClients.$inferSelect;
 function clientView(row: ClientRow): IntegrationClient {
   return IntegrationClientSchema.parse({
     ...JSON.parse(row.configJson),
+    // Use pinned IDs in access editors even if the original grant used slugs.
+    initialRepos: parseJsonArray(row.repoIdsJson),
     createdAt: row.createdAt,
     revokedAt: row.revokedAt,
   });
@@ -59,17 +62,21 @@ function onceOptions(pending: PendingPermissionRequest): IntegrationPermission["
 export class IntegrationService extends ControlPlaneService {
   private readonly requests = new KeyedAsyncLock();
 
-  grant({ tokenHash, ...config }: IntegrationGrantInput): IntegrationClient {
-    const { db } = this.ctx;
+  private resolvePolicy(config: BotPolicy) {
     if (config.nodeId) this.services.nodes.getNode(config.nodeId);
     if (config.profileId) this.services.agents.getProfile(config.profileId);
     // Resolve registered slugs once. A deleted slug reused by a different repo cannot extend a grant.
     const repoIds = config.initialRepos.map((ref) => this.services.repos.getRepo(ref).id);
+    return JSON.stringify([...new Set(repoIds)]);
+  }
+
+  grant({ tokenHash, ...config }: IntegrationGrantInput): IntegrationClient {
+    const { db } = this.ctx;
     const row = {
       id: config.id,
       tokenHash,
       configJson: JSON.stringify({ ...config, startSeq: this.ctx.getLatestEventSeq() }),
-      repoIdsJson: JSON.stringify([...new Set(repoIds)]),
+      repoIdsJson: this.resolvePolicy(config),
       createdAt: Date.now(),
       revokedAt: null,
     };
@@ -77,6 +84,24 @@ export class IntegrationService extends ControlPlaneService {
       const result = db.insert(integrationClients).values(row).onConflictDoNothing().run();
       if (!result.changes) throw new VaelError("CONFLICT", "Integration client already registered");
       return clientView(row);
+    });
+  }
+
+  updatePolicy(id: string, policy: BotPolicy) {
+    this.ctx.uow.run(() => {
+      const current = clientView(this.activeGrant(id));
+      const config = {
+        ...policy,
+        id,
+        label: current.label,
+        permissionMode: "ask",
+        startSeq: current.startSeq,
+      };
+      this.ctx.db
+        .update(integrationClients)
+        .set({ configJson: JSON.stringify(config), repoIdsJson: this.resolvePolicy(policy) })
+        .where(eq(integrationClients.id, id))
+        .run();
     });
   }
 
@@ -90,12 +115,13 @@ export class IntegrationService extends ControlPlaneService {
   }
 
   revoke(id: string): void {
-    this.ctx.uow.run(() => {
+    this.ctx.uow.run((tx) => {
       this.ctx.db
         .update(integrationClients)
         .set({ revokedAt: Date.now() })
         .where(and(eq(integrationClients.id, id), isNull(integrationClients.revokedAt)))
         .run();
+      tx.afterCommit(() => this.services.bots.onRevoke(id));
     });
   }
 
@@ -127,6 +153,7 @@ export class IntegrationService extends ControlPlaneService {
   }
 
   async upload(clientId: string, actorId: string, file: File) {
+    this.services.bots.assertActor(clientId, actorId);
     const attachment = await this.services.attachments.createAttachment(
       {
         buffer: Buffer.from(await file.arrayBuffer()),
@@ -135,6 +162,7 @@ export class IntegrationService extends ControlPlaneService {
       },
       (attachmentId) => {
         this.activeGrant(clientId);
+        this.services.bots.assertActor(clientId, actorId);
         this.ctx.db
           .insert(integrationAttachments)
           .values({ attachmentId, clientId, actorId })
@@ -207,6 +235,16 @@ export class IntegrationService extends ControlPlaneService {
     // The strict command schema gives the parsed fields a stable order.
     const inputHash = hashRunToken(JSON.stringify(input));
     const grant = this.activeGrant(clientId);
+    const assertCurrent = () => {
+      const fresh = this.activeGrant(clientId);
+      if (
+        fresh.configJson !== grant.configJson ||
+        fresh.repoIdsJson !== grant.repoIdsJson ||
+        JSON.stringify(clientView(fresh)) !== JSON.stringify(client)
+      )
+        throw new VaelError("CONFLICT", "The grant changed. Submit the message again.");
+      this.services.bots.assertActor(clientId, actorId);
+    };
     const prior = db
       .select()
       .from(integrationTurns)
@@ -227,12 +265,13 @@ export class IntegrationService extends ControlPlaneService {
     const taskId = prior?.taskId ?? input.taskId ?? createTaskId();
     const turnId = prior?.id ?? randomUUID();
     const reserve = () => {
+      assertCurrent();
       db.insert(integrationTurns)
         .values({ id: turnId, taskId, clientId, actorId, requestId, inputHash })
         .run();
     };
     return this.ctx.withTaskLock(taskId, async () => {
-      this.activeGrant(clientId);
+      assertCurrent();
       if (input.taskId) this.assertOwner(clientId, actorId, taskId);
       for (const id of input.attachmentIds ?? []) {
         const owned = db
@@ -274,7 +313,7 @@ export class IntegrationService extends ControlPlaneService {
       if (!input.taskId) {
         for (const repoRef of repoIds) {
           if (mounted.some((m) => m.repoId === repoRef)) continue;
-          this.activeGrant(clientId);
+          assertCurrent();
           if (this.services.repos.getRepo(repoRef).id !== repoRef)
             throw new VaelError("CONFLICT", "Repository unavailable");
           await this.services.tasks.mountTaskRepo(taskId, {
@@ -307,8 +346,8 @@ export class IntegrationService extends ControlPlaneService {
           integrationTurnId: turnId,
           suppressHandoff: true,
           beforeRunInsertInTx: () => {
-            this.activeGrant(clientId);
             if (input.taskId) reserve();
+            else assertCurrent();
           },
           afterRunInsertInTx: (firstRunId) => {
             db.update(integrationTurns)
@@ -323,6 +362,7 @@ export class IntegrationService extends ControlPlaneService {
   }
 
   async command(client: IntegrationClient, input: IntegrationCommand): Promise<IntegrationReceipt> {
+    this.services.bots.assertActor(client.id, input.actorId);
     if (input.kind === "submit") {
       return this.requests.withLock(JSON.stringify([client.id, input.requestId]), () =>
         this.submit(client, input),
@@ -331,6 +371,7 @@ export class IntegrationService extends ControlPlaneService {
     const { taskId, actorId } = input;
     return this.ctx.withTaskLock(taskId, async () => {
       this.activeGrant(client.id);
+      this.services.bots.assertActor(client.id, actorId);
       this.assertOwner(client.id, actorId, taskId);
       if (input.kind === "cancel") {
         // Use durable admission order even if the continuation and its source share a timestamp.
@@ -429,7 +470,7 @@ export class IntegrationService extends ControlPlaneService {
   }
 
   // Recheck the grant at delivery, including queued commands and automatic continuations.
-  assertDispatchAllowed(turnId: string, taskId: string, nodeId: string) {
+  assertDispatchAllowed(turnId: string, taskId: string, nodeId: string, readOnly: boolean) {
     const turn = this.ctx.db
       .select()
       .from(integrationTurns)
@@ -439,6 +480,8 @@ export class IntegrationService extends ControlPlaneService {
       throw new VaelError("FORBIDDEN", "Integration turn unavailable");
     const grant = this.activeGrant(turn.clientId);
     const client = clientView(grant);
+    if (client.readOnly && !readOnly)
+      throw new VaelError("FORBIDDEN", "Write access is no longer available.");
     if (client.nodeId && client.nodeId !== nodeId)
       throw new VaelError("FORBIDDEN", "Node outside integration grant");
     this.grantedMounts(taskId, nodeId, parseJsonArray(grant.repoIdsJson));
@@ -467,7 +510,12 @@ export class IntegrationService extends ControlPlaneService {
       ) {
         throw new VaelError("FORBIDDEN", "Delegation outside integration scope");
       }
-      this.assertDispatchAllowed(parent.integrationTurnId, taskId, parent.nodeId);
+      this.assertDispatchAllowed(
+        parent.integrationTurnId,
+        taskId,
+        parent.nodeId,
+        Boolean(parent.readOnly || input.readOnly),
+      );
       return this.services.runs.startRun(
         taskId,
         {

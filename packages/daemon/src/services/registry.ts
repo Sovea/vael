@@ -1,5 +1,6 @@
 import { AgentCatalogService } from "./agent-catalog.js";
 import { AttachmentService } from "./attachment-service.js";
+import { BotService } from "./bot-service.js";
 import type { ControlPlaneContext } from "./context.js";
 import { CounselService } from "./counsel-service.js";
 import { DecisionService } from "./decision-service.js";
@@ -16,6 +17,7 @@ import { TaskService } from "./task-service.js";
 
 /** Every control-plane service, keyed by the accessor used in `this.services.<key>`. */
 export interface ServiceRegistry {
+  readonly bots: BotService;
   readonly integrations: IntegrationService;
   readonly nodes: NodeRegistry;
   readonly agents: AgentCatalogService;
@@ -34,6 +36,7 @@ export interface ServiceRegistry {
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
   return {
+    bots: new BotService(ctx),
     integrations: new IntegrationService(ctx),
     nodes: new NodeRegistry(ctx),
     agents: new AgentCatalogService(ctx),

@@ -176,6 +176,15 @@ export const integrationClients = sqliteTable("integration_clients", {
   revokedAt: integer("revoked_at"),
 });
 
+export const botConnections = sqliteTable("bot_connections", {
+  id: text("id").primaryKey(),
+  installation: text("installation").notNull().unique(),
+  grantId: text("grant_id")
+    .unique()
+    .references(() => integrationClients.id),
+  stateJson: text("state_json").notNull(),
+});
+
 export const integrationTurns = sqliteTable("integration_turns", {
   id: text("id").primaryKey(),
   clientId: text("client_id")

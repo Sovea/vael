@@ -3,6 +3,7 @@ import {
   Bot,
   FolderGit2,
   Layers,
+  MessagesSquare,
   PanelLeft,
   Server,
   SlidersHorizontal,
@@ -12,11 +13,30 @@ import { countConfiguredProvidersAcrossNodes } from "../lib/providers.js";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { BotsView } from "./bots/BotsView.js";
 import { GeneralView } from "./GeneralView.js";
 import { NodesView } from "./NodesView.js";
 import { ProfilesView } from "./ProfilesView.js";
 import { ProvidersView } from "./ProvidersView.js";
 import { ReposView } from "./ReposView.js";
+
+// Keep a deep-linked or resized tab visible without scrolling the settings content.
+function followTab(button: HTMLButtonElement | null) {
+  const nav = button?.parentElement;
+  if (!button || !nav) return;
+  const reveal = () => {
+    const tab = button.getBoundingClientRect();
+    const rail = nav.getBoundingClientRect();
+    if (tab.left < rail.left || tab.right > rail.right) {
+      nav.scrollLeft += (tab.left + tab.right - rail.left - rail.right) / 2;
+    }
+  };
+  reveal();
+  const observer = new ResizeObserver(reveal);
+  observer.observe(nav);
+  observer.observe(button);
+  return () => observer.disconnect();
+}
 
 export function SettingsView({
   sidebarCollapsed = false,
@@ -96,6 +116,11 @@ export function SettingsView({
       icon: <Server size={14} />,
     },
     {
+      id: "bots",
+      label: "Bots",
+      icon: <MessagesSquare size={14} />,
+    },
+    {
       id: "general",
       label: "General",
       alert: Boolean(systemUpdate?.updateAvailable),
@@ -172,6 +197,8 @@ export function SettingsView({
               return (
                 <button
                   key={tab.id}
+                  ref={active ? followTab : undefined}
+                  aria-current={active ? "page" : undefined}
                   type="button"
                   title={tab.alert ? "Update available" : undefined}
                   onClick={() => openSettings(tab.id)}
@@ -221,6 +248,8 @@ export function SettingsView({
           <ProfilesView />
         ) : settingsTab === "repos" ? (
           <ReposView />
+        ) : settingsTab === "bots" ? (
+          <BotsView />
         ) : settingsTab === "general" ? (
           <GeneralView />
         ) : (

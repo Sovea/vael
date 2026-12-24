@@ -1,4 +1,5 @@
 import type { IntegrationCommand } from "@vael/shared";
+import { botActor } from "@vael/shared/bot-identity";
 import { digest, type Incoming } from "./channel.js";
 import type { Store, Task } from "./store.js";
 
@@ -11,7 +12,7 @@ const expired = "That action is invalid or has expired. Use /status for current 
 export function accept(store: Store, installation: string, message: Incoming) {
   const { db } = store;
   const { tenant, sender, conversation } = message.address;
-  const actor = digest(installation, tenant, sender, conversation);
+  const actor = botActor(installation, tenant, sender, conversation);
   const id = digest(actor, message.messageId);
   db.transaction(() => {
     if (!db.prepare("INSERT OR IGNORE INTO inbox(id,actor) VALUES (?,?)").run(id, actor).changes)

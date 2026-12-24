@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./bot-identity": {
+      "types": "./dist/bot-identity.d.ts",
+      "default": "./dist/bot-identity.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"

@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import type { IntegrationCommand, IntegrationEventPage, IntegrationReceipt } from "@vael/shared";
+import type {
+  BotChat,
+  BotOwner,
+  IntegrationCommand,
+  IntegrationEventPage,
+  IntegrationReceipt,
+} from "@vael/shared";
 
 // A channel authenticates the sender and supplies identifiers scoped to its installation.
 // Never persist a webhook, access token or user-controlled destination here.
@@ -32,6 +38,12 @@ export interface Channel {
   download?(reference: string): Promise<Blob>;
 }
 
+/** A managed channel accepts pairing requests before opening its gateway. */
+export interface ManagedChannel extends Channel {
+  authorize(owner: BotOwner, chats: BotChat[]): void;
+  allows(address: Address): boolean;
+}
+
 export interface Integration {
   readonly identity: string;
   execute(command: IntegrationCommand): Promise<IntegrationReceipt>;
@@ -43,6 +55,7 @@ export class HubError extends Error {
   constructor(
     readonly status: number,
     readonly busy = false,
+    readonly chatInactive = false,
   ) {
     super(`Integration API returned HTTP ${status}`);
   }

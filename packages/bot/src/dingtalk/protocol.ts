@@ -1,28 +1,41 @@
+import type { BotWorkerEvent } from "@vael/shared";
 import { z } from "zod";
 import type { Address, Incoming } from "../channel.js";
 
 export const ROBOT_TOPIC = "/v1.0/im/bot/messages/get";
 export const CARD_TOPIC = "/v1.0/card/instances/callback";
-export interface DingTalkOptions {
+export type BindEvent = Extract<BotWorkerEvent, { type: "bind" }>;
+type BindHandler = (event: BindEvent, session?: GroupSession) => void;
+export interface DingTalkApp {
   clientId: string;
   clientSecret: string;
+  cardTemplate?: string;
+  warn?: (message: string) => void;
+  onBind?: BindHandler;
+  onStatus?: (event: Extract<BotWorkerEvent, { type: "status" }>) => void;
+}
+export interface DingTalkOptions extends DingTalkApp {
   corpId: string;
   staffId: string;
   groupIds?: readonly string[];
-  cardTemplate?: string;
-  warn?: (message: string) => void;
+  direct?: boolean;
 }
+export type StreamOptions = DingTalkOptions | (DingTalkApp & { onBind: BindHandler });
 
 const key = z.string().min(1);
+// Never normalize an identity from a message into a different employee's identifier.
+const identifier = key.max(512).regex(/^[^\s\p{Cc}\p{Cf}]+$/u);
 const Frame = z.object({
   type: key,
   headers: z.object({ messageId: key.optional(), topic: key }),
   data: z.string(),
 });
 const Robot = z.object({
-  msgId: key,
-  senderCorpId: key,
-  senderStaffId: key,
+  msgId: identifier,
+  senderCorpId: identifier,
+  senderStaffId: identifier,
+  senderNick: z.string().nullish(),
+  conversationTitle: z.string().nullish(),
   chatbotCorpId: key.optional(),
   robotCode: key.optional(),
   conversationType: z.enum(["1", "2"]),
@@ -87,16 +100,27 @@ export function mailbox(options: DingTalkOptions, groupId?: string): Address {
   };
 }
 
-export function destination(options: DingTalkOptions, to: Address) {
+export function destination(options: StreamOptions, to: Address) {
+  if (!("corpId" in options)) return;
   if (to.tenant !== options.corpId || to.sender !== options.staffId) return;
-  if (to.conversation === "direct") return { kind: "direct" } as const;
+  if (to.conversation === "direct" && options.direct !== false) return { kind: "direct" } as const;
   const id = options.groupIds?.find((id) => to.conversation === `group:${id}`);
   if (id) return { kind: "group", id } as const;
 }
 
-function incoming(options: DingTalkOptions, topic: string, data: unknown): Incoming | undefined {
+function displayName(label: string | null | undefined, fallback: string) {
+  return (
+    label
+      ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "")
+      .trim()
+      .slice(0, 120) || fallback
+  );
+}
+
+function incoming(options: StreamOptions, topic: string, data: unknown): Incoming | undefined {
+  const enrolled = "corpId" in options;
   // Cards are issued only in direct conversations. Callbacks lack a reliable group ID.
-  if (topic === CARD_TOPIC && options.cardTemplate) {
+  if (topic === CARD_TOPIC && enrolled && options.direct !== false && options.cardTemplate) {
     const result = Callback.safeParse(data);
     if (!result.success) return;
     const card = result.data;
@@ -116,9 +140,8 @@ function incoming(options: DingTalkOptions, topic: string, data: unknown): Incom
   if (!result.success) return;
   const m = result.data;
   if (
-    m.senderCorpId !== options.corpId ||
-    m.senderStaffId !== options.staffId ||
-    (m.chatbotCorpId && m.chatbotCorpId !== options.corpId) ||
+    (enrolled && (m.senderCorpId !== options.corpId || m.senderStaffId !== options.staffId)) ||
+    (m.chatbotCorpId && m.chatbotCorpId !== m.senderCorpId) ||
     (m.robotCode && m.robotCode !== options.clientId)
   )
     return;
@@ -131,15 +154,46 @@ function incoming(options: DingTalkOptions, topic: string, data: unknown): Incom
       isInAtList ?? (chatbotUserId && atUsers?.some((u) => u.dingtalkId === chatbotUserId));
     if (!mentioned) return;
     // Let the owner discover a group locally without sending anything to an unapproved chat.
-    if (m.msgtype === "text" && m.text?.content.trim() === "/group-id") {
+    if (
+      enrolled &&
+      !options.onBind &&
+      m.msgtype === "text" &&
+      m.text?.content.trim() === "/group-id"
+    ) {
       options.warn?.(`DingTalk group ID: ${conversationId}`);
       return;
     }
-    if (!options.groupIds?.includes(conversationId)) return;
     groupId = conversationId;
   }
+  const quoted = m.originalMsgId || m.text?.isReplyMsg || m.text?.repliedMsg || m.isReplyMsg;
+  const text = m.msgtype === "text" ? m.text?.content.trim() : undefined;
+  if (options.onBind && text && /^\/bind\b/.test(text)) {
+    const match = enrolled ? /^\/bind$/.exec(text) : /^\/bind[ \t]+(\d{6})$/.exec(text);
+    if (!match || quoted) return;
+    const name = displayName(m.senderNick, m.senderStaffId);
+    const session = groupId ? Session.safeParse(data) : undefined;
+    options.onBind(
+      {
+        type: "bind",
+        messageId: m.msgId,
+        ...(match[1] ? { code: match[1] } : {}),
+        owner: { tenant: m.senderCorpId, sender: m.senderStaffId, name },
+        chat: groupId
+          ? {
+              kind: "group",
+              id: `group:${groupId}`,
+              name: displayName(m.conversationTitle, groupId),
+            }
+          : { kind: "direct", id: "direct", name },
+      },
+      session?.success ? session.data : undefined,
+    );
+    return;
+  }
+  if (!enrolled) return;
   const base = { address: mailbox(options, groupId), messageId: `message:${m.msgId}` };
-  if (m.originalMsgId || m.text?.isReplyMsg || m.text?.repliedMsg || m.isReplyMsg) {
+  if (!destination(options, base.address)) return;
+  if (quoted) {
     // An OpenAPI processQueryKey cannot establish a reply relationship.
     return { ...base, text: "", replyTo: "unresolved" };
   }
@@ -165,7 +219,7 @@ function incoming(options: DingTalkOptions, topic: string, data: unknown): Incom
 // ACK the transport message ID only after the synchronous inbox commit. The
 // business ID above remains stable even if Stream assigns another delivery ID.
 export function handleFrame(
-  options: DingTalkOptions,
+  options: StreamOptions,
   raw: string,
   accept: (message: Incoming) => void,
   remember?: (groupId: string, session: GroupSession) => void,

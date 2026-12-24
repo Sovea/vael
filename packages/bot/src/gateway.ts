@@ -42,12 +42,21 @@ export class Gateway {
   private async dispatch(item: Pending) {
     const { hub, channel } = this.options;
     // Access may have changed while awaiting an earlier command in this batch.
-    if (channel.allows && !channel.allows(JSON.parse(item.address) as Address)) return;
+    const address = JSON.parse(item.address) as Address;
+    const allowed = () => !channel.allows || channel.allows(address);
+    if (!allowed()) return;
     const store = this.store;
     const { db } = store;
     const task = store.task(item.actor, item.number);
     if (!task) throw new Error("Unknown task binding.");
     const command = JSON.parse(item.command) as IntegrationCommand;
+    // A media transfer may yield to a management update. The Hub has not
+    // received the command yet, so an owner can still withdraw it on resume.
+    const paused = () => {
+      if (allowed()) return false;
+      db.prepare("UPDATE inbox SET attempted=0 WHERE id=?").run(item.id);
+      return true;
+    };
     const announce = (text: string) =>
       store.out(item.actor, `receipt:${item.id}`, `#${item.number} ${text}`, item.number);
     // A withdrawal can arrive while another task in the ready batch is in flight.
@@ -63,11 +72,13 @@ export class Gateway {
           if (!channel.download) throw new HubError(415);
           const media = JSON.parse(item.media) as NonNullable<Incoming["media"]>;
           const file = await channel.download(media.reference);
+          if (paused()) return;
           command.attachmentIds = [await hub.upload(item.actor, file, media.name)];
           db.prepare("UPDATE inbox SET command=?,media=NULL WHERE id=?").run(
             JSON.stringify(command),
             item.id,
           );
+          if (paused()) return;
         }
       }
       const receipt = await hub.execute(command);
@@ -85,6 +96,16 @@ export class Gateway {
       })();
     } catch (error) {
       if (error instanceof HubError && error.status === 401) throw error;
+      // A Hub-side pause can win the race with the local access update. Keep
+      // the original request ID and any earlier uncertain attempt intact.
+      if (error instanceof HubError && error.status === 403 && (error.chatInactive || !allowed())) {
+        db.prepare("UPDATE inbox SET attempted=?,nextTry=? WHERE id=?").run(
+          item.attempted,
+          Date.now() + 2000,
+          item.id,
+        );
+        return;
+      }
       // Retry the same request. A turn.started event can settle a lost response.
       if (
         !(error instanceof MediaUnavailable) &&

@@ -10,6 +10,7 @@ import {
   type AgentSetupProgress,
   AttachmentSourceSchema,
   type AuthSessionState,
+  BOT_API,
   BRAND,
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
@@ -74,6 +75,7 @@ import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
+import { registerBotRoutes } from "./bot-routes.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { registerIntegrationAdmin, registerIntegrationRoutes } from "./integration-routes.js";
@@ -271,6 +273,7 @@ export class VaelServer {
     });
 
     registerIntegrationAdmin(app, this.controlPlane.integrations, this.authToken);
+    registerBotRoutes(app, this.controlPlane.bots, Boolean(this.authToken));
 
     app.get("/api/auth/status", (c) => {
       const authRequired = Boolean(this.authToken);
@@ -285,6 +288,23 @@ export class VaelServer {
     app.post("/api/ws-tickets", (c) => c.json(this.wsTickets.issue(), 201));
 
     app.onError((err, c) => {
+      if (c.req.path === BOT_API || c.req.path.startsWith(`${BOT_API}/`)) {
+        if (isVaelError(err) && (err.httpStatus < 500 || err.code === "CAPABILITY_UNSUPPORTED"))
+          return c.json(
+            { error: { code: err.code, message: err.message } },
+            err.httpStatus as 400 | 401 | 403 | 404 | 409 | 501,
+          );
+        // Never echo submitted secrets, paths or raw worker failures.
+        return c.json(
+          {
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "Bot operation failed. Check the Hub installation and storage permissions.",
+            },
+          },
+          500,
+        );
+      }
       // Executor and Git errors can contain local paths, credentials and provider output.
       const integration =
         c.req.path.startsWith(`${INTEGRATION_API}/`) || c.req.path === "/api/integration-clients";
@@ -1449,6 +1469,10 @@ export class VaelServer {
     const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
     const url = `http://${boundHost}:${addr.port}`;
     this.controlPlane.setHubUrl(url);
+    if (this.authToken && ["127.0.0.1", "::1", "::", "0.0.0.0"].includes(addr.address)) {
+      const loopback = addr.address === "::1" ? "[::1]" : "127.0.0.1";
+      this.controlPlane.bots.start(`http://${loopback}:${addr.port}`);
+    }
     this.outboundNodes.startAll();
     this.updateService.start();
 
@@ -2119,6 +2143,7 @@ export class VaelServer {
 
   async stop(): Promise<void> {
     this.updateService.stop();
+    this.controlPlane.bots.stop();
     this.controlPlane.setHubDraining(true);
     this.outboundNodes.stopAll();
     this.unsubscribeEvents?.();

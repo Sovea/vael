@@ -25,7 +25,11 @@ export function hubOrigin(baseUrl: string) {
   return url.origin;
 }
 
-export async function connectHub(baseUrl: string, token: string): Promise<Integration> {
+export async function connectHub(
+  baseUrl: string,
+  token: string,
+  identityOrigin?: string,
+): Promise<Integration> {
   const origin = hubOrigin(baseUrl);
   async function request(path: string, body?: string | FormData) {
     const headers = new Headers({ Authorization: `Bearer ${token}` });
@@ -41,14 +45,21 @@ export async function connectHub(baseUrl: string, token: string): Promise<Integr
       const detail = (await response.json().catch(() => null)) as {
         error?: { details?: { reason?: string } };
       } | null;
-      throw new HubError(response.status, detail?.error?.details?.reason === "task_busy");
+      const reason = detail?.error?.details?.reason;
+      throw new HubError(response.status, reason === "task_busy", reason === "chat_inactive");
     }
     return response.json();
   }
   const { client } = z.object({ client: IntegrationClientSchema }).parse(await request("/me"));
   if (client.revokedAt !== null) throw new HubError(401);
   return {
-    identity: JSON.stringify([origin, client.id, client.createdAt]),
+    // A local daemon can move ports. This value identifies the original SQLite
+    // checkpoint only. Every network request must use the current Hub origin.
+    identity: JSON.stringify([
+      identityOrigin ? hubOrigin(identityOrigin) : origin,
+      client.id,
+      client.createdAt,
+    ]),
     async execute(command: IntegrationCommand) {
       return IntegrationReceiptSchema.parse(
         await request("/commands", JSON.stringify(IntegrationCommandSchema.parse(command))),

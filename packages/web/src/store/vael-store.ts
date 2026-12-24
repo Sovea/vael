@@ -57,7 +57,7 @@ import {
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
-export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "general";
+export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "bots" | "general";
 
 export function agentProgressKey(nodeId: string | null | undefined, agentId: string): string {
   return `${nodeId || "default"}::${agentId}`;
@@ -69,6 +69,7 @@ export type NavSection =
   | "profiles"
   | "repos"
   | "nodes"
+  | "bots"
   | "general"
   | "preferences";
 
@@ -138,6 +139,7 @@ const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   "profiles",
   "repos",
   "nodes",
+  "bots",
   "general",
 ]);
 
@@ -923,6 +925,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       nav === "profiles" ||
       nav === "repos" ||
       nav === "nodes" ||
+      nav === "bots" ||
       nav === "general" ||
       nav === "preferences"
     ) {

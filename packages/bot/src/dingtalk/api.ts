@@ -1,12 +1,12 @@
 import { BRAND } from "@vael/shared";
 import { z } from "zod";
 import { type Delivery, MediaUnavailable } from "../channel.js";
-import { CARD_TOPIC, type DingTalkOptions, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
+import { CARD_TOPIC, type DingTalkApp, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
 
 const base = "https://api.dingtalk.com/v1.0";
 const maxFileBytes = 25 * 1024 * 1024;
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(readonly status: number) {
     super(`DingTalk request failed (HTTP ${status})`);
   }
@@ -37,7 +37,9 @@ function textPayload(robotCode: string, content: string) {
 export class DingTalkApi {
   private token?: { value: string; expires: number };
   private readonly sessions = new Map<string, { url: URL; expires: number }>();
-  constructor(private readonly options: DingTalkOptions) {}
+  constructor(
+    private readonly options: DingTalkApp & { onGroupDelivery?: (issue?: string) => void },
+  ) {}
 
   async streamUrl() {
     const { clientId, clientSecret, cardTemplate } = this.options;
@@ -64,7 +66,7 @@ export class DingTalkApi {
     return url;
   }
 
-  private async authorized(path: string, body: unknown) {
+  private async authorized(path: string, body: unknown, allowed?: () => boolean) {
     if (!this.token || this.token.expires <= Date.now()) {
       const { accessToken, expireIn } = z
         .object({ accessToken: z.string().min(1), expireIn: z.number().positive() })
@@ -76,6 +78,8 @@ export class DingTalkApi {
         );
       this.token = { value: accessToken, expires: Date.now() + Math.max(0, expireIn - 90) * 1000 };
     }
+    // A chat can be paused while credentials or an earlier delivery are in flight.
+    if (allowed && !allowed()) throw new Error("Chat access changed.");
     try {
       return await post(path, body, this.token.value);
     } catch (error) {
@@ -101,7 +105,7 @@ export class DingTalkApi {
     this.sessions.set(groupId, { url, expires });
   }
 
-  async sendGroup(groupId: string, text: string) {
+  async sendGroup(groupId: string, text: string, allowed?: () => boolean) {
     const session = this.sessions.get(groupId);
     if (session && session.expires > Date.now()) {
       // The session URL is itself a credential. Never attach the app token or follow redirects.
@@ -126,36 +130,46 @@ export class DingTalkApi {
     // A newer mention may have arrived while the previous session was in flight.
     if (this.sessions.get(groupId) === session) this.sessions.delete(groupId);
     try {
-      const result = await this.authorized("/robot/groupMessages/send", {
-        openConversationId: groupId,
-        ...textPayload(this.options.clientId, text),
-      });
+      const result = await this.authorized(
+        "/robot/groupMessages/send",
+        {
+          openConversationId: groupId,
+          ...textPayload(this.options.clientId, text),
+        },
+        allowed,
+      );
       z.object({ processQueryKey: z.string().min(1) }).parse(result);
+      this.options.onGroupDelivery?.();
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
-        this.options.warn?.(
-          "DingTalk denied proactive group delivery. Check qyapi_robot_sendmsg or mention the robot again in the same group to refresh its session.",
-        );
+        const issue =
+          "DingTalk denied proactive group delivery. Check qyapi_robot_sendmsg or mention the robot again in the same group to refresh its session.";
+        this.options.warn?.(issue);
+        this.options.onGroupDelivery?.(issue);
       }
       throw error;
     }
   }
 
-  async sendDirect(message: Delivery) {
-    const { staffId, clientId: robotCode, cardTemplate, warn } = this.options;
+  async sendDirect(staffId: string, message: Delivery, allowed: () => boolean) {
+    const { clientId: robotCode, cardTemplate, warn } = this.options;
     const { action, text } = message;
     if (cardTemplate && action?.labels.length === 2) {
       try {
-        const response = await this.authorized("/card/instances/createAndDeliver", {
-          userIdType: 1,
-          cardTemplateId: cardTemplate,
-          outTrackId: `choice-${action.code}`,
-          callbackType: "STREAM",
-          openSpaceId: `dtv1.card//IM_ROBOT.${staffId}`,
-          imRobotOpenSpaceModel: { supportForward: false },
-          imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode },
-          cardData: { cardParamMap: { text, first: action.labels[0], second: action.labels[1] } },
-        });
+        const response = await this.authorized(
+          "/card/instances/createAndDeliver",
+          {
+            userIdType: 1,
+            cardTemplateId: cardTemplate,
+            outTrackId: `choice-${action.code}`,
+            callbackType: "STREAM",
+            openSpaceId: `dtv1.card//IM_ROBOT.${staffId}`,
+            imRobotOpenSpaceModel: { supportForward: false },
+            imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode },
+            cardData: { cardParamMap: { text, first: action.labels[0], second: action.labels[1] } },
+          },
+          allowed,
+        );
         const card = z
           .object({
             success: z.boolean(),
@@ -177,10 +191,14 @@ export class DingTalkApi {
         flowControlledStaffIdList: z.array(z.string()).nullish(),
       })
       .parse(
-        await this.authorized("/robot/oToMessages/batchSend", {
-          userIds: [staffId],
-          ...textPayload(robotCode, text),
-        }),
+        await this.authorized(
+          "/robot/oToMessages/batchSend",
+          {
+            userIds: [staffId],
+            ...textPayload(robotCode, text),
+          },
+          allowed,
+        ),
       );
     if (result.invalidStaffIdList?.length || result.flowControlledStaffIdList?.length)
       throw new Error("DingTalk rejected the recipient.");

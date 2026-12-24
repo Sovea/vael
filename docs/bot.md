@@ -1,8 +1,64 @@
 # Bot gateway
 
-Connect a terminal or a DingTalk enterprise bot to an existing Vael Hub. The gateway is a foreground process. The Hub and the selected execution node must be available for a task to run. A browser, a Web session and a public callback server are unnecessary.
+Connect a DingTalk enterprise robot from **Settings → Bots** or a terminal. The Hub starts and supervises a separate gateway process for each managed connection. You can close the browser or terminal after setup. The Hub and execution node must be available to run tasks.
 
-## Try it locally
+## Pair your first chat
+
+Use a running, authenticated Hub with a configured lead agent. Bind the Hub to loopback or a wildcard address so the worker can reach it locally. Use HTTPS for remote administration. After upgrading, restart the Hub to load the new API and worker. In a source checkout, run `pnpm build` and prefix the CLI commands below with `pnpm`.
+
+1. In DingTalk, publish an internal enterprise app with the robot enabled and [Stream mode](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol/) selected. A custom webhook cannot receive messages. Stop any foreground gateway for this application.
+2. Open **Settings → Bots** or run `vael bot connect dingtalk`. Enter the app's client ID and secret. The terminal hides the secret. Choose an existing verified grant if you have one. Otherwise the Hub creates a scoped grant when you approve.
+3. Wait for the robot to come online. For a group, add it to the group, select the robot in DingTalk's @ picker and send the displayed `/bind` command with its six-digit code. For a direct chat send the same command to the robot. Either can be the first chat. You do not have to copy enterprise, employee or conversation IDs.
+4. Check the sender, employee ID, enterprise and chat on the trusted Hub or terminal. Everyone in a group can see the bot's replies and approval prompts. Only the approved owner can issue commands. Reject an unexpected request and use the replacement code.
+5. Confirm the execution policy and approve. The default is read-only with no repositories and the Hub's default lead and machine. **Test connection** sends a visible message without starting a task. In a group, mention the bot on every request.
+
+Codes and pending requests expire after five minutes. A code identifies a pairing request and cannot start work. Refreshing the code invalidates the previous request. Pairing requests are transient across Hub restarts. Approved chats, permissions and pauses persist.
+
+### Connect with a previous grant
+
+The local CLI verifies the live Hub's PID and port before using a persisted administrator credential. Explicit `--url`, `--token`, `VAEL_URL` and `VAEL_AUTH_TOKEN` take precedence. If authentication fails, check those overrides and `vael daemon status`. Bot management requires bearer authentication even on loopback. A failed authentication check happens before `bot grant` creates a token file.
+
+The Hub recognizes private `*.token` files in `<dataDir>-bots` (normally `~/.vael-bots`) that match active, unused grants on this Hub. It ignores failed attempts and refuses shared credential files. For example, a verified `dingtalk-2.token` for the `dingtalk` grant can be reused with
+
+```sh
+vael bot connect dingtalk --reuse dingtalk
+```
+
+Use the same Hub origin, application and owner as the original gateway. The existing `<token-file>.sqlite` database retains task routing and queued work. Custom `--database` locations stay with the foreground deployment. Reused grants retain their existing access policy. Cancelling setup keeps that grant. Disconnecting an approved bot revokes its grant, including a reused one.
+
+### Optional QR registration
+
+The Hub offers **Scan QR code** and the interactive `vael bot connect dingtalk --scan` flow only when the Hub process has `VAEL_DINGTALK_REGISTRATION_SOURCE` set to a registration source authorized for your deployment. This experimental flow follows the [DingTalk connector's registration exchange](https://github.com/DingTalk-Real-AI/dingtalk-openclaw-connector/blob/main/src/device-auth.ts). Vael supplies no default source. Without one, use an existing application.
+
+The QR is generated locally. The registration worker holds the device code in memory and stops after success, cancellation or expiry. A successful scan creates a new connection awaiting chat approval. Use the existing-app flow for grant reuse.
+
+## Manage a connection
+
+Send `/bind` without a code from the paired owner's account in another chat. Mention the robot in a group. Approve the request in **Settings → Bots** or `vael bot pair <id>`. The new chat has an independent task selection and approval history. All chats share the bot's execution policy.
+
+| Command                                               | Effect                                                                                                                                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vael bot status [id]`                                | Show connections, chat IDs, pending requests and diagnostics.                                                                                                               |
+| `vael bot pair <id>`                                  | Wait for and review a request interactively.                                                                                                                                |
+| `vael bot refresh <id>`                               | Replace the initial pairing code.                                                                                                                                           |
+| `vael bot approve <id> <request-id>` or `reject`      | Resolve one specific request. The first approval for a new grant supports `--profile`, `--node`, `--repo` and `--allow-writes`.                                             |
+| `vael bot policy <id> --repo backend`                 | Replace the managed policy. Omitted options return to defaults. Use `--reset` for read-only with no repositories. Start a new task after changing machines or repositories. |
+| `vael bot test <id> <chat-id>`                        | Send a short test message to an active chat.                                                                                                                                |
+| `vael bot pause-chat <id> <chat-id>` or `resume-chat` | Suspend or restore one chat.                                                                                                                                                |
+| `vael bot unbind <id> <chat-id>`                      | Stop serving this chat until it pairs again.                                                                                                                                |
+| `vael bot pause <id>` or `resume`                     | Stop or restart this bot while retaining its configuration.                                                                                                                 |
+| `vael bot retry <id>` or `credentials <id>`           | Reconnect or replace the application secret.                                                                                                                                |
+| `vael bot disconnect <id>`                            | Stop the worker, remove its private credential copy and revoke its approved grant. The DingTalk app and stored task history remain.                                         |
+
+Pausing, unbinding and disconnecting do not cancel running tasks. Paused or unbound chats keep their local queues. Pending commands and replies can resume after reactivation or re-pairing. Use `/withdraw` or `/stop` first when needed. If a group reply is delayed, mention the robot again and check [delivery permissions](#enable-group-mentions).
+
+For automation, supply `VAEL_DINGTALK_CLIENT_ID` and `VAEL_DINGTALK_CLIENT_SECRET` through a secret manager. `vael --json bot connect dingtalk` or `--no-wait` returns the draft. Use `bot status` to inspect the exact request before approving. Protect these outputs because they include short-lived codes and identity information.
+
+## Foreground gateway
+
+The original `grant`, `serve`, `list` and `revoke` commands support standalone deployments and the local mock channel.
+
+### Try it locally
 
 Build the workspace with `pnpm install` and `pnpm build`. Use a Hub with authentication enabled, an online node and a configured lead agent. An unauthenticated loopback Hub rejects integration grants. For a new local Hub, `pnpm vael daemon start --token "$HUB_SECRET"` enables authentication with a secret supplied by the operator.
 
@@ -35,7 +91,7 @@ pnpm vael bot grant engineering --label "Engineering assistant" \
 
 Every new task mounts the granted repositories as worktrees. Only the administrator can enable write requests with `--allow-writes`. The permission mode remains `ask` on subsequent turns and delegated runs. A write-enabled bot does not automatically dispatch reviews to other providers. Run the agent on an appropriately isolated node. Read-only mode and Hub tool restrictions cannot provide operating-system isolation.
 
-## Connect DingTalk
+### Run DingTalk in the foreground
 
 1. Create an internal enterprise application, enable its robot, choose [Stream mode](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol/) for receiving messages, and publish the application to the intended employee. Enable robot file downloads and interactive cards if needed.
 2. Obtain the client ID, secret, enterprise ID and the owner's employee user ID. The identity check uses the [incoming message fields](https://open.dingtalk.com/document/development/robot-message-type.md) `senderCorpId` and `senderStaffId`. The gateway ignores other users and enterprises. By default, only direct messages can start tasks.
@@ -91,10 +147,10 @@ A plain “yes” is a follow-up. Authorization requires a current code or a ver
 
 ## Boundaries and recovery
 
-- **Control plane.** The Hub owns tasks, runs, approvals and dispatch. Administrator operations use `/api/integration-clients`. A scoped bearer authorizes only `/api/integrations/v1/me`, `/commands`, `/events` and `/attachments` under that prefix. Each task is bound to a client and an opaque actor ID. The gateway authenticates the platform sender. Treat it and the integration token as trusted for that installation. The pilot supports one owner per installation.
+- **Control plane.** The Hub owns tasks, runs, approvals and dispatch. Administrator operations use `/api/bots` and `/api/integration-clients`. A scoped bearer authorizes only `/api/integrations/v1/me`, `/commands`, `/events` and `/attachments` under that prefix. Each task is bound to a client and an opaque actor ID. The gateway authenticates the platform sender. Treat it and the integration token as trusted for that installation. The pilot supports one owner per installation.
 - **Runtime.** A channel supplies an authenticated address, business message ID and content. The gateway commits deduplication, target selection and queued work before acknowledging delivery. It submits at most one prompt per idle task and lets control messages pass waiting prompts. The Hub binds the submission ID to the original request and durable turn. A repeated submission returns the original admission, including after a restart.
 - **Results.** The gateway polls a scoped projection of the durable event log, with a snapshot of live permissions. It commits the cursor and pending deliveries together. Decision resumes and child wakeups retain a turn ID. Only the lead's final result is sent. Raw tool calls, provider errors, thoughts, unrelated tasks and independent Web runs are excluded. The Hub revalidates actions, including ones already answered elsewhere.
-- **Storage.** The gateway defaults to `<token-file>.sqlite`. Override with `--database <path>`. Keep this private database with its original Hub, grant and channel. It contains contact IDs, task titles, pending prompts, temporary download codes, approval details and unsent replies. Back it up as sensitive data. Losing it loses local routing and pending deliveries.
+- **Storage.** New managed bots use private JSON credential files and separate gateway databases in `<dataDir>/bots`. Keep this directory private. The foreground gateway defaults to `<token-file>.sqlite`. Override with `--database <path>`. Keep this private database with its original Hub, grant and channel. It contains contact IDs, task titles, pending prompts, temporary download codes, approval details and unsent replies. Back it up as sensitive data. Losing it loses local routing and pending deliveries.
 - **Delivery.** Transient failures retry with capped exponential delays. Sent chunks are checkpointed individually. A platform may receive a duplicate when it accepts a message and the gateway loses the acknowledgement. The retry does not start another run. Check the foreground log if Stream credentials or message permissions are invalid.
 - **Revocation.** Run `pnpm vael bot revoke engineering` in the administrator shell. The gateway stops on failed authentication. Already running agents may continue. Stop work before revocation if execution also needs to end. Access to an existing task cannot be transferred by reusing its short number.
 
@@ -102,4 +158,4 @@ A plain “yes” is a follow-up. Authorization requires a current code or a ver
 
 Implement [Channel](../packages/bot/src/channel.ts) and expose it in the [CLI](../packages/cli/src/bot.ts). Use a stable installation identity, authenticate incoming events, and acknowledge only after the synchronous accept callback succeeds. Implement the synchronous `allows(address)` check if installation settings can restrict access to previously accepted conversations. Supply a stable receipt ID only when native quotes can refer back to it. Declare button, reply and text-size capabilities and provide a download method for supported attachments. Keep platform credentials, APIs, payload parsing and retries in the adapter. The [shared protocol](../packages/shared/src/integrations.ts) contains no platform or browser state.
 
-Run `pnpm build:core` followed by `pnpm exec vitest run packages/bot/test packages/daemon/test/integrations.test.ts packages/cli/test/bot.test.ts` for a zero-token check. Before rolling out to an enterprise, verify a real direct message, an authorized group mention, isolation across groups, a delayed proactive reply, an attachment, a card click, text fallback, reconnection and rejection of another employee's messages.
+Run `pnpm build:core` followed by `pnpm exec vitest run packages/bot/test packages/daemon/test/integrations.test.ts packages/daemon/test/bots.test.ts packages/cli/test/bot*.test.ts packages/web/src/lib/bots.test.ts` for a zero-token check. Before rolling out to an enterprise, verify a real direct message, an authorized group mention, isolation across groups, a delayed proactive reply, an attachment, a card click, text fallback, reconnection and rejection of another employee's messages.

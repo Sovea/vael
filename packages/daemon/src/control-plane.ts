@@ -202,6 +202,10 @@ export class VaelControlPlane {
     return this.services.integrations;
   }
 
+  get bots() {
+    return this.services.bots;
+  }
+
   getRuntimeHealth(): {
     mode: "hub-only" | "embedded";
     draining: boolean;
@@ -258,6 +262,7 @@ export class VaelControlPlane {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
+    this.services.bots.stop();
     this.services.nodes.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();

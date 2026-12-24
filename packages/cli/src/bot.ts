@@ -10,7 +10,8 @@ import {
   readBrandEnv,
 } from "@vael/shared";
 import type { Command } from "commander";
-import type { VaelHttpClient } from "./client.js";
+import { registerBotManagement } from "./bot-connect.js";
+import { botAdmin, botOrigin } from "./bot-hub.js";
 
 type GrantOptions = {
   label?: string;
@@ -30,7 +31,7 @@ type ServeOptions = {
   groupId?: string[];
   cardTemplate?: string;
 };
-type PrintOutput = (data: unknown, human: () => void) => void;
+export type PrintOutput = (data: unknown, human: () => void) => void;
 
 async function readCredential(file: string) {
   const info = await lstat(file);
@@ -42,16 +43,12 @@ async function readCredential(file: string) {
   return token;
 }
 
-export function registerBotCommands(
-  program: Command,
-  getClient: () => VaelHttpClient,
-  print: PrintOutput,
-) {
+export function registerBotCommands(program: Command, print: PrintOutput) {
   const bot = program
     .command("bot")
-    .description("Provision scoped clients and run a standalone bot gateway");
+    .description("Manage bot connections, integration grants and foreground gateways");
   const admin = "/api/integration-clients";
-  const url = () => program.opts<{ url: string }>().url;
+  registerBotManagement(program, bot, print);
 
   bot
     .command("grant <id>")
@@ -63,8 +60,7 @@ export function registerBotCommands(
     .option("--repo <repos...>", "Registered repositories to mount on new tasks")
     .option("--allow-writes", "Allow write requests subject to agent permission checks")
     .action(async (id: string, opts: GrantOptions) => {
-      const { hubOrigin } = await import("@vael/bot");
-      hubOrigin(url());
+      const { client: hub } = await botAdmin(program);
       const token = BRAND.tokenPrefix + randomBytes(32).toString("base64url");
       const input = IntegrationGrantInputSchema.parse({
         id,
@@ -80,7 +76,7 @@ export function registerBotCommands(
       await writeFile(tokenFile, `${token}\n`, { mode: 0o600, flag: "wx" });
       await hardenSecretPath(tokenFile);
       // A lost HTTP response can mean the grant succeeded. Never destroy its only credential.
-      const { client } = await getClient()
+      const { client } = await hub
         .request<{ client: IntegrationClient }>("POST", admin, input)
         .catch((error: Error) => {
           throw new Error(
@@ -95,9 +91,8 @@ export function registerBotCommands(
     .command("list")
     .description("List integration clients and their grants")
     .action(async () => {
-      const { hubOrigin } = await import("@vael/bot");
-      hubOrigin(url());
-      const result = await getClient().request<{ clients: IntegrationClient[] }>("GET", admin);
+      const { client } = await botAdmin(program);
+      const result = await client.request<{ clients: IntegrationClient[] }>("GET", admin);
       print(result, () =>
         console.table(
           result.clients.map((c) => ({
@@ -113,12 +108,8 @@ export function registerBotCommands(
     .command("revoke <id>")
     .description("Revoke integration access")
     .action(async (id: string) => {
-      const { hubOrigin } = await import("@vael/bot");
-      hubOrigin(url());
-      const result = await getClient().request(
-        "DELETE",
-        `${admin}/${IntegrationIdSchema.parse(id)}`,
-      );
+      const { client } = await botAdmin(program);
+      const result = await client.request("DELETE", `${admin}/${IntegrationIdSchema.parse(id)}`);
       print(result, () => console.log(`Revoked ${id}`));
     });
   bot
@@ -159,7 +150,8 @@ export function registerBotCommands(
       };
       const adapter = channel();
       const database = path.resolve(opts.database ?? `${opts.tokenFile}.sqlite`);
-      const hub = await connectHub(url(), await readCredential(opts.tokenFile));
+      const { origin } = await botOrigin(program);
+      const hub = await connectHub(origin, await readCredential(opts.tokenFile));
       await mkdir(path.dirname(database), { recursive: true, mode: 0o700 });
       const gateway = new Gateway({ hub, channel: adapter, database, warn });
       await hardenSecretPath(database);

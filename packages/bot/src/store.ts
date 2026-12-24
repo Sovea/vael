@@ -26,6 +26,7 @@ export interface Pending {
   command: string;
   media: string | null;
   busy: number;
+  attempted: number;
   attempts: number;
 }
 export interface Outgoing {

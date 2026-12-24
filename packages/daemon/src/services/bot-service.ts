@@ -1,0 +1,441 @@
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
+import {
+  type BotAction,
+  type BotConnect,
+  type BotConnection,
+  type BotList,
+  type BotPairing,
+  type BotPolicy,
+  BotPolicySchema,
+  type BotWorkerConfig,
+  BRAND,
+  type IntegrationClient,
+  VaelError,
+} from "@vael/shared";
+import { botActor, botInstallation } from "@vael/shared/bot-identity";
+import { KeyedAsyncLock } from "@vael/shared/locks";
+import { eq } from "drizzle-orm";
+import { BotVault } from "../bot-credentials.js";
+import { BotRegistration } from "../bot-registration.js";
+import { type BindEvent, BotRuntime } from "../bot-runtime.js";
+import { botConnections } from "../db/index.js";
+import { ControlPlaneService } from "./base.js";
+import type { ControlPlaneContext } from "./context.js";
+import { hashRunToken } from "./support.js";
+
+type BotState = Pick<BotConnection, "label" | "clientId" | "channel" | "owner" | "chats"> & {
+  paused: boolean;
+  identityOrigin: string;
+};
+type RecordState = BotState & { id: string; grantId?: string };
+type Session = {
+  runtime: BotRuntime;
+  pairing?: BotConnection["pairing"];
+  pending?: BotPairing;
+  seen: Set<string>;
+  attempts: number;
+};
+const lifetime = 5 * 60_000;
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new VaelError("CONFLICT", message);
+}
+function policyOf(client?: IntegrationClient): BotPolicy {
+  return BotPolicySchema.parse({
+    profileId: client?.profileId,
+    nodeId: client?.nodeId,
+    readOnly: client?.readOnly,
+    initialRepos: client?.initialRepos,
+  });
+}
+function stateOf(row: typeof botConnections.$inferSelect): RecordState {
+  const state: BotState = JSON.parse(row.stateJson);
+  return { ...state, id: row.id, grantId: row.grantId ?? undefined };
+}
+function rotate(session: Session) {
+  const previous = session.pairing?.code;
+  let code: string;
+  do {
+    code = randomInt(100000, 1000000).toString();
+  } while (code === previous);
+  session.pairing = { code, expiresAt: Date.now() + lifetime };
+  session.attempts = 0;
+  session.pending = undefined;
+}
+
+/** Only this administrator service may promote a verified channel callback into a grant. */
+export class BotService extends ControlPlaneService {
+  readonly registration = new BotRegistration((input) => this.connect(input));
+  private readonly sessions = new Map<string, Session>();
+  private readonly vault: BotVault;
+  private readonly lock = new KeyedAsyncLock();
+  private endpoint?: string;
+  constructor(ctx: ControlPlaneContext) {
+    super(ctx);
+    this.vault = new BotVault(ctx.dataDir);
+  }
+
+  start(endpoint: string) {
+    this.endpoint = endpoint;
+    for (const row of this.ctx.db.select().from(botConnections).all()) {
+      this.open(stateOf(row));
+    }
+  }
+  stop() {
+    this.registration.stop();
+    this.endpoint = undefined;
+    for (const session of this.sessions.values()) session.runtime.stop();
+    this.sessions.clear();
+  }
+
+  private open(record: RecordState) {
+    const { id } = record;
+    const runtime = new BotRuntime(
+      () => this.configuration(id),
+      (ev) => this.receive(id, ev),
+    );
+    const session: Session = { runtime, seen: new Set(), attempts: 0 };
+    this.sessions.set(id, session);
+    if (!record.owner) rotate(session);
+    if (!record.paused) runtime.sync();
+    return session;
+  }
+
+  private get(id: string) {
+    const row = this.ctx.db.select().from(botConnections).where(eq(botConnections.id, id)).get();
+    if (!row) throw new VaelError("NOT_FOUND", "Bot connection not found.");
+    return stateOf(row);
+  }
+  private save({ id, grantId, ...state }: RecordState) {
+    const values = {
+      installation: JSON.stringify([state.channel, state.clientId]),
+      grantId: grantId ?? null,
+      stateJson: JSON.stringify(state),
+    };
+    this.ctx.db
+      .insert(botConnections)
+      .values({ id, ...values })
+      .onConflictDoUpdate({ target: botConnections.id, set: values })
+      .run();
+  }
+
+  private configuration(id: string): BotWorkerConfig {
+    const { clientId, channel, owner, chats, grantId, identityOrigin, paused } = this.get(id);
+    check(!paused && this.endpoint, "The bot is paused.");
+    const credentials = this.vault.read(id);
+    const config: BotWorkerConfig = { channel, clientId, clientSecret: credentials.clientSecret };
+    if (owner) {
+      check(
+        this.services.integrations.authenticate(credentials.token).id === grantId,
+        "This bot needs a valid grant.",
+      );
+      config.active = {
+        hubUrl: this.endpoint,
+        token: credentials.token,
+        identityOrigin,
+        database: this.vault.database(id, credentials),
+        owner,
+        chats: chats.filter((c) => !c.paused).map(({ id, kind, name }) => ({ id, kind, name })),
+      };
+    }
+    return config;
+  }
+
+  private receive(id: string, event: BindEvent) {
+    const session = this.sessions.get(id);
+    if (!session || session.seen.has(event.messageId)) return;
+    const { owner, paused, chats } = this.get(id);
+    if (paused || chats.some((c) => c.id === event.chat.id)) return;
+    if (session.pending && session.pending.expiresAt > Date.now()) return;
+    if (owner) {
+      if (event.code || event.owner.sender !== owner.sender || event.owner.tenant !== owner.tenant)
+        return;
+    } else {
+      if (!session.pairing || session.pairing.expiresAt <= Date.now() || !event.code) return;
+      if (event.code !== session.pairing.code) {
+        if (++session.attempts >= 10) session.pairing.expiresAt = 0;
+        return;
+      }
+      // A code can create one request. Neither the code nor its sender can authorize execution.
+      session.pairing.expiresAt = 0;
+    }
+    if (session.seen.size >= 128) session.seen.delete(session.seen.values().next().value ?? "");
+    session.seen.add(event.messageId);
+    session.pending = {
+      requestId: randomUUID(),
+      owner: event.owner,
+      chat: event.chat,
+      expiresAt: Date.now() + lifetime,
+    };
+  }
+
+  private view(record: RecordState, clients = this.services.integrations.list()): BotConnection {
+    const { paused, identityOrigin: _, ...data } = record;
+    const session = this.sessions.get(data.id);
+    const client = clients.find((c) => c.id === record.grantId);
+    if (session?.pending && session.pending.expiresAt <= Date.now()) session.pending = undefined;
+    return {
+      ...data,
+      policy: policyOf(client),
+      reused: Boolean(data.grantId && data.grantId !== data.id),
+      status: paused ? "paused" : (session?.runtime.status ?? "error"),
+      issue: paused ? undefined : session?.runtime.issue,
+      pending: session?.pending,
+      pairing: !paused && !record.owner && !session?.pending ? session?.pairing : undefined,
+    };
+  }
+
+  private reusable(rows = this.ctx.db.select().from(botConnections).all()) {
+    const claims = new Map<string, { client: IntegrationClient; token: string; legacy: string }>();
+    const taken = new Set(rows.map((c) => c.grantId));
+    for (const credential of this.vault.discover()) {
+      try {
+        const client = this.services.integrations.authenticate(credential.token);
+        if (!taken.has(client.id)) claims.set(client.id, { client, ...credential });
+      } catch {
+        // A token left by a failed grant does not authenticate on this Hub.
+      }
+    }
+    return claims;
+  }
+  list(): BotList {
+    const grants = this.services.integrations.list();
+    const clients = this.ctx.db.select().from(botConnections).all();
+    const linked = new Set(clients.map((c) => c.grantId));
+    const candidates = grants.some((g) => g.revokedAt === null && !linked.has(g.id))
+      ? [...this.reusable(clients).values()]
+      : [];
+    return {
+      scanAvailable: Boolean(this.endpoint && this.registration.available),
+      connections: clients.map((row) => this.view(stateOf(row), grants)),
+      reusable: candidates.map(({ client }) => ({
+        id: client.id,
+        label: client.label,
+        policy: policyOf(client),
+      })),
+    };
+  }
+
+  beginRegistration() {
+    check(this.endpoint, "Bind the Hub to a loopback or wildcard address to run managed bots.");
+    return this.registration.start();
+  }
+
+  connect(input: BotConnect) {
+    return this.lock.withLock("connect", async () => {
+      check(this.endpoint, "Bind the Hub to a loopback or wildcard address to run managed bots.");
+      const installation = JSON.stringify([input.channel, input.clientId]);
+      check(
+        !this.ctx.db
+          .select()
+          .from(botConnections)
+          .where(eq(botConnections.installation, installation))
+          .get(),
+        "This application is already connected. Manage the existing connection.",
+      );
+      const reused = input.reuse ? this.reusable().get(input.reuse) : undefined;
+      check(!input.reuse || reused, "The selected grant is unavailable or already in use.");
+      const id = `bot_${randomUUID()}`;
+      const record: RecordState = {
+        id,
+        channel: input.channel,
+        clientId: input.clientId,
+        label: input.label ?? reused?.client.label ?? `${BRAND.name} Assistant`,
+        grantId: reused?.client.id,
+        identityOrigin: this.endpoint,
+        chats: [],
+        paused: false,
+      };
+      try {
+        await this.vault.save(id, {
+          clientSecret: input.clientSecret,
+          legacy: reused?.legacy,
+          token: reused?.token ?? BRAND.tokenPrefix + randomBytes(32).toString("base64url"),
+        });
+        check(this.endpoint, "The bot service stopped.");
+        if (reused) this.services.integrations.authenticate(reused.token);
+        this.ctx.uow.run(() => this.save(record));
+      } catch (error) {
+        this.removeSecrets(id);
+        throw error;
+      }
+      this.open(record);
+      return this.view(record);
+    });
+  }
+  private removeSecrets(id: string) {
+    try {
+      this.vault.remove(id);
+    } catch {
+      this.ctx.logger.warn({ id }, "Failed to remove private bot credential file");
+    }
+  }
+  onRevoke(grantId: string) {
+    const row = this.ctx.db
+      .select()
+      .from(botConnections)
+      .where(eq(botConnections.grantId, grantId))
+      .get();
+    if (row)
+      this.sessions
+        .get(row.id)
+        ?.runtime.fail("The integration grant was revoked. Disconnect and pair again.");
+  }
+
+  // A managed integration is also checked here in case a chat is disabled between
+  // the gateway's local eligibility check and receipt of an HTTP command.
+  assertActor(grantId: string, actor: string) {
+    const row = this.ctx.db
+      .select()
+      .from(botConnections)
+      .where(eq(botConnections.grantId, grantId))
+      .get();
+    if (!row) return;
+    const { channel, clientId, paused, owner, chats } = stateOf(row);
+    if (!owner) return; // A draft cannot change the rights of a pre-existing foreground client.
+    const { sender, tenant } = owner;
+    const installation = botInstallation(channel, clientId, tenant, sender);
+    if (
+      paused ||
+      !chats.some((c) => !c.paused && botActor(installation, tenant, sender, c.id) === actor)
+    ) {
+      throw new VaelError("FORBIDDEN", "This chat is not active.", { reason: "chat_inactive" });
+    }
+  }
+
+  private approve(record: RecordState, pending: BotPairing, policy?: BotPolicy) {
+    const { owner, chat } = pending;
+    check(!record.paused, "Resume this bot first.");
+    check(!record.chats.some((c) => c.id === chat.id), "Chat already paired.");
+    check(
+      !record.owner ||
+        (record.owner.sender === owner.sender && record.owner.tenant === owner.tenant),
+      "Only the paired owner can add a chat.",
+    );
+    const credentials = this.vault.read(record.id);
+    const { token } = credentials;
+    if (record.grantId) {
+      check(!policy, "Additional chats and existing grants keep their current policy.");
+      const client = this.services.integrations.authenticate(token);
+      check(client.id === record.grantId, "The existing grant is unavailable.");
+      if (!record.owner && credentials.legacy) {
+        record.identityOrigin = this.vault.legacyOrigin(
+          record.id,
+          credentials,
+          client,
+          record.identityOrigin,
+          botInstallation(record.channel, record.clientId, owner.tenant, owner.sender),
+        );
+      }
+    } else {
+      this.services.integrations.grant({
+        id: record.id,
+        label: record.label,
+        tokenHash: hashRunToken(token),
+        permissionMode: "ask",
+        ...(policy ?? policyOf()),
+      });
+      record.grantId = record.id;
+    }
+    record.owner ??= owner;
+    record.chats.push({ ...chat, paused: false });
+    this.save(record);
+  }
+
+  async act(id: string, input: BotAction) {
+    if (input.action === "test") {
+      const record = this.get(id);
+      const session = this.sessions.get(id);
+      check(
+        session && !record.paused && record.chats.some((c) => !c.paused && c.id === input.chatId),
+        "Choose an active chat.",
+      );
+      await session.runtime.test(input.chatId);
+      return this.view(this.get(id));
+    }
+    return this.lock.withLock(id, async () => {
+      const record = this.get(id);
+      const session = this.sessions.get(id);
+      check(session && this.endpoint, "The bot service is not available.");
+      const { runtime } = session;
+      switch (input.action) {
+        case "disconnect": {
+          this.ctx.uow.run(() => {
+            this.ctx.db.delete(botConnections).where(eq(botConnections.id, id)).run();
+            if (record.owner && record.grantId) this.services.integrations.revoke(record.grantId);
+          });
+          runtime.stop();
+          this.sessions.delete(id);
+          this.removeSecrets(id);
+          return null;
+        }
+        case "refresh":
+          check(!record.owner && !record.paused, "Only a new connection needs a code.");
+          rotate(session);
+          break;
+        case "approve":
+        case "reject": {
+          const pending = session.pending;
+          check(
+            pending && pending.requestId === input.requestId && pending.expiresAt > Date.now(),
+            "The pairing request expired or was already handled.",
+          );
+          if (input.action === "approve") {
+            check(runtime.status === "online", "Wait for the bot to come online.");
+            this.ctx.uow.run(() => this.approve(record, pending, input.policy));
+            session.pairing = undefined;
+            runtime.sync();
+          } else if (!record.owner) rotate(session);
+          session.pending = undefined;
+          break;
+        }
+        case "policy": {
+          check(
+            record.owner && record.grantId === record.id,
+            "Existing grants keep their original policy.",
+          );
+          this.services.integrations.updatePolicy(record.id, input.policy);
+          break;
+        }
+        case "credentials":
+          await this.vault.save(id, { ...this.vault.read(id), clientSecret: input.clientSecret });
+          check(this.sessions.get(id) === session, "The bot service stopped.");
+          session.pending = undefined;
+          if (!record.owner) rotate(session);
+          runtime.stop();
+          if (!record.paused) runtime.sync();
+          break;
+        case "retry":
+          check(!record.paused, "Resume this bot first.");
+          runtime.stop();
+          runtime.sync();
+          break;
+        case "pause":
+        case "resume":
+          record.paused = input.action === "pause";
+          this.ctx.uow.run(() => this.save(record));
+          if (record.paused) {
+            session.pending = undefined;
+            session.pairing = undefined;
+            runtime.stop();
+          } else {
+            if (!record.owner) rotate(session);
+            runtime.sync();
+          }
+          break;
+        case "pauseChat":
+        case "resumeChat":
+        case "unbind": {
+          const target = record.chats.find((c) => c.id === input.chatId);
+          check(target, "Chat is no longer paired.");
+          if (input.action === "unbind")
+            record.chats = record.chats.filter((c) => c.id !== target.id);
+          else target.paused = input.action === "pauseChat";
+          this.ctx.uow.run(() => this.save(record));
+          if (!record.paused) runtime.sync();
+          break;
+        }
+      }
+      return this.view(record);
+    });
+  }
+}

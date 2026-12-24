@@ -204,6 +204,33 @@ describe("Standalone gateway", () => {
     expect(channel.send).toHaveBeenCalledExactlyOnceWith(group, result);
   });
 
+  it.each(["download", "upload"])(
+    "respects a pause during %s and resumes a single upload",
+    async (phase) => {
+      send("Review", { media: { reference: "ref", name: "notes.txt" } });
+      const pause = () => {
+        channel.allows = () => false;
+      };
+      if (phase === "download")
+        channel.download.mockImplementationOnce(async () => {
+          pause();
+          return new Blob(["data"]);
+        });
+      else
+        hub.upload.mockImplementationOnce(async () => {
+          pause();
+          return "upload";
+        });
+      await gateway.tick();
+      expect(hub.execute).not.toHaveBeenCalled();
+      expect(hub.upload).toHaveBeenCalledTimes(phase === "download" ? 0 : 1);
+      channel.allows = () => true;
+      await gateway.tick();
+      expect(hub.upload).toHaveBeenCalledTimes(1);
+      expect(hub.commands).toMatchObject([{ prompt: "Review", attachmentIds: ["upload"] }]);
+    },
+  );
+
   it("resolves trusted replies within the originating conversation and rejects missing or conflicting references", async () => {
     send("First");
     await gateway.tick();
@@ -220,6 +247,26 @@ describe("Standalone gateway", () => {
     expect(hub.commands).toHaveLength(3);
     expect(hub.commands[2]).toMatchObject({ prompt: "Right", taskId: "task1" });
   });
+
+  it.each([true, false])(
+    "preserves the queued turn when Hub pause wins (local update pending %s)",
+    async (pending) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      send("First");
+      hub.execute.mockImplementationOnce(async () => {
+        if (!pending) channel.allows = () => false;
+        throw new HubError(403, false, pending);
+      });
+      await gateway.tick();
+      expect(channel.send).not.toHaveBeenCalled();
+      expect(hub.commands).toHaveLength(0);
+      channel.allows = () => true;
+      vi.setSystemTime(Date.now() + 3000);
+      await gateway.tick();
+      expect(hub.commands).toMatchObject([{ prompt: "First" }]);
+      expect(hub.execute.mock.calls[0]?.[0]).toEqual(hub.execute.mock.calls[1]?.[0]);
+    },
+  );
 
   it("restores a lost submit response via the request ID and keeps later events deliverable", async () => {
     const execute = hub.execute.getMockImplementation();

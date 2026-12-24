@@ -191,6 +191,7 @@ describe("Scoped integration HTTP API", () => {
       tokenHash: createHash("sha256").update(token).digest("hex"),
     });
     expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ client: { initialRepos: [repo.id] } });
     mock.setHandler(async ({ onEvent }) => {
       await onEvent({ kind: "error", message: "private provider failure" });
     });

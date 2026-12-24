@@ -616,6 +616,7 @@ export function App() {
     nav === "profiles" ||
     nav === "repos" ||
     nav === "nodes" ||
+    nav === "bots" ||
     nav === "general" ||
     nav === "preferences";
   const selectedTask =

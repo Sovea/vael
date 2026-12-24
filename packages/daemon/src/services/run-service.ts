@@ -1312,7 +1312,12 @@ export class RunService extends ControlPlaneService {
     }
 
     if (run.integrationTurnId) {
-      this.services.integrations.assertDispatchAllowed(run.integrationTurnId, taskId, nodeId);
+      this.services.integrations.assertDispatchAllowed(
+        run.integrationTurnId,
+        taskId,
+        nodeId,
+        effectiveReadOnly,
+      );
       if (!this.isDispatchCurrent(runId, dispatchId)) return;
     }
     if (executor.startRun) {

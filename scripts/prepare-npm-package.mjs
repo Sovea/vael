@@ -86,6 +86,7 @@ async function main() {
     input: {
       cli: path.join(repoRoot, "packages/cli/dist/bin.js"),
       daemon: path.join(repoRoot, "packages/daemon/dist/bin.js"),
+      "bot-worker": path.join(repoRoot, "packages/bot/dist/worker.js"),
       node: path.join(repoRoot, "packages/node/dist/bin.js"),
       mcp: path.join(repoRoot, "packages/mcp/dist/bin.js"),
     },

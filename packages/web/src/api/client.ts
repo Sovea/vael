@@ -8,6 +8,11 @@ import type {
   AttachmentRecord,
   AttachmentSource,
   AuthSessionState,
+  BotAction,
+  BotConnect,
+  BotConnection,
+  BotList,
+  BotScan,
   BrowseDirectoryResult,
   ConnectNodeInput,
   CounselOptions,
@@ -61,6 +66,8 @@ import type {
   VaelEvent,
 } from "@vael/shared";
 
+import { BOT_API } from "@vael/shared";
+
 const TOKEN_STORAGE_KEY = "vael_auth_token";
 
 export function getSavedAuthToken(): string {
@@ -98,7 +105,12 @@ export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED");
 }
 
-async function apiFetch<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function apiFetch<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options?: Pick<RequestInit, "signal" | "redirect" | "cache">,
+): Promise<T> {
   const token = getSavedAuthToken();
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -111,6 +123,7 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
   }
 
   const res = await fetch(path, {
+    ...options,
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -273,7 +286,27 @@ export async function downloadAuthenticatedAttachment(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const botRequest = { cache: "no-store", redirect: "error" } as const;
 export const vaelApi = {
+  listBots: (signal: AbortSignal) =>
+    apiFetch<BotList>("GET", BOT_API, undefined, { ...botRequest, signal }),
+  startBotScan: () => apiFetch<BotScan>("POST", `${BOT_API}/scan`, undefined, botRequest),
+  getBotScan: (id: string, signal: AbortSignal) =>
+    apiFetch<BotScan>("GET", `${BOT_API}/scan/${encodeURIComponent(id)}`, undefined, {
+      ...botRequest,
+      signal,
+    }),
+  cancelBotScan: (id: string) =>
+    apiFetch<unknown>("DELETE", `${BOT_API}/scan/${encodeURIComponent(id)}`, undefined, botRequest),
+  connectBot: (input: BotConnect) =>
+    apiFetch<{ connection: BotConnection }>("POST", BOT_API, input, botRequest),
+  updateBot: (id: string, action: BotAction) =>
+    apiFetch<{ connection: BotConnection | null }>(
+      "POST",
+      `${BOT_API}/${encodeURIComponent(id)}`,
+      action,
+      botRequest,
+    ),
   getAuthStatus: async (overrideToken?: string): Promise<HubAuthStatus> => {
     const token = overrideToken !== undefined ? overrideToken.trim() : getSavedAuthToken();
     const headers: Record<string, string> = { Accept: "application/json" };

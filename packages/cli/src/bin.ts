@@ -372,7 +372,7 @@ function createProgram(): Command {
     }
   };
 
-  registerBotCommands(program, getClient, printOutput);
+  registerBotCommands(program, printOutput);
 
   // --- daemon ---
   const daemonCmd = program

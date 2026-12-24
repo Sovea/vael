@@ -779,6 +779,18 @@ CREATE TABLE integration_attachments (
 );
 `,
   },
+  {
+    version: 35,
+    name: "035_bot_connections",
+    sql: `
+CREATE TABLE bot_connections (
+  id TEXT PRIMARY KEY,
+  installation TEXT NOT NULL UNIQUE,
+  grant_id TEXT UNIQUE REFERENCES integration_clients(id),
+  state_json TEXT NOT NULL
+);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

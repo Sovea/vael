@@ -1,0 +1,125 @@
+import { z } from "zod";
+import { IntegrationGrantInputSchema, IntegrationIdSchema } from "./integrations.js";
+
+export const BOT_API = "/api/bots";
+const key = z.string().trim().min(1).max(512);
+export const BotPolicySchema = IntegrationGrantInputSchema.pick({
+  profileId: true,
+  nodeId: true,
+  readOnly: true,
+  initialRepos: true,
+});
+export type BotPolicy = z.infer<typeof BotPolicySchema>;
+export const BotConnectSchema = z.strictObject({
+  channel: z.literal("dingtalk"),
+  clientId: key,
+  clientSecret: key,
+  label: z.string().trim().min(1).max(80).optional(),
+  reuse: IntegrationIdSchema.optional(),
+});
+export type BotConnect = z.infer<typeof BotConnectSchema>;
+export const BotActionSchema = z.discriminatedUnion("action", [
+  z.strictObject({
+    action: z.literal("approve"),
+    requestId: key,
+    policy: BotPolicySchema.optional(),
+  }),
+  z.strictObject({ action: z.literal("reject"), requestId: key }),
+  z.strictObject({ action: z.literal("policy"), policy: BotPolicySchema }),
+  z.strictObject({ action: z.enum(["pause", "resume", "refresh", "disconnect", "retry"]) }),
+  z.strictObject({
+    action: z.enum(["pauseChat", "resumeChat", "unbind", "test"]),
+    chatId: z.string().min(1).max(520),
+  }),
+  z.strictObject({ action: z.literal("credentials"), clientSecret: key }),
+]);
+export type BotAction = z.infer<typeof BotActionSchema>;
+export interface BotOwner {
+  tenant: string;
+  sender: string;
+  name: string;
+}
+export interface BotChat {
+  id: string;
+  kind: "group" | "direct";
+  name: string;
+}
+export interface BotPairing {
+  owner: BotOwner;
+  chat: BotChat;
+  requestId: string;
+  expiresAt: number;
+}
+export interface BotConnection {
+  id: string;
+  channel: "dingtalk";
+  clientId: string;
+  label: string;
+  status: "connecting" | "online" | "reconnecting" | "paused" | "error";
+  issue?: string;
+  grantId?: string;
+  reused: boolean;
+  policy: BotPolicy;
+  owner?: BotOwner;
+  chats: (BotChat & { paused: boolean })[];
+  pending?: BotPairing;
+  pairing?: { code: string; expiresAt: number };
+}
+export interface BotList {
+  scanAvailable?: boolean;
+  connections: BotConnection[];
+  reusable: { id: string; label: string; policy: BotPolicy }[];
+}
+export type BotScan =
+  | { id: string; status: "starting" | "failed" | "expired" }
+  | { id: string; status: "waiting"; verificationUrl: string; expiresAt: number }
+  | { id: string; status: "connected"; connection: BotConnection };
+
+// Private process IPC. Never return worker configuration from an HTTP endpoint.
+export interface BotWorkerConfig {
+  channel: "dingtalk";
+  clientId: string;
+  clientSecret: string;
+  active?: {
+    hubUrl: string;
+    token: string;
+    database: string;
+    owner: BotOwner;
+    chats: BotChat[];
+    identityOrigin?: string;
+  };
+}
+export type BotWorkerInput =
+  | { type: "register"; channel: "dingtalk"; source: string }
+  | { type: "configure"; config: BotWorkerConfig }
+  | { type: "test"; requestId: string; chatId: string };
+export const BotWorkerEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("registration"),
+    verificationUrl: z.string().min(1).max(1536),
+    expiresAt: z.number().int(),
+  }),
+  z.strictObject({ type: z.literal("registered"), clientId: key, clientSecret: key }),
+  z.strictObject({ type: z.literal("registrationEnded"), status: z.enum(["expired", "failed"]) }),
+  z.strictObject({
+    type: z.literal("status"),
+    status: z.enum(["connecting", "online", "reconnecting", "error"]),
+    issue: z.string().max(300).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("bind"),
+    messageId: key,
+    code: z
+      .string()
+      .regex(/^[0-9]{6}$/)
+      .optional(),
+    owner: z.strictObject({ tenant: key, sender: key, name: key }),
+    chat: z.strictObject({
+      id: z.string().min(1).max(520),
+      kind: z.enum(["group", "direct"]),
+      name: key,
+    }),
+  }),
+  z.strictObject({ type: z.literal("test"), requestId: key, ok: z.boolean() }),
+]);
+export type BotWorkerEvent = z.infer<typeof BotWorkerEventSchema>;

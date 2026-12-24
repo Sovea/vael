@@ -63,7 +63,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
   - **Diff & Streaming Markdown (Zero Tailwind)**: **`@pierre/diffs`** for the collapsible multi-repo Git Diff Inspector (virtualized, Unified/Split, Shiki highlighting) and **`@pierre/words`** (WASM incremental parser with native CJK support, isolated behind `<MarkdownView>`), sharing `@pierre/highlights`.
   - **State Management**: **Zustand** store consuming `/ws/client` monotonic event streams with fine-grained subscriptions.
   - **No Native Shell**: The UI ships as an installable PWA. OS integration uses standard Web platform APIs only: the Badging API for attention counts, browser notifications, and Service Worker Web Push. (An earlier thin Electron shell was removed: it was never packaged and duplicated what the PWA already provides.)
-  - **Notifications & Extensibility**: Browser notifications use Web Push. The [bot gateway](bot.md) runs in a separate process and polls the scoped Integration API for turn events and permissions. Platform SDKs and credentials stay in channel adapters.
+  - **Notifications & Extensibility**: Browser notifications use Web Push. The [bot gateway](bot.md) runs in a separate process and polls the scoped Integration API for turn events and permissions. Platform protocols live in channel adapters. Managed credentials live in private files on the Hub and go to the worker over IPC.
   - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers and mobile devices over Tailscale share one exact UI codebase.
 
 ---

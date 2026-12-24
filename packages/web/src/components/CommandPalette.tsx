@@ -4,6 +4,7 @@ import {
   FolderGit2,
   FolderPlus,
   Layers,
+  MessagesSquare,
   Monitor,
   Moon,
   PanelBottom,
@@ -154,6 +155,14 @@ export function CommandPalette({
         hint: "Connected nodes",
         icon: <Server size={14} />,
         run: () => openSettings("nodes"),
+      },
+      {
+        id: "act:bots",
+        group: "Actions",
+        title: "Settings: Bots",
+        hint: "Connect DingTalk and manage chats",
+        icon: <MessagesSquare size={14} />,
+        run: () => openSettings("bots"),
       },
       {
         id: "act:general",

@@ -1,15 +1,15 @@
 export interface VaelClientOptions {
   baseUrl: string;
   authToken?: string;
+  redirect?: RequestInit["redirect"];
+  timeoutMs?: number;
 }
 
 export class VaelHttpClient {
   private readonly baseUrl: string;
-  private readonly authToken?: string;
 
-  constructor(options: VaelClientOptions) {
+  constructor(private readonly options: VaelClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.authToken = options.authToken;
   }
 
   async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -19,13 +19,15 @@ export class VaelHttpClient {
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    if (this.authToken) {
-      headers.Authorization = `Bearer ${this.authToken}`;
+    if (this.options.authToken) {
+      headers.Authorization = `Bearer ${this.options.authToken}`;
     }
 
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers,
+      redirect: this.options.redirect,
+      signal: this.options.timeoutMs ? AbortSignal.timeout(this.options.timeoutMs) : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
