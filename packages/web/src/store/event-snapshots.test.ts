@@ -1,7 +1,15 @@
 import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 import { describe, expect, it, vi } from "vitest";
 import { vaelApi } from "../api/client.js";
-import { appendEventBounded, applyEventSnapshot, replaceRun } from "./event-snapshots.js";
+import {
+  appendEventBounded,
+  appendOptimisticRun,
+  applyEventSnapshot,
+  preserveOptimisticRuns,
+  reconcileOptimisticRun,
+  removeOptimisticRun,
+  replaceRun,
+} from "./event-snapshots.js";
 import { useVaelStore } from "./vael-store.js";
 
 function run(id: string, patch: Partial<RunRecord> = {}): RunRecord {
@@ -107,6 +115,36 @@ describe("applyEventSnapshot", () => {
 });
 
 describe("replaceRun / appendEventBounded", () => {
+  it("supports optimistic run append, preservation across refresh, reconciliation, and rollback", () => {
+    const initial = [task({ runs: [run("run_1", { status: "completed" })], totalRuns: 1 })];
+    const opt = run("opt_abc", { status: "queued", prompt: "Hello", createdAt: 10 });
+
+    const appended = appendOptimisticRun(initial, opt);
+    expect(appended[0]?.runs.map((r) => r.id)).toEqual(["run_1", "opt_abc"]);
+    expect(appended[0]?.totalRuns).toBe(2);
+
+    // Concurrent server refresh that does not yet know about the new run keeps the optimistic turn.
+    const preserved = preserveOptimisticRuns(appended[0]?.runs, [
+      run("run_1", { status: "completed" }),
+    ]);
+    expect(preserved.map((r) => r.id)).toEqual(["run_1", "opt_abc"]);
+
+    // Confirming replaces the placeholder in place with the real server run.
+    const real = run("run_2", { status: "starting", prompt: "Hello", createdAt: 11 });
+    const reconciled = reconcileOptimisticRun(appended, "tsk_1", "opt_abc", real);
+    expect(reconciled[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+
+    // Deduplicates cleanly if real run already arrived before confirmOptimisticRun ran.
+    const dupState = [task({ runs: [run("run_1"), opt, real], totalRuns: 2 })];
+    const deduped = reconcileOptimisticRun(dupState, "tsk_1", "opt_abc", real);
+    expect(deduped[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+
+    // Rollback removes the placeholder cleanly on error.
+    const rolledBack = removeOptimisticRun(appended, "tsk_1", "opt_abc");
+    expect(rolledBack[0]?.runs.map((r) => r.id)).toEqual(["run_1"]);
+    expect(rolledBack[0]?.totalRuns).toBe(1);
+  });
+
   it("replaces a listed run and leaves unknown runs alone", () => {
     const tasks = [task({ runs: [run("run_a")] })];
     const next = replaceRun(tasks, run("run_a", { status: "completed" }));

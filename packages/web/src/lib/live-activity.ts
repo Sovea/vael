@@ -409,7 +409,9 @@ export function formatToolFrontierLine(tool: RunToolCallRecord): string {
  * across Lead turns, delegated subagents, review turns, and floating telemetry pills.
  */
 export function deriveRunLiveState(params: {
-  run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds">;
+  run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
+    id?: string;
+  };
   blocks: readonly RunTranscriptBlock[];
   mountEventCount?: number;
   activeSubagentCount?: number;
@@ -472,7 +474,9 @@ export function deriveRunLiveState(params: {
   else if (hasPendingDecision || run.status === "waiting_decision") blockedReason = "decision";
 
   let wakingLabel = idlePlaceholder?.replace(/\.+$/, "") || "Waking session";
-  if (run.status === "queued") {
+  if (run.id?.startsWith("opt_")) {
+    wakingLabel = "Sending";
+  } else if (run.status === "queued") {
     wakingLabel = "Queued";
   } else if (run.status === "waiting_node") {
     wakingLabel = "Waiting for machine";

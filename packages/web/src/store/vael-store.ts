@@ -52,8 +52,13 @@ import {
 } from "../lib/theme.js";
 import {
   appendEventBounded,
+  appendOptimisticRun,
   applyEventSnapshot,
   isDetailEventType,
+  isOptimisticRunId,
+  preserveOptimisticRuns,
+  reconcileOptimisticRun,
+  removeOptimisticRun,
   replaceRun,
   type TaskDetailCache,
 } from "./event-snapshots.js";
@@ -657,6 +662,14 @@ interface VaelStoreState {
   loadRunDetail: (taskId: string, run: RunRecord, options?: { force?: boolean }) => void;
   /** Refetches one run with its transcript (after it settled). */
   loadRunRecord: (runId: string) => Promise<void>;
+  /** Inserts a client-side optimistic run immediately on send so the timeline updates at 0ms. */
+  addOptimisticRun: (taskId: string, run: RunRecord) => void;
+  /** Reconciles an optimistic run with the server's created RunRecord and starts live tracking. */
+  confirmOptimisticRun: (taskId: string, optimisticId: string, realRun: RunRecord) => void;
+  /** Removes an optimistic run if sending failed so the composer can restore the draft. */
+  removeOptimisticRun: (taskId: string, optimisticId: string) => void;
+  /** Immediately caches a newly created or fetched TaskDetail in the store. */
+  upsertTaskDetail: (task: TaskDetail) => void;
   loadTaskTerminals: (taskId: string) => Promise<TerminalSessionRecord[]>;
   createTaskTerminal: (
     taskId: string,
@@ -1437,10 +1450,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               ? prev.runs.filter((r) => activeIds.has(r.id))
               : prev.runs
             : null;
-        const mergedRuns = retainedPrevRuns
-          ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
-          : detailed.runs;
-        const totalRuns = detailed.totalRuns ?? mergedRuns.length;
+        const mergedRuns = preserveOptimisticRuns(
+          prev?.runs,
+          retainedPrevRuns
+            ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
+            : detailed.runs,
+        );
+        const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
         const nextTask: TaskDetail = {
           ...detailed,
           runs: mergedRuns,
@@ -1517,7 +1533,42 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  addOptimisticRun(_taskId, run) {
+    set((s) => ({ tasks: appendOptimisticRun(s.tasks, run) }));
+  },
+
+  confirmOptimisticRun(taskId, optimisticId, realRun) {
+    set((s) => ({
+      tasks: reconcileOptimisticRun(s.tasks, taskId, optimisticId, realRun),
+    }));
+    get().loadRunDetail(taskId, realRun);
+  },
+
+  removeOptimisticRun(taskId, optimisticId) {
+    set((s) => ({
+      tasks: removeOptimisticRun(s.tasks, taskId, optimisticId),
+    }));
+  },
+
+  upsertTaskDetail(task) {
+    set((s) => {
+      const idx = s.tasks.findIndex((t) => t.id === task.id);
+      const nextTasks =
+        idx >= 0 ? s.tasks.map((t) => (t.id === task.id ? task : t)) : [task, ...s.tasks];
+      return {
+        tasks: nextTasks,
+        loadedTaskDetails: { ...s.loadedTaskDetails, [task.id]: true },
+      };
+    });
+    for (const run of task.runs) {
+      if (!run.transcript) {
+        get().loadRunDetail(task.id, run);
+      }
+    }
+  },
+
   loadRunDetail(taskId, run, options) {
+    if (isOptimisticRunId(run.id)) return;
     void get().loadRunEvents(taskId, run.id, options);
     if (isLiveRun(run)) {
       void liveRuns.load(taskId, run.id, options);
@@ -1712,10 +1763,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 ? prev.runs.filter((r) => activeIds.has(r.id))
                 : prev.runs
               : null;
-          const mergedRuns = retainedPrevRuns
-            ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
-            : detailed.runs;
-          const totalRuns = detailed.totalRuns ?? mergedRuns.length;
+          const mergedRuns = preserveOptimisticRuns(
+            prev?.runs,
+            retainedPrevRuns
+              ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
+              : detailed.runs,
+          );
+          const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
           nextLoadedDetails[detailed.id] = true;
           return {
             ...detailed,

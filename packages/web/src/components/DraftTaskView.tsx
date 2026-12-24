@@ -7,6 +7,7 @@ import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js"
 
 export function DraftTaskView() {
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
   const selectTask = useVaelStore((s) => s.selectTask);
   const draftSeedRepos = useVaelStore((s) => s.draftSeedRepos);
   const consumeDraftSeedRepos = useVaelStore((s) => s.consumeDraftSeedRepos);
@@ -30,8 +31,9 @@ export function DraftTaskView() {
       autoStart: true,
       cwdScope: ".",
     });
-    await refreshTasks();
+    upsertTaskDetail(task);
     selectTask(task.id);
+    void refreshTasks();
   }
 
   return (

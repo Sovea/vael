@@ -1,5 +1,11 @@
 import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 
+export const OPTIMISTIC_RUN_ID_PREFIX = "opt_";
+
+export function isOptimisticRunId(runId: string): boolean {
+  return runId.startsWith(OPTIMISTIC_RUN_ID_PREFIX);
+}
+
 /**
  * Event types whose effect on client state is fully described by the attached task/run
  * snapshots. Anything else (mounts, decisions, artifacts, rewinds, …) still needs a refetch.
@@ -87,7 +93,9 @@ function mergeTaskSnapshot(
       hasMoreRuns: nextTotal > prev.runs.length,
     };
   } else {
-    merged = summary;
+    const optimistic = prev.runs.filter((r) => isOptimisticRunId(r.id));
+    merged =
+      optimistic.length > 0 ? { ...summary, runs: [...summary.runs, ...optimistic] } : summary;
   }
   const next = tasks.slice();
   next[idx] = merged;
@@ -123,6 +131,122 @@ export function replaceRun(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
   const runs = task.runs.slice();
   runs[runIdx] = run;
   return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/** Appends a client-side optimistic run immediately on send so the timeline updates at 0ms. */
+export function appendOptimisticRun(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  if (task.runs.some((r) => r.id === run.id)) return tasks;
+  const runs = [...task.runs, run];
+  const totalRuns = Math.max((task.totalRuns ?? task.runs.length) + 1, runs.length);
+  return replaceTask(tasks, taskIdx, {
+    ...task,
+    runs,
+    totalRuns,
+    updatedAt: Math.max(task.updatedAt, run.createdAt),
+  });
+}
+
+/**
+ * Replaces an optimistic run placeholder with the real server RunRecord once `startRun` resolves,
+ * deduplicating cleanly if a WebSocket snapshot or refresh already inserted `realRun.id`.
+ */
+export function reconcileOptimisticRun(
+  tasks: TaskDetail[],
+  taskId: string,
+  optimisticId: string,
+  realRun: RunRecord,
+): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+
+  const hasReal = task.runs.some((r) => r.id === realRun.id);
+  let runs: RunRecord[];
+  if (hasReal) {
+    runs = task.runs
+      .filter((r) => r.id !== optimisticId)
+      .map((r) =>
+        r.id === realRun.id ? { ...realRun, transcript: realRun.transcript ?? r.transcript } : r,
+      );
+  } else {
+    const optIdx = task.runs.findIndex((r) => r.id === optimisticId);
+    if (optIdx >= 0) {
+      runs = task.runs.slice();
+      runs[optIdx] = realRun;
+    } else {
+      runs = [...task.runs, realRun];
+    }
+  }
+
+  const nextRunIndex = task.runIndex
+    ? task.runIndex.some((entry) => entry.id === realRun.id)
+      ? task.runIndex
+      : [
+          ...task.runIndex,
+          {
+            id: realRun.id,
+            parentRunId: realRun.parentRunId,
+            retriedFromRunId: realRun.retriedFromRunId,
+            profileId: realRun.profileId,
+            alias: realRun.alias,
+            role: realRun.role,
+            triggerKind: realRun.triggerKind,
+            agentId: realRun.agentId,
+            model: realRun.model,
+            cwdScope: realRun.cwdScope,
+            status: realRun.status,
+            promptPreview: realRun.prompt.trim().replace(/\s+/g, " ").slice(0, 180),
+            replyPreview: "",
+            hasDecision: false,
+            createdAt: realRun.createdAt,
+          },
+        ]
+    : task.runIndex;
+
+  const totalRuns = Math.max(task.totalRuns ?? runs.length, runs.length);
+  return replaceTask(tasks, taskIdx, {
+    ...task,
+    runs,
+    runIndex: nextRunIndex,
+    totalRuns,
+    hasMoreRuns: totalRuns > runs.length,
+    updatedAt: Math.max(task.updatedAt, realRun.createdAt),
+  });
+}
+
+/** Removes an optimistic run placeholder when `startRun` fails so the composer can restore the draft. */
+export function removeOptimisticRun(
+  tasks: TaskDetail[],
+  taskId: string,
+  optimisticId: string,
+): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  if (!task.runs.some((r) => r.id === optimisticId)) return tasks;
+  const runs = task.runs.filter((r) => r.id !== optimisticId);
+  const totalRuns = Math.max(runs.length, (task.totalRuns ?? task.runs.length) - 1);
+  return replaceTask(tasks, taskIdx, {
+    ...task,
+    runs,
+    totalRuns,
+    hasMoreRuns: totalRuns > runs.length,
+  });
+}
+
+/** Preserves in-flight optimistic runs across concurrent server task refreshes. */
+export function preserveOptimisticRuns(
+  prevRuns: readonly RunRecord[] | undefined,
+  nextRuns: RunRecord[],
+): RunRecord[] {
+  if (!prevRuns || prevRuns.length === 0) return nextRuns;
+  const optimistic = prevRuns.filter(
+    (r) => isOptimisticRunId(r.id) && !nextRuns.some((n) => n.id === r.id),
+  );
+  return optimistic.length > 0 ? [...nextRuns, ...optimistic] : nextRuns;
 }
 
 function replaceTask(tasks: TaskDetail[], idx: number, task: TaskDetail): TaskDetail[] {

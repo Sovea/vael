@@ -270,7 +270,9 @@ type LedgerEntry =
   | { kind: "thought"; key: string; text: string };
 
 export interface LiveWorkSpineProps {
-  run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds">;
+  run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
+    id?: string;
+  };
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
   renderMountEvent: (event: VaelEvent) => ReactNode;
