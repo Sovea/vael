@@ -29,6 +29,7 @@ import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
+  resolvePreferredNodeIdForRepos,
 } from "./lib/machines.js";
 import {
   clampInspectorWidth,
@@ -330,12 +331,16 @@ export function App() {
       if (isNarrowViewport) {
         setMobileDrawerOpen(false);
       }
+      const seededRepos = scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined;
+      const resolvedNodeId =
+        machineFilterId ??
+        (seededRepos ? resolvePreferredNodeIdForRepos(seededRepos, repos, nodes) : undefined);
       openNewTaskDraft({
-        repos: scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined,
-        nodeId: machineFilterId ?? undefined,
+        repos: seededRepos,
+        nodeId: resolvedNodeId ?? undefined,
       });
     };
-  }, [openNewTaskDraft, scopeFilter, machineFilterId, isNarrowViewport]);
+  }, [openNewTaskDraft, scopeFilter, machineFilterId, repos, nodes, isNarrowViewport]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K -> Command Palette, Cmd/Ctrl+B -> Toggle sidebar, Cmd/Ctrl+N -> New task
   useEffect(() => {
@@ -1473,7 +1478,14 @@ export function App() {
                                     if (isNarrowViewport) setMobileDrawerOpen(false);
                                     openNewTaskDraft({
                                       repos: [bucket.repoSlug],
-                                      nodeId: machineFilterId ?? undefined,
+                                      nodeId:
+                                        machineFilterId ??
+                                        resolvePreferredNodeIdForRepos(
+                                          [bucket.repoSlug],
+                                          repos,
+                                          nodes,
+                                        ) ??
+                                        undefined,
                                     });
                                   }
                                 }}
@@ -1949,7 +1961,11 @@ export function App() {
         onToggleTerminalDock={selectedTask && !isNarrowViewport ? toggleTerminalDock : undefined}
       />
 
-      <AddRepoDialog open={addRepoOpen} onOpenChange={setAddRepoOpen} />
+      <AddRepoDialog
+        open={addRepoOpen}
+        onOpenChange={setAddRepoOpen}
+        defaultNodeId={machineFilterId}
+      />
     </div>
   );
 }

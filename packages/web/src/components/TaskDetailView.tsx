@@ -72,9 +72,11 @@ import { ApiError, vaelApi } from "../api/client.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import {
+  classifyRepoForMachine,
   getMachineBeaconState,
   getMachineTopologyLabel,
   getTaskPrimaryNodeId,
+  groupReposForMachine,
   nodeHasCapability,
 } from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
@@ -2629,10 +2631,56 @@ export function TaskDetailView({
     },
     [onOpenPreview, task.id],
   );
-  const relatedSuggestions = useMemo(
-    () => computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3),
-    [activeMountSlugs, repos, repoEdges],
+  const relatedSuggestions = useMemo(() => {
+    const suggestions = computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3);
+    if (nodes.length < 2 || !primaryNodeId) return suggestions;
+    return suggestions.filter(
+      (sug) =>
+        classifyRepoForMachine(sug.repo, primaryNodeId, nodes).availability !== "other_local_only",
+    );
+  }, [activeMountSlugs, repos, repoEdges, nodes, primaryNodeId]);
+  const normalizedQuickMountSearch = quickMountSearch.trim().toLowerCase();
+  const filteredQuickMountRepos = useMemo(
+    () =>
+      repos.filter(
+        (r) =>
+          !normalizedQuickMountSearch ||
+          r.slug.toLowerCase().includes(normalizedQuickMountSearch) ||
+          r.name.toLowerCase().includes(normalizedQuickMountSearch) ||
+          r.summary.toLowerCase().includes(normalizedQuickMountSearch),
+      ),
+    [repos, normalizedQuickMountSearch],
   );
+  const groupedQuickMountRepos = useMemo(
+    () => groupReposForMachine(filteredQuickMountRepos, primaryNodeId, nodes),
+    [filteredQuickMountRepos, primaryNodeId, nodes],
+  );
+  const matchedDialogRepo = useMemo(
+    () => repos.find((r) => r.slug === repoRef.trim() || r.id === repoRef.trim()) ?? null,
+    [repos, repoRef],
+  );
+  const matchedDialogClassification = useMemo(
+    () =>
+      matchedDialogRepo ? classifyRepoForMachine(matchedDialogRepo, primaryNodeId, nodes) : null,
+    [matchedDialogRepo, primaryNodeId, nodes],
+  );
+  const isDialogRemoteUrl = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef.trim());
+  const dialogDirectSupported = nodeHasCapability(primaryNode, "mounts.direct.v1");
+  const canUseDirectInDialog = Boolean(
+    dialogDirectSupported &&
+      !isDialogRemoteUrl &&
+      (!matchedDialogClassification || matchedDialogClassification.availability === "local"),
+  );
+  const isDialogRepoOtherLocalOnly = Boolean(
+    nodes.length >= 2 &&
+      primaryNode &&
+      matchedDialogClassification?.availability === "other_local_only",
+  );
+  useEffect(() => {
+    if (!canUseDirectInDialog && mountMode === "direct") {
+      setMountMode("worktree");
+    }
+  }, [canUseDirectInDialog, mountMode]);
   const mountEvents = useMemo(
     () =>
       events.filter(
@@ -3170,14 +3218,16 @@ export function TaskDetailView({
 
   async function handleMount(e: React.FormEvent) {
     e.preventDefault();
-    if (!repoRef.trim()) return;
+    if (!repoRef.trim() || isDialogRepoOtherLocalOnly) return;
     setMountBusy(true);
     setMountDialogError(null);
     try {
+      const effectiveMode: MountMode = canUseDirectInDialog ? mountMode : "worktree";
       await vaelApi.mountRepo(task.id, {
         repoRef: repoRef.trim(),
-        mountMode,
-        baseRef: mountMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
+        nodeId: primaryNodeId ?? undefined,
+        mountMode: effectiveMode,
+        baseRef: effectiveMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
         fetchRemote: mountFetchRemote,
       });
       await refreshTasks();
@@ -3201,6 +3251,7 @@ export function TaskDetailView({
     try {
       await vaelApi.mountRepo(task.id, {
         repoRef: slug,
+        nodeId: primaryNodeId ?? undefined,
         mountMode: options?.mountMode,
         baseRef: options?.baseRef,
         fetchRemote: options?.fetchRemote,
@@ -4508,18 +4559,199 @@ export function TaskDetailView({
                             )}
                           </div>
                           <div className={ws.repoPickerScroll}>
-                            {repos
-                              .filter(
-                                (r) =>
-                                  !quickMountSearch.trim() ||
-                                  r.slug
-                                    .toLowerCase()
-                                    .includes(quickMountSearch.trim().toLowerCase()) ||
-                                  r.summary
-                                    .toLowerCase()
-                                    .includes(quickMountSearch.trim().toLowerCase()),
-                              )
-                              .map((r) => {
+                            {filteredQuickMountRepos.length === 0 ? (
+                              <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+                            ) : nodes.length >= 2 && primaryNode ? (
+                              <>
+                                {groupedQuickMountRepos.local.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>On {primaryNode.name}</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.local.length}
+                                      </span>
+                                    </div>
+                                    {groupedQuickMountRepos.local.map((r) => {
+                                      const isMounted = activeMountSlugs.includes(r.slug);
+                                      return (
+                                        <div key={r.id} className={ws.repoPickerRowWrap}>
+                                          <button
+                                            type="button"
+                                            className={ws.repoPickerItem}
+                                            style={{ flex: 1, minWidth: 0 }}
+                                            data-selected={isMounted ? "true" : "false"}
+                                            disabled={isMounted || Boolean(mountingSlug)}
+                                            onClick={() => {
+                                              setQuickMountOpen(false);
+                                              void handleQuickMountRepo(r.slug);
+                                            }}
+                                          >
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="local"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            {isMounted ? (
+                                              <Check size={12} color="var(--status-review)" />
+                                            ) : (
+                                              <Plus size={12} color="var(--text-muted)" />
+                                            )}
+                                          </button>
+                                          {!isMounted && (
+                                            <button
+                                              type="button"
+                                              className={ws.repoPickerBranchBtn}
+                                              disabled={Boolean(mountingSlug)}
+                                              title={`Choose base branch for ${r.slug}`}
+                                              aria-label={`Choose base branch for ${r.slug}`}
+                                              onClick={() =>
+                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                              }
+                                            >
+                                              <GitBranch size={12} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </>
+                                )}
+
+                                {groupedQuickMountRepos.remoteClone.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>Remote clone on {primaryNode.name}</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.remoteClone.length}
+                                      </span>
+                                    </div>
+                                    {groupedQuickMountRepos.remoteClone.map((r) => {
+                                      const isMounted = activeMountSlugs.includes(r.slug);
+                                      return (
+                                        <div key={r.id} className={ws.repoPickerRowWrap}>
+                                          <button
+                                            type="button"
+                                            className={ws.repoPickerItem}
+                                            style={{ flex: 1, minWidth: 0 }}
+                                            data-selected={isMounted ? "true" : "false"}
+                                            disabled={isMounted || Boolean(mountingSlug)}
+                                            onClick={() => {
+                                              setQuickMountOpen(false);
+                                              void handleQuickMountRepo(r.slug);
+                                            }}
+                                          >
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="remote"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            <span className={ws.repoPickerRight}>
+                                              {!isMounted && (
+                                                <span className={ws.repoAvailHint}>
+                                                  Clone remote
+                                                </span>
+                                              )}
+                                              {isMounted ? (
+                                                <Check size={12} color="var(--status-review)" />
+                                              ) : (
+                                                <Plus size={12} color="var(--text-muted)" />
+                                              )}
+                                            </span>
+                                          </button>
+                                          {!isMounted && (
+                                            <button
+                                              type="button"
+                                              className={ws.repoPickerBranchBtn}
+                                              disabled={Boolean(mountingSlug)}
+                                              title={`Choose base branch for ${r.slug}`}
+                                              aria-label={`Choose base branch for ${r.slug}`}
+                                              onClick={() =>
+                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                              }
+                                            >
+                                              <GitBranch size={12} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </>
+                                )}
+
+                                {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>Only on other machines</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.otherLocalOnly.length}
+                                      </span>
+                                    </div>
+                                    <div className={ws.repoPickerNote}>
+                                      No remote URL — start a task on that machine to use them.
+                                    </div>
+                                    {groupedQuickMountRepos.otherLocalOnly.map(
+                                      ({ repo: r, ownerNodeName }) => {
+                                        const isMounted = activeMountSlugs.includes(r.slug);
+                                        return (
+                                          <div key={r.id} className={ws.repoPickerItemMuted}>
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="other"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            <span className={ws.repoPickerRight}>
+                                              <span className={ws.repoAvailHint}>
+                                                {ownerNodeName}
+                                              </span>
+                                              {isMounted && (
+                                                <Check size={12} color="var(--status-review)" />
+                                              )}
+                                            </span>
+                                          </div>
+                                        );
+                                      },
+                                    )}
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              filteredQuickMountRepos.map((r) => {
                                 const isMounted = activeMountSlugs.includes(r.slug);
                                 return (
                                   <div key={r.id} className={ws.repoPickerRowWrap}>
@@ -4564,17 +4796,15 @@ export function TaskDetailView({
                                     )}
                                   </div>
                                 );
-                              })}
+                              })
+                            )}
+                          </div>
 
+                          <div className={ws.repoPickerFooter}>
                             <button
                               type="button"
                               className={ws.repoPickerItem}
-                              style={{
-                                borderTop: "1px solid var(--border-hairline)",
-                                marginTop: 4,
-                                color: "var(--text-secondary)",
-                                fontSize: 11.5,
-                              }}
+                              style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
                               onClick={() => {
                                 setQuickMountOpen(false);
                                 setMountFetchRemote(settings.fetchRemoteOnMount);
@@ -5134,7 +5364,7 @@ export function TaskDetailView({
         onOpenChange={(open) => {
           setMountOpen(open);
           if (open) {
-            setMountMode(settings.defaultMountMode);
+            setMountMode(dialogDirectSupported ? settings.defaultMountMode : "worktree");
             setMountFetchRemote(settings.fetchRemoteOnMount);
             setMountDialogError(null);
           } else {
@@ -5150,7 +5380,9 @@ export function TaskDetailView({
               Mount repository
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
-              Pick an indexed repository or paste a Git URL to mount into this task workspace.
+              {nodes.length >= 2 && primaryNode
+                ? `Pick an indexed repository or paste a Git URL to mount into this task workspace on ${primaryNode.name}.`
+                : "Pick an indexed repository or paste a Git URL to mount into this task workspace."}
             </Dialog.Description>
             <form
               onSubmit={handleMount}
@@ -5170,11 +5402,30 @@ export function TaskDetailView({
                   required
                 />
                 <datalist id="vael-repo-suggestions">
-                  {repos.map((r) => (
-                    <option key={r.id} value={r.slug} />
-                  ))}
+                  {repos
+                    .filter(
+                      (r) =>
+                        nodes.length < 2 ||
+                        !primaryNodeId ||
+                        classifyRepoForMachine(r, primaryNodeId, nodes).availability !==
+                          "other_local_only",
+                    )
+                    .map((r) => (
+                      <option key={r.id} value={r.slug} />
+                    ))}
                 </datalist>
               </label>
+
+              {isDialogRepoOtherLocalOnly && matchedDialogRepo && primaryNode && (
+                <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
+                  <span className="mono">{matchedDialogRepo.slug}</span> is only available locally
+                  on{" "}
+                  <strong>
+                    {matchedDialogClassification?.localNodes[0]?.name ?? "another machine"}
+                  </strong>{" "}
+                  and has no remote URL to clone onto <strong>{primaryNode.name}</strong>.
+                </div>
+              )}
 
               <div className={ui.field}>
                 <span className={ui.fieldLabel}>Mount mode</span>
@@ -5182,6 +5433,17 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className={mountMode === "direct" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    disabled={!canUseDirectInDialog}
+                    title={
+                      !dialogDirectSupported
+                        ? `${primaryNode?.name ?? "This machine"} does not support direct local directory mounts`
+                        : isDialogRemoteUrl
+                          ? "Remote Git URLs must be mounted as an isolated worktree"
+                          : matchedDialogClassification &&
+                              matchedDialogClassification.availability !== "local"
+                            ? `No local checkout on ${primaryNode?.name ?? "this machine"}`
+                            : undefined
+                    }
                     onClick={() => {
                       setMountMode("direct");
                       setMountDialogPickerOpen(false);
@@ -5200,66 +5462,63 @@ export function TaskDetailView({
                 <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
                   {mountMode === "direct"
                     ? "Edits happen directly inside your local checkout on its current branch. Closing or killing the task never deletes local files or branches."
-                    : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
+                    : matchedDialogClassification?.availability === "remote_clone" && primaryNode
+                      ? `No local checkout on ${primaryNode.name} — will clone from remote into an isolated Git worktree.`
+                      : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
                 </span>
               </div>
 
-              {mountMode === "worktree" &&
-                (() => {
-                  const matchedRepo = repos.find(
-                    (r) => r.slug === repoRef.trim() || r.id === repoRef.trim(),
-                  );
-                  return (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <label className={ui.field}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
+              {mountMode === "worktree" && !isDialogRepoOtherLocalOnly && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <label className={ui.field}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
+                      {matchedDialogRepo && (
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          style={{ padding: "2px 8px", fontSize: 11.5 }}
+                          onClick={() => setMountDialogPickerOpen((v) => !v)}
                         >
-                          <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
-                          {matchedRepo && (
-                            <button
-                              type="button"
-                              className={ui.btn}
-                              style={{ padding: "2px 8px", fontSize: 11.5 }}
-                              onClick={() => setMountDialogPickerOpen((v) => !v)}
-                            >
-                              <GitBranch size={11} />
-                              {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          className={`${ui.input} mono`}
-                          value={mountBaseRef}
-                          onChange={(e) => setMountBaseRef(e.target.value)}
-                          placeholder={
-                            matchedRepo
-                              ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedRepo.defaultBranch}`})`
-                              : "origin/main, feat/branch, or commit SHA"
-                          }
-                        />
-                      </label>
-
-                      {matchedRepo && mountDialogPickerOpen && (
-                        <BranchPickerPanel
-                          embedded
-                          repoRef={matchedRepo.id}
-                          selectedRef={mountBaseRef.trim() || undefined}
-                          excludeTaskId={task.id}
-                          fetchRemote={mountFetchRemote}
-                          onSelect={(ref) => {
-                            setMountBaseRef(ref);
-                            setMountDialogPickerOpen(false);
-                          }}
-                        />
+                          <GitBranch size={11} />
+                          {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
+                        </button>
                       )}
                     </div>
-                  );
-                })()}
+                    <input
+                      className={`${ui.input} mono`}
+                      value={mountBaseRef}
+                      onChange={(e) => setMountBaseRef(e.target.value)}
+                      placeholder={
+                        matchedDialogRepo
+                          ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedDialogRepo.defaultBranch}`})`
+                          : "origin/main, feat/branch, or commit SHA"
+                      }
+                    />
+                  </label>
+
+                  {matchedDialogRepo && mountDialogPickerOpen && (
+                    <BranchPickerPanel
+                      embedded
+                      repoRef={matchedDialogRepo.id}
+                      nodeId={primaryNodeId ?? undefined}
+                      selectedRef={mountBaseRef.trim() || undefined}
+                      excludeTaskId={task.id}
+                      fetchRemote={mountFetchRemote}
+                      onSelect={(ref) => {
+                        setMountBaseRef(ref);
+                        setMountDialogPickerOpen(false);
+                      }}
+                    />
+                  )}
+                </div>
+              )}
 
               <BranchFetchSwitch
                 standalone
@@ -5280,7 +5539,11 @@ export function TaskDetailView({
 
               <div className={ui.dialogActions}>
                 <Dialog.Close className={ui.btn}>Cancel</Dialog.Close>
-                <button type="submit" className={`${ui.btn} ${ui.btnPrimary}`} disabled={mountBusy}>
+                <button
+                  type="submit"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={mountBusy || isDialogRepoOtherLocalOnly}
+                >
                   {mountBusy
                     ? "Mounting..."
                     : mountMode === "direct"

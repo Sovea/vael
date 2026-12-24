@@ -675,7 +675,13 @@ export const vaelApi = {
   ) => apiFetch<{ task: TaskDetail }>("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, input),
   mountRepo: (
     taskId: string,
-    input: { repoRef: string; mountMode?: MountMode; baseRef?: string; fetchRemote?: boolean },
+    input: {
+      repoRef: string;
+      nodeId?: string;
+      mountMode?: MountMode;
+      baseRef?: string;
+      fetchRemote?: boolean;
+    },
   ) =>
     apiFetch<{
       mount: unknown;
