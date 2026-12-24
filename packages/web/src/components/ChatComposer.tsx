@@ -175,7 +175,6 @@ export function ChatComposer({
   targetNodeId,
   taskMachineMissing = false,
   activeRunId = null,
-  activeRunState = "idle",
   busy = false,
   prefillPrompt,
   prefillAttachments,
@@ -202,7 +201,6 @@ export function ChatComposer({
   targetNodeId?: string | null;
   taskMachineMissing?: boolean;
   activeRunId?: string | null;
-  activeRunState?: "idle" | "active" | "blocked";
   busy?: boolean;
   prefillPrompt?: string | null;
   prefillAttachments?: AttachmentRecord[] | null;
@@ -1919,9 +1917,6 @@ export function ChatComposer({
         className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
         aria-label="Message composer"
         data-dragging={isDraggingFiles ? "true" : "false"}
-        data-run-state={
-          activeRunId ? (activeRunState === "blocked" ? "blocked" : "active") : "idle"
-        }
         onDragEnter={(e) => {
           if (!e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
@@ -1952,7 +1947,6 @@ export function ChatComposer({
           }
         }}
       >
-        <div className={styles.composerHairline} aria-hidden="true" />
         {isDraggingFiles && (
           <div className={attStyles.dropScrim} aria-hidden="true">
             <div className={attStyles.dropScrimInner}>

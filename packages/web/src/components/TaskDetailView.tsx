@@ -4940,13 +4940,6 @@ export function TaskDetailView({
                 targetNodeId={primaryNodeId}
                 taskMachineMissing={taskMachineMissing}
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
-                activeRunState={
-                  editingTurn || !activeRun
-                    ? "idle"
-                    : activeRunFrontier?.tone === "blocked"
-                      ? "blocked"
-                      : "active"
-                }
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}
                 prefillAttachments={prefillAttachments}

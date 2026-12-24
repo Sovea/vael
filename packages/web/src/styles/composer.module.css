@@ -45,7 +45,6 @@
 
 /* Composer Surface (shared by Draft & Active Thread) */
 .composerSurface {
-  position: relative;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-composer);
@@ -53,49 +52,6 @@
   flex-direction: column;
   overflow: hidden;
   transition: box-shadow 140ms var(--ease-out);
-}
-
-/* 1.5px peripheral hairline along top edge of composer during active or blocked runs */
-.composerHairline {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1.5px;
-  opacity: 0;
-  pointer-events: none;
-  z-index: 2;
-  transition: opacity 220ms var(--ease-out);
-}
-
-.composerSurface[data-run-state="active"] .composerHairline {
-  opacity: 1;
-  background: linear-gradient(90deg, transparent 0%, var(--frontier-live) 50%, transparent 100%);
-  background-size: 55% 100%;
-  background-repeat: no-repeat;
-  animation: composerHairlineScan 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-
-.composerSurface[data-run-state="blocked"] .composerHairline {
-  opacity: 1;
-  background: var(--brand-gold);
-}
-
-@keyframes composerHairlineScan {
-  0% {
-    background-position: -60% 0;
-  }
-  100% {
-    background-position: 160% 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .composerSurface[data-run-state="active"] .composerHairline {
-    animation: none;
-    background: var(--frontier-live);
-    opacity: 0.65;
-  }
 }
 
 .composerSurface:focus-within {
