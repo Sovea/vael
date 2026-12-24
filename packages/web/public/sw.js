@@ -1,12 +1,12 @@
 /* Vael Service Worker — App Shell Cache + Web Push + Deep-Link Routing */
 
-const CACHE_NAME = "vael-shell-v5";
+const CACHE_NAME = "vael-shell-v6";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/icon.svg",
-  "/icons/icon-192-v2.png",
-  "/icons/icon-512-v2.png",
+  "/icons/icon-192-v4.png",
+  "/icons/icon-512-v4.png",
 ];
 
 self.addEventListener("install", (event) => {
@@ -144,8 +144,8 @@ self.addEventListener("push", (event) => {
 
       await self.registration.showNotification(payload.title || "Vael", {
         body: payload.body || "",
-        icon: "/icons/icon-192-v2.png",
-        badge: "/icons/icon-192-v2.png",
+        icon: "/icons/icon-192-v4.png",
+        badge: "/icons/icon-192-v4.png",
         tag: payload.tag || "vael-general",
         renotify: true,
         data: {
