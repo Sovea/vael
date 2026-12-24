@@ -10,6 +10,7 @@ import {
   type AuthSessionState,
   BRAND,
   createPrefixedId,
+  formatAcpOptionError,
   isReadOnlyMcpToolTitle,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -329,7 +330,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       alwaysAllowedKeys: new Set<string>(),
       pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
     };
-    const runtime: { proc: AcpProcessHandle | null } = { proc: null };
+    const runtime: { proc: AcpProcessHandle | null; discoveredConfigOptions: AgentConfigOption[] } =
+      {
+        proc: null,
+        discoveredConfigOptions: [],
+      };
     const updates: SessionUpdateState = {
       normalizer: new SessionUpdateNormalizer(),
       replayingHistory: false,
@@ -409,12 +414,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       try {
         // A display default inferred from the first choice is not a session acknowledgement.
         const initialCaps = extractSessionCapabilities(sessionRes, { inferDefaults: false });
+        runtime.discoveredConfigOptions = initialCaps.configOptions;
         const configOptions = await this.applySessionConfigOptions(
           acp.connection,
           sessionId,
           ctx,
           initialCaps.configOptions,
         );
+        runtime.discoveredConfigOptions = configOptions;
 
         await emit({
           kind: "started",
@@ -451,6 +458,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       await ctx.onEvent({
         kind: "error",
         message: stderr ? `${msg} | stderr: ${stderr.slice(0, 500)}` : msg,
+        ...(runtime.discoveredConfigOptions.length > 0
+          ? { configOptions: runtime.discoveredConfigOptions }
+          : {}),
       });
       throw err;
     } finally {
@@ -700,6 +710,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const currentOpt = configOptions.find((o) => o.id === configId);
       if (currentOpt?.currentValue === value) continue;
       const category = currentOpt?.category ?? configId;
+      const allowedValues = currentOpt?.options.map((c) => c.value) ?? [];
       let updated: unknown;
       try {
         updated = await conn.agent.request("session/set_config_option", {
@@ -720,9 +731,15 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           }
         } catch (legacyError) {
           if (!isAgentRejection(legacyError)) throw legacyError;
+          const rawReason =
+            legacyError instanceof Error && !isJsonRpcMethodNotFound(legacyError)
+              ? legacyError.message
+              : err instanceof Error && !isJsonRpcMethodNotFound(err)
+                ? err.message
+                : undefined;
           throw new VaelError(
             "VALIDATION_ERROR",
-            `The agent rejected the requested ACP option '${configId}'.`,
+            formatAcpOptionError("rejected", configId, value, allowedValues, rawReason),
           );
         }
         configOptions = configOptions.map((opt) =>
@@ -733,9 +750,13 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       const next = extractSessionCapabilities(updated, { inferDefaults: false }).configOptions;
       const applied = next.find((opt) => opt.id === configId);
       if (applied?.currentValue !== value) {
+        const nextAllowed = (applied?.options ?? currentOpt?.options ?? []).map((c) => c.value);
+        const detail = applied?.currentValue
+          ? `active value remained '${applied.currentValue}'`
+          : undefined;
         throw new VaelError(
           "VALIDATION_ERROR",
-          `The agent did not confirm the requested ACP option '${configId}'.`,
+          formatAcpOptionError("unconfirmed", configId, value, nextAllowed, detail),
         );
       }
       configOptions = next;
@@ -855,7 +876,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     let streamedOptions: AgentConfigOption[] = [];
     let streamedCommands: AgentSlashCommand[] = [];
     let notifyUpdateArrived: (() => void) | null = null;
-    const runtime: { proc: AcpProcessHandle | null } = { proc: null };
+    const runtime: { proc: AcpProcessHandle | null; discoveredConfigOptions: AgentConfigOption[] } =
+      {
+        proc: null,
+        discoveredConfigOptions: [],
+      };
 
     const isPackageRunner = launch.command === "npx" || launch.command === "uvx";
     const initIdleTimeoutMs = isPackageRunner ? 120_000 : 30_000;

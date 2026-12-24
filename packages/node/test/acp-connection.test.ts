@@ -1159,11 +1159,34 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
     });
 
     it.each(["reject-config", "ignore-config"])(
-      "stops before prompting when the model is not applied (%s)",
+      "stops before prompting when the model is not applied (%s) and emits self-healing configOptions",
       async (mode) => {
+        const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+        const events: NormalizedRunEvent[] = [];
         await expect(
-          execute({ model: "fake-pro", hostEnv: { FAKE_AGENT_MODE: mode } }),
-        ).rejects.toThrow(/model/i);
+          adapter.execute({
+            nodeId: "node_local",
+            request: runRequest({ model: "fake-pro", hostEnv: { FAKE_AGENT_MODE: mode } }),
+            resolvedCwd: workDir,
+            onEvent: (ev) => {
+              events.push(ev);
+            },
+          }),
+        ).rejects.toThrow(/'model' = 'fake-pro'.*allowed: fake-fast, fake-pro/i);
+
+        const errEvent = events.find((e) => e.kind === "error");
+        expect(errEvent).toBeDefined();
+        if (errEvent?.kind === "error") {
+          expect(errEvent.message).toMatch(/'model' = 'fake-pro'/);
+          expect(errEvent.configOptions).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: "model",
+                currentValue: "fake-fast",
+              }),
+            ]),
+          );
+        }
       },
     );
 

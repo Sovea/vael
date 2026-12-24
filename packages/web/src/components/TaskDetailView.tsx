@@ -2419,6 +2419,8 @@ export function TaskDetailView({
   // The composer continues the conversation, so a side run that finished last must not pick its
   // model.
   const lastRun = task.runs.findLast((r) => !isSideRunTrigger(r.triggerKind)) ?? null;
+  const lastCompletedLeadRun =
+    task.runs.findLast((r) => !isSideRunTrigger(r.triggerKind) && r.status === "completed") ?? null;
   const primaryPendingDecisionId = task.decisions.find((d) => d.status === "pending")?.id ?? null;
 
   const agentById = useMemo(() => {
@@ -5066,6 +5068,9 @@ export function TaskDetailView({
                 initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
                 initialPermissionMode={
                   editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+                }
+                initialProviderOptions={
+                  editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
                 }
                 mountedRepos={activeMounts}
                 preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}

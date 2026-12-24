@@ -1,5 +1,6 @@
 import path from "node:path";
 import type {
+  AgentConfigOption,
   AttachmentRecord,
   EnqueueMessageInput,
   NodeExecutor,
@@ -33,8 +34,11 @@ import {
   appendDeltaOp,
   BRAND,
   createPrefixedId,
+  formatAcpOptionError,
   isSideRunTrigger,
   portRangeForSlot,
+  reconcileAcpConfigOptions,
+  sanitizeStoredAcpOptions,
   stripMarkdownToPlainText,
   TranscriptAccumulator,
   VaelError,
@@ -77,6 +81,7 @@ import {
   capToolEventPayload,
   createRunIngestionContext,
   hashRunToken,
+  parseConfigOptions,
   parseJsonArray,
   parseJsonRecord,
   parseStringRecord,
@@ -721,11 +726,28 @@ export class RunService extends ControlPlaneService {
             profile?.permissionMode ??
             (agentCfg?.permissionMode as PermissionMode) ??
             "auto_edits");
-      const effectiveProviderOptions: Record<string, string> = {
-        ...(agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {}),
-        ...(profile?.providerOptions ?? {}),
-        ...(input.providerOptions ?? {}),
-      };
+      const agentDefaultOptions = agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {};
+      const discoveredOptions = agentCfg ? parseConfigOptions(agentCfg.discoveredOptionsJson) : [];
+      const reconciledOptions = reconcileAcpConfigOptions({
+        availableOptions: discoveredOptions,
+        sources: [input.providerOptions, profile?.providerOptions, agentDefaultOptions],
+        includeCurrentDefaults: false,
+        enforceRestrictiveExplicit: true,
+      });
+      const rejectedRestrictive = reconciledOptions.rejectedRestrictive[0];
+      if (rejectedRestrictive) {
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          formatAcpOptionError(
+            "rejected",
+            rejectedRestrictive.configId,
+            rejectedRestrictive.value,
+            rejectedRestrictive.allowedValues,
+            "restrictive mode cannot be silently downgraded",
+          ),
+        );
+      }
+      const effectiveProviderOptions: Record<string, string> = reconciledOptions.options;
 
       let resumeProviderSessionId: string | null = null;
       let deltaContextMd: string | null = null;
@@ -1631,37 +1653,12 @@ export class RunService extends ControlPlaneService {
 
           // Cache live ACP configOptions/models on configured providers
           if (ev.configOptions && ev.configOptions.length > 0) {
-            const cfgRow = this.services.agents.getAgentConfigRow(current.nodeId, current.agentId);
-            if (cfgRow) {
-              const discoveredModels: string[] = [];
-              for (const opt of ev.configOptions) {
-                if (opt.category === "model" || opt.id === "model") {
-                  for (const ch of opt.options) {
-                    if (!discoveredModels.includes(ch.value)) discoveredModels.push(ch.value);
-                  }
-                }
-              }
-              this.ctx.db
-                .update(nodeAgentConfigs)
-                .set({
-                  discoveredOptionsJson: JSON.stringify(ev.configOptions),
-                  discoveredModelsJson:
-                    discoveredModels.length > 0
-                      ? JSON.stringify(discoveredModels)
-                      : cfgRow.discoveredModelsJson,
-                  lastProbeStatus: "ready",
-                  lastProbeError: null,
-                  lastProbedAt: now,
-                  updatedAt: now,
-                })
-                .where(
-                  and(
-                    eq(nodeAgentConfigs.nodeId, current.nodeId),
-                    eq(nodeAgentConfigs.agentId, current.agentId),
-                  ),
-                )
-                .run();
-            }
+            this.cacheDiscoveredConfigOptionsInTx(
+              current.nodeId,
+              current.agentId,
+              ev.configOptions,
+              now,
+            );
           }
         });
         if (nodeEventSeq !== undefined) {
@@ -1898,6 +1895,14 @@ export class RunService extends ControlPlaneService {
             return;
           }
           tx.afterCommit(() => this.releaseRunResources(fresh));
+          if (ev.configOptions && ev.configOptions.length > 0) {
+            this.cacheDiscoveredConfigOptionsInTx(
+              current.nodeId,
+              current.agentId,
+              ev.configOptions,
+              now,
+            );
+          }
           this.settleFailedRunInTx(fresh, {
             message: ev.message,
             transcriptJson,
@@ -1930,6 +1935,44 @@ export class RunService extends ControlPlaneService {
     if (taskToDispatchQueue) {
       this.ctx.runDetached(() => this.maybeDispatchNextQueuedMessage(taskToDispatchQueue));
     }
+  }
+
+  private cacheDiscoveredConfigOptionsInTx(
+    nodeId: string,
+    agentId: string,
+    configOptions: AgentConfigOption[],
+    now: number,
+  ): void {
+    const cfgRow = this.services.agents.getAgentConfigRow(nodeId, agentId);
+    if (!cfgRow) return;
+    const discoveredModels: string[] = [];
+    for (const opt of configOptions) {
+      if (opt.category === "model" || opt.id === "model") {
+        for (const ch of opt.options) {
+          if (!discoveredModels.includes(ch.value)) discoveredModels.push(ch.value);
+        }
+      }
+    }
+    const storedDefaults = parseStringRecord(cfgRow.defaultOptionsJson);
+    const cleanedDefaults = sanitizeStoredAcpOptions(storedDefaults, configOptions);
+    this.ctx.db
+      .update(nodeAgentConfigs)
+      .set({
+        discoveredOptionsJson: JSON.stringify(configOptions),
+        discoveredModelsJson:
+          discoveredModels.length > 0
+            ? JSON.stringify(discoveredModels)
+            : cfgRow.discoveredModelsJson,
+        ...(cleanedDefaults.changed
+          ? { defaultOptionsJson: JSON.stringify(cleanedDefaults.options) }
+          : {}),
+        lastProbeStatus: "ready",
+        lastProbeError: null,
+        lastProbedAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(nodeAgentConfigs.nodeId, nodeId), eq(nodeAgentConfigs.agentId, agentId)))
+      .run();
   }
 
   handleNodePermissionRequest(

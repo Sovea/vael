@@ -11,6 +11,8 @@ import {
   type QueuedMessageRecord,
   type QueuePausedReason,
   type RunRole,
+  reconcileAcpConfigOptions,
+  sanitizeStoredAcpOptions,
   type TaskRepoRecord,
 } from "@vael/shared";
 import {
@@ -175,6 +177,7 @@ export function ChatComposer({
   initialAgentId,
   initialModel,
   initialPermissionMode,
+  initialProviderOptions = null,
   mountedRepos = [],
   preferredCwdScope,
   targetNodeId,
@@ -211,6 +214,7 @@ export function ChatComposer({
   initialAgentId?: string | null;
   initialModel?: string | null;
   initialPermissionMode?: PermissionMode | null;
+  initialProviderOptions?: Record<string, string> | null;
   mountedRepos?: TaskRepoRecord[];
   preferredCwdScope?: string | null;
   targetNodeId?: string | null;
@@ -797,15 +801,27 @@ export function ChatComposer({
         "auto_edits";
       setPermissionMode(nextPerm);
 
-      const nextOpts: Record<string, string> = {};
-      for (const opt of matched.configOptions) {
-        if (opt.category === "model" || opt.id === "model") continue;
-        nextOpts[opt.id] =
-          (sticky?.agentId === matched.id && sticky.options[opt.id]) ||
-          matched.defaultOptions[opt.id] ||
-          opt.currentValue;
+      const reconciled = reconcileAcpConfigOptions({
+        availableOptions: matched.configOptions,
+        sources: [
+          initialAgentId === matched.id ? initialProviderOptions : null,
+          sticky?.agentId === matched.id ? sticky.options : null,
+          matched.defaultOptions,
+        ],
+        includeCurrentDefaults: true,
+      });
+      setOptionValues(reconciled.options);
+
+      // Self-heal stale/deprecated values cached in browser localStorage so they never resurface.
+      if (sticky?.agentId === matched.id) {
+        const cleanedSticky = sanitizeStoredAcpOptions(sticky.options, matched.configOptions);
+        if (cleanedSticky.changed) {
+          saveStickySelection({
+            ...sticky,
+            options: cleanedSticky.options,
+          });
+        }
       }
-      setOptionValues(nextOpts);
     } else if (initialAgentId) {
       setSelectedAgentId(initialAgentId);
       setSelectedModel(initialModel ?? "default");
@@ -820,6 +836,7 @@ export function ChatComposer({
     initialAgentId,
     initialModel,
     initialPermissionMode,
+    initialProviderOptions,
     enabledProviders,
     settings.defaultLeadAgentId,
   ]);
@@ -1051,12 +1068,11 @@ export function ChatComposer({
     setSelectedModel(profile.model || prov.defaultModel || "default");
     setReadOnlyMode(profile.readOnly);
     setPermissionMode(profile.readOnly ? "ask" : profile.permissionMode);
-    const nextOpts: Record<string, string> = {};
-    for (const opt of prov.configOptions) {
-      if (opt.category === "model" || opt.id === "model") continue;
-      nextOpts[opt.id] =
-        profile.providerOptions[opt.id] ?? prov.defaultOptions[opt.id] ?? opt.currentValue;
-    }
+    const nextOpts = reconcileAcpConfigOptions({
+      availableOptions: prov.configOptions,
+      sources: [profile.providerOptions, prov.defaultOptions],
+      includeCurrentDefaults: true,
+    }).options;
     setOptionValues(nextOpts);
     setSavePresetOpen(false);
     setPickerOpen(false);
@@ -1069,14 +1085,11 @@ export function ChatComposer({
     setReadOnlyMode(false);
     const nextPerm = agent.id === selectedAgentId ? permissionMode : agent.permissionMode;
     setPermissionMode(nextPerm);
-    const nextOpts: Record<string, string> = {};
-    for (const opt of agent.configOptions) {
-      if (opt.category === "model" || opt.id === "model") continue;
-      nextOpts[opt.id] =
-        agent.id === selectedAgentId && optionValues[opt.id]
-          ? (optionValues[opt.id] ?? opt.currentValue)
-          : (agent.defaultOptions[opt.id] ?? opt.currentValue);
-    }
+    const nextOpts = reconcileAcpConfigOptions({
+      availableOptions: agent.configOptions,
+      sources: [agent.id === selectedAgentId ? optionValues : null, agent.defaultOptions],
+      includeCurrentDefaults: true,
+    }).options;
     setOptionValues(nextOpts);
     saveStickySelection({
       agentId: agent.id,

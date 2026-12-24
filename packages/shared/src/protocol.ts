@@ -460,6 +460,8 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("error"),
     message: z.string(),
+    /** Latest session configOptions discovered before the failure (enables control-plane self-healing). */
+    configOptions: z.array(AgentConfigOptionSchema).optional(),
   }),
 ]);
 export type NormalizedRunEvent = z.infer<typeof NormalizedRunEventSchema>;
