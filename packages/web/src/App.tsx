@@ -25,6 +25,10 @@ import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import {
+  getVisibleInspectorTabs,
+  shouldCloseInspectorAfterTabClose,
+} from "./lib/inspector-tabs.js";
+import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
@@ -668,8 +672,13 @@ export function App() {
     void loadTaskTerminals(selectedTask.id);
   }, [selectedTask?.id, loadTaskTerminals]);
 
+  const visibleInspectorTabs = selectedTask
+    ? getVisibleInspectorTabs(inspectorTabs, selectedTask.id)
+    : [];
   const activeRightTab =
-    inspectorTabs.find((t) => t.id === activeInspectorTabId) ?? inspectorTabs[0] ?? null;
+    visibleInspectorTabs.find((t) => t.id === activeInspectorTabId) ??
+    visibleInspectorTabs[0] ??
+    null;
   const effectiveTerminalDock = isNarrowViewport ? "bottom" : uiPreferences.terminalDock;
   const terminalDockedRightOpen =
     effectiveTerminalDock === "right" && inspectorOpen && activeRightTab?.tool === "terminal";
@@ -748,11 +757,13 @@ export function App() {
     if (uiPreferences.terminalDock === "right") {
       setUiPreferences({ terminalDock: "bottom" });
       const termTab = inspectorTabs.find((t) => t.tool === "terminal");
-      const otherTabsCount = inspectorTabs.filter((t) => t.tool !== "terminal").length;
+      const shouldCloseDrawer = termTab
+        ? shouldCloseInspectorAfterTabClose(inspectorTabs, selectedTask?.id ?? "", termTab.id)
+        : visibleInspectorTabs.length === 0;
       if (termTab) {
         closeInspectorTab(termTab.id);
       }
-      if (otherTabsCount === 0) {
+      if (shouldCloseDrawer) {
         closeInspector();
       }
       setBottomTerminalOpen(true);

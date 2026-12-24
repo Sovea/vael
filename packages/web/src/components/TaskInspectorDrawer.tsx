@@ -17,8 +17,12 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import {
+  getVisibleInspectorTabs,
+  shouldCloseInspectorAfterTabClose,
+} from "../lib/inspector-tabs.js";
 import { getMachineBeaconState } from "../lib/machines.js";
 import {
   type InspectorPreviewPayload,
@@ -153,12 +157,29 @@ export function TaskInspectorDrawer({
   }
 
   const visibleTabs = useMemo(
-    () =>
-      inspectorTabs.filter(
-        (t) => t.tool !== "preview" || (t.preview && t.preview.taskId === task.id),
-      ),
+    () => getVisibleInspectorTabs(inspectorTabs, task.id),
     [inspectorTabs, task.id],
   );
+
+  // If switching tasks leaves the already-open side panel with no visible tabs
+  // (e.g., the previous task only had task-scoped preview tabs), collapse it
+  // instead of surfacing an empty "Side tools" placeholder.
+  const prevTaskIdRef = useRef(task.id);
+  useEffect(() => {
+    if (prevTaskIdRef.current === task.id) return;
+    prevTaskIdRef.current = task.id;
+    if (visibleTabs.length === 0) {
+      onClose();
+    }
+  }, [task.id, visibleTabs.length, onClose]);
+
+  function handleCloseTab(tabId: string) {
+    const shouldCloseDrawer = shouldCloseInspectorAfterTabClose(inspectorTabs, task.id, tabId);
+    closeInspectorTab(tabId);
+    if (shouldCloseDrawer) {
+      onClose();
+    }
+  }
 
   async function handleUnmount(mountSlug: string) {
     setUnmountingSlug(mountSlug);
@@ -280,7 +301,7 @@ export function TaskInspectorDrawer({
                       className={styles.tabCloseBtn}
                       title={`Close ${label}`}
                       aria-label={`Close ${label}`}
-                      onClick={() => closeInspectorTab(tab.id)}
+                      onClick={() => handleCloseTab(tab.id)}
                     >
                       <X size={11} />
                     </button>
@@ -318,7 +339,7 @@ export function TaskInspectorDrawer({
                     className={styles.tabCloseBtn}
                     title={`Close ${meta.label} tab`}
                     aria-label={`Close ${meta.label} tab`}
-                    onClick={() => closeInspectorTab(tab.id)}
+                    onClick={() => handleCloseTab(tab.id)}
                   >
                     <X size={11} />
                   </button>
