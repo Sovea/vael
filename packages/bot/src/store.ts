@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import type {
+  BotChatHealth,
   IntegrationCommand,
   IntegrationEvent,
   IntegrationEventPage,
@@ -84,6 +85,9 @@ export class Store {
         CREATE TABLE IF NOT EXISTS contacts (
           actor TEXT PRIMARY KEY, address TEXT NOT NULL, focus INTEGER
         );
+        CREATE TABLE IF NOT EXISTS group_health (
+          actor TEXT PRIMARY KEY, health TEXT NOT NULL, removedAt INTEGER
+        );
         CREATE TABLE IF NOT EXISTS tasks (
           number INTEGER PRIMARY KEY, actor TEXT NOT NULL, title TEXT NOT NULL,
           taskId TEXT UNIQUE, turnId TEXT, state TEXT NOT NULL
@@ -116,6 +120,41 @@ export class Store {
     }
   }
 
+  group(actor: string) {
+    const row = this.db
+      .prepare("SELECT health,removedAt FROM group_health WHERE actor=?")
+      .get(actor) as { health: string; removedAt: number | null } | undefined;
+    return row && { health: JSON.parse(row.health) as BotChatHealth, removedAt: row.removedAt };
+  }
+
+  saveGroup(actor: string, health: BotChatHealth, removedAt: number | null, retire = false) {
+    this.db.transaction(() => {
+      this.db
+        .prepare("INSERT OR REPLACE INTO group_health VALUES (?,?,?)")
+        .run(actor, JSON.stringify(health), removedAt);
+      if (!retire) return;
+      // Keep deduplication keys and task bindings. A return to the group must not release
+      // old commands, buttons, multipart replies or a result still being produced by the Hub.
+      this.db
+        .prepare("UPDATE inbox SET command=NULL,media=NULL WHERE actor=? AND command IS NOT NULL")
+        .run(actor);
+      this.db
+        .prepare("UPDATE outbox SET payload=NULL WHERE actor=? AND payload IS NOT NULL")
+        .run(actor);
+      this.db.prepare("DELETE FROM questions WHERE actor=?").run(actor);
+      this.db
+        .prepare("UPDATE tasks SET state='rejected' WHERE actor=? AND taskId IS NULL")
+        .run(actor);
+      this.db
+        .prepare("UPDATE tasks SET state='web_only' WHERE actor=? AND turnId IS NOT NULL")
+        .run(actor);
+    })();
+  }
+
+  pending(id: string) {
+    return !!this.db.prepare("SELECT 1 FROM inbox WHERE id=? AND command IS NOT NULL").get(id);
+  }
+
   get cursor() {
     return this.db.prepare("SELECT cursor FROM checkpoint").pluck().get() as number;
   }
@@ -128,6 +167,7 @@ export class Store {
 
   out(actor: string, key: string, text: string, number?: number, action?: Delivery["action"]) {
     const parts = splitText(text, this.maxTextBytes);
+    const batch = parts.length > 1 ? digest(actor, key) : undefined;
     for (const [index, part] of parts.entries()) {
       const id = digest(actor, key, String(index));
       this.db
@@ -136,7 +176,12 @@ export class Store {
           id,
           actor,
           number ?? null,
-          JSON.stringify({ id, text: part, action: parts.length === 1 ? action : undefined }),
+          JSON.stringify({
+            id,
+            batch,
+            text: part,
+            action: parts.length === 1 ? action : undefined,
+          }),
           action?.code ?? null,
         );
     }
@@ -186,6 +231,17 @@ export class Store {
       .get(now) as Outgoing | undefined;
   }
 
+  // Never send a suffix of a group reply after permanently abandoning its prefix.
+  discardDelivery(id: string, batch?: string) {
+    if (batch) {
+      this.db
+        .prepare(
+          "UPDATE outbox SET payload=NULL WHERE payload IS NOT NULL AND json_extract(payload,'$.batch')=?",
+        )
+        .run(batch);
+    } else this.db.prepare("UPDATE outbox SET payload=NULL WHERE id=?").run(id);
+  }
+
   question(actor: string, code: string) {
     const data = this.db
       .prepare("SELECT details FROM questions WHERE actor=? AND code=?")
@@ -211,6 +267,7 @@ export class Store {
   }
 
   private ask(task: Task, q: Question) {
+    if (task.state === "web_only") return;
     const perm = "permissionId" in q;
     const kind = perm ? "permission" : "decision";
     const ref = perm ? q.permissionId : q.decisionId;
@@ -289,6 +346,9 @@ export class Store {
         this.removeQuestion(actor, "decision", event.decisionId);
         return;
       default: {
+        // An abandoned request can still be admitted by the Hub after removal.
+        // Only the locally admitted, matching turn may produce an answer.
+        if (task.turnId !== event.turnId) return;
         this.db
           .prepare("DELETE FROM questions WHERE number=? AND json_extract(details,'$.turnId')=?")
           .run(task.number, event.turnId);
@@ -296,6 +356,7 @@ export class Store {
         this.db
           .prepare("UPDATE tasks SET state=?,turnId=NULL WHERE number=? AND turnId=?")
           .run(state, task.number, event.turnId);
+        if (task.state === "web_only") return;
         const answer =
           event.kind === "turn.failed"
             ? "The run failed. Open the task for details."

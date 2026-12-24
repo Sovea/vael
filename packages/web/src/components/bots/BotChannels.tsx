@@ -12,11 +12,12 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { type BotConversation, channelName, chatKey } from "../../lib/bot-conversations.js";
+import { groupGuidance } from "../../lib/bots.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bot-workspace.module.css";
 import common from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
-import { BotModal, type PairedChat, statusLabel } from "./BotElements.js";
+import { BotModal, ChatStatus, type PairedChat, statusLabel } from "./BotElements.js";
 import type { Overlay } from "./BotManagement.js";
 import { BotSignal } from "./BotSignal.js";
 
@@ -55,6 +56,7 @@ function ChannelBot({
   const openChat = (chat: PairedChat) => {
     const topicId = chat.conversationId && topics.get(chatKey(bot.id, chat.conversationId));
     if (topicId) openInbox({ topicId, detail: true });
+    else if (groupGuidance(chat.health)) options(chat);
     else setWaiting(chat);
   };
   const options = (chat: PairedChat) =>
@@ -110,11 +112,7 @@ function ChannelBot({
                 {chat.kind === "group" ? <Users size={16} /> : <UserRound size={16} />}
                 <span>{chat.name}</span>
                 <small>
-                  {chat.paused || bot.status === "paused"
-                    ? "Paused"
-                    : chat.kind === "group"
-                      ? "Your mentions only"
-                      : "Direct chat"}
+                  <ChatStatus chat={chat} paused={bot.status === "paused"} />
                 </small>
                 <ChevronRight size={15} />
               </button>

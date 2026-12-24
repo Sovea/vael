@@ -145,9 +145,29 @@ export function showConnection(bot: BotConnection) {
     );
     console.log(describePolicy(bot.policy));
     for (const chat of bot.chats) {
+      const health = chat.health;
+      const state =
+        chat.paused || bot.status === "paused"
+          ? "paused"
+          : chat.kind === "group"
+            ? (health?.state ?? "unverified")
+            : "";
+      const label = state === "absent" ? "not in group" : state.replaceAll("_", " ");
       console.log(
-        `  ${field(chat.id)}  ${field(chat.name)}  (${chat.kind}${chat.paused ? ", paused" : ""})`,
+        `  ${field(chat.id)}  ${field(chat.name)}  (${chat.kind}${label ? `, ${field(label)}` : ""})`,
       );
+      if (health?.lastConfirmedAt)
+        console.log(`    Last confirmed  ${new Date(health.lastConfirmedAt).toISOString()}`);
+      if (health?.checkIssue === "permission")
+        console.log("    Check group access and the optional qyapi_chat_manage permission.");
+      if (health?.checkIssue === "unavailable")
+        console.log("    Membership check unavailable. Try again later.");
+      if (state === "absent" || state === "awaiting_mention")
+        console.log(
+          health?.issue === "disbanded"
+            ? "    Group disbanded. Pair the new group."
+            : "    Add the bot to the original group and mention it as the paired owner.",
+        );
     }
   }
   if (bot.pending) {

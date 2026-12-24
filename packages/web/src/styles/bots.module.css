@@ -442,6 +442,38 @@ p.notice {
   background: var(--accent-interactive-soft);
   color: var(--accent-interactive);
 }
+.chatStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  vertical-align: middle;
+}
+.chatStatus[data-state="available"] {
+  color: var(--status-review);
+}
+.chatStatus:is(
+  [data-state="absent"],
+  [data-state="delivery_issue"],
+  [data-state="awaiting_mention"]
+) {
+  color: var(--status-decision);
+  font-weight: 600;
+}
+.membership {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 15px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.membership .row {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.membership .chatStatus {
+  font-weight: 650;
+  font-size: 14px;
+}
 .facts {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -456,6 +488,13 @@ p.notice {
   margin: 0;
   text-align: end;
   font-weight: 570;
+}
+.membership .facts {
+  margin-top: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.membership :where(p + p) {
+  margin-top: 6px;
 }
 :is(.review, .manage) .facts + .warning {
   margin-top: 10px;

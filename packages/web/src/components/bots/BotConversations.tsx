@@ -23,6 +23,7 @@ import {
   filterChats,
   retainTopic,
 } from "../../lib/bot-conversations.js";
+import { groupGuidance } from "../../lib/bots.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bot-workspace.module.css";
 import common from "../../styles/bots.module.css";
@@ -257,7 +258,7 @@ function ConversationDetail({
           ? "Messaging is paused. Tasks may still be running."
           : connection.status !== "online"
             ? "Connection interrupted. Check the bot settings."
-            : "";
+            : groupGuidance(paired.health);
   return (
     <>
       <div className={styles.who}>

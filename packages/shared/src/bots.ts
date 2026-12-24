@@ -29,7 +29,7 @@ export const BotActionSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("policy"), policy: BotPolicySchema }),
   z.strictObject({ action: z.enum(["pause", "resume", "refresh", "disconnect", "retry"]) }),
   z.strictObject({
-    action: z.enum(["pauseChat", "resumeChat", "unbind", "test"]),
+    action: z.enum(["pauseChat", "resumeChat", "unbind", "test", "checkChat"]),
     chatId: z.string().min(1).max(520),
   }),
   z.strictObject({ action: z.literal("credentials"), clientSecret: key }),
@@ -60,6 +60,15 @@ export interface BotConversationTurn {
   status: string;
 }
 
+// A channel can verify group membership without proving that it can send a message.
+export const BotChatHealthSchema = z.strictObject({
+  state: z.enum(["unverified", "available", "absent", "awaiting_mention", "delivery_issue"]),
+  lastConfirmedAt: z.number().int().nonnegative().max(8.64e15).optional(),
+  checkedAt: z.number().int().nonnegative().max(8.64e15).optional(),
+  checkIssue: z.enum(["permission", "unavailable"]).optional(),
+  issue: z.enum(["permission", "restricted", "unreachable", "transient", "disbanded"]).optional(),
+});
+export type BotChatHealth = z.infer<typeof BotChatHealthSchema>;
 export interface BotChat {
   conversationId?: string;
   id: string;
@@ -85,7 +94,7 @@ export interface BotConnection {
   /** Empty when the Hub has no default. Older Hubs omit this field. */
   defaultLeadAgentId?: string;
   owner?: BotOwner;
-  chats: (BotChat & { paused: boolean })[];
+  chats: (BotChat & { paused: boolean; health?: BotChatHealth })[];
   pending?: BotPairing;
   pairing?: { code: string; expiresAt: number };
 }
@@ -116,7 +125,8 @@ export interface BotWorkerConfig {
 export type BotWorkerInput =
   | { type: "register"; channel: "dingtalk"; source: string }
   | { type: "configure"; config: BotWorkerConfig }
-  | { type: "test"; requestId: string; chatId: string };
+  | { type: "test"; requestId: string; chatId: string }
+  | { type: "checkChat"; requestId: string; chatId: string };
 export const BotWorkerEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("registration"),
@@ -144,6 +154,12 @@ export const BotWorkerEventSchema = z.discriminatedUnion("type", [
       name: key,
     }),
   }),
+  z.strictObject({
+    type: z.literal("chatHealth"),
+    chatId: z.string().min(1).max(520),
+    health: BotChatHealthSchema,
+  }),
+  z.strictObject({ type: z.literal("checkChat"), requestId: key, ok: z.boolean() }),
   z.strictObject({ type: z.literal("test"), requestId: key, ok: z.boolean() }),
 ]);
 export type BotWorkerEvent = z.infer<typeof BotWorkerEventSchema>;

@@ -229,6 +229,7 @@ export function registerBotManagement(program: Command, bot: Command, print: Pri
   for (const [command, action, label] of [
     ["pause-chat", "pauseChat", "Pause a paired chat"],
     ["resume-chat", "resumeChat", "Resume a paired chat"],
+    ["check-chat", "checkChat", "Check group membership without sending a message"],
     ["test", "test", "Send a visible test message to one paired chat"],
   ] as const) {
     bot

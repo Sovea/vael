@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type BotChatHealth,
   type BotConnection,
   type BotWorkerConfig,
   type BotWorkerEvent,
@@ -8,6 +9,7 @@ import {
 import { type BotProcess, launchBot } from "./bot-process.js";
 
 export type BindEvent = Extract<BotWorkerEvent, { type: "bind" }>;
+type ChatRequest = "test" | "checkChat";
 
 /** One live Stream per connection. Durable policy and eligibility live in BotService. */
 export class BotRuntime {
@@ -16,15 +18,24 @@ export class BotRuntime {
   private process?: BotProcess;
   private failures = 0;
   private restart?: NodeJS.Timeout;
-  private testing?: { id: string; finish: (ok: boolean) => void };
+  private pending?: {
+    type: ChatRequest;
+    requestId: string;
+    chatId: string;
+    finish: (ok: boolean) => void;
+  };
   constructor(
     private readonly configure: () => BotWorkerConfig,
     private readonly bind: (ev: BindEvent) => void,
+    private readonly chatHealth: (chatId: string, health: BotChatHealth) => void,
   ) {}
 
   sync() {
     try {
       const config = this.configure();
+      const pending = this.pending;
+      if (pending && !config.active?.chats.some((chat) => chat.id === pending.chatId))
+        pending.finish(false);
       if (!this.process) {
         clearTimeout(this.restart);
         this.status = "connecting";
@@ -34,8 +45,13 @@ export class BotRuntime {
             if (this.process !== child) return;
             if (message.type === "bind") {
               if (this.status === "online") this.bind(message);
-            } else if (message.type === "test") {
-              if (message.requestId === this.testing?.id) this.testing.finish(message.ok);
+            } else if (message.type === "chatHealth") {
+              // The worker can replay persisted health before its stream is online.
+              this.chatHealth(message.chatId, message.health);
+            } else if (message.type === "test" || message.type === "checkChat") {
+              const pending = this.pending;
+              if (pending?.type === message.type && pending.requestId === message.requestId)
+                pending.finish(message.ok);
             } else if (message.type === "status") {
               this.status = message.status;
               this.issue = message.issue;
@@ -74,34 +90,37 @@ export class BotRuntime {
   }
   stop() {
     clearTimeout(this.restart);
-    this.testing?.finish(false);
+    this.pending?.finish(false);
     const child = this.process;
     this.process = undefined;
     child?.stop();
   }
 
-  test(chatId: string) {
+  request(type: ChatRequest, chatId: string) {
     const worker = this.process;
     if (!worker || this.status !== "online")
       throw new VaelError("CONFLICT", "Wait for the bot to come online.");
-    if (this.testing) throw new VaelError("CONFLICT", "A delivery test is already running.");
+    if (this.pending)
+      throw new VaelError("CONFLICT", "A delivery test or group check is already running.");
     const requestId = randomUUID();
     return new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => finish(false), 20_000);
       const finish = (ok: boolean) => {
         clearTimeout(timeout);
-        this.testing = undefined;
+        this.pending = undefined;
         if (ok) resolve();
         else
           reject(
             new VaelError(
               "CONFLICT",
-              "Delivery could not be confirmed. Check message permissions or mention the bot again.",
+              type === "checkChat"
+                ? "Could not check group availability. Try again."
+                : "Delivery could not be confirmed. Check message permissions or mention the bot again.",
             ),
           );
       };
-      this.testing = { id: requestId, finish };
-      worker.send({ type: "test", requestId, chatId });
+      this.pending = { type, requestId, chatId, finish };
+      worker.send({ type, requestId, chatId });
     });
   }
 }

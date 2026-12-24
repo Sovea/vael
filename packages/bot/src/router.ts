@@ -5,11 +5,17 @@ import type { Store, Task } from "./store.js";
 
 const usage = "Send a prompt or /new <prompt>. Use /tasks, /use #N, /status, /withdraw or /stop.";
 const unknown = "Select an available task with /use #N. See /tasks.";
+const stateLabel = (task: Task) => (task.state === "web_only" ? "running in the Hub" : task.state);
 const expired = "That action is invalid or has expired. Use /status for current choices.";
 
 /** Resolve the recipient, target and action in the same transaction as deduplication.
  * A later focus change cannot redirect an admitted message. */
-export function accept(store: Store, installation: string, message: Incoming) {
+export function accept(
+  store: Store,
+  installation: string,
+  message: Incoming,
+  onFresh?: () => void,
+) {
   const { db } = store;
   const { tenant, sender, conversation } = message.address;
   const actor = botActor(installation, tenant, sender, conversation);
@@ -18,6 +24,7 @@ export function accept(store: Store, installation: string, message: Incoming) {
     if (!db.prepare("INSERT OR IGNORE INTO inbox(id,actor) VALUES (?,?)").run(id, actor).changes)
       return;
     store.contact(actor, message.address);
+    onFresh?.();
     const reply = (text: string, number?: number) => store.out(actor, id, text, number);
     const base = { actorId: actor, requestId: id };
     const body = message.text.trim();
@@ -95,7 +102,9 @@ export function accept(store: Store, installation: string, message: Incoming) {
         .all(actor) as Task[];
       return reply(
         tasks
-          .map((t) => `${selected === t.number ? "* " : ""}#${t.number} ${t.title} · ${t.state}`)
+          .map(
+            (t) => `${selected === t.number ? "* " : ""}#${t.number} ${t.title} · ${stateLabel(t)}`,
+          )
           .join("\n") || usage,
       );
     }
@@ -134,7 +143,9 @@ export function accept(store: Store, installation: string, message: Incoming) {
       }
       const lines = store.pendingQuestions(number);
       return reply(
-        [`${prefix}${task.title} · ${task.state} · ${queued.length} waiting`, ...lines].join("\n"),
+        [`${prefix}${task.title} · ${stateLabel(task)} · ${queued.length} waiting`, ...lines].join(
+          "\n",
+        ),
         number,
       );
     }

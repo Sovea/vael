@@ -1,13 +1,20 @@
 import type { BotChat, BotOwner } from "@vael/shared";
 import { botInstallation } from "@vael/shared/bot-identity";
 import WebSocket from "ws";
-import type { Address, Delivery, Incoming, ManagedChannel } from "../channel.js";
+import {
+  type Accept,
+  type Address,
+  type Delivery,
+  GroupDeliveryError,
+  type ManagedChannel,
+} from "../channel.js";
 import { ApiError, DingTalkApi } from "./api.js";
 import {
   destination,
   GroupId,
   type GroupSession,
   handleFrame,
+  mailbox,
   type StreamOptions,
 } from "./protocol.js";
 
@@ -17,12 +24,11 @@ export class DingTalkChannel implements ManagedChannel {
   readonly capabilities: { buttons: boolean; replies: false; maxTextBytes: number };
   private readonly api: DingTalkApi;
   private readonly pendingSessions = new Map<string, GroupSession>();
-  private accept?: (message: Incoming) => void;
+  private accept?: Accept;
   private socket?: WebSocket;
   private retry?: NodeJS.Timeout;
   private stopped = false;
   private failures = 0;
-  private groupIssue?: string;
 
   constructor(private options: StreamOptions) {
     const { clientId, clientSecret, cardTemplate, onBind } = options;
@@ -53,19 +59,11 @@ export class DingTalkChannel implements ManagedChannel {
       };
     }
     this.capabilities = { buttons: Boolean(cardTemplate), replies: false, maxTextBytes: 3500 };
-    this.api = new DingTalkApi({
-      ...options,
-      onGroupDelivery: (issue) => {
-        if (this.groupIssue === issue) return;
-        this.groupIssue = issue;
-        if (this.socket?.readyState === WebSocket.OPEN) this.reportOnline();
-      },
-    });
+    this.api = new DingTalkApi(options);
   }
 
   private reportOnline() {
-    if (!this.stopped)
-      this.options.onStatus?.({ type: "status", status: "online", issue: this.groupIssue });
+    if (!this.stopped) this.options.onStatus?.({ type: "status", status: "online" });
   }
 
   get installation() {
@@ -93,6 +91,11 @@ export class DingTalkChannel implements ManagedChannel {
         groupIds.push(GroupId.parse(chat.id.slice(6)));
       else throw new Error("Invalid conversation.");
     }
+    if ("corpId" in options) {
+      for (const id of options.groupIds ?? []) {
+        if (!groupIds.includes(id)) this.api.forgetSession(id);
+      }
+    }
     this.options = { ...options, corpId: tenant, staffId: sender, groupIds, direct };
     for (const id of groupIds) {
       const key = JSON.stringify([tenant, sender, `group:${id}`]);
@@ -102,7 +105,7 @@ export class DingTalkChannel implements ManagedChannel {
     }
   }
 
-  async start(accept: (message: Incoming) => void) {
+  async start(accept: Accept) {
     const started = Boolean(this.accept);
     this.accept = accept;
     if (!started) await this.connect();
@@ -187,12 +190,61 @@ export class DingTalkChannel implements ManagedChannel {
     return !this.stopped && destination(this.options, to) !== undefined;
   }
 
-  async send(to: Address, message: Delivery) {
+  groups() {
+    const options = this.options;
+    return "corpId" in options ? (options.groupIds ?? []).map((id) => mailbox(options, id)) : [];
+  }
+
+  async checkMembership(to: Address) {
+    const target = destination(this.options, to);
+    if (this.stopped || target?.kind !== "group") throw new Error("Group unavailable.");
+    return this.api.checkMembership(target.id, () => this.allows(to));
+  }
+
+  forgetGroup(to: Address) {
+    const target = destination(this.options, to);
+    if (target?.kind === "group") {
+      this.api.forgetSession(target.id);
+      this.pendingSessions.delete(JSON.stringify([to.tenant, to.sender, to.conversation]));
+    }
+  }
+
+  async send(to: Address, message: Delivery, current?: () => boolean) {
     const target = destination(this.options, to);
     if (this.stopped || !target) throw new Error("Recipient outside this installation.");
-    const allowed = () => this.allows(to);
-    if (target.kind === "group") await this.api.sendGroup(target.id, message.text, allowed);
-    else await this.api.sendDirect(to.sender, message, allowed);
+    const allowed = () => this.allows(to) && (!current || current());
+    if (target.kind === "group") {
+      try {
+        await this.api.sendGroup(target.id, message.text, allowed);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        if (
+          error.status === 429 ||
+          error.status === 408 ||
+          error.status >= 500 ||
+          error.code === "too.many.group" ||
+          error.code === "send.too.fast"
+        )
+          throw new GroupDeliveryError("transient");
+        if (error.status === 400 && error.code === "group.disbanded")
+          throw new GroupDeliveryError("disbanded");
+        if (
+          error.status === 401 ||
+          error.status === 403 ||
+          error.code === "unauthorized" ||
+          error.code === "auth.error" ||
+          error.code === "invalidParameter.robotCode.auth"
+        )
+          throw new GroupDeliveryError("permission");
+        if (
+          error.code === "bot.forbidden.sendMessage" ||
+          error.code === "send.forbidden" ||
+          error.code === "bot.stopped"
+        )
+          throw new GroupDeliveryError("restricted");
+        throw new GroupDeliveryError("unreachable");
+      }
+    } else await this.api.sendDirect(to.sender, message, allowed);
     return {};
   }
 

@@ -1,13 +1,35 @@
 import { BRAND } from "@vael/shared";
 import { z } from "zod";
-import { type Delivery, MediaUnavailable } from "../channel.js";
+import { type Delivery, MediaUnavailable, type Membership } from "../channel.js";
 import { CARD_TOPIC, type DingTalkApp, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
 
 const base = "https://api.dingtalk.com/v1.0";
 const maxFileBytes = 25 * 1024 * 1024;
 
+// Never attach a vendor response, unrecognized code or message to an error.
+const errorCode = z.enum([
+  "unauthorized",
+  "auth.error",
+  "invalidParameter.robotCode.auth",
+  "group.disbanded",
+  "bot.forbidden.sendMessage",
+  "send.forbidden",
+  "bot.stopped",
+  "too.many.group",
+  "send.too.fast",
+  "resource.not.found",
+  "resource.unavailable",
+  "invalidParameter.robotCode.notExsit",
+  "session.notExisted",
+  "session.expired",
+  "invalid.openConversationId",
+]);
+
 export class ApiError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly code?: z.infer<typeof errorCode>,
+  ) {
     super(`DingTalk request failed (HTTP ${status})`);
   }
 }
@@ -24,8 +46,10 @@ async function post(path: string, body: unknown, token?: string) {
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new ApiError(response.status);
+    const failure = z
+      .object({ code: errorCode })
+      .safeParse(await response.json().catch(() => null));
+    throw new ApiError(response.status, failure.data?.code);
   }
   return response.json();
 }
@@ -37,9 +61,7 @@ function textPayload(robotCode: string, content: string) {
 export class DingTalkApi {
   private token?: { value: string; expires: number };
   private readonly sessions = new Map<string, { url: URL; expires: number }>();
-  constructor(
-    private readonly options: DingTalkApp & { onGroupDelivery?: (issue?: string) => void },
-  ) {}
+  constructor(private readonly options: DingTalkApp) {}
 
   async streamUrl() {
     const { clientId, clientSecret, cardTemplate } = this.options;
@@ -86,6 +108,41 @@ export class DingTalkApi {
       if (error instanceof ApiError && error.status === 401) this.token = undefined;
       throw error;
     }
+  }
+
+  async checkMembership(groupId: string, allowed: () => boolean): Promise<Membership> {
+    try {
+      const body = await this.authorized(
+        "/robot/groups/robots/query",
+        { openConversationId: groupId },
+        allowed,
+      );
+      // Only a complete, valid list can establish absence. Never match by display name.
+      const list = z
+        .object({
+          chatbotInstanceVOList: z.array(z.object({ robotCode: z.string().min(1).regex(/^\S+$/) })),
+          hasMore: z.literal(false).optional(),
+          nextToken: z.literal("").nullish(),
+          code: z.never().optional(),
+          success: z.literal(true).optional(),
+        })
+        .safeParse(body);
+      if (!list.success) return "unavailable";
+      return list.data.chatbotInstanceVOList.some((bot) => bot.robotCode === this.options.clientId)
+        ? "present"
+        : "absent";
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        (error.status === 403 || error.code === "unauthorized" || error.code === "auth.error")
+      )
+        return "permission";
+      return "unavailable";
+    }
+  }
+
+  forgetSession(groupId: string) {
+    this.sessions.delete(groupId);
   }
 
   rememberSession(groupId: string, session: GroupSession) {
@@ -139,13 +196,11 @@ export class DingTalkApi {
         allowed,
       );
       z.object({ processQueryKey: z.string().min(1) }).parse(result);
-      this.options.onGroupDelivery?.();
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         const issue =
           "DingTalk denied proactive group delivery. Check qyapi_robot_sendmsg or mention the robot again in the same group to refresh its session.";
         this.options.warn?.(issue);
-        this.options.onGroupDelivery?.(issue);
       }
       throw error;
     }

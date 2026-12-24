@@ -175,7 +175,7 @@ describe("Managed DingTalk gateway", () => {
       .spyOn(DingTalkApi.prototype, "streamUrl")
       .mockResolvedValue(new URL(`ws://127.0.0.1:${address.port}`));
     // Keep the delivery test independent of the gateway's periodic outbox flush.
-    const accepted = vi.spyOn(Gateway.prototype, "accept").mockImplementation(() => {});
+    const accepted = vi.spyOn(Gateway.prototype, "accept").mockReturnValue(true);
     const fetch = vi.fn<typeof globalThis.fetch>(async (target, init) => {
       const url = String(target);
       if (url.startsWith(active.hubUrl + INTEGRATION_API)) {
@@ -222,6 +222,20 @@ describe("Managed DingTalk gateway", () => {
       };
       await test("direct", false);
       await test(groupChat.id, true);
+      const membership = vi
+        .spyOn(DingTalkApi.prototype, "checkMembership")
+        .mockResolvedValueOnce("absent");
+      bot.receive({ type: "checkChat", requestId: "silent", chatId: groupChat.id });
+      await vi.waitFor(() =>
+        expect(events).toContainEqual({ type: "checkChat", requestId: "silent", ok: true }),
+      );
+      expect(membership).toHaveBeenCalledWith(group.conversationId, expect.any(Function));
+      expect(events).toContainEqual({
+        type: "chatHealth",
+        chatId: groupChat.id,
+        health: expect.objectContaining({ state: "absent" }),
+      });
+      await test(groupChat.id, false);
       const task = { text: { content: "/tasks" } };
       await deliver({ ...direct, ...task });
       await deliver({ ...group, ...task });

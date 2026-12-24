@@ -1,6 +1,8 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import {
   type BotAction,
+  type BotChatHealth,
+  BotChatHealthSchema,
   type BotConnect,
   type BotConnection,
   type BotConversationTurn,
@@ -55,6 +57,10 @@ function stateOf(row: typeof botConnections.$inferSelect): RecordState {
   const state: BotState = JSON.parse(row.stateJson);
   return { ...state, id: row.id, grantId: row.grantId ?? undefined };
 }
+function activeChat(record: RecordState, chatId: string) {
+  if (record.paused || !record.owner || !record.grantId) return;
+  return record.chats.find((chat) => chat.id === chatId && !chat.paused);
+}
 function rotate(session: Session) {
   const previous = session.pairing?.code;
   let code: string;
@@ -93,9 +99,11 @@ export class BotService extends ControlPlaneService {
 
   private open(record: RecordState) {
     const { id } = record;
+    this.sessions.get(id)?.runtime.stop();
     const runtime = new BotRuntime(
       () => this.configuration(id),
       (ev) => this.receive(id, ev),
+      (chatId, health) => this.cacheChatHealth(id, chatId, health),
     );
     const session: Session = { runtime, seen: new Set(), attempts: 0 };
     this.sessions.set(id, session);
@@ -142,6 +150,23 @@ export class BotService extends ControlPlaneService {
       };
     }
     return config;
+  }
+
+  private cacheChatHealth(id: string, chatId: string, health: BotChatHealth) {
+    // Only persist the normalized snapshot, never arbitrary worker diagnostics.
+    const snapshot = BotChatHealthSchema.safeParse(health);
+    if (!snapshot.success) return;
+    try {
+      this.ctx.uow.run(() => {
+        const record = this.get(id);
+        const chat = activeChat(record, chatId);
+        if (chat?.kind !== "group") return;
+        chat.health = snapshot.data;
+        this.save(record);
+      });
+    } catch {
+      this.ctx.logger.warn({ id }, "Failed to cache bot group availability");
+    }
   }
 
   private receive(id: string, event: BindEvent) {
@@ -425,14 +450,20 @@ export class BotService extends ControlPlaneService {
   }
 
   async act(id: string, input: BotAction) {
-    if (input.action === "test") {
+    if (input.action === "test" || input.action === "checkChat") {
       const record = this.get(id);
       const session = this.sessions.get(id);
-      check(
-        session && !record.paused && record.chats.some((c) => !c.paused && c.id === input.chatId),
-        "Choose an active chat.",
-      );
-      await session.runtime.test(input.chatId);
+      const chat = activeChat(record, input.chatId);
+      check(session && chat, "Choose an active chat.");
+      if (input.action === "checkChat") {
+        check(chat.kind === "group", "Choose an active group.");
+      } else {
+        check(
+          chat.health?.state !== "absent" && chat.health?.state !== "awaiting_mention",
+          "Make sure the bot is in the group and mention it again before testing delivery.",
+        );
+      }
+      await session.runtime.request(input.action, chat.id);
       return this.view(this.get(id));
     }
     return this.lock.withLock(id, async () => {

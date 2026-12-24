@@ -156,6 +156,7 @@ it("creates a headless draft with a verified grant and sends only the requested 
   expect(await run("bot", "status", draft.id)).toEqual(value);
   expect(await run("bot", "approve", draft.id, "request-1")).toEqual({ connection: paired });
   await run("bot", "pause-chat", draft.id, "group:abc=");
+  await run("bot", "check-chat", draft.id, "group:abc=");
   await run("bot", "test", draft.id, "group:abc=");
   await expect(run("bot", "disconnect", draft.id)).rejects.toThrow("--yes");
   await run("bot", "disconnect", draft.id, "--yes");
@@ -166,9 +167,25 @@ it("creates a headless draft with a verified grant and sends only the requested 
     { channel: "dingtalk", clientId: "app", reuse: "legacy", clientSecret: secret },
     { action: "approve", requestId: "request-1" },
     { action: "pauseChat", chatId: "group:abc=" },
+    { action: "checkChat", chatId: "group:abc=" },
     { action: "test", chatId: "group:abc=" },
     { action: "disconnect" },
   ]);
+});
+
+it("distinguishes cached group membership and optional access from connection status", () => {
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  showConnection({
+    ...paired,
+    chats: paired.chats.map((chat) => ({
+      ...chat,
+      health: { state: "absent", lastConfirmedAt: 1000, checkIssue: "permission" },
+    })),
+  });
+  const output = log.mock.calls.flat().join("\n");
+  expect(output).toContain("not in group");
+  expect(output).toContain("1970-01-01T00:00:01.000Z");
+  expect(output).toContain("qyapi_chat_manage");
 });
 
 it("shows stable tenant, employee and chat IDs even for untrusted screen names", () => {

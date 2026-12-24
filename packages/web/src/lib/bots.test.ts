@@ -1,7 +1,14 @@
 import type { BotConnection, BotPairing } from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import { qrGeometry } from "./bot-qr.js";
-import { approvePairing, remainingTime, replaceConnection } from "./bots.js";
+import {
+  approvePairing,
+  canTestChat,
+  chatState,
+  groupGuidance,
+  remainingTime,
+  replaceConnection,
+} from "./bots.js";
 
 const policy = { readOnly: true, initialRepos: [] };
 const pending: BotPairing = {
@@ -23,6 +30,24 @@ const draft: BotConnection = {
 };
 
 describe("bot settings", () => {
+  it("separates app status, group evidence, manual pause and test eligibility", () => {
+    const chat = { ...pending.chat, paused: false };
+    expect(chatState(chat, false)).toBe("unverified");
+    expect(chatState({ ...chat, kind: "direct" }, false)).toBe("direct");
+    expect(canTestChat(chat)).toBe(true);
+    for (const state of ["absent", "awaiting_mention", "delivery_issue", "available"] as const) {
+      const group = { ...chat, health: { state } };
+      expect(chatState(group, false)).toBe(state);
+      expect(chatState(group, true)).toBe("paused");
+      expect(canTestChat(group)).toBe(state === "available" || state === "delivery_issue");
+      expect(canTestChat({ ...group, paused: true })).toBe(false);
+    }
+    expect(groupGuidance({ state: "absent" })).toContain("same group");
+    expect(groupGuidance({ state: "awaiting_mention" })).toContain("mention");
+    expect(groupGuidance({ state: "delivery_issue", issue: "permission" })).toContain(
+      "permissions",
+    );
+  });
   it("sends an execution policy only for a new managed grant", () => {
     const edited = { readOnly: false, initialRepos: ["repo-1"] };
     const approve = { action: "approve", requestId: "req-1" };

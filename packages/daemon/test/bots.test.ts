@@ -54,6 +54,8 @@ describe("Managed bot connections", () => {
   let config: BotWorkerConfig;
   let stop: ReturnType<typeof vi.fn>;
   let delivery = true;
+  const sent: BotWorkerInput[] = [];
+  const checkGroup = { action: "checkChat", chatId: chat.id } as const;
   const launch = vi.spyOn(processApi, "launchBot");
 
   function start(endpoint = origin, enableMockAgent = true) {
@@ -66,6 +68,7 @@ describe("Managed bot connections", () => {
     root = mkdtempSync(path.join(os.tmpdir(), "managed-bots-"));
     dataDir = path.join(root, "hub");
     delivery = true;
+    sent.length = 0;
     launch.mockClear().mockImplementation((onMessage, onExit) => {
       callback = onMessage;
       exit = onExit;
@@ -73,6 +76,7 @@ describe("Managed bot connections", () => {
       return {
         stop,
         send: (input: BotWorkerInput) => {
+          sent.push(input);
           if (input.type === "configure") {
             config = input.config;
             onMessage({ type: "status", status: "online" });
@@ -544,6 +548,135 @@ describe("Managed bot connections", () => {
     expect((await view()).pending).toBeUndefined();
     expect((await view()).chats).toEqual(c.chats);
     expect(launch).toHaveBeenCalledOnce();
+  });
+
+  it("checks without posting and returns unverified health when the worker lacks permission", async () => {
+    const before = await paired();
+    sent.length = 0;
+    const response = act(checkGroup);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    const input = sent[0];
+    expect(input).toEqual({ type: "checkChat", requestId: expect.any(String), chatId: chat.id });
+    if (input?.type !== "checkChat") throw new Error("Missing group check");
+    const { requestId } = input;
+    callback({ type: "test", requestId, ok: false });
+    callback({ type: "checkChat", requestId: "unrelated", ok: false });
+    const health = { state: "unverified", checkedAt: 123, checkIssue: "permission" } as const;
+    callback({ type: "chatHealth", chatId: chat.id, health });
+    callback({ type: "checkChat", requestId, ok: true });
+    const result = await response;
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({
+      connection: { ...before, chats: [{ ...before.chats[0], health }] },
+    });
+    expect(sent).toEqual([input]);
+
+    const unsafe = { state: "available" as const, detail: connect.clientSecret };
+    callback({ type: "chatHealth", chatId: chat.id, health: unsafe });
+    const stored = JSON.stringify(cp.sqlite.prepare("SELECT * FROM bot_connections").all());
+    const listed = JSON.stringify(await list());
+    for (const secret of [connect.clientSecret, admin, config.active?.token ?? ""]) {
+      expect(stored).not.toContain(secret);
+      expect(listed).not.toContain(secret);
+    }
+    cp.stop();
+    start();
+    expect((await view()).chats[0]?.health).toEqual(health);
+    expect(config.active?.chats).toEqual([chat]);
+    callback({ type: "status", status: "connecting" });
+    const available = { state: "available", lastConfirmedAt: 456 } as const;
+    callback({ type: "chatHealth", chatId: chat.id, health: available });
+    expect((await view()).chats[0]?.health).toEqual(available);
+    expect((await view()).status).toBe("connecting");
+  });
+
+  it("blocks delivery until a fresh mention but still allows manual checks", async () => {
+    await paired();
+    const test = { action: "test", chatId: chat.id };
+    sent.length = 0;
+    for (const state of ["absent", "awaiting_mention"] as const) {
+      callback({ type: "chatHealth", chatId: chat.id, health: { state } });
+      expect((await act(test)).status).toBe(409);
+      const pending = cp.bots.act(id, checkGroup);
+      const input = sent.pop();
+      if (input?.type !== "checkChat") throw new Error("Missing group check");
+      callback({ type: "checkChat", requestId: input.requestId, ok: true });
+      expect((await pending)?.chats[0]?.health).toEqual({ state });
+      expect(sent).toEqual([]);
+    }
+    callback({ type: "chatHealth", chatId: chat.id, health: { state: "available" } });
+    expect((await act(test)).status).toBe(200);
+  });
+
+  it("restricts checks to admins and ignores reports outside the current active group", async () => {
+    const before = await paired();
+    const other = { ...chat, id: "group:other" };
+    for (const target of [dm, other]) {
+      callback({ type: "bind", owner, chat: target, messageId: target.id });
+      const requestId = (await view()).pending?.requestId;
+      expect((await act({ action: "approve", requestId })).status).toBe(200);
+    }
+    const report = { type: "chatHealth", chatId: chat.id, health: { state: "absent" } } as const;
+    expect((await request(`${BOT_API}/${id}`, checkGroup, config.active?.token)).status).toBe(401);
+    for (const chatId of [dm.id, "unknown"]) {
+      expect((await act({ ...checkGroup, chatId })).status).toBe(409);
+      callback({ ...report, chatId });
+    }
+    expect((await view()).chats[1]).not.toHaveProperty("health");
+    callback({ type: "status", status: "reconnecting" });
+    expect((await act(checkGroup)).status).toBe(409);
+    await act({ action: "pauseChat", chatId: chat.id });
+    callback(report);
+    expect((await act(checkGroup)).status).toBe(409);
+    await act({ action: "resumeChat", chatId: chat.id });
+    const stale = callback;
+    await act({ action: "pause" });
+    expect((await act(checkGroup)).status).toBe(409);
+    await act({ action: "resume" });
+    stale(report);
+    expect((await view()).chats[0]).toEqual(before.chats[0]);
+    callback(report);
+    expect((await view()).chats.map((c) => c.health)).toEqual([
+      report.health,
+      undefined,
+      undefined,
+    ]);
+    await act({ action: "unbind", chatId: chat.id });
+    callback(report);
+    expect((await act(checkGroup)).status).toBe(409);
+    expect((await view()).chats.map((c) => c.id)).toEqual([dm.id, other.id]);
+    expect(sent.every((input) => input.type === "configure")).toBe(true);
+    expect((await act({ action: "test", chatId: dm.id })).status).toBe(200);
+  });
+
+  it("cancels checks on timeout, chat pause and grant revocation and fences late replies", async () => {
+    await paired();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    function startCheck() {
+      const rejected = expect(cp.bots.act(id, checkGroup)).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      const input = sent.pop();
+      if (input?.type !== "checkChat") throw new Error("Missing group check");
+      return { requestId: input.requestId, rejected };
+    }
+    const failed = startCheck();
+    callback({ type: "checkChat", requestId: failed.requestId, ok: false });
+    await failed.rejected;
+    const timedOut = startCheck();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await timedOut.rejected;
+    const paused = startCheck();
+    callback({ type: "checkChat", requestId: timedOut.requestId, ok: true });
+    await act({ action: "pauseChat", chatId: chat.id });
+    await paused.rejected;
+    await act({ action: "resumeChat", chatId: chat.id });
+    const revoked = startCheck();
+    cp.integrations.revoke(id);
+    await revoked.rejected;
+    callback({ type: "chatHealth", chatId: chat.id, health: { state: "available" } });
+    expect((await view()).chats[0]).not.toHaveProperty("health");
+    expect((await act(checkGroup)).status).toBe(409);
   });
 
   it("keeps the database identity across a port change, resumes and stops on external revocation", async () => {

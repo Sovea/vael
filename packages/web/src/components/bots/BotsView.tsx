@@ -12,7 +12,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { botConversations } from "../../lib/bot-conversations.js";
+import { type BotConversation, botConversations } from "../../lib/bot-conversations.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import workspace from "../../styles/bot-workspace.module.css";
 import styles from "../../styles/bots.module.css";
@@ -121,6 +121,7 @@ type Bots = ReturnType<typeof useBots>;
 
 function Connection({
   bot,
+  chats,
   manager,
   onDisconnect,
   initial,
@@ -128,6 +129,7 @@ function Connection({
   initial?: Parameters<ManageConnection>[1];
   bot: BotConnection;
   manager: Bots;
+  chats: BotConversation[];
   onDisconnect: () => void;
 }) {
   const [pair, setPair] = useState(!!initial?.pair);
@@ -158,6 +160,7 @@ function Connection({
       onDisconnect();
       return;
     }
+    if (action.action === "checkChat") return;
     setOverlay(undefined);
     if (action.action === "approve" || action.action === "reject") setPair(false);
     if (action.action === "test") setNotice("DingTalk accepted the test message.");
@@ -279,6 +282,7 @@ function Connection({
           key={overlay.menu}
           bot={bot}
           overlay={overlay}
+          chats={chats}
           close={() => open()}
           busy={busy}
           problem={problem}
@@ -396,6 +400,7 @@ export function BotsView() {
                   initial={initial}
                   bot={bot}
                   manager={manager}
+                  chats={chats}
                   onDisconnect={() => select()}
                 />
               ) : (

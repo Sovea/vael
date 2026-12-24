@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type {
   BotChat,
+  BotChatHealth,
   BotOwner,
   IntegrationCommand,
   IntegrationEventPage,
@@ -17,24 +18,41 @@ export interface Address {
 export interface Incoming {
   address: Address;
   messageId: string;
+  sentAt?: number;
   text: string;
   replyTo?: string;
   media?: { reference: string; name: string };
   action?: { code: string; choice: number };
 }
+/** Returning false acknowledges a callback without refreshing its session. */
+export type Accept = (message: Incoming) => boolean | undefined;
+
 export interface Delivery {
   id: string;
   text: string;
   action?: { code: string; labels: string[] };
 }
+export type Membership = "present" | "absent" | "permission" | "unavailable";
+
+/** Safe, channel-independent reasons. Only a confirmed loss of membership stops a chat. */
+export class GroupDeliveryError extends Error {
+  constructor(readonly issue: NonNullable<BotChatHealth["issue"]>) {
+    super(`Group delivery failed (${issue}).`);
+  }
+}
+
 export interface Channel {
   readonly installation: string;
   readonly capabilities: { buttons: boolean; replies: boolean; maxTextBytes?: number };
   /** Check current access for both incoming messages and persisted work. */
   allows?(address: Address): boolean;
-  start(accept: (message: Incoming) => void): Promise<void>;
+  /** Return only currently authorized groups. A membership check must never post. */
+  groups?(): Address[];
+  checkMembership?(address: Address): Promise<Membership>;
+  forgetGroup?(address: Address): void;
+  start(accept: Accept): Promise<void>;
   stop(): void;
-  send(to: Address, message: Delivery): Promise<{ messageId?: string }>;
+  send(to: Address, message: Delivery, current?: () => boolean): Promise<{ messageId?: string }>;
   download?(reference: string): Promise<Blob>;
 }
 

@@ -5,20 +5,31 @@ import {
   Ellipsis,
   Eye,
   KeyRound,
+  MessagesSquare,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Settings2,
   Unplug,
   Users,
 } from "lucide-react";
 import { useState } from "react";
-import { pairedChatLabel } from "../../lib/bots.js";
+import type { BotConversation } from "../../lib/bot-conversations.js";
+import { canTestChat, groupGuidance, pairedChatLabel } from "../../lib/bots.js";
+import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 import { AccessEditor, AccessSummary } from "./BotAccess.js";
-import { BotModal, ChatIcon, type PairedChat, SecretField, statusLabel } from "./BotElements.js";
+import {
+  BotModal,
+  ChatIcon,
+  ChatStatus,
+  type PairedChat,
+  SecretField,
+  statusLabel,
+} from "./BotElements.js";
 
 type Menu = "settings" | "credentials" | "disconnect" | "access" | "test" | "chat" | "unbind";
 export type Overlay = { menu: Menu; chatId?: string };
@@ -74,11 +85,7 @@ export function ManageBot({
               <span>
                 {chat.name}
                 <small>
-                  {chat.paused
-                    ? "Chat paused"
-                    : chat.kind === "direct"
-                      ? "Direct chat"
-                      : "Group, your mentions only"}
+                  <ChatStatus chat={chat} paused={paused} />
                 </small>
               </span>
               <ChevronRight size={16} />
@@ -121,7 +128,7 @@ export function ManageBot({
           <button
             type="button"
             className={`${ui.btn} ${ui.btnPrimary}`}
-            disabled={busy || bot.status !== "online" || !bot.chats.some((c) => !c.paused)}
+            disabled={busy || bot.status !== "online" || !bot.chats.some(canTestChat)}
             onClick={() => open({ menu: "test" })}
           >
             <Activity size={16} />
@@ -194,8 +201,82 @@ function TestDelivery({
   );
 }
 
+function time(value?: number) {
+  if (!value) return "Never";
+  const date = new Date(value);
+  return (
+    <time dateTime={date.toISOString()}>
+      {date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}
+    </time>
+  );
+}
+
+function GroupAvailability({
+  chat,
+  bot,
+  busy,
+  onAction,
+}: {
+  chat: PairedChat;
+  bot: BotConnection;
+  busy: boolean;
+  onAction: Operate;
+}) {
+  const { health } = chat;
+  const paused = chat.paused || bot.status === "paused";
+  const guidance = groupGuidance(health);
+  return (
+    <div className={styles.membership}>
+      <div className={styles.row}>
+        <ChatStatus chat={chat} paused={paused} />
+        {!paused && bot.status === "online" && (
+          <button
+            type="button"
+            className={styles.link}
+            disabled={busy}
+            onClick={() => onAction({ action: "checkChat", chatId: chat.id })}
+          >
+            <RefreshCw size={14} />
+            {busy ? "Checking…" : "Check membership"}
+          </button>
+        )}
+      </div>
+      <div role="status" aria-live="polite">
+        {paused ? (
+          <p>Resume messaging to check this group.</p>
+        ) : (
+          <>
+            {guidance && <p>{guidance}</p>}
+            {health?.checkIssue === "permission" ? (
+              <p>
+                DingTalk denied the check. Verify the app’s group access and optional{" "}
+                <code>qyapi_chat_manage</code> permission.
+              </p>
+            ) : health?.checkIssue === "unavailable" ? (
+              <p>DingTalk could not confirm membership. Try again later.</p>
+            ) : (
+              !guidance && <p>Checking membership sends no message to the group.</p>
+            )}
+          </>
+        )}
+        <dl className={styles.facts}>
+          <dt>Last confirmed</dt>
+          <dd>{time(health?.lastConfirmedAt)}</dd>
+          {health?.checkedAt && (
+            <>
+              <dt>Last checked</dt>
+              <dd>{time(health.checkedAt)}</dd>
+            </>
+          )}
+        </dl>
+      </div>
+    </div>
+  );
+}
+
 export function ManagementDialog({
   bot,
+  chats,
   overlay,
   busy,
   problem,
@@ -205,6 +286,7 @@ export function ManagementDialog({
 }: {
   bot: BotConnection;
   overlay: Overlay;
+  chats: BotConversation[];
   busy: boolean;
   problem?: string;
   close: () => void;
@@ -213,6 +295,11 @@ export function ManagementDialog({
 }) {
   const { menu, chatId } = overlay;
   const chat = bot.chats.find((c) => c.id === chatId);
+  const openInbox = useVaelStore((s) => s.openBotInbox);
+  const topicId = chats.find(
+    ({ origin }) =>
+      origin.connectionId === bot.id && origin.conversationId === chat?.conversationId,
+  )?.topics[0]?.task.id;
   const titles: Record<Menu, string> = {
     settings: bot.label,
     access: "Execution access",
@@ -319,7 +406,7 @@ export function ManagementDialog({
       )}
       {menu === "test" && (
         <TestDelivery
-          chats={bot.status === "online" ? bot.chats.filter((c) => !c.paused) : []}
+          chats={bot.status === "online" ? bot.chats.filter(canTestChat) : []}
           busy={busy}
           start={chatId}
           onAction={onAction}
@@ -330,11 +417,14 @@ export function ManagementDialog({
       )}
       {menu === "chat" && chat && (
         <>
+          {chat.kind === "group" && (
+            <GroupAvailability chat={chat} bot={bot} busy={busy} onAction={onAction} />
+          )}
           <dl className={styles.facts}>
             <dt>Owner</dt>
             <dd>{bot.owner?.name}</dd>
             <dt>Trigger</dt>
-            <dd>{chat.kind === "group" ? "Mention the bot" : "Direct message"}</dd>
+            <dd>{chat.kind === "group" ? "Owner mentions only" : "Direct message"}</dd>
             <dt>Replies visible to</dt>
             <dd>{chat.kind === "group" ? "Entire group" : "Owner only"}</dd>
             {chat.kind === "group" && (
@@ -345,7 +435,17 @@ export function ManagementDialog({
             )}
           </dl>
           <div className={styles.menu}>
-            {!chat.paused && bot.status === "online" && (
+            {topicId && (
+              <button
+                type="button"
+                className={styles.item}
+                disabled={busy}
+                onClick={() => openInbox({ topicId, detail: true })}
+              >
+                <MessagesSquare size={16} /> View conversation
+              </button>
+            )}
+            {canTestChat(chat) && bot.status === "online" && (
               <button
                 type="button"
                 className={styles.item}

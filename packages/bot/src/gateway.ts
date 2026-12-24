@@ -1,15 +1,17 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { BOT_LEAD_SETUP, type IntegrationCommand } from "@vael/shared";
+import { BOT_LEAD_SETUP, type BotChatHealth, type IntegrationCommand } from "@vael/shared";
 import {
   type Address,
   type Channel,
   type Delivery,
   digest,
+  GroupDeliveryError,
   HubError,
   type Incoming,
   type Integration,
   MediaUnavailable,
 } from "./channel.js";
+import { GroupHealth } from "./group-health.js";
 import { accept } from "./router.js";
 import { type Pending, Store } from "./store.js";
 
@@ -18,6 +20,7 @@ export interface GatewayOptions {
   channel: Channel;
   hub: Integration;
   warn?: (message: string) => void;
+  onChatHealth?: (chatId: string, health: BotChatHealth) => void;
 }
 
 // Replies may be visible to an entire group. Never relay a raw Hub error or reason.
@@ -39,6 +42,7 @@ function startFailure(error: unknown) {
 export class Gateway {
   private readonly store: Store;
   private ticking = false;
+  readonly groups: GroupHealth;
   constructor(private readonly options: GatewayOptions) {
     this.store = new Store(
       options.database,
@@ -46,13 +50,16 @@ export class Gateway {
       options.channel.capabilities.maxTextBytes,
       options.channel,
     );
+    this.groups = new GroupHealth(options.channel, this.store, options.onChatHealth);
   }
 
   // This synchronous commit is the channel's ACK boundary.
   accept(message: Incoming) {
     const { channel } = this.options;
-    if (channel.allows && !channel.allows(message.address)) return;
-    accept(this.store, channel.installation, message);
+    if (channel.allows && !channel.allows(message.address)) return false;
+    return this.groups.receive(message, (fresh) =>
+      accept(this.store, channel.installation, message, fresh),
+    );
   }
 
   private async dispatch(item: Pending) {
@@ -69,6 +76,7 @@ export class Gateway {
     // A media transfer may yield to a management update. The Hub has not
     // received the command yet, so an owner can still withdraw it on resume.
     const paused = () => {
+      if (!store.pending(item.id)) return true;
       if (allowed()) return false;
       db.prepare("UPDATE inbox SET attempted=0 WHERE id=?").run(item.id);
       return true;
@@ -90,14 +98,14 @@ export class Gateway {
           const file = await channel.download(media.reference);
           if (paused()) return;
           command.attachmentIds = [await hub.upload(item.actor, file, media.name)];
-          db.prepare("UPDATE inbox SET command=?,media=NULL WHERE id=?").run(
-            JSON.stringify(command),
-            item.id,
-          );
+          db.prepare(
+            "UPDATE inbox SET command=?,media=NULL WHERE id=? AND command IS NOT NULL",
+          ).run(JSON.stringify(command), item.id);
           if (paused()) return;
         }
       }
       const receipt = await hub.execute(command);
+      if (!store.pending(item.id)) return;
       db.transaction(() => {
         if (command.kind === "submit") {
           store.admitted(item.actor, item.id, receipt.taskId, receipt.turnId);
@@ -112,6 +120,7 @@ export class Gateway {
       })();
     } catch (error) {
       if (error instanceof HubError && error.status === 401) throw error;
+      if (!store.pending(item.id)) return;
       // A Hub-side pause can win the race with the local access update. Keep
       // the original request ID and any earlier uncertain attempt intact.
       if (
@@ -195,15 +204,24 @@ export class Gateway {
     for (let i = 0; i < 16; i++) {
       const delivery = this.store.nextDelivery(Date.now());
       if (!delivery) break;
-      const message = JSON.parse(delivery.payload) as Delivery;
+      const { batch, ...message } = JSON.parse(delivery.payload) as Delivery & { batch?: string };
       if (!channel.capabilities.buttons) delete message.action;
+      const address = JSON.parse(delivery.address) as Address;
       try {
-        const receipt = await channel.send(JSON.parse(delivery.address) as Address, message);
+        const receipt = await this.groups.send(address, message);
         db.prepare("UPDATE outbox SET payload=NULL,receipt=? WHERE id=?").run(
           channel.capabilities.replies ? (receipt.messageId ?? null) : null,
           delivery.id,
         );
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof GroupDeliveryError &&
+          (error.issue !== "transient" || delivery.attempts >= 7)
+        ) {
+          this.store.discardDelivery(delivery.id, batch);
+          warn?.("Group delivery stopped. Check group access and review the task in the Hub.");
+          continue;
+        }
         const retryIn = 1000 * 2 ** Math.min(8, delivery.attempts);
         db.prepare("UPDATE outbox SET attempts=attempts+1,nextTry=? WHERE id=?").run(
           Date.now() + retryIn,
@@ -239,6 +257,7 @@ export class Gateway {
       while (!signal.aborted) {
         try {
           await this.tick();
+          void this.groups.probe().catch(() => warn?.("Group membership could not be recorded."));
           failures = 0;
         } catch (error) {
           if (error instanceof HubError && (error.status === 401 || error.status === 403))
@@ -255,6 +274,7 @@ export class Gateway {
   }
 
   close() {
+    this.groups.close();
     this.store.db.close();
   }
 }

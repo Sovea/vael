@@ -1,8 +1,19 @@
 import { Dialog } from "@base-ui/react/dialog";
 import type { BotChat, BotConnection } from "@vael/shared";
-import { Check, Copy, UserRound, Users, X } from "lucide-react";
+import {
+  AtSign,
+  Check,
+  CircleCheck,
+  CircleDashed,
+  Copy,
+  Pause,
+  TriangleAlert,
+  UserRound,
+  Users,
+  X,
+} from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
-import { remainingTime } from "../../lib/bots.js";
+import { chatState, remainingTime } from "../../lib/bots.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 
@@ -15,6 +26,27 @@ export const statusLabel = {
   paused: "Paused",
   error: "Needs attention",
 };
+
+const states = {
+  direct: ["Direct chat", null],
+  paused: ["Paused", Pause],
+  unverified: ["Unverified", CircleDashed],
+  available: ["Available", CircleCheck],
+  absent: ["Not in group", TriangleAlert],
+  delivery_issue: ["Delivery issue", TriangleAlert],
+  awaiting_mention: ["Waiting for a mention", AtSign],
+} as const;
+
+export function ChatStatus({ chat, paused }: { chat: PairedChat; paused: boolean }) {
+  const state = chatState(chat, paused);
+  const [label, Icon] = states[state];
+  return (
+    <span className={styles.chatStatus} data-state={state}>
+      {Icon && <Icon size={14} aria-hidden="true" />}
+      {label}
+    </span>
+  );
+}
 
 export function BotModal({
   title,

@@ -454,7 +454,10 @@ describe("DingTalk group mentions", () => {
     const accepted: Incoming[] = [];
     try {
       const connected = once(server, "connection");
-      await channel.start((msg) => accepted.push(msg));
+      await channel.start((msg) => {
+        accepted.push(msg);
+        return true;
+      });
       const [socket] = (await connected) as [WebSocket];
       const ack = once(socket, "message");
       socket.send(frame(ROBOT_TOPIC, { ...group, ...session() }));
@@ -507,6 +510,82 @@ describe("DingTalk group mentions", () => {
     });
     await expect(channel.send(to, delivery)).rejects.toThrow();
   });
+});
+
+describe("DingTalk group availability", () => {
+  const to = mailbox(groups, group.conversationId);
+  it("acknowledges discarded callbacks without refreshing the group session", () => {
+    const remember = vi.fn();
+    const accept = vi.fn(() => false);
+    const ack = handleFrame(
+      groups,
+      frame(ROBOT_TOPIC, { ...group, ...session(), createAt: "42000" }),
+      accept,
+      remember,
+    );
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ sentAt: 42000 }));
+    expect(JSON.parse(String(ack)).code).toBe(200);
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it("checks the exact robot code in a complete response without sending or using a session", async () => {
+    const fetch = mockFetch(
+      oauth,
+      { chatbotInstanceVOList: [{ robotCode: "app" }] },
+      { chatbotInstanceVOList: [{ name: "app", robotCode: "different" }] },
+      { chatbotInstanceVOList: [] },
+      { chatbotInstanceVOList: [{ name: "app" }] },
+      { chatbotInstanceVOList: [], hasMore: true },
+      { chatbotInstanceVOList: [], code: "reject" },
+      Response.json({ code: "unauthorized", message: "secret" }, { status: 400 }),
+      Response.json({ code: "reject" }, { status: 400 }),
+      Response.json({ message: "secret" }, { status: 500 }),
+    );
+    const channel = new DingTalkChannel(groups);
+    await expect(channel.checkMembership({ ...to, sender: "other" })).rejects.toThrow(
+      "unavailable",
+    );
+    await expect(channel.checkMembership(mailbox(groups))).rejects.toThrow("unavailable");
+    expect(fetch).not.toHaveBeenCalled();
+    for (const state of [
+      "present",
+      "absent",
+      "absent",
+      "unavailable",
+      "unavailable",
+      "unavailable",
+      "permission",
+      "unavailable",
+      "unavailable",
+    ])
+      await expect(channel.checkMembership(to)).resolves.toBe(state);
+    expect(fetch).toHaveBeenCalledTimes(10);
+    for (const [url, req] of fetch.mock.calls.slice(1)) {
+      expect(url).toBe("https://api.dingtalk.com/v1.0/robot/groups/robots/query");
+      expect(req?.headers).toMatchObject({ "x-acs-dingtalk-access-token": "short-lived" });
+      expect(JSON.parse(String(req?.body))).toEqual({ openConversationId: group.conversationId });
+    }
+  });
+
+  it.each([
+    [400, "group.disbanded", "disbanded"],
+    [400, "bot.forbidden.sendMessage", "restricted"],
+    [400, "bot.stopped", "restricted"],
+    [400, "invalidParameter.robotCode.notExsit", "unreachable"],
+    [400, "resource.not.found", "unreachable"],
+    [400, "send.too.fast", "transient"],
+    [403, "auth.error", "permission"],
+    [429, "secret", "transient"],
+    [500, "group.disbanded", "transient"],
+  ] as const)(
+    "classifies group send errors without forwarding the body (%s, %s)",
+    async (status, code, issue) => {
+      mockFetch(oauth, Response.json({ code, message: "secret" }, { status }));
+      const error = await new DingTalkChannel(groups).send(to, delivery).catch((e) => e);
+      expect(error).toMatchObject({ issue });
+      expect(String(error) + JSON.stringify(error)).not.toContain("secret");
+    },
+  );
 });
 
 describe("DingTalk group session lifetime", () => {

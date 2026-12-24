@@ -13,10 +13,12 @@ import {
   type Channel,
   type Delivery,
   Gateway,
+  GroupDeliveryError,
   HubError,
   hubOrigin,
   type Incoming,
   type Integration,
+  type Membership,
 } from "../src/index.js";
 
 const address = { tenant: "a", sender: "owner", conversation: "dm" };
@@ -71,6 +73,9 @@ class StubChannel implements Channel {
   installation = "test";
   capabilities = { buttons: true, replies: true };
   allows?: (address: Address) => boolean;
+  groups?: () => Address[];
+  checkMembership = vi.fn(async (_to: Address): Promise<Membership> => "present");
+  forgetGroup = vi.fn();
   deliveries: Delivery[] = [];
   start = vi.fn(async () => {});
   stop = vi.fn();
@@ -109,6 +114,218 @@ describe("Standalone gateway", () => {
     vi.useRealTimers();
     gateway.close();
     await rm(dir, { recursive: true, force: true });
+  });
+
+  const group = { ...address, conversation: "group:a" };
+  const other = { ...address, conversation: "group:b" };
+  const report = vi.fn();
+  function trackGroups() {
+    gateway.close();
+    channel.groups = () => [group, other];
+    report.mockClear();
+    gateway = new Gateway({ hub, channel, database, onChatHealth: report });
+  }
+
+  it("retires old messages and controls even after restart and a fresh owner mention", async () => {
+    trackGroups();
+    send("Keep this topic", { address: group, messageId: "first" });
+    await gateway.tick();
+    send("Old follow-up", { address: group });
+    send("/tasks", { address: group });
+    send("Still here", { address: other });
+    channel.checkMembership.mockResolvedValueOnce("absent");
+    await gateway.groups.check(group);
+    expect(channel.forgetGroup).toHaveBeenCalledWith(group);
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "absent", lastConfirmedAt: expect.any(Number) }),
+    );
+    trackGroups();
+    await gateway.groups.check(group);
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "awaiting_mention" }),
+    );
+    const test = { id: "test", text: "test" };
+    send("Retry", { address: group, messageId: "first" });
+    send("Late callback", { address: group, sentAt: 1 });
+    await expect(gateway.groups.send(group, test)).rejects.toThrow();
+    await gateway.tick();
+    expect(hub.commands.map((c) => c.kind === "submit" && c.prompt)).toEqual([
+      "Keep this topic",
+      "Still here",
+    ]);
+    expect(channel.deliveries).toEqual([]);
+
+    send("Resume", { address: group });
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "available" }),
+    );
+    hub.permissions = [{ ...hub.origin(), permissionId: "old", toolTitle: "Old", options: [] }];
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    await gateway.tick();
+    expect(hub.commands.at(-1)).toMatchObject({ taskId: "task1", prompt: "Resume" });
+    expect(channel.deliveries.map((d) => d.text)).toEqual([
+      "Queued for the next turn. Use /withdraw to remove the last follow-up.",
+    ]);
+    const current = hub.events.at(-1);
+    if (current?.kind !== "turn.started") throw new Error("Expected admission");
+    hub.events.push({
+      ...current,
+      seq: hub.events.length + 1,
+      kind: "turn.completed",
+      text: "Current result",
+    });
+    await gateway.tick();
+    expect(channel.deliveries.at(-1)?.text).toBe("Current result");
+  });
+
+  it("does not revive an attachment or late Hub receipt after removal", async () => {
+    trackGroups();
+    channel.checkMembership.mockResolvedValue("absent");
+    hub.upload.mockImplementationOnce(async () => {
+      await gateway.groups.check(group);
+      return "retired";
+    });
+    send("Old attachment", { address: group, media: { reference: "ref", name: "note.txt" } });
+    await gateway.tick();
+    expect(hub.commands).toEqual([]);
+    send("Continue", { address: group });
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    const execute = hub.execute.getMockImplementation();
+    if (!execute) throw new Error("Missing execute");
+    hub.execute.mockImplementationOnce(async (command) => {
+      const receipt = await execute(command);
+      await gateway.groups.check(group);
+      send("New", { address: group });
+      return receipt;
+    });
+    send("Gone", { address: group });
+    await gateway.tick();
+    const old = hub.events.at(-1);
+    if (old?.kind !== "turn.started") throw new Error("Expected admission");
+    hub.events.push({
+      ...old,
+      seq: hub.events.length + 1,
+      kind: "turn.completed",
+      text: "Late result",
+    });
+    await gateway.tick();
+    expect(channel.deliveries.map((d) => d.text)).toEqual(["The result"]);
+    expect(hub.commands.at(-1)).toMatchObject({ taskId: "task1", prompt: "New" });
+  });
+
+  it("discards stale checks after pause, reauthorization or a newer mention", async () => {
+    trackGroups();
+    for (const pause of [true, false]) {
+      const deferred = Promise.withResolvers<Membership>();
+      channel.checkMembership.mockReturnValueOnce(deferred.promise);
+      const check = gateway.groups.check(group);
+      if (pause) {
+        channel.groups = () => [];
+        gateway.groups.sync();
+        channel.groups = () => [group];
+        gateway.groups.sync();
+      } else send("Hello", { address: group });
+      deferred.resolve("absent");
+      expect(await check).toBe(false);
+    }
+    expect(channel.forgetGroup).not.toHaveBeenCalled();
+    await gateway.tick();
+    expect(hub.commands).toHaveLength(1);
+  });
+
+  it("keeps a permission failure local to the group and never treats it as removal", async () => {
+    trackGroups();
+    channel.checkMembership.mockResolvedValueOnce("permission");
+    channel.send.mockRejectedValueOnce(new GroupDeliveryError("permission"));
+    send("Hello", { address: group });
+    await gateway.tick();
+    hub.finish();
+    await gateway.tick();
+    send("Another task", { address: other });
+    await gateway.tick();
+    expect(report).toHaveBeenCalledWith(
+      group.conversation,
+      expect.objectContaining({
+        state: "delivery_issue",
+        issue: "permission",
+        checkIssue: "permission",
+      }),
+    );
+    expect(channel.forgetGroup).not.toHaveBeenCalled();
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(hub.commands).toHaveLength(2);
+    await gateway.groups.check(group);
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "delivery_issue" }),
+    );
+  });
+
+  it("drops all remaining parts on a permanent group delivery error", async () => {
+    Object.assign(channel.capabilities, { maxTextBytes: 4 });
+    trackGroups();
+    send("Hello", { address: group });
+    await gateway.tick();
+    channel.send.mockRejectedValueOnce(new GroupDeliveryError("restricted"));
+    hub.finish();
+    await gateway.tick();
+    await gateway.tick();
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(channel.deliveries).toHaveLength(0);
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "delivery_issue", issue: "restricted" }),
+    );
+  });
+
+  it("bounds temporary group failures and recognizes a disbanded group without querying", async () => {
+    vi.useFakeTimers();
+    trackGroups();
+    send("Hello", { address: group });
+    await gateway.tick();
+    channel.send.mockRejectedValue(new GroupDeliveryError("transient"));
+    hub.finish();
+    for (let i = 0; i < 10; i++) {
+      await gateway.tick();
+      vi.advanceTimersByTime(300_000);
+    }
+    expect(channel.send).toHaveBeenCalledTimes(8);
+    expect(channel.checkMembership).not.toHaveBeenCalled();
+    channel.send.mockRejectedValueOnce(new GroupDeliveryError("disbanded"));
+    send("/tasks", { address: group });
+    await gateway.tick();
+    expect(channel.forgetGroup).toHaveBeenCalledWith(group);
+    expect(report).toHaveBeenLastCalledWith(
+      group.conversation,
+      expect.objectContaining({ state: "absent", issue: "disbanded" }),
+    );
+    expect(channel.checkMembership).not.toHaveBeenCalled();
+  });
+
+  it("checks one quiet group at a time, backs off on denied access and keeps manual checks available", async () => {
+    vi.useFakeTimers();
+    trackGroups();
+    channel.checkMembership.mockResolvedValueOnce("permission");
+    await gateway.groups.probe();
+    expect(channel.checkMembership).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await gateway.groups.probe();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await gateway.groups.probe();
+    expect(channel.checkMembership.mock.calls).toEqual([[group], [other]]);
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    await gateway.groups.probe();
+    expect(channel.checkMembership.mock.calls).toEqual([[group], [other], [other]]);
+    await gateway.groups.check(group);
+    expect(channel.checkMembership).toHaveBeenCalledTimes(4);
+    expect(channel.send).not.toHaveBeenCalled();
   });
 
   it("delivers only the original answer for each ordinary turn, including after restart", async () => {

@@ -247,7 +247,7 @@
 .chatLink small {
   margin-left: 8px;
 }
-.chatLink :where(svg:last-child) {
+.chatLink > :where(svg:last-child) {
   margin-left: auto;
 }
 .note {
@@ -753,7 +753,7 @@
     left: -18px;
     width: 13px;
   }
-  .chatLink {
+  .branch .chatLink {
     display: grid;
     grid-template-columns: auto 1fr auto;
     gap: 2px 8px;
@@ -764,7 +764,7 @@
     font-size: 11.5px;
     grid-column: 2;
   }
-  .chatLink :where(svg:last-child) {
+  .chatLink > :where(svg:last-child) {
     grid-column: 3;
     grid-row: 1 / 3;
   }

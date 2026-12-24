@@ -32,6 +32,7 @@ const Frame = z.object({
 });
 const Robot = z.object({
   msgId: identifier,
+  createAt: z.coerce.number().int().positive().catch(0),
   senderCorpId: identifier,
   senderStaffId: identifier,
   senderNick: z.string().nullish(),
@@ -191,7 +192,11 @@ function incoming(options: StreamOptions, topic: string, data: unknown): Incomin
     return;
   }
   if (!enrolled) return;
-  const base = { address: mailbox(options, groupId), messageId: `message:${m.msgId}` };
+  const base = {
+    address: mailbox(options, groupId),
+    messageId: `message:${m.msgId}`,
+    ...(groupId && m.createAt ? { sentAt: m.createAt } : {}),
+  };
   if (!destination(options, base.address)) return;
   if (quoted) {
     // An OpenAPI processQueryKey cannot establish a reply relationship.
@@ -221,7 +226,7 @@ function incoming(options: StreamOptions, topic: string, data: unknown): Incomin
 export function handleFrame(
   options: StreamOptions,
   raw: string,
-  accept: (message: Incoming) => void,
+  accept: (message: Incoming) => unknown,
   remember?: (groupId: string, session: GroupSession) => void,
 ) {
   const result = Frame.safeParse(decode(raw));
@@ -238,10 +243,10 @@ export function handleFrame(
     const payload = decode(data);
     const message = incoming(options, topic, payload);
     if (message) {
-      accept(message);
+      const fresh = accept(message) !== false;
       // Keep the temporary capability completely outside Incoming and the durable gateway.
       const to = destination(options, message.address);
-      if (remember && to?.kind === "group") {
+      if (fresh && remember && to?.kind === "group") {
         const session = Session.safeParse(payload);
         if (session.success) remember(to.id, session.data);
       }

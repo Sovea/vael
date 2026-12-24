@@ -19,6 +19,7 @@ export class ManagedBot {
   private channel?: ManagedChannel;
   private config?: BotWorkerConfig;
   private ready?: Promise<void>;
+  private gateway?: Gateway;
   private running = false;
   private streamOnline = false;
 
@@ -26,8 +27,8 @@ export class ManagedBot {
 
   receive(input: Exclude<BotWorkerInput, { type: "register" }>) {
     if (this.controller.signal.aborted) return;
-    if (input.type === "test") {
-      void this.test(input.requestId, input.chatId);
+    if (input.type === "test" || input.type === "checkChat") {
+      void this.check(input.type, input.requestId, input.chatId);
       return;
     }
     try {
@@ -59,7 +60,10 @@ export class ManagedBot {
         throw new Error("Restart the worker to change the installation.");
       // Apply access changes immediately, even during a test or a gateway cycle.
       previous.active.chats = active.chats;
-      if (this.running) this.channel?.authorize(active.owner, active.chats);
+      if (this.running) {
+        this.channel?.authorize(active.owner, active.chats);
+        this.gateway?.groups.sync();
+      }
       return;
     }
     if (previous && !active) return;
@@ -74,7 +78,7 @@ export class ManagedBot {
     if (!active) {
       // The channel accepts pairing requests only. There is no Hub credential,
       // task store or command dispatcher until the administrator approves.
-      void this.channel.start(() => {});
+      void this.channel.start(() => false);
       return;
     }
     this.ready = this.activate(this.channel, active).catch(() => {
@@ -106,7 +110,15 @@ export class ManagedBot {
       }
       if (signal.aborted) return;
       channel.authorize(active.owner, active.chats);
-      const gateway = new Gateway({ database: active.database, channel, hub });
+      const gateway = new Gateway({
+        database: active.database,
+        channel,
+        hub,
+        onChatHealth: (chatId, health) => {
+          if (!signal.aborted) this.emit({ type: "chatHealth", chatId, health });
+        },
+      });
+      this.gateway = gateway;
       this.running = true;
       void gateway.run(signal).catch(() => {
         this.fail("The gateway lost access to the Hub. Verify the integration grant and retry.");
@@ -124,25 +136,29 @@ export class ManagedBot {
     this.emit(event);
   }
 
-  private async test(requestId: string, chatId: string) {
+  private async check(type: "test" | "checkChat", requestId: string, chatId: string) {
     let ok = false;
     try {
       await this.ready;
       const active = this.config?.active;
-      if (this.running && this.channel && active && this.streamOnline) {
+      if (this.gateway && this.channel && active && this.streamOnline) {
         const { sender, tenant } = active.owner;
         const address = { sender, tenant, conversation: chatId };
         if (!this.channel.allows(address)) throw new Error("Chat unavailable.");
-        await this.channel.send(address, {
-          id: requestId,
-          text: `${BRAND.name} is connected. This test did not start a task.`,
-        });
-        ok = true;
+        if (type === "checkChat") {
+          ok = await this.gateway.groups.check(address);
+        } else {
+          await this.gateway.groups.send(address, {
+            id: requestId,
+            text: `${BRAND.name} is connected. This test did not start a task.`,
+          });
+          ok = true;
+        }
       }
     } catch {
       // No adapter or HTTP response details cross the worker boundary.
     }
-    if (!this.controller.signal.aborted) this.emit({ type: "test", requestId, ok });
+    if (!this.controller.signal.aborted) this.emit({ type, requestId, ok });
   }
 
   private fail(issue: string) {
