@@ -182,9 +182,9 @@ export function syncBrowserAppBadge(count: number): void {
   }
 }
 
-export function syncThemeColorMeta(theme: "dark" | "light"): void {
+export function syncThemeColorMeta(theme: "dark" | "light", customColor?: string): void {
   if (typeof document === "undefined") return;
-  const color = theme === "dark" ? "#111110" : "#ffffff";
+  const color = customColor ?? (theme === "dark" ? "#0E0F14" : "#FDFDFF");
   // Browsers honor the first matching `<meta name="theme-color">`, so update/remove
   // any media-qualified static tags or place the active override first.
   const existing = Array.from(

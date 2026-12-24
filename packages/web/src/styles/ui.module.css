@@ -53,8 +53,8 @@
 
 :global([data-theme="light"]) .btnPrimary:disabled {
   opacity: 1;
-  background: #efefed;
-  color: #a3a6ae;
+  background: var(--accent-disabled-bg);
+  color: var(--accent-disabled-fg);
 }
 
 .btnDanger {

@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
   <title>Vael</title>
-  <!-- Forged Obsidian squircle -->
-  <rect x="1" y="1" width="30" height="30" rx="8" fill="#161718" />
-  <rect x="1.75" y="1.75" width="28.5" height="28.5" rx="7.25" stroke="#3F3E3A" stroke-width="1.5" />
+  <!-- Deep Ink Obsidian squircle -->
+  <rect x="1" y="1" width="30" height="30" rx="8" fill="#14151C" />
+  <rect x="1.75" y="1.75" width="28.5" height="28.5" rx="7.25" stroke="#393B4A" stroke-width="1.5" />
 
   <!-- Four minimal diagonal caliper prongs -->
   <path
     d="M6.8 6.8L9.6 9.6M25.2 6.8L22.4 9.6M6.8 25.2L9.6 22.4M25.2 25.2L22.4 22.4"
-    stroke="#8A867D"
+    stroke="#85889E"
     stroke-width="2"
     stroke-linecap="round"
   />
 
-  <!-- Forged Brass gimbal ring -->
-  <circle cx="16" cy="16" r="8.8" stroke="#E5A93C" stroke-width="2.3" />
+  <!-- Velvet Spectrum Iris Indigo gimbal ring -->
+  <circle cx="16" cy="16" r="8.8" stroke="#8287F7" stroke-width="2.3" />
 
-  <!-- Faceted Deep Moss Emerald core (two clean high-contrast facets for 16px legibility) -->
-  <polygon points="16,10.2 21.8,16 16,21.8 10.2,16" fill="#2B6B4F" />
-  <polygon points="16,10.2 16,21.8 10.2,16" fill="#68CC9B" />
+  <!-- Faceted Soft Lavender prism core -->
+  <polygon points="16,10.2 21.8,16 16,21.8 10.2,16" fill="#693FD6" />
+  <polygon points="16,10.2 16,21.8 10.2,16" fill="#C09EFF" />
 </svg>

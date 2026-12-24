@@ -1,18 +1,18 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-palette="velvet">
   <head>
     <meta charset="UTF-8" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0E0F14" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#FDFDFF" media="(prefers-color-scheme: light)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Vael" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="/manifest.webmanifest?v=4" />
-    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=3" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=4" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon-v3.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-v3.png" />
     <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/icons/apple-touch-icon-v3.png" />
@@ -29,20 +29,41 @@
           const root = document.documentElement;
           root.setAttribute("data-theme", theme);
           root.style.colorScheme = theme;
+
+          let themeColor = theme === "dark" ? "#0E0F14" : "#FDFDFF";
+          const rawBoot = window.localStorage.getItem("vael.palette.boot.v1");
+          if (rawBoot) {
+            const boot = JSON.parse(rawBoot);
+            if (boot && typeof boot.id === "string") {
+              root.setAttribute("data-palette", boot.id);
+            }
+            const vars = boot?.[theme];
+            if (vars && typeof vars === "object") {
+              for (const [k, v] of Object.entries(vars)) {
+                if (k.startsWith("--") && typeof v === "string") {
+                  root.style.setProperty(k, v);
+                }
+              }
+              if (typeof vars["--bg-canvas"] === "string") {
+                themeColor = vars["--bg-canvas"];
+              }
+            }
+          }
+
           let meta = document.querySelector('meta[name="theme-color"]:not([media])');
           if (!meta) {
             meta = document.createElement("meta");
             meta.name = "theme-color";
             document.head.appendChild(meta);
           }
-          meta.content = theme === "dark" ? "#111110" : "#ffffff";
+          meta.content = themeColor;
         } catch {}
       })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
   </head>

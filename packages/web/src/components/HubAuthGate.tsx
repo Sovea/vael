@@ -4,13 +4,16 @@ import { useEffect, useRef, useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/auth-gate.module.css";
 import ui from "../styles/ui.module.css";
-import { ThemeMenuTrigger } from "./ThemeControls.js";
+import { ThemeMenuTrigger, VaelBrandMark } from "./ThemeControls.js";
 
 export function HubAuthGate() {
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
+  const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
+  const palettePreference = useVaelStore((s) => s.palettePreference);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
   const verifyAndSaveHubToken = useVaelStore((s) => s.verifyAndSaveHubToken);
   const clearSavedHubToken = useVaelStore((s) => s.clearSavedHubToken);
 
@@ -61,19 +64,16 @@ export function HubAuthGate() {
     <div className={styles.page}>
       <header className={styles.topBar}>
         <div className={styles.brand}>
-          <img
-            src="/icons/icon.svg?v=3"
-            alt=""
-            className={styles.brandMark}
-            width={22}
-            height={22}
-          />
+          <VaelBrandMark size={22} className={styles.brandMark} />
           <span>{BRAND.name}</span>
         </div>
         <ThemeMenuTrigger
           preference={themePreference}
           systemTheme={systemTheme}
           onChange={setThemePreference}
+          palettePreference={palettePreference}
+          resolvedTheme={theme}
+          onPaletteChange={setPalettePreference}
           triggerClassName={styles.themeBtn}
           side="bottom"
           align="end"

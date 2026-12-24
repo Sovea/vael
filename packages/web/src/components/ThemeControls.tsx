@@ -1,7 +1,26 @@
 import { Menu } from "@base-ui/react/menu";
 import { Radio } from "@base-ui/react/radio";
 import { RadioGroup } from "@base-ui/react/radio-group";
-import { Monitor, Moon, Sun } from "lucide-react";
+import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { useState } from "react";
+import {
+  CURATED_PALETTE_PRESETS,
+  contrastRatio,
+  DEFAULT_CUSTOM_SEED,
+  deriveCustomPaletteColors,
+  hexToOklch,
+  isPaletteId,
+  normalizeHue,
+  PALETTE_PRESET_ORDER,
+  type PaletteChroma,
+  type PaletteHarmony,
+  type PalettePreference,
+  type PaletteTint,
+  parseCustomPaletteRecipe,
+  QUICK_HUE_ANCHORS,
+  resolvePaletteModeColors,
+  serializeCustomPaletteRecipe,
+} from "../lib/palette.js";
 import { isThemePreference, type ResolvedTheme, type ThemePreference } from "../lib/theme.js";
 import styles from "../styles/theme-controls.module.css";
 
@@ -17,67 +36,104 @@ export function themePreferenceLabel(preference: ThemePreference): string {
   return "Light";
 }
 
-function MiniaturePlate({ kind }: { kind: ThemePreference }) {
-  if (kind === "system") {
+/**
+ * Dynamic inline brand mark synchronized with `--accent-theme` and `--accent-companion`.
+ */
+export function VaelBrandMark({ size = 20, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 32 32"
+      fill="none"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="1" y="1" width="30" height="30" rx="8" fill="#14151C" />
+      <rect
+        x="1.75"
+        y="1.75"
+        width="28.5"
+        height="28.5"
+        rx="7.25"
+        stroke="#393B4A"
+        strokeWidth="1.5"
+      />
+      <path
+        d="M6.8 6.8L9.6 9.6M25.2 6.8L22.4 9.6M6.8 25.2L9.6 22.4M25.2 25.2L22.4 22.4"
+        stroke="#85889E"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+      <circle cx="16" cy="16" r="8.8" stroke="var(--accent-theme)" strokeWidth="2.3" />
+      <polygon
+        points="16,10.2 21.8,16 16,21.8 10.2,16"
+        fill="var(--accent-theme)"
+        fillOpacity="0.52"
+      />
+      <polygon points="16,10.2 16,21.8 10.2,16" fill="var(--accent-companion)" />
+    </svg>
+  );
+}
+
+function MiniaturePlate({
+  kind,
+  palettePreference,
+}: {
+  kind: ThemePreference;
+  palettePreference: PalettePreference;
+}) {
+  const dark = resolvePaletteModeColors(palettePreference, "dark");
+  const light = resolvePaletteModeColors(palettePreference, "light");
+
+  const renderHalf = (mode: "dark" | "light", compact: boolean) => {
+    const colors = mode === "dark" ? dark : light;
+    const inkPrimary = mode === "dark" ? "rgba(243, 242, 252, 0.82)" : "rgba(21, 20, 34, 0.76)";
+    const inkMuted = mode === "dark" ? "rgba(243, 242, 252, 0.22)" : "rgba(21, 20, 34, 0.18)";
+    const borderEdge = mode === "dark" ? "rgba(243, 242, 252, 0.08)" : "rgba(21, 20, 34, 0.08)";
+
     return (
-      <div className={`${styles.plate} ${styles.plateSplit}`} aria-hidden="true">
-        <div className={`${styles.plateHalf} ${styles.plateHalfDark}`}>
-          <div className={`${styles.miniRailDark} ${styles.miniRailCompact}`}>
-            <span className={styles.miniBrassDark} />
-            <span className={styles.miniRailLineDark} />
-            <span className={styles.miniRailLineDark} />
-          </div>
-          <div className={styles.miniStage}>
-            <div className={styles.miniCardDark}>
-              <span className={styles.miniBarDarkPrimary} />
-              <span className={styles.miniBarDarkMuted} />
-            </div>
-          </div>
+      <div className={styles.plateHalf} style={{ background: colors.bgCanvas }}>
+        <div
+          className={compact ? `${styles.miniRail} ${styles.miniRailCompact}` : styles.miniRail}
+          style={{ background: colors.bgRail, borderRight: `1px solid ${borderEdge}` }}
+        >
+          <span className={styles.miniLine} style={{ width: "52%", background: colors.theme }} />
+          <span className={styles.miniLine} style={{ width: "76%", background: inkMuted }} />
+          <span className={styles.miniLine} style={{ width: "60%", background: inkMuted }} />
         </div>
-        <div className={`${styles.plateHalf} ${styles.plateHalfLight}`}>
-          <div className={styles.miniStage}>
-            <div className={styles.miniCardLight}>
-              <span className={styles.miniBarLightPrimary} />
-              <span className={styles.miniBarLightMuted} />
-            </div>
-            <span className={styles.miniBrassLight} />
+        <div className={styles.miniStage}>
+          <div
+            className={styles.miniCard}
+            style={{ background: colors.bgSurface, border: `1px solid ${borderEdge}` }}
+          >
+            <span
+              className={styles.miniLine}
+              style={{ width: "58%", height: 4, background: inkPrimary }}
+            />
+            <span
+              className={styles.miniLine}
+              style={{ width: "80%", background: colors.companion, opacity: 0.78 }}
+            />
           </div>
         </div>
       </div>
     );
-  }
+  };
 
-  if (kind === "dark") {
+  if (kind === "system") {
     return (
-      <div className={`${styles.plate} ${styles.plateDark}`} aria-hidden="true">
-        <div className={styles.miniRailDark}>
-          <span className={styles.miniBrassDark} />
-          <span className={styles.miniRailLineDark} />
-          <span className={styles.miniRailLineDark} />
-        </div>
-        <div className={styles.miniStage}>
-          <div className={styles.miniCardDark}>
-            <span className={styles.miniBarDarkPrimary} />
-            <span className={styles.miniBarDarkMuted} />
-          </div>
-        </div>
+      <div className={styles.plate} aria-hidden="true">
+        {renderHalf("dark", true)}
+        <div className={styles.plateSplitDivider} />
+        {renderHalf("light", true)}
       </div>
     );
   }
 
   return (
-    <div className={`${styles.plate} ${styles.plateLight}`} aria-hidden="true">
-      <div className={styles.miniRailLight}>
-        <span className={styles.miniBrassLight} />
-        <span className={styles.miniRailLineLight} />
-        <span className={styles.miniRailLineLight} />
-      </div>
-      <div className={styles.miniStage}>
-        <div className={styles.miniCardLight}>
-          <span className={styles.miniBarLightPrimary} />
-          <span className={styles.miniBarLightMuted} />
-        </div>
-      </div>
+    <div className={styles.plate} aria-hidden="true">
+      {renderHalf(kind, false)}
     </div>
   );
 }
@@ -88,10 +144,12 @@ function MiniaturePlate({ kind }: { kind: ThemePreference }) {
 export function ThemeSpecimenPicker({
   preference,
   systemTheme,
+  palettePreference,
   onChange,
 }: {
   preference: ThemePreference;
   systemTheme: ResolvedTheme;
+  palettePreference: PalettePreference;
   onChange: (next: ThemePreference) => void;
 }) {
   const options: Array<{ value: ThemePreference; title: string; subtitle: string }> = [
@@ -103,12 +161,12 @@ export function ThemeSpecimenPicker({
     {
       value: "dark",
       title: "Dark",
-      subtitle: "Forged Obsidian",
+      subtitle: "Deep Ink",
     },
     {
       value: "light",
       title: "Light",
-      subtitle: "Studio Light",
+      subtitle: "Crisp Paper",
     },
   ];
 
@@ -127,7 +185,7 @@ export function ThemeSpecimenPicker({
         const selected = preference === opt.value;
         return (
           <Radio.Root key={opt.value} value={opt.value} className={styles.specimenCard}>
-            <MiniaturePlate kind={opt.value} />
+            <MiniaturePlate kind={opt.value} palettePreference={palettePreference} />
             <div className={styles.specimenMeta}>
               <div className={styles.specimenTitleRow}>
                 <span className={styles.specimenTitle}>
@@ -145,13 +203,359 @@ export function ThemeSpecimenPicker({
   );
 }
 
+const CHROMA_OPTIONS: ReadonlyArray<{ value: PaletteChroma; label: string }> = [
+  { value: "muted", label: "Muted" },
+  { value: "balanced", label: "Balanced" },
+  { value: "vivid", label: "Vivid" },
+];
+
+const HARMONY_OPTIONS: ReadonlyArray<{ value: PaletteHarmony; label: string }> = [
+  { value: "analogous", label: "Analogous" },
+  { value: "cool-split", label: "Split" },
+  { value: "warm-gold", label: "Warm" },
+  { value: "monochrome", label: "Mono" },
+];
+
+const TINT_OPTIONS: ReadonlyArray<{ value: PaletteTint; label: string }> = [
+  { value: "neutral", label: "Neutral" },
+  { value: "subtle", label: "Subtle" },
+  { value: "rich", label: "Rich" },
+];
+
 /**
- * Compact trigger that opens a minimal 3-option theme menu (System / Dark / Light).
+ * L2 Color Palette Picker: 5 Curated Presets + Progressive-Disclosure OKLCH Calibration Bench.
+ */
+export function PalettePicker({
+  preference,
+  resolvedTheme,
+  onChange,
+}: {
+  preference: PalettePreference;
+  resolvedTheme: ResolvedTheme;
+  onChange: (next: PalettePreference) => void;
+}) {
+  const [hexDraft, setHexDraft] = useState<string | null>(null);
+  const [inputClamped, setInputClamped] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importValue, setImportValue] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+
+  const isCustom = preference.id === "custom";
+  const customDark = deriveCustomPaletteColors(preference.custom, "dark");
+  const customLight = deriveCustomPaletteColors(preference.custom, "light");
+  const customActive = resolvedTheme === "dark" ? customDark : customLight;
+
+  const activeDark = resolvePaletteModeColors(preference, "dark");
+  const activeLight = resolvePaletteModeColors(preference, "light");
+  const darkRatio = contrastRatio(activeDark.theme, activeDark.bgCanvas);
+  const lightRatio = contrastRatio(activeLight.theme, activeLight.bgCanvas);
+
+  function selectPreset(id: PalettePreference["id"]) {
+    setHexDraft(null);
+    setInputClamped(false);
+    setImportError(null);
+    if (id === "custom" && preference.id !== "custom") {
+      const seed = CURATED_PALETTE_PRESETS[preference.id].seed;
+      onChange({ id: "custom", custom: { ...seed } });
+      return;
+    }
+    onChange({ ...preference, id });
+  }
+
+  function updateCustom(patch: Partial<PalettePreference["custom"]>, clamped = false) {
+    setInputClamped(clamped);
+    onChange({
+      id: "custom",
+      custom: { ...preference.custom, ...patch },
+    });
+  }
+
+  async function handleCopyJson() {
+    const recipe = serializeCustomPaletteRecipe(preference.custom);
+    try {
+      await navigator.clipboard.writeText(recipe);
+      setCopiedJson(true);
+      window.setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      // Clipboard unavailable in insecure context
+    }
+  }
+
+  function handleApplyImport() {
+    const result = parseCustomPaletteRecipe(importValue);
+    if (!result.ok) {
+      setImportError(result.error);
+      return;
+    }
+    setImportError(null);
+    setImportOpen(false);
+    setImportValue("");
+    setHexDraft(null);
+    setInputClamped(result.clamped);
+    onChange({ id: "custom", custom: result.seed });
+  }
+
+  return (
+    <div className={styles.paletteWrap}>
+      <RadioGroup
+        aria-label="Color palette"
+        className={styles.paletteGrid}
+        value={preference.id}
+        onValueChange={(value) => {
+          if (isPaletteId(value)) {
+            selectPreset(value);
+          }
+        }}
+      >
+        {PALETTE_PRESET_ORDER.map((id) => {
+          const preset = CURATED_PALETTE_PRESETS[id];
+          const colors = preset[resolvedTheme];
+          const active = preference.id === id;
+          return (
+            <Radio.Root key={id} value={id} className={styles.paletteTile} data-active={active}>
+              <span className={styles.paletteTileLeft}>
+                <span
+                  className={styles.prismOrb}
+                  style={{
+                    background: `linear-gradient(135deg, ${colors.theme} 0 54%, ${colors.companion} 54% 100%)`,
+                  }}
+                />
+                <span className={styles.paletteTileCopy}>
+                  <span className={styles.paletteName}>{preset.name}</span>
+                  <span className={styles.paletteSub}>{preset.subtitle}</span>
+                </span>
+              </span>
+            </Radio.Root>
+          );
+        })}
+
+        <Radio.Root value="custom" className={styles.paletteTile} data-active={isCustom}>
+          <span className={styles.paletteTileLeft}>
+            <span
+              className={styles.prismOrb}
+              style={{
+                background: `linear-gradient(135deg, ${customActive.theme} 0 54%, ${customActive.companion} 54% 100%)`,
+              }}
+            />
+            <span className={styles.paletteTileCopy}>
+              <span className={styles.paletteName}>Custom</span>
+              <span className={styles.paletteSub}>
+                OKLCH · {Math.round(preference.custom.hue)}°
+              </span>
+            </span>
+          </span>
+        </Radio.Root>
+      </RadioGroup>
+
+      {isCustom && (
+        <div className={styles.bench}>
+          <div className={styles.benchGroup}>
+            <div className={styles.benchLabelRow}>
+              <span className={styles.benchLabel}>
+                Primary hue
+                <span className={styles.hueDegree}>{Math.round(preference.custom.hue)}°</span>
+              </span>
+              <label className={styles.hexInputWrap}>
+                <span className={styles.hexChip} style={{ background: customActive.theme }} />
+                <input
+                  type="text"
+                  className={styles.hexInput}
+                  value={hexDraft ?? customActive.theme}
+                  maxLength={7}
+                  spellCheck={false}
+                  aria-label="Primary accent hex"
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setHexDraft(next);
+                    const parsed = hexToOklch(next);
+                    if (parsed) {
+                      updateCustom(
+                        { hue: normalizeHue(parsed.H) },
+                        parsed.L > 0.82 || parsed.L < 0.35,
+                      );
+                    }
+                  }}
+                  onBlur={() => setHexDraft(null)}
+                />
+              </label>
+            </div>
+
+            <div className={styles.hueSliderWrap}>
+              <div className={styles.hueTrack} />
+              <input
+                type="range"
+                className={styles.hueRange}
+                min={0}
+                max={359}
+                value={Math.round(preference.custom.hue)}
+                aria-label="Primary accent hue"
+                onChange={(e) => {
+                  setHexDraft(null);
+                  updateCustom({ hue: Number(e.target.value) }, false);
+                }}
+              />
+            </div>
+
+            <div className={styles.anchorRow}>
+              <fieldset className={styles.anchorDots} aria-label="Quick hue anchors">
+                {QUICK_HUE_ANCHORS.map((anchor) => (
+                  <button
+                    key={anchor.name}
+                    type="button"
+                    className={styles.anchorDot}
+                    title={anchor.name}
+                    aria-label={anchor.name}
+                    data-active={Math.abs(preference.custom.hue - anchor.hue) < 8}
+                    style={{ background: anchor.hex }}
+                    onClick={() => {
+                      setHexDraft(null);
+                      updateCustom({ hue: anchor.hue }, false);
+                    }}
+                  />
+                ))}
+              </fieldset>
+
+              <div className={styles.benchSegmented} style={{ width: 196 }}>
+                {CHROMA_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={styles.benchSegBtn}
+                    data-active={preference.custom.chroma === opt.value}
+                    onClick={() => updateCustom({ chroma: opt.value }, false)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className={styles.benchTwoCol}>
+            <div className={styles.benchGroup}>
+              <span className={styles.benchLabel}>Companion harmony</span>
+              <div className={styles.benchSegmented}>
+                {HARMONY_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={styles.benchSegBtn}
+                    data-active={preference.custom.harmony === opt.value}
+                    onClick={() => updateCustom({ harmony: opt.value }, false)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className={styles.benchGroup}>
+              <span className={styles.benchLabel}>Surface tint</span>
+              <div className={styles.benchSegmented}>
+                {TINT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={styles.benchSegBtn}
+                    data-active={preference.custom.tint === opt.value}
+                    onClick={() => updateCustom({ tint: opt.value }, false)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {importOpen && (
+            <div className={styles.benchGroup}>
+              <div className={styles.importRow}>
+                <input
+                  type="text"
+                  className={styles.importInput}
+                  value={importValue}
+                  onChange={(e) => {
+                    setImportValue(e.target.value);
+                    setImportError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleApplyImport();
+                  }}
+                  placeholder='{"v":1,"accent":"#8287F7","harmony":"analogous","chroma":"balanced","tint":"subtle"}'
+                  aria-label="Theme JSON recipe"
+                />
+                <button type="button" className={styles.benchActionBtn} onClick={handleApplyImport}>
+                  Apply
+                </button>
+              </div>
+              {importError && <span className={styles.importError}>{importError}</span>}
+            </div>
+          )}
+
+          <div className={styles.benchFooter}>
+            <div className={styles.contrastBadges}>
+              <span className={styles.contrastPill}>
+                Dark <span className={styles.contrastOk}>{darkRatio.toFixed(1)}:1 AA</span>
+              </span>
+              <span className={styles.contrastPill}>
+                Light <span className={styles.contrastOk}>{lightRatio.toFixed(1)}:1 AA</span>
+              </span>
+              {inputClamped && (
+                <span className={styles.clampedHint}>Auto-calibrated for contrast</span>
+              )}
+            </div>
+
+            <div className={styles.benchActions}>
+              <button
+                type="button"
+                className={styles.benchActionBtn}
+                onClick={() => void handleCopyJson()}
+              >
+                {copiedJson ? <Check size={12} /> : <Copy size={12} />}
+                {copiedJson ? "Copied" : "Copy JSON"}
+              </button>
+              <button
+                type="button"
+                className={styles.benchActionBtn}
+                onClick={() => {
+                  setImportOpen((open) => !open);
+                  setImportError(null);
+                }}
+              >
+                <Download size={12} />
+                Import
+              </button>
+              <button
+                type="button"
+                className={styles.benchActionBtn}
+                onClick={() => {
+                  setHexDraft(null);
+                  setInputClamped(false);
+                  onChange({ id: "velvet", custom: { ...DEFAULT_CUSTOM_SEED } });
+                }}
+              >
+                <RotateCcw size={12} />
+                Reset
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Compact trigger that opens a minimal appearance menu (System / Dark / Light + quick palette orbs).
  */
 export function ThemeMenuTrigger({
   preference,
   systemTheme,
   onChange,
+  palettePreference,
+  resolvedTheme,
+  onPaletteChange,
   triggerClassName,
   side = "top",
   align = "end",
@@ -161,6 +565,9 @@ export function ThemeMenuTrigger({
   preference: ThemePreference;
   systemTheme: ResolvedTheme;
   onChange: (next: ThemePreference) => void;
+  palettePreference?: PalettePreference;
+  resolvedTheme?: ResolvedTheme;
+  onPaletteChange?: (next: PalettePreference) => void;
   triggerClassName?: string;
   side?: "top" | "bottom";
   align?: "start" | "center" | "end";
@@ -172,6 +579,7 @@ export function ThemeMenuTrigger({
     preference === "system"
       ? `Appearance: System (${systemTheme === "dark" ? "Dark" : "Light"})`
       : `Appearance: ${label}`;
+  const effectiveTheme = resolvedTheme ?? (preference === "system" ? systemTheme : preference);
 
   return (
     <Menu.Root>
@@ -213,6 +621,61 @@ export function ThemeMenuTrigger({
                 </Menu.RadioItem>
               ))}
             </Menu.RadioGroup>
+
+            {palettePreference && onPaletteChange && (
+              <>
+                <div className={styles.menuDivider} />
+                <fieldset className={styles.quickSwatchRow} aria-label="Quick color palette">
+                  {PALETTE_PRESET_ORDER.map((id) => {
+                    const preset = CURATED_PALETTE_PRESETS[id];
+                    const colors = preset[effectiveTheme];
+                    const active = palettePreference.id === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={styles.quickSwatchBtn}
+                        data-active={active}
+                        title={preset.fullName}
+                        aria-label={preset.fullName}
+                        onClick={() => onPaletteChange({ ...palettePreference, id })}
+                      >
+                        <span
+                          className={styles.quickSwatchOrb}
+                          style={{
+                            background: `linear-gradient(135deg, ${colors.theme} 0 54%, ${colors.companion} 54% 100%)`,
+                          }}
+                        />
+                      </button>
+                    );
+                  })}
+                  {(() => {
+                    const customColors = deriveCustomPaletteColors(
+                      palettePreference.custom,
+                      effectiveTheme,
+                    );
+                    const active = palettePreference.id === "custom";
+                    return (
+                      <button
+                        type="button"
+                        className={styles.quickSwatchBtn}
+                        data-active={active}
+                        title={`Custom (${Math.round(palettePreference.custom.hue)}°)`}
+                        aria-label="Custom palette"
+                        onClick={() => onPaletteChange({ ...palettePreference, id: "custom" })}
+                      >
+                        <span
+                          className={styles.quickSwatchOrb}
+                          style={{
+                            background: `linear-gradient(135deg, ${customColors.theme} 0 54%, ${customColors.companion} 54% 100%)`,
+                          }}
+                        />
+                      </button>
+                    );
+                  })()}
+                </fieldset>
+              </>
+            )}
           </Menu.Popup>
         </Menu.Positioner>
       </Menu.Portal>

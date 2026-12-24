@@ -23,13 +23,14 @@ import { SplitSash } from "./components/SplitSash.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
-import { ThemeMenuTrigger } from "./components/ThemeControls.js";
+import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
   resolvePreferredNodeIdForRepos,
 } from "./lib/machines.js";
+import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.js";
 import {
   clampInspectorWidth,
   clampSidebarWidth,
@@ -162,9 +163,12 @@ export function App() {
   const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
+  const palettePreference = useVaelStore((s) => s.palettePreference);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
   const syncSystemTheme = useVaelStore((s) => s.syncSystemTheme);
   const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
+  const syncPalettePreferenceFromStorage = useVaelStore((s) => s.syncPalettePreferenceFromStorage);
   const nav = useVaelStore((s) => s.nav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
@@ -237,16 +241,19 @@ export function App() {
 
   useEffect(() => {
     applyResolvedTheme(theme);
-  }, [theme]);
+    applyPaletteToDocument(palettePreference, theme);
+  }, [theme, palettePreference]);
 
   useEffect(() => {
     const unsubSystem = subscribeSystemTheme(syncSystemTheme);
     const unsubStorage = subscribeThemeStorage(syncThemePreferenceFromStorage);
+    const unsubPalette = subscribePaletteStorage(syncPalettePreferenceFromStorage);
     return () => {
       unsubSystem();
       unsubStorage();
+      unsubPalette();
     };
-  }, [syncSystemTheme, syncThemePreferenceFromStorage]);
+  }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
 
   useEffect(() => installMobileViewportSync(), []);
 
@@ -935,13 +942,7 @@ export function App() {
           <div className={layout.railInner}>
             <div className={layout.brandRow}>
               <div className={layout.brand}>
-                <img
-                  src="/icons/icon.svg?v=3"
-                  alt=""
-                  className={layout.brandMark}
-                  width={20}
-                  height={20}
-                />
+                <VaelBrandMark size={20} className={layout.brandMark} />
                 <span>{BRAND.name}</span>
               </div>
               <div className={layout.brandActions}>
@@ -1727,6 +1728,9 @@ export function App() {
                   preference={themePreference}
                   systemTheme={systemTheme}
                   onChange={setThemePreference}
+                  palettePreference={palettePreference}
+                  resolvedTheme={theme}
+                  onPaletteChange={setPalettePreference}
                   triggerClassName={layout.footerIconBtn}
                   side="top"
                   align="end"
@@ -1915,7 +1919,7 @@ export function App() {
                   )}
                   <div className={layout.stageBootstrapCenter}>
                     <div className={layout.stageBootstrapMark}>
-                      <img src="/icons/icon.svg?v=3" alt="" width={22} height={22} />
+                      <VaelBrandMark size={22} />
                     </div>
                     <div className={layout.stageBootstrapStatus}>
                       <span className={layout.connDot} data-state={connection} />

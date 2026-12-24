@@ -797,6 +797,12 @@
 
 .vref[data-kind="skill"] {
   color: var(--ref-skill-fg);
+  background: var(--ref-file-bg);
+  padding: 0 5px;
+}
+
+.vref[data-kind="skill"] .vrefIcon {
+  color: var(--ref-skill-prefix, var(--accent-companion));
 }
 
 .vref[data-kind="skill"]:hover {
@@ -805,6 +811,12 @@
 
 .vref[data-kind="repo"] {
   color: var(--ref-repo-fg);
+  background: var(--ref-file-bg);
+  padding: 0 5px;
+}
+
+.vref[data-kind="repo"] .vrefIcon {
+  color: var(--ref-repo-prefix, var(--accent-theme));
 }
 
 .vref[data-kind="repo"]:hover {
@@ -813,6 +825,12 @@
 
 .vref[data-kind="task"] {
   color: var(--ref-task-fg);
+  background: var(--ref-file-bg);
+  padding: 0 5px;
+}
+
+.vref[data-kind="task"] .vrefIcon {
+  color: var(--ref-task-prefix, var(--accent-theme));
 }
 
 .vref[data-kind="task"]:hover {
@@ -1687,8 +1705,8 @@
 
 :global([data-theme="light"]) .sendBtn:disabled {
   opacity: 1;
-  background: #efefed;
-  color: #a3a6ae;
+  background: var(--accent-disabled-bg);
+  color: var(--accent-disabled-fg);
 }
 
 .stopBtn {
@@ -1698,11 +1716,21 @@
   gap: 6px;
   padding: 6px 12px;
   border-radius: var(--radius-sm);
-  border: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 560;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.stopBtn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--status-failed) 42%, transparent);
   background: var(--status-failed-bg);
   color: var(--status-failed);
-  font-size: 12.5px;
-  font-weight: 600;
 }
 
 .stopIconBtn {
@@ -1713,14 +1741,15 @@
   height: 30px;
   padding: 0;
   border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--status-failed) 22%, transparent);
-  background: var(--status-failed-bg);
-  color: var(--status-failed);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
   cursor: pointer;
   flex-shrink: 0;
   transition:
     background-color 110ms var(--ease-out),
-    border-color 110ms var(--ease-out);
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
 }
 
 .stopIconBtn:disabled {
@@ -1730,6 +1759,8 @@
 
 .stopIconBtn:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--status-failed) 48%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
 }
 
 .steerBtn {
@@ -1796,14 +1827,15 @@
 }
 
 .headerApproveBtn {
-  border: 1px solid color-mix(in srgb, var(--status-review) 28%, var(--border-subtle));
-  background: color-mix(in srgb, var(--status-review-bg) 70%, transparent);
-  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
 }
 
 .headerApproveBtn:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--status-review) 55%, var(--border-subtle));
-  background: var(--status-review-bg);
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
 }
 
 .headerKillBtn {
@@ -2125,18 +2157,13 @@
 }
 
 .userTurn {
-  background: var(--bg-surface);
+  background: var(--bg-user-turn);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   padding: 12px 15px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-
-:global([data-theme="light"]) .userTurn {
-  background: #f5f5f4;
-  border-color: var(--border-hairline);
 }
 
 .userTurnFooter {

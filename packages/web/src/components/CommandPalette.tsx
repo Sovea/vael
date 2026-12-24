@@ -6,6 +6,7 @@ import {
   Layers,
   Monitor,
   Moon,
+  Palette,
   PanelBottom,
   PanelLeft,
   Plus,
@@ -16,6 +17,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CURATED_PALETTE_PRESETS, PALETTE_PRESET_ORDER } from "../lib/palette.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
 import ui from "../styles/ui.module.css";
@@ -47,9 +49,12 @@ export function CommandPalette({
   onToggleTerminalDock?: () => void;
 }) {
   const tasks = useVaelStore((s) => s.tasks);
+  const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
+  const palettePreference = useVaelStore((s) => s.palettePreference);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const selectTask = useVaelStore((s) => s.selectTask);
   const openSettings = useVaelStore((s) => s.openSettings);
@@ -180,7 +185,7 @@ export function CommandPalette({
         id: "act:theme-dark",
         group: "Actions",
         title: "Theme: Dark",
-        hint: themePreference === "dark" ? "Active" : "Forged Obsidian",
+        hint: themePreference === "dark" ? "Active" : "Deep Ink",
         icon: <Moon size={14} />,
         run: () => setThemePreference("dark"),
       },
@@ -188,9 +193,48 @@ export function CommandPalette({
         id: "act:theme-light",
         group: "Actions",
         title: "Theme: Light",
-        hint: themePreference === "light" ? "Active" : "Studio Light",
+        hint: themePreference === "light" ? "Active" : "Crisp Paper",
         icon: <Sun size={14} />,
         run: () => setThemePreference("light"),
+      },
+      ...PALETTE_PRESET_ORDER.map((id) => {
+        const preset = CURATED_PALETTE_PRESETS[id];
+        const colors = preset[theme];
+        return {
+          id: `act:palette-${id}`,
+          group: "Actions" as const,
+          title: `Palette: ${preset.fullName}`,
+          hint: palettePreference.id === id ? "Active" : preset.subtitle,
+          icon: (
+            <span
+              style={{
+                width: 11,
+                height: 11,
+                borderRadius: "50%",
+                display: "inline-block",
+                background: `linear-gradient(135deg, ${colors.theme} 0 54%, ${colors.companion} 54% 100%)`,
+              }}
+            />
+          ),
+          run: () => setPalettePreference({ ...palettePreference, id }),
+        };
+      }),
+      {
+        id: "act:palette-custom",
+        group: "Actions",
+        title: "Palette: Customize colors…",
+        hint:
+          palettePreference.id === "custom"
+            ? `Active (${Math.round(palettePreference.custom.hue)}°)`
+            : "OKLCH customizer",
+        icon: <Palette size={14} />,
+        run: () => {
+          if (palettePreference.id !== "custom") {
+            const seed = CURATED_PALETTE_PRESETS[palettePreference.id].seed;
+            setPalettePreference({ id: "custom", custom: { ...seed } });
+          }
+          openSettings("general");
+        },
       },
     ];
 
@@ -228,12 +272,15 @@ export function CommandPalette({
     );
   }, [
     tasks,
+    theme,
     themePreference,
     systemTheme,
+    palettePreference,
     query,
     openNewTaskDraft,
     openSettings,
     setThemePreference,
+    setPalettePreference,
     selectTask,
     onOpenAddRepo,
     sidebarCollapsed,
