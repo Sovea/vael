@@ -4,6 +4,7 @@ import type {
   CloseTaskInput,
   CreateTaskInput,
   CreateTerminalInput,
+  DeleteTaskInput,
   DiscoveredSkill,
   LegacyDirectMount,
   ListTaskFilesInput,
@@ -20,6 +21,8 @@ import type {
   ProcessGroupRecord,
   PublishArtifactInput,
   ReadTaskFileInput,
+  ReopenTaskRestoredMount,
+  ReopenTaskSkippedMount,
   RepoRefEntry,
   RepoRefsResult,
   RepoWithLocations,
@@ -38,18 +41,25 @@ import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
   artifacts,
   attachments,
+  counselRequests,
+  decisions,
+  events,
   idempotencyKeys,
   nodeRepos,
   nodes,
   outboxCommands,
   portSlots,
   processGroups,
+  providerSessions,
   repos,
+  reviews,
+  runCheckpoints,
   runs,
   taskRepos,
+  taskRewinds,
   tasks,
 } from "../db/index.js";
-import { isTerminalRunStatus, terminalRunPatch } from "../run-lifecycle.js";
+import { isClosedTaskStatus, isTerminalRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import type { MountTaskRepoDetailedResult } from "./support.js";
 import {
@@ -443,7 +453,11 @@ export class TaskService extends ControlPlaneService {
   async mountTaskRepoDetailed(
     taskId: string,
     input: MountTaskRepoInput,
-    refs: { runId?: string | null } = {},
+    refs: {
+      runId?: string | null;
+      preferredMountMode?: MountMode;
+      existingBranchName?: string;
+    } = {},
   ): Promise<MountTaskRepoDetailedResult> {
     return this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -517,7 +531,8 @@ export class TaskService extends ControlPlaneService {
       const settings = this.services.agents.getSettings();
       const shouldFetchRemote = input.fetchRemote ?? settings.fetchRemoteOnMount;
       const requestedMode = input.mountMode;
-      const preferredMode: MountMode = requestedMode ?? settings.defaultMountMode;
+      const preferredMode: MountMode =
+        requestedMode ?? refs.preferredMountMode ?? settings.defaultMountMode;
 
       const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
         let effectiveMountMode: MountMode = preferredMode;
@@ -607,6 +622,7 @@ export class TaskService extends ControlPlaneService {
           remoteUrl: repo.remoteUrl,
           defaultBranch: repo.defaultBranch,
           baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
+          existingBranchName: effectiveMountMode === "direct" ? undefined : refs.existingBranchName,
           baseStrategy: settings.defaultBaseStrategy,
           envCopyPatterns: repo.envCopyPatterns,
           fetchRemote: shouldFetchRemote,
@@ -619,7 +635,7 @@ export class TaskService extends ControlPlaneService {
 
         const resolvedMountMode: MountMode =
           mountResult.mountMode === "direct" ? "direct" : "worktree";
-        const mountId = createPrefixedId("mnt");
+        let mountId = createPrefixedId("mnt");
         const mountedAt = Date.now();
 
         this.ctx.uow.run(() => {
@@ -651,9 +667,9 @@ export class TaskService extends ControlPlaneService {
             }
           }
 
-          // Clear any previous unmounted row for the same (task, node, slug) so re-mounting succeeds cleanly
-          this.ctx.db
-            .delete(taskRepos)
+          const existingUnmounted = this.ctx.db
+            .select({ id: taskRepos.id, repoId: taskRepos.repoId })
+            .from(taskRepos)
             .where(
               and(
                 eq(taskRepos.taskId, taskId),
@@ -662,27 +678,56 @@ export class TaskService extends ControlPlaneService {
                 eq(taskRepos.status, "unmounted"),
               ),
             )
-            .run();
+            .get();
 
-          this.ctx.db
-            .insert(taskRepos)
-            .values({
-              id: mountId,
-              taskId,
-              nodeId: targetNodeId,
-              repoId: repo.id,
-              mountSlug,
-              worktreePath: mountResult.worktreePath,
-              branchName: mountResult.branchName,
-              baseRef: mountResult.baseRef,
-              mountMode: resolvedMountMode,
-              status: "mounted",
-              discoveredInstructionsJson: JSON.stringify(mountResult.discoveredInstructions ?? []),
-              discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
-              mountedAt,
-              unmountedAt: null,
-            })
-            .run();
+          if (existingUnmounted && existingUnmounted.repoId === repo.id) {
+            // Re-activate the existing row in place so historical reviews referencing mountId stay intact.
+            mountId = existingUnmounted.id;
+            this.ctx.db
+              .update(taskRepos)
+              .set({
+                worktreePath: mountResult.worktreePath,
+                branchName: mountResult.branchName,
+                baseRef: mountResult.baseRef,
+                mountMode: resolvedMountMode,
+                status: "mounted",
+                discoveredInstructionsJson: JSON.stringify(
+                  mountResult.discoveredInstructions ?? [],
+                ),
+                discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
+                mountedAt,
+                unmountedAt: null,
+                pendingReviewRunId: null,
+              })
+              .where(eq(taskRepos.id, mountId))
+              .run();
+          } else {
+            if (existingUnmounted) {
+              this.ctx.db.delete(taskRepos).where(eq(taskRepos.id, existingUnmounted.id)).run();
+            }
+
+            this.ctx.db
+              .insert(taskRepos)
+              .values({
+                id: mountId,
+                taskId,
+                nodeId: targetNodeId,
+                repoId: repo.id,
+                mountSlug,
+                worktreePath: mountResult.worktreePath,
+                branchName: mountResult.branchName,
+                baseRef: mountResult.baseRef,
+                mountMode: resolvedMountMode,
+                status: "mounted",
+                discoveredInstructionsJson: JSON.stringify(
+                  mountResult.discoveredInstructions ?? [],
+                ),
+                discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
+                mountedAt,
+                unmountedAt: null,
+              })
+              .run();
+          }
 
           this.ctx.db.update(tasks).set({ updatedAt: mountedAt }).where(eq(tasks.id, taskId)).run();
 
@@ -1641,6 +1686,400 @@ export class TaskService extends ControlPlaneService {
         }
       }
       return this.getTask(taskId);
+    });
+  }
+
+  async reopenTask(taskId: string): Promise<{
+    task: TaskDetail;
+    restoredMounts: ReopenTaskRestoredMount[];
+    skippedMounts: ReopenTaskSkippedMount[];
+  }> {
+    return this.ctx.withTaskLock(taskId, async () => {
+      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+      if (!isClosedTaskStatus(task.status)) {
+        return {
+          task: this.getTask(taskId),
+          restoredMounts: [],
+          skippedMounts: [],
+        };
+      }
+
+      const previousStatus = task.status as "completed" | "killed";
+      const allMountRows = this.ctx.db
+        .select()
+        .from(taskRepos)
+        .where(eq(taskRepos.taskId, taskId))
+        .orderBy(asc(taskRepos.mountedAt))
+        .all();
+
+      // Only restore repositories that were unmounted as part of closing the task
+      // (skip repositories the user had manually unmounted earlier).
+      const mountsToRestore = allMountRows.filter(
+        (m) =>
+          m.status === "unmounted" &&
+          (task.closedAt === null || (m.unmountedAt !== null && m.unmountedAt >= task.closedAt)),
+      );
+
+      let primaryNodeId: string | null = null;
+      if (task.preferredNodeId && this.ctx.executors.has(task.preferredNodeId)) {
+        primaryNodeId = task.preferredNodeId;
+      } else {
+        try {
+          primaryNodeId = this.services.nodes.resolveTargetNodeId(undefined);
+        } catch {
+          primaryNodeId = null;
+        }
+      }
+
+      const now = Date.now();
+      let primaryLease: PortLease | null = null;
+
+      this.ctx.uow.run(() => {
+        // Cancel any pending delayed cleanup commands so an offline node cannot wipe the reopened task.
+        this.ctx.db
+          .delete(outboxCommands)
+          .where(
+            and(
+              eq(outboxCommands.taskId, taskId),
+              eq(outboxCommands.commandType, "cleanup_task"),
+              ne(outboxCommands.status, "acked"),
+            ),
+          )
+          .run();
+
+        this.ctx.transitionTaskInTx(taskId, "active", { closedAt: null, updatedAt: now });
+
+        if (primaryNodeId) {
+          primaryLease = this.ensurePortLeaseInTx(primaryNodeId, taskId, now);
+        }
+
+        this.ctx.insertEventInTx({
+          taskId,
+          nodeId: primaryNodeId,
+          type: "task.reopened",
+          payload: {
+            taskId,
+            previousStatus,
+          },
+          now,
+        });
+      });
+
+      if (primaryNodeId && primaryLease) {
+        const lease: PortLease = primaryLease;
+        const primaryExec = this.ctx.executors.get(primaryNodeId);
+        if (primaryExec) {
+          await primaryExec
+            .ensureTaskWorkspace({
+              taskId,
+              specMd: task.specMd,
+              portSlot: {
+                slotId: lease.slotId,
+                portBase: lease.portBase,
+                portEnd: lease.portEnd,
+              },
+            })
+            .catch((err) => {
+              this.ctx.logger.warn(
+                { err, taskId, primaryNodeId },
+                "Failed to recreate workspace on reopen",
+              );
+            });
+        }
+      }
+
+      const restoredMounts: ReopenTaskRestoredMount[] = [];
+      const skippedMounts: ReopenTaskSkippedMount[] = [];
+
+      for (const m of mountsToRestore) {
+        const mountMode: MountMode = m.mountMode === "direct" ? "direct" : "worktree";
+        const repoRow = this.ctx.db
+          .select({ id: repos.id })
+          .from(repos)
+          .where(eq(repos.id, m.repoId))
+          .get();
+        if (!repoRow) {
+          skippedMounts.push({
+            mountSlug: m.mountSlug,
+            repoId: m.repoId,
+            mountMode,
+            branchName: m.branchName,
+            reason: "repo_removed",
+            message: `Repository '${m.mountSlug}' is no longer registered.`,
+          });
+          continue;
+        }
+
+        if (!this.ctx.executors.has(m.nodeId)) {
+          skippedMounts.push({
+            mountSlug: m.mountSlug,
+            repoId: m.repoId,
+            mountMode,
+            branchName: m.branchName,
+            reason: "node_offline",
+            message: `Machine '${m.nodeId}' is offline.`,
+          });
+          continue;
+        }
+
+        if (mountMode === "direct") {
+          try {
+            const detailed = await this.mountTaskRepoDetailed(
+              taskId,
+              {
+                repoRef: m.repoId,
+                nodeId: m.nodeId,
+                mountSlug: m.mountSlug,
+                fetchRemote: false,
+              },
+              { preferredMountMode: "direct" },
+            );
+            restoredMounts.push({
+              mountSlug: detailed.mount.mountSlug,
+              repoId: detailed.mount.repoId,
+              mountMode: detailed.mount.mountMode,
+              branchName: detailed.mount.branchName,
+              fallbackReason: detailed.mountModeFallbackReason ?? null,
+            });
+          } catch (err) {
+            skippedMounts.push({
+              mountSlug: m.mountSlug,
+              repoId: m.repoId,
+              mountMode,
+              branchName: m.branchName,
+              reason: "mount_failed",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+          continue;
+        }
+
+        if (previousStatus === "killed") {
+          skippedMounts.push({
+            mountSlug: m.mountSlug,
+            repoId: m.repoId,
+            mountMode,
+            branchName: m.branchName,
+            reason: "branch_discarded",
+            message: `Temporary branch '${m.branchName}' was discarded when the task was closed.`,
+          });
+          continue;
+        }
+
+        try {
+          const detailed = await this.mountTaskRepoDetailed(
+            taskId,
+            {
+              repoRef: m.repoId,
+              nodeId: m.nodeId,
+              mountSlug: m.mountSlug,
+              mountMode: "worktree",
+              baseRef: m.baseRef,
+              fetchRemote: false,
+            },
+            { existingBranchName: m.branchName },
+          );
+          restoredMounts.push({
+            mountSlug: detailed.mount.mountSlug,
+            repoId: detailed.mount.repoId,
+            mountMode: detailed.mount.mountMode,
+            branchName: detailed.mount.branchName,
+            fallbackReason: null,
+          });
+        } catch (err) {
+          const isMissing = err instanceof VaelError && err.code === "NOT_FOUND";
+          skippedMounts.push({
+            mountSlug: m.mountSlug,
+            repoId: m.repoId,
+            mountMode,
+            branchName: m.branchName,
+            reason: isMissing ? "branch_missing" : "mount_failed",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      return {
+        task: this.getTask(taskId),
+        restoredMounts,
+        skippedMounts,
+      };
+    });
+  }
+
+  async deleteTask(
+    taskId: string,
+    input: DeleteTaskInput = { deleteBranches: true, force: true },
+  ): Promise<{ deleted: true; taskId: string }> {
+    return this.ctx.withTaskLock(taskId, async () => {
+      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+
+      // Cancel any in-flight runs first
+      const liveRuns = this.ctx.db
+        .select()
+        .from(runs)
+        .where(
+          and(
+            eq(runs.taskId, taskId),
+            inArray(runs.status, [
+              "queued",
+              "starting",
+              "running",
+              "waiting_decision",
+              "waiting_children",
+            ]),
+          ),
+        )
+        .all();
+      for (const r of liveRuns) {
+        this.services.runs.clearPendingPermissionsForRun(r.id);
+        this.services.runs.revokeTokensForRun(r.id);
+        const exec = this.ctx.executors.get(r.nodeId);
+        if (exec) {
+          await exec.cancelRun(r.id).catch(() => {});
+        }
+        this.services.runs.releaseRunResources(r);
+      }
+
+      // Close terminals on every executor
+      for (const executor of this.ctx.executors.values()) {
+        await executor.closeTaskTerminals?.(taskId).catch(() => {});
+      }
+      for (const [sid, route] of this.terminalSessionRoutes.entries()) {
+        if (route.taskId === taskId) {
+          this.terminalSessionRoutes.delete(sid);
+        }
+      }
+
+      const activeMounts = this.ctx.db
+        .select()
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .all();
+      const allMounts = this.ctx.db
+        .select()
+        .from(taskRepos)
+        .where(eq(taskRepos.taskId, taskId))
+        .all();
+      const leases = this.ctx.db.select().from(portSlots).where(eq(portSlots.taskId, taskId)).all();
+      const pgs = this.ctx.db
+        .select()
+        .from(processGroups)
+        .where(and(eq(processGroups.taskId, taskId), eq(processGroups.alive, 1)))
+        .all();
+
+      // Best-effort prune hidden checkpoint refs before removing worktrees
+      const pruneByNode = new Map<string, string[]>();
+      for (const m of activeMounts) {
+        const list = pruneByNode.get(m.nodeId) ?? [];
+        list.push(m.worktreePath);
+        pruneByNode.set(m.nodeId, list);
+      }
+      for (const [nodeId, worktreePaths] of pruneByNode.entries()) {
+        const execForPrune = this.ctx.executors.get(nodeId);
+        if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
+          await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
+        }
+      }
+
+      const cleanupNodeIds = new Set<string>();
+      for (const m of allMounts) cleanupNodeIds.add(m.nodeId);
+      for (const l of leases) cleanupNodeIds.add(l.nodeId);
+      for (const p of pgs) cleanupNodeIds.add(p.nodeId);
+      if (task.preferredNodeId) cleanupNodeIds.add(task.preferredNodeId);
+      if (this.ctx.executors.has(this.ctx.localNodeId)) cleanupNodeIds.add(this.ctx.localNodeId);
+
+      const offlineCleanups: Array<{ nodeId: string; payload: NodeCleanupTaskRequest }> = [];
+      for (const nodeId of cleanupNodeIds) {
+        const nodeMounts = activeMounts
+          .filter((m) => m.nodeId === nodeId)
+          .map((m) => ({
+            repoId: m.repoId,
+            sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
+            worktreePath: m.worktreePath,
+            branchName: m.branchName,
+            mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
+          }));
+        const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
+        const payload: NodeCleanupTaskRequest = {
+          taskId,
+          mode: "killed",
+          force: input.force,
+          deleteBranches: input.deleteBranches,
+          removeTaskDir: true,
+          mounts: nodeMounts,
+          pgids: nodePgids,
+        };
+        const exec = this.ctx.executors.get(nodeId);
+        if (exec) {
+          await exec.cleanupTask(payload).catch((err) => {
+            this.ctx.logger.warn(
+              { err, taskId, nodeId },
+              "Failed to clean up task directory during delete",
+            );
+          });
+        } else if (nodeMounts.length > 0 || nodePgids.length > 0) {
+          offlineCleanups.push({ nodeId, payload });
+        }
+      }
+
+      const attachmentPaths = this.ctx.db
+        .select({ storageRelPath: attachments.storageRelPath })
+        .from(attachments)
+        .where(eq(attachments.taskId, taskId))
+        .all()
+        .map((row) => row.storageRelPath);
+
+      const now = Date.now();
+      this.ctx.uow.run((tx) => {
+        // Explicitly clear child tables referencing runs/tasks in FK-safe order.
+        this.ctx.db.delete(decisions).where(eq(decisions.taskId, taskId)).run();
+        this.ctx.db.delete(artifacts).where(eq(artifacts.taskId, taskId)).run();
+        this.ctx.db.delete(processGroups).where(eq(processGroups.taskId, taskId)).run();
+        this.ctx.db.delete(reviews).where(eq(reviews.taskId, taskId)).run();
+        this.ctx.db.delete(counselRequests).where(eq(counselRequests.taskId, taskId)).run();
+        this.ctx.db.delete(runCheckpoints).where(eq(runCheckpoints.taskId, taskId)).run();
+        this.ctx.db.delete(taskRewinds).where(eq(taskRewinds.taskId, taskId)).run();
+        this.ctx.db.delete(attachments).where(eq(attachments.taskId, taskId)).run();
+        this.ctx.db.delete(outboxCommands).where(eq(outboxCommands.taskId, taskId)).run();
+        this.ctx.db.delete(providerSessions).where(eq(providerSessions.taskId, taskId)).run();
+        this.ctx.db.delete(runs).where(eq(runs.taskId, taskId)).run();
+        this.ctx.db.delete(taskRepos).where(eq(taskRepos.taskId, taskId)).run();
+        this.ctx.db
+          .update(portSlots)
+          .set({ taskId: null, leasedAt: null })
+          .where(eq(portSlots.taskId, taskId))
+          .run();
+        this.ctx.db.delete(events).where(eq(events.taskId, taskId)).run();
+        this.ctx.db.delete(tasks).where(eq(tasks.id, taskId)).run();
+
+        for (const item of offlineCleanups) {
+          tx.enqueue({
+            nodeId: item.nodeId,
+            taskId: null,
+            commandType: "cleanup_task",
+            payload: item.payload,
+            now,
+          });
+        }
+
+        this.ctx.insertEventInTx({
+          taskId: null,
+          type: "task.deleted",
+          payload: { taskId },
+          now,
+        });
+      });
+
+      await this.services.attachments.deleteUnreferencedStoragePaths(attachmentPaths);
+
+      return { deleted: true, taskId };
     });
   }
 

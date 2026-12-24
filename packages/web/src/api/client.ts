@@ -35,6 +35,8 @@ import type {
   PushSubscriptionSummary,
   PushTestResult,
   RelayAuthCallbackResult,
+  ReopenTaskRestoredMount,
+  ReopenTaskSkippedMount,
   RepoEdgeRecord,
   RepoRefsResult,
   RepoWithLocations,
@@ -954,6 +956,18 @@ export const vaelApi = {
       deleteBranches,
       force,
     }),
+  reopenTask: (taskId: string) =>
+    apiFetch<{
+      task: TaskDetail;
+      restoredMounts: ReopenTaskRestoredMount[];
+      skippedMounts: ReopenTaskSkippedMount[];
+    }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/reopen`, {}),
+  deleteTask: (taskId: string, input?: { deleteBranches?: boolean; force?: boolean }) =>
+    apiFetch<{ deleted: true; taskId: string }>(
+      "DELETE",
+      `/api/tasks/${encodeURIComponent(taskId)}`,
+      input ?? { deleteBranches: true, force: true },
+    ),
 
   getRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("GET", `/api/runs/${encodeURIComponent(runId)}`),
