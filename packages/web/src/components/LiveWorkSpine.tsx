@@ -200,7 +200,7 @@ function SettledToolRow({
               onClick={() => onOpenFile({ path: filePath })}
             >
               <FileCode2 size={10} style={{ flexShrink: 0 }} />
-              <span>{desc.target}</span>
+              <span className={styles.chipText}>{desc.target}</span>
             </button>
           ) : desc.target ? (
             hasDetails ? (
@@ -384,11 +384,14 @@ export interface LiveWorkSpineProps {
   run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
     id?: string;
     interruptedReason?: string | null;
+    errorMessage?: string | null;
   };
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
   renderMountEvent: (event: VaelEvent) => ReactNode;
   delegatedChildren?: ReactNode;
+  stoppedActions?: ReactNode;
+  suppressStoppedNote?: boolean;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
   hasPendingDecision?: boolean;
@@ -415,6 +418,8 @@ export function LiveWorkSpine({
   runMountEvents,
   renderMountEvent,
   delegatedChildren,
+  stoppedActions,
+  suppressStoppedNote = false,
   activeSubagentCount = 0,
   hasPendingPermission = false,
   hasPendingDecision = false,
@@ -553,7 +558,12 @@ export function LiveWorkSpine({
       processEntryCount: allProcessEntries.length,
       mountEventCount: runMountEvents.length,
       inheritedExpandIntent: expandedGroupKeys.size > 0,
+      isStopped: live.isStopped,
     });
+
+  const showStoppedReceipt = live.isStopped && !suppressStoppedNote;
+  const showStoppedInlineOnReceipt = showStoppedReceipt && hasProcessHistory && !finalText;
+  const showStoppedAfterReply = showStoppedReceipt && (!hasProcessHistory || Boolean(finalText));
 
   const renderEntry = (entry: LedgerStepEntry) => {
     if (entry.kind === "tool") {
@@ -601,7 +611,8 @@ export function LiveWorkSpine({
     !hasProcessHistory &&
     !delegatedChildren &&
     !finalText &&
-    !live.isRedirected
+    !live.isRedirected &&
+    !showStoppedReceipt
   ) {
     return null;
   }
@@ -769,11 +780,11 @@ export function LiveWorkSpine({
                                   onClick={() => onOpenFile({ path: toolFilePath })}
                                 >
                                   <FileCode2 size={11} style={{ flexShrink: 0 }} />
-                                  <span>{desc.target}</span>
+                                  <span className={styles.chipText}>{desc.target}</span>
                                 </button>
                               ) : desc.target ? (
                                 <span className={styles.frontierTarget} title={desc.target}>
-                                  {desc.target}
+                                  <span className={styles.chipText}>{desc.target}</span>
                                 </span>
                               ) : null}
                             </div>
@@ -838,23 +849,26 @@ export function LiveWorkSpine({
             <div className={styles.receiptWrap}>
               {hasProcessHistory ? (
                 <>
-                  <button
-                    type="button"
-                    className={styles.receiptToggle}
-                    data-tone={live.isRedirected ? "redirected" : undefined}
-                    aria-expanded={receiptExpanded}
-                    onClick={() => setUserReceiptPref(!receiptExpanded)}
-                  >
-                    {live.isRedirected ? (
-                      <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
-                    ) : (
-                      <ChevronRight size={12} className={styles.receiptChevron} />
-                    )}
-                    <span className={styles.receiptLabel}>{live.receiptLabel}</span>
-                    {live.isRedirected && (
-                      <ChevronRight size={11} className={styles.receiptChevron} />
-                    )}
-                  </button>
+                  <div className={styles.receiptRow}>
+                    <button
+                      type="button"
+                      className={styles.receiptToggle}
+                      data-tone={live.isRedirected ? "redirected" : undefined}
+                      aria-expanded={receiptExpanded}
+                      onClick={() => setUserReceiptPref(!receiptExpanded)}
+                    >
+                      {live.isRedirected ? (
+                        <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
+                      ) : (
+                        <ChevronRight size={12} className={styles.receiptChevron} />
+                      )}
+                      <span className={styles.receiptLabel}>{live.receiptLabel}</span>
+                      {live.isRedirected && (
+                        <ChevronRight size={11} className={styles.receiptChevron} />
+                      )}
+                    </button>
+                    {showStoppedInlineOnReceipt && stoppedActions}
+                  </div>
 
                   {receiptExpanded && (
                     <div className={styles.workSpine} data-state="settled">
@@ -890,6 +904,16 @@ export function LiveWorkSpine({
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
               />
+            </div>
+          )}
+
+          {showStoppedAfterReply && (
+            <div className={styles.receiptRow}>
+              <div className={styles.stoppedNote}>
+                <span className={styles.stoppedSquare} aria-hidden="true" />
+                <span>Stopped</span>
+              </div>
+              {stoppedActions}
             </div>
           )}
         </>

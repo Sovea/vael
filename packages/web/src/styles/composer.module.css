@@ -2129,7 +2129,37 @@
 .turnAnchor {
   scroll-margin-top: 20px;
   border-radius: var(--radius-md);
-  transition: box-shadow 220ms var(--ease-out);
+  transition:
+    box-shadow 220ms var(--ease-out),
+    opacity 200ms var(--ease-out),
+    filter 200ms var(--ease-out);
+}
+
+.virtualItem[data-superseded-preview="true"] > :not(.editRewindBoundary) {
+  opacity: 0.38;
+  filter: saturate(0.5);
+  pointer-events: none;
+  transition:
+    opacity 200ms var(--ease-out),
+    filter 200ms var(--ease-out);
+}
+
+.editRewindBoundary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--accent-companion);
+  font-size: 11.5px;
+  font-weight: 500;
+  margin: 0 0 14px;
+}
+
+.editRewindBoundary::before,
+.editRewindBoundary::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  border-top: 1px dashed var(--accent-companion-border);
 }
 
 .turnAnchor[data-highlighted="true"] {
@@ -2162,8 +2192,95 @@
   border-radius: var(--radius-md);
   padding: 12px 15px;
   display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  transition:
+    border-color 180ms var(--ease-out),
+    background-color 180ms var(--ease-out),
+    box-shadow 180ms var(--ease-out);
+}
+
+.userTurnContent {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.userTurn[data-editing="true"] {
+  background: color-mix(in srgb, var(--accent-companion-soft) 55%, var(--bg-user-turn));
+  border: 1.5px dashed var(--accent-companion-border);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-companion-soft) 65%, transparent);
+}
+
+.userTurnEditingBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--accent-companion);
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-companion-border);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.composerDockInner[data-editing="true"] .composerSurface {
+  border-color: var(--accent-companion-border);
+}
+
+.editingTurnPlaceholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+
+.editingTurnPlaceholder svg {
+  color: var(--accent-companion);
+  flex-shrink: 0;
+}
+
+.quietStoppedActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.quietStoppedBtn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition:
+    background-color 130ms var(--ease-out),
+    color 130ms var(--ease-out);
+}
+
+.quietStoppedBtn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.quietStoppedBtn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--text-primary);
 }
 
 .userTurnFooter {
