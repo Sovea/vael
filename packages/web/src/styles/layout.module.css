@@ -722,6 +722,58 @@
   background: var(--status-failed);
 }
 
+.botLink,
+.backToBot {
+  border: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 580;
+  text-align: left;
+  background: transparent;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+}
+.botLink {
+  border-radius: var(--radius-sm);
+  margin: 0 0 6px;
+}
+.botLink > span {
+  margin-left: auto;
+  color: var(--status-decision);
+  background: var(--status-decision-bg);
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.botLink[aria-current="page"] {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text-primary);
+}
+.backToBot {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+.backToBot span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 450;
+  font-size: 12px;
+}
+.backToBot svg,
+.botLink svg {
+  flex: none;
+}
+.backToBot:hover,
+.botLink:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
 .railFooter {
   padding-top: 8px;
   border-top: 1px solid var(--border-hairline);

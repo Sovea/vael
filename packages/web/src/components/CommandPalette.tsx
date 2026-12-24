@@ -17,13 +17,14 @@ import {
   Terminal,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { botConversations, filterChats, personalTasks } from "../lib/bot-conversations.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
 import ui from "../styles/ui.module.css";
 
 interface PaletteItem {
   id: string;
-  group: "Actions" | "Tasks";
+  group: "Actions" | "Tasks" | "Bot conversations";
   title: string;
   hint?: string;
   icon: React.ReactNode;
@@ -52,6 +53,7 @@ export function CommandPalette({
   const systemTheme = useVaelStore((s) => s.systemTheme);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
+  const openBotInbox = useVaelStore((s) => s.openBotInbox);
   const selectTask = useVaelStore((s) => s.selectTask);
   const openSettings = useVaelStore((s) => s.openSettings);
 
@@ -203,7 +205,7 @@ export function CommandPalette({
       },
     ];
 
-    const taskItems: PaletteItem[] = tasks.map((t) => ({
+    const taskItems: PaletteItem[] = personalTasks(tasks).map((t) => ({
       id: `tsk:${t.id}`,
       group: "Tasks",
       title: t.title,
@@ -230,13 +232,26 @@ export function CommandPalette({
 
     const q = query.trim().toLowerCase();
     const all = [...actions, ...taskItems];
-    if (!q) return all;
-    return all.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) || (item.hint?.toLowerCase().includes(q) ?? false),
-    );
+    const results = q
+      ? all.filter(
+          (item) => item.title.toLowerCase().includes(q) || item.hint?.toLowerCase().includes(q),
+        )
+      : all;
+    const conversations = filterChats(botConversations(tasks, []).chats, { query: q });
+    for (const { chat, first } of conversations) {
+      results.push({
+        id: `chat:${chat.key}`,
+        group: "Bot conversations",
+        title: chat.origin.chatName || "Historical chat",
+        hint: `${chat.origin.botLabel} / ${first.task.title}`,
+        icon: <MessagesSquare size={14} />,
+        run: () => openBotInbox({ topicId: first.task.id, detail: true }),
+      });
+    }
+    return results;
   }, [
     tasks,
+    openBotInbox,
     themePreference,
     systemTheme,
     query,
@@ -272,8 +287,7 @@ export function CommandPalette({
     }
   }
 
-  const actionsGroup = items.filter((i) => i.group === "Actions");
-  const tasksGroup = items.filter((i) => i.group === "Tasks");
+  const groups = Array.from(new Set(items.map((item) => item.group)));
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -309,11 +323,12 @@ export function CommandPalette({
                 No matching tasks or commands.
               </div>
             ) : (
-              <>
-                {actionsGroup.length > 0 && (
-                  <>
-                    <div className={styles.groupLabel}>Actions</div>
-                    {actionsGroup.map((item) => {
+              groups.map((group) => (
+                <div key={group}>
+                  <div className={styles.groupLabel}>{group}</div>
+                  {items
+                    .filter((item) => item.group === group)
+                    .map((item) => {
                       const idx = items.indexOf(item);
                       return (
                         <button
@@ -332,34 +347,8 @@ export function CommandPalette({
                         </button>
                       );
                     })}
-                  </>
-                )}
-
-                {tasksGroup.length > 0 && (
-                  <>
-                    <div className={styles.groupLabel}>Tasks</div>
-                    {tasksGroup.map((item) => {
-                      const idx = items.indexOf(item);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className={styles.item}
-                          data-active={idx === clampedIndex}
-                          onMouseEnter={() => setActiveIndex(idx)}
-                          onClick={() => executeItem(item)}
-                        >
-                          <span className={styles.itemLeft}>
-                            {item.icon}
-                            <span className={styles.itemTitle}>{item.title}</span>
-                          </span>
-                          {item.hint && <span className={styles.itemHint}>{item.hint}</span>}
-                        </button>
-                      );
-                    })}
-                  </>
-                )}
-              </>
+                </div>
+              ))
             )}
           </div>
 

@@ -2,19 +2,23 @@ import { assessTransportSecurity, type BotAction, type BotConnection, BRAND } fr
 import {
   ArrowLeft,
   Check,
-  ChevronRight,
   Laptop,
   MessagesSquare,
-  Plus,
+  Network,
   RefreshCw,
   Settings2,
   ShieldCheck,
   Terminal,
   UserRound,
 } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { botConversations } from "../../lib/bot-conversations.js";
+import { useVaelStore } from "../../store/vael-store.js";
+import workspace from "../../styles/bot-workspace.module.css";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { BotChannels, type ManageConnection } from "./BotChannels.js";
+import { BotConversations } from "./BotConversations.js";
 import { BotModal, Command, statusLabel } from "./BotElements.js";
 import { ManageBot, ManagementDialog, type Overlay } from "./BotManagement.js";
 import { ConnectForm, PairChat, ReviewRequest } from "./BotSetup.js";
@@ -113,66 +117,21 @@ function BotFrame({
   );
 }
 
-function ConnectionBadge({ bot }: { bot: BotConnection }) {
-  const needsLead =
-    bot.status === "online" && bot.owner && !bot.policy.profileId && bot.defaultLeadAgentId === "";
-  return (
-    <small
-      data-status={bot.pending || needsLead ? "pending" : bot.status}
-      className={styles.status}
-    >
-      {bot.pending ? "Review request" : needsLead ? "Needs provider" : statusLabel[bot.status]}
-    </small>
-  );
-}
-
-function BotListView({
-  bots,
-  select,
-}: {
-  bots: BotConnection[];
-  select: (id: string | null) => void;
-}) {
-  return (
-    <div className={styles.library}>
-      <div className={styles.row}>
-        <h2>Bot connections</h2>
-        <button type="button" className={`${ui.btn} ${ui.btnPrimary}`} onClick={() => select(null)}>
-          <Plus size={16} />
-          Connect bot
-        </button>
-      </div>
-      {bots.map((bot) => (
-        <button key={bot.id} type="button" className={styles.item} onClick={() => select(bot.id)}>
-          <MessagesSquare size={20} />
-          <span>
-            {bot.label}
-            <small>
-              DingTalk / {bot.owner ? bot.owner.name : "Waiting for pairing"} / {bot.chats.length}{" "}
-              {bot.chats.length === 1 ? "chat" : "chats"}
-            </small>
-          </span>
-          <ConnectionBadge bot={bot} />
-          <ChevronRight size={16} />
-        </button>
-      ))}
-    </div>
-  );
-}
-
 type Bots = ReturnType<typeof useBots>;
 
 function Connection({
   bot,
   manager,
   onDisconnect,
+  initial,
 }: {
+  initial?: Parameters<ManageConnection>[1];
   bot: BotConnection;
   manager: Bots;
   onDisconnect: () => void;
 }) {
-  const [pair, setPair] = useState(false);
-  const [overlay, setOverlay] = useState<Overlay>();
+  const [pair, setPair] = useState(!!initial?.pair);
+  const [overlay, setOverlay] = useState<Overlay | undefined>(initial?.overlay);
   const [notice, setNotice] = useState("");
   const { busy, problem, clearProblem, submit } = manager;
   const stage =
@@ -335,18 +294,63 @@ export function BotsView() {
   const manager = useBots();
   const { list, loadError, problem, busy, refresh, submit, clearProblem } = manager;
   const [selected, setSelected] = useState<string | null>();
+  const [initial, setInitial] = useState<Parameters<ManageConnection>[1]>();
+  const tasks = useVaelStore((s) => s.tasks);
+  const permissions = useVaelStore((s) => s.pendingPermissions);
+  const { chats, count } = useMemo(
+    () => botConversations(tasks, permissions),
+    [tasks, permissions],
+  );
+  const inbox = useVaelStore((s) => s.botInbox);
+  const openInbox = useVaelStore((s) => s.openBotInbox);
+  const openSettings = useVaelStore((s) => s.openSettings);
+  // A sidebar shortcut may target a different conversation during setup.
+  useEffect(() => {
+    if (inbox) setSelected(undefined);
+  }, [inbox]);
+  const connected = list && !!list.connections.length;
+  useEffect(() => {
+    if (connected !== undefined) useVaelStore.setState({ hasBotConnections: connected });
+  }, [connected]);
   const [terminal, setTerminal] = useState(false);
   const bot = list?.connections.find((connection) => connection.id === selected);
-  const showList = !bot && selected !== null && Boolean(list?.connections.length);
+  const home = !bot && selected !== null;
+  const manage: ManageConnection = (id, options) => {
+    select(id);
+    setInitial(options);
+  };
 
   function select(id?: string | null) {
     clearProblem();
     setSelected(id);
+    setInitial(undefined);
   }
 
   return (
-    <section className={styles.scroll} aria-label="Bot connections">
-      <div className={styles.container}>
+    <section className={styles.scroll} aria-label="Bots">
+      <div className={home ? workspace.workspace : styles.container} data-inbox={home && !!inbox}>
+        {home && (
+          <div className={workspace.heading}>
+            <h2>Bots</h2>
+            <nav aria-label="Bot views" className={workspace.tabs}>
+              <button type="button" aria-pressed={!inbox} onClick={() => openSettings("bots")}>
+                <Network size={16} />
+                Channels
+              </button>
+              <button
+                type="button"
+                aria-pressed={!!inbox}
+                onClick={() =>
+                  inbox ? openInbox({ ...inbox, detail: false }, true) : openInbox({})
+                }
+              >
+                <MessagesSquare size={16} />
+                Conversations
+                {!inbox && count > 0 && <span className={workspace.count}>{count}</span>}
+              </button>
+            </nav>
+          </div>
+        )}
         {loadError && (
           <div className={styles.problem} role="alert">
             <span>{loadError}</span>
@@ -357,12 +361,25 @@ export function BotsView() {
           </div>
         )}
         {!list && !loadError && <p role="status">Checking Hub access…</p>}
-        {list &&
-          (showList ? (
-            <BotListView bots={list.connections} select={select} />
+        {home && inbox ? (
+          <BotConversations
+            chats={chats}
+            inbox={inbox}
+            connections={list?.connections}
+            manage={manage}
+          />
+        ) : (
+          list &&
+          (home ? (
+            <BotChannels
+              bots={list.connections}
+              chats={chats}
+              connect={() => select(null)}
+              manage={manage}
+            />
           ) : (
             <>
-              {list.connections.length > 0 && (
+              {
                 <button
                   className={styles.back}
                   type="button"
@@ -370,12 +387,13 @@ export function BotsView() {
                   onClick={() => select()}
                 >
                   <ArrowLeft size={14} />
-                  All bots
+                  {inbox ? "Back to conversations" : "All channels"}
                 </button>
-              )}
+              }
               {bot ? (
                 <Connection
                   key={bot.id}
+                  initial={initial}
                   bot={bot}
                   manager={manager}
                   onDisconnect={() => select()}
@@ -409,18 +427,21 @@ export function BotsView() {
                 </BotFrame>
               )}
             </>
-          ))}
-        <footer className={styles.footer}>
-          <button
-            className={styles.link}
-            disabled={busy}
-            type="button"
-            onClick={() => setTerminal(true)}
-          >
-            <Terminal size={15} />
-            Connect via CLI
-          </button>
-        </footer>
+          ))
+        )}
+        {(!home || !inbox) && (
+          <footer className={styles.footer}>
+            <button
+              className={styles.link}
+              disabled={busy}
+              type="button"
+              onClick={() => setTerminal(true)}
+            >
+              <Terminal size={15} />
+              Connect via CLI
+            </button>
+          </footer>
+        )}
         {terminal && (
           <BotModal title="Connect from a terminal" onClose={() => setTerminal(false)}>
             <p>

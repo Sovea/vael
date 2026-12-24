@@ -1,12 +1,14 @@
 import { Popover } from "@base-ui/react/popover";
 import { BRAND, type TaskDetail } from "@vael/shared";
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
   FolderGit2,
   FolderPlus,
   ListFilter,
+  MessagesSquare,
   PanelLeft,
   PanelLeftClose,
   Search,
@@ -25,6 +27,7 @@ import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
 import { ThemeMenuTrigger } from "./components/ThemeControls.js";
+import { botConversations, botShortcut, personalTasks } from "./lib/bot-conversations.js";
 import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
@@ -161,7 +164,19 @@ export function App() {
   const createTaskTerminal = useVaelStore((s) => s.createTaskTerminal);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
-  const tasks = useVaelStore((s) => s.tasks);
+  const allTasks = useVaelStore((s) => s.tasks);
+  const tasks = useMemo(() => personalTasks(allTasks), [allTasks]);
+  const botInbox = useVaelStore((s) => s.botInbox);
+  const openBotInbox = useVaelStore((s) => s.openBotInbox);
+  const hasBotConnections = useVaelStore((s) => s.hasBotConnections);
+  const inInbox = useVaelStore(
+    (s) => s.nav === "settings" && s.settingsTab === "bots" && !!s.botInbox,
+  );
+  const permissions = useVaelStore((s) => s.pendingPermissions);
+  const { chats: botChats, count: botPending } = useMemo(
+    () => botConversations(allTasks, permissions),
+    [allTasks, permissions],
+  );
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
@@ -235,14 +250,16 @@ export function App() {
     const onSwMessage = (event: MessageEvent) => {
       const data = event.data as { type?: string; taskId?: string } | null;
       if (data?.type === "vael:open-task" && typeof data.taskId === "string" && data.taskId) {
-        selectTask(data.taskId);
+        if (useVaelStore.getState().tasks.some((t) => t.id === data.taskId && t.botOrigin)) {
+          openBotInbox({ topicId: data.taskId, detail: true });
+        } else selectTask(data.taskId);
         setMobileDrawerOpen(false);
         setInspectorOpen(false);
       }
     };
     window.navigator.serviceWorker.addEventListener("message", onSwMessage);
     return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
-  }, [selectTask]);
+  }, [selectTask, openBotInbox]);
 
   // Reset scope / machine filters if the selected repo or machine was removed
   useEffect(() => {
@@ -373,6 +390,8 @@ export function App() {
     () => tasks.filter((t) => t.status === "needs_decision"),
     [tasks],
   );
+
+  const hasSidebarAlert = allNeedsDecisionTasks.length > 0 || botPending > 0;
 
   // Scope counts across open (non-archived) tasks for the filter popover
   const openTasksAll = useMemo(
@@ -620,7 +639,7 @@ export function App() {
     nav === "general" ||
     nav === "preferences";
   const selectedTask =
-    isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
+    isSettingsView || draftMode ? null : (allTasks.find((t) => t.id === selectedTaskId) ?? null);
 
   // Sync browser Back/Forward navigation (popstate) with in-app SPA routes
   useEffect(() => {
@@ -1638,6 +1657,23 @@ export function App() {
               )}
             </div>
 
+            {(hasBotConnections || botChats.length > 0) && (
+              <button
+                type="button"
+                className={layout.botLink}
+                aria-current={inInbox ? "page" : undefined}
+                onClick={() => {
+                  openBotInbox(botShortcut(botChats));
+                  setMobileDrawerOpen(false);
+                }}
+              >
+                <MessagesSquare size={16} />
+                Bot conversations
+                {botPending > 0 && (
+                  <span title={`${botPending} pending requests`}>{botPending}</span>
+                )}
+              </button>
+            )}
             {/* Minimal Footer: Command Palette + Unified Settings + Theme */}
             <div className={layout.railFooter}>
               <button
@@ -1653,7 +1689,7 @@ export function App() {
               <button
                 type="button"
                 className={layout.footerBtn}
-                data-active={isSettingsView}
+                data-active={isSettingsView && !inInbox}
                 title={
                   systemUpdate?.updateAvailable && systemUpdate.latestVersion
                     ? `Update available (v${systemUpdate.latestVersion})`
@@ -1789,7 +1825,7 @@ export function App() {
         {isSettingsView ? (
           <SettingsView
             sidebarCollapsed={effectiveSidebarCollapsed}
-            hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+            hasSidebarAlert={hasSidebarAlert}
             onToggleSidebar={toggleSidebar}
           />
         ) : (
@@ -1811,10 +1847,29 @@ export function App() {
                       overflow: "hidden",
                     }}
                   >
+                    {selectedTask.botOrigin && (
+                      <button
+                        type="button"
+                        className={layout.backToBot}
+                        onClick={() =>
+                          openBotInbox({
+                            ...(botInbox?.topicId === selectedTask.id ? botInbox : {}),
+                            topicId: selectedTask.id,
+                            detail: true,
+                          })
+                        }
+                      >
+                        <ArrowLeft size={14} /> Bot conversations
+                        <span>
+                          {selectedTask.botOrigin.botLabel} /{" "}
+                          {selectedTask.botOrigin.chatName || "Historical chat"}
+                        </span>
+                      </button>
+                    )}
                     <TaskDetailView
                       task={selectedTask}
                       sidebarCollapsed={effectiveSidebarCollapsed}
-                      hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+                      hasSidebarAlert={hasSidebarAlert}
                       onToggleSidebar={toggleSidebar}
                       inspectorOpen={inspectorOpen}
                       onToggleInspector={toggleInspector}
@@ -1900,7 +1955,7 @@ export function App() {
                         onClick={toggleSidebar}
                       >
                         <PanelLeft size={15} />
-                        {allNeedsDecisionTasks.length > 0 && (
+                        {hasSidebarAlert && (
                           <span className={layout.sidebarToggleDot} aria-hidden="true" />
                         )}
                       </button>

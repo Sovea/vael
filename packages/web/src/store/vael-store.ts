@@ -32,6 +32,7 @@ import {
   setSavedAuthToken,
   vaelApi,
 } from "../api/client.js";
+import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   SIDEBAR_DEFAULT_WIDTH,
@@ -288,6 +289,7 @@ function previewIdentityKey(payload: InspectorPreviewPayload): string {
 }
 
 interface PersistedRoute {
+  botInbox?: BotInbox;
   nav: "tasks" | "settings";
   settingsTab: SettingsTab;
   selectedTaskId: string | null;
@@ -304,9 +306,20 @@ function parseRouteFromSearch(search: string): PersistedRoute | null {
 
   if (view === "settings") {
     const settingsTab: SettingsTab = normalizeSettingsTab(tabParam) ?? "providers";
+    const topicId = params.get("topic") || undefined;
+    const botInbox =
+      settingsTab === "bots" && params.has("inbox")
+        ? {
+            topicId,
+            pending: params.has("pending"),
+            detail: !!topicId,
+            scope: params.get("scope") || undefined,
+          }
+        : undefined;
     return {
       nav: "settings",
       settingsTab,
+      botInbox,
       selectedTaskId: taskParam,
       draftMode: false,
       runId: null,
@@ -419,8 +432,16 @@ function syncRoute(route: PersistedRoute, historyMode: "push" | "replace" = "pus
     url.searchParams.delete("runId");
     url.searchParams.delete("view");
     url.searchParams.delete("tab");
+    for (const key of ["inbox", "topic", "pending", "scope"]) url.searchParams.delete(key);
     if (route.nav === "settings") {
       url.searchParams.set("view", "settings");
+      if (route.settingsTab === "bots" && route.botInbox) {
+        const inbox = route.botInbox;
+        url.searchParams.set("inbox", "1");
+        if (inbox.topicId && inbox.detail) url.searchParams.set("topic", inbox.topicId);
+        if (inbox.pending) url.searchParams.set("pending", "1");
+        if (inbox.scope) url.searchParams.set("scope", inbox.scope);
+      }
       if (route.settingsTab !== "providers") {
         url.searchParams.set("tab", route.settingsTab);
       }
@@ -527,6 +548,9 @@ export type ConnectionState = "connecting" | "connected" | "reconnecting" | "off
 export type HubAuthStatusState = "checking" | "authenticated" | "required" | "mismatch";
 
 interface VaelStoreState {
+  botInbox?: BotInbox;
+  hasBotConnections: boolean;
+  openBotInbox: (inbox: BotInbox, replace?: boolean) => void;
   connection: ConnectionState;
   hubAuthStatus: HubAuthStatusState;
   hubAuthRequired: boolean;
@@ -650,6 +674,7 @@ interface VaelStoreState {
     requestId: string,
     input: RespondPermissionInput,
   ) => Promise<void>;
+  refreshPendingPermissions: () => Promise<void>;
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
@@ -700,7 +725,16 @@ function maybeNotifyUser(ev: VaelEvent): void {
   // Avoid duplicate OS notifications when Service Worker Web Push is already subscribed
   if (isWebPushSubscribedInSession()) return;
   if (Notification.permission === "granted") {
-    new Notification(title, { body });
+    const notification = new Notification(title, { body });
+    const taskId = ev.taskId;
+    if (taskId)
+      notification.onclick = () => {
+        window.focus();
+        const state = useVaelStore.getState();
+        if (state.tasks.some((t) => t.id === taskId && t.botOrigin))
+          state.openBotInbox({ topicId: taskId, detail: true });
+        else state.selectTask(taskId);
+      };
   }
 }
 
@@ -708,6 +742,8 @@ function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
   const needsDecisionCount = tasks.filter((t) => t.status === "needs_decision").length;
   syncBrowserAppBadge(needsDecisionCount + pendingPermissionsCount);
 }
+
+let permissionRefresh = 0;
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
@@ -720,6 +756,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   theme: initialResolvedTheme,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
+  botInbox: initialRoute.botInbox,
+  hasBotConnections: false,
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
@@ -951,6 +989,21 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  openBotInbox(botInbox, replace = false) {
+    const state = get();
+    const selectedTaskId = state.tasks.some((t) => t.id === state.selectedTaskId && t.botOrigin)
+      ? (state.botInbox?.returnTaskId ?? defaultPersonalTask(state.tasks)?.id ?? null)
+      : state.selectedTaskId;
+    const route = {
+      nav: "settings",
+      settingsTab: "bots",
+      selectedTaskId,
+      botInbox: { ...botInbox, returnTaskId: selectedTaskId },
+    } as const;
+    syncRoute({ ...route, draftMode: false }, replace ? "replace" : "push");
+    set(route);
+  },
+
   openSettings(tab = "providers", options) {
     syncRoute({
       nav: "settings",
@@ -975,7 +1028,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
       return;
     }
-    set({ nav: "settings", settingsTab: tab });
+    set({ nav: "settings", settingsTab: tab, botInbox: undefined });
   },
 
   consumePendingMachineEditNodeId() {
@@ -1018,6 +1071,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set((s) => ({
       nav: parsed.nav,
       settingsTab: parsed.settingsTab,
+      botInbox:
+        parsed.botInbox &&
+        s.botInbox?.topicId === parsed.botInbox.topicId &&
+        s.botInbox?.scope === parsed.botInbox.scope
+          ? { ...s.botInbox, ...parsed.botInbox }
+          : parsed.nav === "tasks" && parsed.selectedTaskId === s.botInbox?.topicId
+            ? s.botInbox
+            : parsed.botInbox,
       selectedTaskId: parsed.selectedTaskId,
       draftMode: parsed.draftMode,
       targetRunId: parsed.runId ?? null,
@@ -1207,14 +1268,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       ]);
 
       const summaryTasks = tasksRes.tasks;
-      const priorityTask =
-        summaryTasks.find((t) => t.status === "needs_decision") ??
-        summaryTasks.find((t) => t.status === "active") ??
-        summaryTasks[0] ??
-        null;
-
+      const priorityTask = defaultPersonalTask(summaryTasks);
+      // Preserve explicit task deep links; the last stored route alone must not
+      // make a bot topic the default personal task on a new visit.
+      const explicitTask =
+        typeof window !== "undefined" &&
+        parseRouteFromSearch(window.location.search)?.selectedTaskId === requestedTaskId;
       const requestedStillExists = Boolean(
-        requestedTaskId && summaryTasks.some((t) => t.id === requestedTaskId),
+        requestedTaskId &&
+          summaryTasks.some((t) => t.id === requestedTaskId && (!t.botOrigin || explicitTask)),
       );
       const nextSelected = requestedDraft
         ? null
@@ -1243,6 +1305,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         {
           nav: requestedNav === "settings" ? "settings" : "tasks",
           settingsTab: requestedSettingsTab,
+          botInbox: get().botInbox,
           selectedTaskId: nextSelected,
           draftMode: nextDraftMode,
           runId: requestedRunId,
@@ -1257,6 +1320,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       set({
         tasks: mergedTasks,
+        hasBotConnections: !!tasksRes.hasBotConnections,
         agents: agentsRes.agents,
         agentsByNode: initialAgentsByNode,
         nodes: nodesRes.nodes,
@@ -1284,6 +1348,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         void get().loadTaskEvents(nextSelected);
       }
 
+      if (get().connection !== "connected") void get().refreshPendingPermissions();
       // Secondary workspace metadata hydrates silently in the background without blocking first paint
       void Promise.all([
         vaelApi.getSettings().catch(() => null),
@@ -1291,20 +1356,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
         vaelApi.listSkills().catch(() => ({ skills: [] })),
         vaelApi.listProfiles(false).catch(() => null),
-        vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
         vaelApi.getAgentSetupProgress().catch(() => ({ progress: [] })),
         vaelApi.getSystemUpdate().catch(() => null),
       ]).then(
-        ([
-          settingsRes,
-          reposRes,
-          edgesRes,
-          skillsRes,
-          profilesRes,
-          permsRes,
-          progressRes,
-          updateRes,
-        ]) => {
+        ([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, progressRes, updateRes]) => {
           set((s) => {
             const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
             const fallbackNodeId = resolveDefaultOnlineNodeId(s.nodes);
@@ -1337,7 +1392,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               repoEdges: edgesRes.edges,
               globalSkills: skillsRes.skills,
               profiles: profilesRes?.profiles ?? s.profiles,
-              pendingPermissions: permsRes.permissions,
               agentProgress: hydratedProgress,
             };
           });
@@ -1608,6 +1662,20 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }));
   },
 
+  async refreshPendingPermissions() {
+    // Permission events aren't replayed. Never let a delayed snapshot undo a
+    // resolution or erase a new request received over the live connection.
+    const generation = ++permissionRefresh;
+    while (generation === permissionRefresh) {
+      const before = get().pendingPermissions;
+      const result = await vaelApi.listPendingPermissions().catch(() => null);
+      if (!result || generation !== permissionRefresh) return;
+      if (before !== get().pendingPermissions) continue;
+      set({ pendingPermissions: result.permissions });
+      return;
+    }
+  },
+
   async refreshTasks() {
     const selectedTaskId = get().selectedTaskId;
     const existingSelected = selectedTaskId
@@ -1661,7 +1729,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           if (
             s.loadedTaskDetails[summaryTask.id] === true &&
             prev.updatedAt === summaryTask.updatedAt &&
-            prev.totalRuns === summaryTask.totalRuns
+            prev.totalRuns === summaryTask.totalRuns &&
+            prev.botOrigin?.conversationId === summaryTask.botOrigin?.conversationId &&
+            (!summaryTask.botOrigin ||
+              prev.decisions
+                .filter((d) => d.status === "pending")
+                .map((d) => d.id)
+                .join(",") === summaryTask.decisions.map((d) => d.id).join(","))
           ) {
             return prev;
           }
@@ -1671,7 +1745,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         return summaryTask;
       });
 
-      return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
+      return {
+        tasks: mergedTasks,
+        loadedTaskDetails: nextLoadedDetails,
+        hasBotConnections: summaryRes.hasBotConnections ?? s.hasBotConnections,
+      };
     });
     pruneLiveTranscripts(get().tasks, get().liveTranscripts);
     syncAppBadge(get().tasks, get().pendingPermissions.length);
@@ -2135,6 +2213,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params: { lastSeq: get().lastSeq, replay: wasReconnect, taskIds: scope },
           }),
         );
+        void get().refreshPendingPermissions();
         if (wasReconnect) {
           void get().refreshNodes();
           void get().refreshSystemUpdate();
@@ -2150,10 +2229,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 }
               }
             });
-          void vaelApi
-            .listPendingPermissions()
-            .then((res) => set({ pendingPermissions: res.permissions }))
-            .catch(() => {});
         }
       });
 
@@ -2419,3 +2494,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     };
   },
 }));
+
+useVaelStore.subscribe((state, previous) => {
+  if (state.pendingPermissions.length !== previous.pendingPermissions.length)
+    syncAppBadge(state.tasks, state.pendingPermissions.length);
+});

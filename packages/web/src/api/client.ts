@@ -11,6 +11,7 @@ import type {
   BotAction,
   BotConnect,
   BotConnection,
+  BotConversationTurn,
   BotList,
   BotScan,
   BrowseDirectoryResult,
@@ -288,6 +289,13 @@ export async function downloadAuthenticatedAttachment(
 
 const botRequest = { cache: "no-store", redirect: "error" } as const;
 export const vaelApi = {
+  botTurns: (taskId: string, signal: AbortSignal) =>
+    apiFetch<{ turns: BotConversationTurn[] }>(
+      "GET",
+      `${BOT_API}/tasks/${encodeURIComponent(taskId)}/turns`,
+      undefined,
+      { ...botRequest, signal },
+    ),
   listBots: (signal: AbortSignal) =>
     apiFetch<BotList>("GET", BOT_API, undefined, { ...botRequest, signal }),
   startBotScan: () => apiFetch<BotScan>("POST", `${BOT_API}/scan`, undefined, botRequest),
@@ -606,7 +614,7 @@ export const vaelApi = {
   },
 
   listTasks: (options?: { summary?: boolean }) =>
-    apiFetch<{ tasks: TaskDetail[] }>(
+    apiFetch<{ tasks: TaskDetail[]; hasBotConnections?: boolean }>(
       "GET",
       `/api/tasks${options?.summary ? "?summary=true" : ""}`,
     ),

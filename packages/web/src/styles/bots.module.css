@@ -195,7 +195,6 @@
 .review,
 .manage,
 .form,
-.library,
 .menu {
   display: flex;
   flex-direction: column;
@@ -592,24 +591,6 @@ p.notice {
 .item[data-danger] {
   color: var(--status-failed);
 }
-.library {
-  margin: 0 auto;
-  max-width: 740px;
-}
-.library .row {
-  margin-bottom: 22px;
-}
-.library .row > :where(button) {
-  min-height: 36px;
-}
-.library .item {
-  padding-block: 15px;
-  border-bottom: 1px solid var(--border-hairline);
-}
-.library .status {
-  max-width: 35%;
-}
-
 .container button:disabled,
 .modal button:disabled {
   cursor: not-allowed;
@@ -786,9 +767,6 @@ p.notice {
   .item,
   .request {
     padding-block: 12px;
-  }
-  .library .status::before {
-    display: none;
   }
 }
 @media (max-width: 768px) {
