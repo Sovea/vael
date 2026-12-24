@@ -94,12 +94,12 @@
 }
 
 .signalBar[data-lit="true"] {
-  background: var(--accent-interactive);
+  background: var(--accent-theme);
   opacity: 1;
 }
 
 .signalBar[data-peak="true"] {
-  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-interactive) 55%, transparent);
+  opacity: 1;
 }
 
 /* Thinking Effort Selector (Segmented Control for <= 4 levels, Hairline Slider for 5+) */

@@ -38,6 +38,12 @@ import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js"
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
+  applyPaletteToDocument,
+  loadPalettePreference,
+  type PalettePreference,
+  savePalettePreference,
+} from "../lib/palette.js";
+import {
   SIDEBAR_DEFAULT_WIDTH,
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
@@ -482,7 +488,9 @@ const initialUiPreferences = loadUiPreferences();
 const initialThemePreference = loadThemePreference();
 const initialSystemTheme = getSystemTheme();
 const initialResolvedTheme = resolveTheme(initialThemePreference, initialSystemTheme);
+const initialPalettePreference = loadPalettePreference();
 applyResolvedTheme(initialResolvedTheme);
+applyPaletteToDocument(initialPalettePreference, initialResolvedTheme);
 const initialInspectorState = loadInspectorTabs();
 const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
@@ -570,6 +578,7 @@ interface VaelStoreState {
   themePreference: ThemePreference;
   systemTheme: ResolvedTheme;
   theme: ResolvedTheme;
+  palettePreference: PalettePreference;
   nav: NavSection;
   settingsTab: SettingsTab;
   selectedTaskId: string | null;
@@ -620,6 +629,8 @@ interface VaelStoreState {
   setTheme: (theme: ResolvedTheme) => void;
   syncSystemTheme: (systemTheme: ResolvedTheme) => void;
   syncThemePreferenceFromStorage: (preference: ThemePreference) => void;
+  setPalettePreference: (preference: PalettePreference) => void;
+  syncPalettePreferenceFromStorage: (preference: PalettePreference) => void;
   setUiPreferences: (patch: Partial<UiPreferences>) => void;
   openInspectorTab: (tool: InspectorToolId) => void;
   openPreviewTab: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
@@ -779,6 +790,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   themePreference: initialThemePreference,
   systemTheme: initialSystemTheme,
   theme: initialResolvedTheme,
+  palettePreference: initialPalettePreference,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
   botInbox: initialRoute.botInbox,
@@ -840,6 +852,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     saveThemePreference(preference);
     const resolved = resolveTheme(preference, get().systemTheme);
     applyResolvedTheme(resolved);
+    applyPaletteToDocument(get().palettePreference, resolved);
     set({ themePreference: preference, theme: resolved });
   },
 
@@ -850,13 +863,26 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   syncSystemTheme(systemTheme) {
     const resolved = resolveTheme(get().themePreference, systemTheme);
     applyResolvedTheme(resolved);
+    applyPaletteToDocument(get().palettePreference, resolved);
     set({ systemTheme, theme: resolved });
   },
 
   syncThemePreferenceFromStorage(preference) {
     const resolved = resolveTheme(preference, get().systemTheme);
     applyResolvedTheme(resolved);
+    applyPaletteToDocument(get().palettePreference, resolved);
     set({ themePreference: preference, theme: resolved });
+  },
+
+  setPalettePreference(preference) {
+    savePalettePreference(preference);
+    applyPaletteToDocument(preference, get().theme);
+    set({ palettePreference: preference });
+  },
+
+  syncPalettePreferenceFromStorage(preference) {
+    applyPaletteToDocument(preference, get().theme);
+    set({ palettePreference: preference });
   },
 
   setUiPreferences(patch) {

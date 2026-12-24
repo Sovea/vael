@@ -56,12 +56,12 @@ export function resolveTheme(
   return preference === "system" ? systemTheme : preference;
 }
 
-export function applyResolvedTheme(theme: ResolvedTheme): void {
+export function applyResolvedTheme(theme: ResolvedTheme, customThemeColor?: string): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.setAttribute("data-theme", theme);
   root.style.colorScheme = theme;
-  syncThemeColorMeta(theme);
+  syncThemeColorMeta(theme, customThemeColor);
 }
 
 export function subscribeSystemTheme(

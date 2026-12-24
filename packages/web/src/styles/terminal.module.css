@@ -228,12 +228,12 @@
   display: none;
 }
 
-/* Flush Forged Obsidian (dark) ANSI palette */
+/* Flush Dark ANSI palette synced with active Vael palette tokens */
 :global(:root),
 :global([data-theme="dark"]) {
-  --vael-term-bg: #111110;
-  --vael-term-fg: #e8e4dc;
-  --vael-term-cursor: #6b9eff;
+  --vael-term-bg: var(--bg-canvas);
+  --vael-term-fg: var(--text-primary);
+  --vael-term-cursor: var(--accent-theme);
   --vael-term-c0: #1b1b19;
   --vael-term-c1: #e06c5b;
   --vael-term-c2: #68b88a;
@@ -252,11 +252,11 @@
   --vael-term-c15: #f5f2ec;
 }
 
-/* Crisp Studio Light ANSI palette */
+/* Crisp Light ANSI palette synced with active Vael palette tokens */
 :global([data-theme="light"]) {
-  --vael-term-bg: #fafafa;
-  --vael-term-fg: #18191b;
-  --vael-term-cursor: #2f6fed;
+  --vael-term-bg: var(--bg-canvas);
+  --vael-term-fg: var(--text-primary);
+  --vael-term-cursor: var(--accent-theme);
   --vael-term-c0: #24262b;
   --vael-term-c1: #c23b2b;
   --vael-term-c2: #1e5a43;

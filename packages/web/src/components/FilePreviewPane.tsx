@@ -203,7 +203,7 @@ export function FilePreviewPane({
       <div className={styles.pane}>
         <div className={styles.header}>
           <div className={styles.pathMeta}>
-            <Wrench size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+            <Wrench size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
             <span className={styles.breadcrumb}>{payload.toolName}</span>
             <span
               className={ui.badge}
@@ -284,13 +284,13 @@ export function FilePreviewPane({
       <div className={styles.header}>
         <div className={styles.pathMeta}>
           {fileData?.kind === "image" ? (
-            <ImageIcon size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+            <ImageIcon size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
           ) : richPreviewKind === "html" ? (
-            <Globe size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+            <Globe size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
           ) : richPreviewKind === "markdown" ? (
-            <FileText size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+            <FileText size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
           ) : (
-            <FileCode2 size={13} color="var(--accent-interactive)" style={{ flexShrink: 0 }} />
+            <FileCode2 size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
           )}
           <span
             className={styles.breadcrumb}

@@ -70,7 +70,7 @@ import { ApiError, vaelApi } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
-import { deriveRunLiveState, fileBasename } from "../lib/live-activity.js";
+import { deriveRunLiveState, fileBasename, isUserStoppedRun } from "../lib/live-activity.js";
 import {
   classifyRepoForMachine,
   getMachineBeaconState,
@@ -850,11 +850,60 @@ function RunErrorCard({
   );
 }
 
+function StoppedTurnActions({
+  run,
+  canRetry,
+  onRetryRun,
+  onEditFromHere,
+}: {
+  run: RunRecord;
+  canRetry: boolean;
+  onRetryRun: (runId: string) => Promise<void>;
+  onEditFromHere?: (run: RunRecord) => void;
+}) {
+  const [retrying, setRetrying] = useState(false);
+  if (!canRetry) return null;
+
+  return (
+    <div className={styles.quietStoppedActions}>
+      {!run.parentRunId && onEditFromHere && (
+        <button
+          type="button"
+          className={styles.quietStoppedBtn}
+          disabled={retrying}
+          onClick={() => onEditFromHere(run)}
+        >
+          <Pencil size={11} />
+          <span>Edit &amp; retry</span>
+        </button>
+      )}
+      <button
+        type="button"
+        className={styles.quietStoppedBtn}
+        disabled={retrying}
+        onClick={async () => {
+          setRetrying(true);
+          try {
+            await onRetryRun(run.id);
+          } finally {
+            setRetrying(false);
+          }
+        }}
+      >
+        <RotateCcw size={11} />
+        <span>{retrying ? "Retrying…" : "Retry"}</span>
+      </button>
+    </div>
+  );
+}
+
 function RunTranscriptTimeline({
   run,
   blocks,
   runMountEvents,
   delegatedChildren,
+  stoppedActions,
+  suppressStoppedNote = false,
   activeSubagentCount = 0,
   hasPendingPermission = false,
   hasPendingDecision = false,
@@ -872,11 +921,21 @@ function RunTranscriptTimeline({
 }: {
   run: Pick<
     RunRecord,
-    "id" | "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "cwdScope"
+    | "id"
+    | "status"
+    | "startedAt"
+    | "endedAt"
+    | "createdAt"
+    | "waitingForRunIds"
+    | "cwdScope"
+    | "interruptedReason"
+    | "errorMessage"
   >;
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
   delegatedChildren?: React.ReactNode;
+  stoppedActions?: React.ReactNode;
+  suppressStoppedNote?: boolean;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
   hasPendingDecision?: boolean;
@@ -913,6 +972,8 @@ function RunTranscriptTimeline({
       delegatedChildren={
         delegatedChildren ? <div className={styles.delegationStack}>{delegatedChildren}</div> : null
       }
+      stoppedActions={stoppedActions}
+      suppressStoppedNote={suppressStoppedNote}
       activeSubagentCount={activeSubagentCount}
       hasPendingPermission={hasPendingPermission}
       hasPendingDecision={hasPendingDecision}
@@ -969,6 +1030,7 @@ const RunTurn = memo(function RunTurn({
   promptCatalog,
   canRetry,
   canEditFromHere,
+  isEditingThisTurn = false,
   canSeekCounsel,
   seekingCounsel,
   onToggleSeekCounsel,
@@ -1012,6 +1074,7 @@ const RunTurn = memo(function RunTurn({
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   canEditFromHere: boolean;
+  isEditingThisTurn?: boolean;
   canSeekCounsel?: boolean;
   seekingCounsel?: boolean;
   onToggleSeekCounsel?: () => void;
@@ -1418,6 +1481,15 @@ const RunTurn = memo(function RunTurn({
               blocks={blocks}
               runMountEvents={runMountEvents}
               delegatedChildren={renderedDelegatedChildren}
+              stoppedActions={
+                isUserStoppedRun(run) ? (
+                  <StoppedTurnActions
+                    run={run}
+                    canRetry={canRetry && isLatestAttempt}
+                    onRetryRun={onRetryRun}
+                  />
+                ) : undefined
+              }
               activeSubagentCount={activeSubagentCount}
               hasPendingPermission={hasPendingPermission}
               hasPendingDecision={hasPendingDecision}
@@ -1434,14 +1506,16 @@ const RunTurn = memo(function RunTurn({
               skillPathByNamespacedName={skillPathByNamespacedName}
             />
 
-            {(run.errorMessage ||
-              (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
-              <RunErrorCard
-                run={run}
-                canRetry={canRetry && isLatestAttempt}
-                onRetryRun={onRetryRun}
-              />
-            )}
+            {!isUserStoppedRun(run) &&
+              (Boolean(run.errorMessage?.trim()) ||
+                run.status === "failed" ||
+                (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
+                <RunErrorCard
+                  run={run}
+                  canRetry={canRetry && isLatestAttempt}
+                  onRetryRun={onRetryRun}
+                />
+              )}
           </div>
         </details>
 
@@ -1570,42 +1644,50 @@ const RunTurn = memo(function RunTurn({
       {/* Editorial User Turn (hidden for automated decision/child-wakeup resumes) */}
       {!hideSyntheticUserTurn && (
         <div className={styles.userTurnBlock}>
-          <div className={styles.userTurn}>
-            {handedReview ? (
-              <HandedPrompt
-                icon={Shield}
-                linkLabel="Show findings"
-                onShow={() => onShowRun(handedReview.runId)}
-              >
-                Handed the review of <span className="mono">{handedReview.mountSlug}</span> to the
-                Lead
-              </HandedPrompt>
-            ) : weighedCounsel ? (
-              <HandedPrompt
-                icon={Scale}
-                linkLabel="Show counsel"
-                onShow={() => onShowRun(weighedCounsel.targetRunId)}
-              >
-                Asked the Lead to weigh the counsel on its answer
-              </HandedPrompt>
-            ) : (
-              run.prompt.trim().length > 0 && (
-                <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
-                  <PromptRichText
-                    text={run.prompt}
-                    catalog={promptCatalog}
-                    onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                    onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                  />
-                </div>
-              )
-            )}
-            {(run.attachments?.length ?? 0) > 0 && (
-              <RunAttachmentGallery
-                attachments={run.attachments ?? []}
-                hasPromptText={run.prompt.trim().length > 0}
-                onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-              />
+          <div className={styles.userTurn} data-editing={isEditingThisTurn ? "true" : undefined}>
+            <div className={styles.userTurnContent}>
+              {handedReview ? (
+                <HandedPrompt
+                  icon={Shield}
+                  linkLabel="Show findings"
+                  onShow={() => onShowRun(handedReview.runId)}
+                >
+                  Handed the review of <span className="mono">{handedReview.mountSlug}</span> to the
+                  Lead
+                </HandedPrompt>
+              ) : weighedCounsel ? (
+                <HandedPrompt
+                  icon={Scale}
+                  linkLabel="Show counsel"
+                  onShow={() => onShowRun(weighedCounsel.targetRunId)}
+                >
+                  Asked the Lead to weigh the counsel on its answer
+                </HandedPrompt>
+              ) : (
+                run.prompt.trim().length > 0 && (
+                  <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+                    <PromptRichText
+                      text={run.prompt}
+                      catalog={promptCatalog}
+                      onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                      onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                    />
+                  </div>
+                )
+              )}
+              {(run.attachments?.length ?? 0) > 0 && (
+                <RunAttachmentGallery
+                  attachments={run.attachments ?? []}
+                  hasPromptText={run.prompt.trim().length > 0}
+                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                />
+              )}
+            </div>
+            {isEditingThisTurn && (
+              <span className={styles.userTurnEditingBadge}>
+                <Pencil size={10} />
+                <span>Editing</span>
+              </span>
             )}
           </div>
 
@@ -1639,7 +1721,7 @@ const RunTurn = memo(function RunTurn({
               className={styles.userTurnActions}
               data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
             >
-              {canEditFromHere && !isOptimisticRun && (
+              {canEditFromHere && !isOptimisticRun && !isEditingThisTurn && (
                 <button
                   type="button"
                   className={styles.userTurnIconBtn}
@@ -1696,20 +1778,25 @@ const RunTurn = memo(function RunTurn({
             )}
             {run.status !== "completed" &&
               !(run.status === "cancelled" && run.interruptedReason === "steered") &&
+              !isUserStoppedRun(run) &&
               !isStreaming && (
                 <span
                   className={ui.badge}
                   data-tone={
-                    run.status === "waiting_decision" || run.status === "waiting_children"
+                    run.status === "waiting_decision" ||
+                    run.status === "waiting_children" ||
+                    run.interruptedReason
                       ? "decision"
                       : run.status === "failed"
                         ? "failed"
                         : "closed"
                   }
                 >
-                  {run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                    ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                    : run.status.replace(/_/g, " ")}
+                  {run.interruptedReason
+                    ? "interrupted"
+                    : run.status === "waiting_children" && run.waitingForRunIds.length > 0
+                      ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
+                      : run.status.replace(/_/g, " ")}
                 </span>
               )}
           </div>
@@ -1772,6 +1859,17 @@ const RunTurn = memo(function RunTurn({
           blocks={blocks}
           runMountEvents={runMountEvents}
           delegatedChildren={renderedDelegatedChildren}
+          stoppedActions={
+            isUserStoppedRun(run) && !isEditingThisTurn ? (
+              <StoppedTurnActions
+                run={run}
+                canRetry={canRetry && isLatestAttempt}
+                onRetryRun={onRetryRun}
+                onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
+              />
+            ) : undefined
+          }
+          suppressStoppedNote={isEditingThisTurn}
           activeSubagentCount={activeSubagentCount}
           hasPendingPermission={hasPendingPermission}
           hasPendingDecision={hasPendingDecision}
@@ -1788,14 +1886,23 @@ const RunTurn = memo(function RunTurn({
           skillPathByNamespacedName={skillPathByNamespacedName}
         />
 
-        {(run.errorMessage ||
-          (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
-          <RunErrorCard
-            run={run}
-            canRetry={canRetry && isLatestAttempt}
-            onRetryRun={onRetryRun}
-            onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
-          />
+        {isEditingThisTurn && (run.status === "cancelled" || run.status === "failed") ? (
+          <div className={styles.editingTurnPlaceholder}>
+            <Pencil size={12} />
+            <span>Rewriting in composer below…</span>
+          </div>
+        ) : (
+          !isUserStoppedRun(run) &&
+          (Boolean(run.errorMessage?.trim()) ||
+            run.status === "failed" ||
+            (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
+            <RunErrorCard
+              run={run}
+              canRetry={canRetry && isLatestAttempt}
+              onRetryRun={onRetryRun}
+              onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
+            />
+          )
         )}
 
         {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) && (
@@ -2423,12 +2530,21 @@ export function TaskDetailView({
         .map((c) => c.targetRunId),
     );
 
+    const editingRunId = editingTurn?.run.id ?? null;
     const items: TimelineScrubberItem[] = topLevelRuns.map((run, idx) => {
       const runDecisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
       const hasDecision = runDecisions.length > 0 || run.status === "waiting_decision";
       const hasPendingReview = turnsWithPendingReview.has(run.id);
       const hasPendingCounsel = turnsWithPendingCounsel.has(run.id);
-      const isFailed = run.status === "failed" || run.status === "cancelled";
+      const isEditingThis = editingRunId !== null && run.id === editingRunId;
+      const isInterrupted = Boolean(run.interruptedReason && run.interruptedReason !== "steered");
+      const isUserStopped = isUserStoppedRun(run);
+      const isFailed =
+        (run.status === "failed" && !isInterrupted) ||
+        (run.status === "cancelled" &&
+          !isInterrupted &&
+          !isUserStopped &&
+          run.interruptedReason !== "steered");
       const isActive =
         run.status === "queued" || run.status === "running" || run.status === "starting";
       const agentName = agentNameById.get(run.agentId) ?? run.agentId;
@@ -2451,26 +2567,32 @@ export function TaskDetailView({
           liveTranscripts[run.id],
         ),
         metaLabel,
-        tone: isFailed
-          ? "failed"
-          : hasDecision || hasPendingReview || hasPendingCounsel
-            ? "decision"
-            : isActive
-              ? "active"
-              : "default",
-        badgeLabel: isFailed
-          ? run.status === "cancelled"
-            ? "Cancelled"
-            : "Failed"
-          : hasDecision
-            ? "Decision"
-            : hasPendingReview
-              ? "Review"
-              : hasPendingCounsel
-                ? "Counsel"
-                : isActive
-                  ? "Working"
-                  : undefined,
+        tone: isEditingThis
+          ? "decision"
+          : isFailed
+            ? "failed"
+            : isInterrupted || hasDecision || hasPendingReview || hasPendingCounsel
+              ? "decision"
+              : isActive
+                ? "active"
+                : "default",
+        badgeLabel: isEditingThis
+          ? "Editing"
+          : isFailed
+            ? "Failed"
+            : isInterrupted
+              ? "Interrupted"
+              : isUserStopped
+                ? "Stopped"
+                : hasDecision
+                  ? "Decision"
+                  : hasPendingReview
+                    ? "Review"
+                    : hasPendingCounsel
+                      ? "Counsel"
+                      : isActive
+                        ? "Working"
+                        : undefined,
       };
     });
 
@@ -2488,6 +2610,7 @@ export function TaskDetailView({
     profileNameById,
     eventsByRun,
     liveTranscripts,
+    editingTurn,
   ]);
 
   const handleRetryRun = useCallback(
@@ -2608,7 +2731,7 @@ export function TaskDetailView({
         });
         setEditingTurn(null);
         setPendingRewindConfirm(null);
-        await refreshTasks();
+        void refreshTasks();
       } catch (err) {
         setRewindError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -3552,12 +3675,35 @@ export function TaskDetailView({
   const seekingIdx = timelineItems.findIndex(
     (it) => it.kind === "run" && it.run.id === seekingOnRunId,
   );
+  const editingRunId = editingTurn?.run.id ?? null;
+  const editingTimelineIndex = useMemo(() => {
+    if (!editingRunId) return -1;
+    return timelineItems.findIndex(
+      (it) =>
+        it.kind === "run" &&
+        (it.run.id === editingRunId || it.attempts.some((a) => a.id === editingRunId)),
+    );
+  }, [editingRunId, timelineItems]);
 
   const renderTimelineItem = useCallback(
-    (item: (typeof timelineItems)[number]) => {
+    (item: (typeof timelineItems)[number], index: number) => {
+      const isEditingThisTurn = editingTimelineIndex !== -1 && index === editingTimelineIndex;
+      const isSupersededByEdit = editingTimelineIndex !== -1 && index > editingTimelineIndex;
+      const showEditRewindBoundary =
+        editingTimelineIndex !== -1 && index === editingTimelineIndex + 1;
+
       if (item.kind === "mount_event") {
         return (
-          <div key={`ev-${item.event.seq}`} className={styles.virtualItem}>
+          <div
+            key={`ev-${item.event.seq}`}
+            className={styles.virtualItem}
+            data-superseded-preview={isSupersededByEdit ? "true" : undefined}
+          >
+            {showEditRewindBoundary && (
+              <div className={styles.editRewindBoundary}>
+                Turns below will be replaced when you send
+              </div>
+            )}
             <WorkspaceMountEventCard
               event={item.event}
               skillPathByNamespacedName={skillPathByNamespacedName}
@@ -3586,7 +3732,13 @@ export function TaskDetailView({
           className={`${styles.virtualItem} ${styles.turnAnchor}`}
           data-timeline-run-id={!run.parentRunId ? run.id : undefined}
           data-highlighted={highlightedRunId === run.id ? "true" : "false"}
+          data-superseded-preview={isSupersededByEdit ? "true" : undefined}
         >
+          {showEditRewindBoundary && (
+            <div className={styles.editRewindBoundary}>
+              Turns below will be replaced when you send
+            </div>
+          )}
           <RunTurn
             attempts={item.attempts}
             delegatedChildren={item.delegatedChildren}
@@ -3620,6 +3772,7 @@ export function TaskDetailView({
             promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
             canEditFromHere={!isClosed}
+            isEditingThisTurn={isEditingThisTurn}
             canSeekCounsel={counselableRunId === run.id}
             seekingCounsel={seekingOnRunId === run.id}
             onToggleSeekCounsel={() =>
@@ -3716,6 +3869,7 @@ export function TaskDetailView({
       handleOpenFilePreview,
       handleOpenToolOutputPreview,
       onOpenInspectorTool,
+      editingTimelineIndex,
     ],
   );
 
@@ -4846,7 +5000,7 @@ export function TaskDetailView({
 
       {/* Pinned Bottom Composer */}
       <div className={styles.composerDock}>
-        <div className={styles.composerDockInner}>
+        <div className={styles.composerDockInner} data-editing={editingTurn ? "true" : undefined}>
           {isClosed ? (
             <div className={styles.closedBanner}>
               <span>{closedBannerText}</span>

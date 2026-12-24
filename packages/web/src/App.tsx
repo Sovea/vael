@@ -26,14 +26,19 @@ import { SplitSash } from "./components/SplitSash.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
 import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
-import { ThemeMenuTrigger } from "./components/ThemeControls.js";
+import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { botConversations, botShortcut, personalTasks } from "./lib/bot-conversations.js";
+import {
+  getVisibleInspectorTabs,
+  shouldCloseInspectorAfterTabClose,
+} from "./lib/inspector-tabs.js";
 import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
   resolvePreferredNodeIdForRepos,
 } from "./lib/machines.js";
+import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.js";
 import {
   clampInspectorWidth,
   clampSidebarWidth,
@@ -166,9 +171,12 @@ export function App() {
   const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
+  const palettePreference = useVaelStore((s) => s.palettePreference);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
   const syncSystemTheme = useVaelStore((s) => s.syncSystemTheme);
   const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
+  const syncPalettePreferenceFromStorage = useVaelStore((s) => s.syncPalettePreferenceFromStorage);
   const nav = useVaelStore((s) => s.nav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
@@ -254,16 +262,19 @@ export function App() {
 
   useEffect(() => {
     applyResolvedTheme(theme);
-  }, [theme]);
+    applyPaletteToDocument(palettePreference, theme);
+  }, [theme, palettePreference]);
 
   useEffect(() => {
     const unsubSystem = subscribeSystemTheme(syncSystemTheme);
     const unsubStorage = subscribeThemeStorage(syncThemePreferenceFromStorage);
+    const unsubPalette = subscribePaletteStorage(syncPalettePreferenceFromStorage);
     return () => {
       unsubSystem();
       unsubStorage();
+      unsubPalette();
     };
-  }, [syncSystemTheme, syncThemePreferenceFromStorage]);
+  }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
 
   useEffect(() => installMobileViewportSync(), []);
 
@@ -683,8 +694,13 @@ export function App() {
     void loadTaskTerminals(selectedTask.id);
   }, [selectedTask?.id, loadTaskTerminals]);
 
+  const visibleInspectorTabs = selectedTask
+    ? getVisibleInspectorTabs(inspectorTabs, selectedTask.id)
+    : [];
   const activeRightTab =
-    inspectorTabs.find((t) => t.id === activeInspectorTabId) ?? inspectorTabs[0] ?? null;
+    visibleInspectorTabs.find((t) => t.id === activeInspectorTabId) ??
+    visibleInspectorTabs[0] ??
+    null;
   const effectiveTerminalDock = isNarrowViewport ? "bottom" : uiPreferences.terminalDock;
   const terminalDockedRightOpen =
     effectiveTerminalDock === "right" && inspectorOpen && activeRightTab?.tool === "terminal";
@@ -763,11 +779,13 @@ export function App() {
     if (uiPreferences.terminalDock === "right") {
       setUiPreferences({ terminalDock: "bottom" });
       const termTab = inspectorTabs.find((t) => t.tool === "terminal");
-      const otherTabsCount = inspectorTabs.filter((t) => t.tool !== "terminal").length;
+      const shouldCloseDrawer = termTab
+        ? shouldCloseInspectorAfterTabClose(inspectorTabs, selectedTask?.id ?? "", termTab.id)
+        : visibleInspectorTabs.length === 0;
       if (termTab) {
         closeInspectorTab(termTab.id);
       }
-      if (otherTabsCount === 0) {
+      if (shouldCloseDrawer) {
         closeInspector();
       }
       setBottomTerminalOpen(true);
@@ -957,13 +975,7 @@ export function App() {
           <div className={layout.railInner}>
             <div className={layout.brandRow}>
               <div className={layout.brand}>
-                <img
-                  src="/icons/icon.svg?v=3"
-                  alt=""
-                  className={layout.brandMark}
-                  width={20}
-                  height={20}
-                />
+                <VaelBrandMark size={20} className={layout.brandMark} />
                 <span>{BRAND.name}</span>
               </div>
               <div className={layout.brandActions}>
@@ -1784,6 +1796,9 @@ export function App() {
                   preference={themePreference}
                   systemTheme={systemTheme}
                   onChange={setThemePreference}
+                  palettePreference={palettePreference}
+                  resolvedTheme={theme}
+                  onPaletteChange={setPalettePreference}
                   triggerClassName={layout.footerIconBtn}
                   side="top"
                   align="end"
@@ -1991,7 +2006,7 @@ export function App() {
                   )}
                   <div className={layout.stageBootstrapCenter}>
                     <div className={layout.stageBootstrapMark}>
-                      <img src="/icons/icon.svg?v=3" alt="" width={22} height={22} />
+                      <VaelBrandMark size={22} />
                     </div>
                     <div className={layout.stageBootstrapStatus}>
                       <span className={layout.connDot} data-state={connection} />

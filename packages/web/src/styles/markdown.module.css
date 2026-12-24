@@ -1,12 +1,12 @@
 .markdown {
   color: var(--text-primary);
-  font-size: 13px;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 1.66;
   overflow-wrap: anywhere;
 }
 
 .markdown :global([data-markdown="root"]) {
-  line-height: 1.65;
+  line-height: 1.66;
 }
 
 .markdown :global([data-markdown="h1"]) {
@@ -135,7 +135,7 @@
 }
 
 .markdown :global([data-markdown="blockquote"]) {
-  border-left: 2.5px solid var(--accent-interactive);
+  border-left: 2px solid var(--border-strong);
   padding-left: 12px;
   color: var(--text-secondary);
   margin-inline: 0;
@@ -190,7 +190,12 @@
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover) {
   color: var(--ref-file-fg-hover);
   background: var(--ref-file-hover);
-  border-bottom-color: var(--accent-interactive);
+  border-bottom-color: var(--accent-theme);
+}
+
+.markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover::before),
+.markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover::before) {
+  background-color: var(--accent-theme);
 }
 
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:focus-visible),

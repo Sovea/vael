@@ -61,7 +61,8 @@
   background: linear-gradient(
     to bottom,
     transparent 0%,
-    var(--frontier-live) 45%,
+    var(--frontier-live) 38%,
+    var(--frontier-live-end, var(--frontier-live)) 68%,
     transparent 100%
   );
   background-size: 100% 42%;
@@ -125,8 +126,8 @@
 }
 
 .spineNode[data-kind="done"] {
-  border-color: color-mix(in srgb, var(--frontier-live) 60%, var(--border-strong));
-  background: color-mix(in srgb, var(--frontier-live) 25%, var(--bg-canvas));
+  border-color: var(--frontier-done-node, var(--border-strong));
+  background: var(--bg-canvas);
 }
 
 .spineNode[data-kind="failed"] {
@@ -191,11 +192,16 @@
   color: inherit;
   display: inline-flex;
   align-items: center;
-  min-width: 0;
   cursor: pointer;
 }
 
+.ledgerVerbBtn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .ledgerTargetBtn {
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -203,6 +209,7 @@
   font-weight: 500;
   color: var(--text-secondary);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .stepVerb[data-failed="true"] {
@@ -217,6 +224,7 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-muted);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -233,14 +241,20 @@
   border-radius: 4px;
   background: var(--accent-soft);
   color: var(--text-secondary);
-  max-width: 280px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   cursor: pointer;
   transition:
     background-color 120ms var(--ease-out),
     color 120ms var(--ease-out);
+}
+
+.chipText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stepFileChip:hover {
@@ -540,6 +554,7 @@
   color: transparent;
   animation: inkSweep 2.1s linear infinite;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .frontier[data-tone="blocked"] .frontierVerb {
@@ -578,10 +593,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: min(360px, 100%);
 }
 
 button.frontierTarget {
@@ -693,6 +707,15 @@ button.frontierTarget:hover {
   animation: settleIn 240ms var(--ease-out);
 }
 
+.receiptRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 26px;
+  flex-wrap: wrap;
+}
+
 @keyframes settleIn {
   from {
     opacity: 0.45;
@@ -768,6 +791,25 @@ button.frontierTarget:hover {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
+}
+
+.stoppedNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 2px;
+  font-size: 12.5px;
+  font-weight: 480;
+  color: var(--text-muted);
+}
+
+.stoppedSquare {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.72;
+  flex-shrink: 0;
 }
 
 /* Streaming Reply Ink Caret Indicator */

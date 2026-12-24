@@ -1360,7 +1360,7 @@ export class VaelServer {
       };
 
       let candidate = isRootAppleTouchIconProbe
-        ? path.resolve(resolvedRoot, "icons/apple-touch-icon-v3.png")
+        ? path.resolve(resolvedRoot, "icons/apple-touch-icon-v4.png")
         : path.resolve(resolvedRoot, relPath);
       if (
         (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) ||

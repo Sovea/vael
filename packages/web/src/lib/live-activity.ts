@@ -90,8 +90,26 @@ export interface RunLiveSummary {
   frontierLabel: string;
   receiptLabel: string;
   isRedirected: boolean;
+  isStopped: boolean;
   stepCount: number;
   editedFileCount: number;
+}
+
+/**
+ * Returns true when a run was stopped directly by the user (plain cancellation
+ * without an error payload or system/steer interruption reason).
+ */
+export function isUserStoppedRun(
+  run: Pick<RunRecord, "status"> & {
+    interruptedReason?: string | null;
+    errorMessage?: string | null;
+  },
+): boolean {
+  return (
+    run.status === "cancelled" &&
+    !run.interruptedReason &&
+    !(run.errorMessage && run.errorMessage.trim().length > 0)
+  );
 }
 
 const FILE_PATH_KEYS = [
@@ -219,7 +237,7 @@ export function compactCommand(raw: string): string {
   const stripped = firstLine
     .replace(/^(?:set\s+-[a-z]+\s*(?:&&|;)\s*)+/i, "")
     .replace(/^(?:cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*)+/, "");
-  return stripped.length > 56 ? `${stripped.slice(0, 55)}…` : stripped;
+  return stripped.length > 180 ? `${stripped.slice(0, 179)}…` : stripped;
 }
 
 function compactUrl(raw: string): string {
@@ -227,9 +245,9 @@ function compactUrl(raw: string): string {
     const u = new URL(raw);
     const path = u.pathname === "/" ? "" : u.pathname;
     const combined = `${u.hostname}${path}`;
-    return combined.length > 52 ? `${combined.slice(0, 51)}…` : combined;
+    return combined.length > 120 ? `${combined.slice(0, 119)}…` : combined;
   } catch {
-    return raw.length > 52 ? `${raw.slice(0, 51)}…` : raw;
+    return raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
   }
 }
 
@@ -483,6 +501,7 @@ export function deriveRunLiveState(params: {
   run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
     id?: string;
     interruptedReason?: string | null;
+    errorMessage?: string | null;
   };
   blocks: readonly RunTranscriptBlock[];
   mountEventCount?: number;
@@ -625,6 +644,7 @@ export function deriveRunLiveState(params: {
   }
 
   const isRedirected = run.status === "cancelled" && run.interruptedReason === "steered";
+  const isStopped = isUserStoppedRun(run);
 
   let receiptLabel: string;
   if (isRedirected) {
@@ -636,6 +656,14 @@ export function deriveRunLiveState(params: {
       receiptLabel = `Redirected after ${durationText}`;
     } else {
       receiptLabel = "Redirected";
+    }
+  } else if (isStopped) {
+    if (durationText && detailParts.length > 0) {
+      receiptLabel = `Stopped after ${durationText} — ${detailParts.join(", ")}`;
+    } else if (detailParts.length > 0) {
+      receiptLabel = `Stopped — ${detailParts.join(", ")}`;
+    } else {
+      receiptLabel = "Stopped";
     }
   } else if (durationText && detailParts.length > 0) {
     receiptLabel =
@@ -661,6 +689,7 @@ export function deriveRunLiveState(params: {
     frontierLabel,
     receiptLabel,
     isRedirected,
+    isStopped,
     stepCount,
     editedFileCount,
   };
@@ -823,8 +852,10 @@ export function shouldAutoExpandSettledReceipt(params: {
   processEntryCount: number;
   mountEventCount: number;
   inheritedExpandIntent?: boolean;
+  isStopped?: boolean;
 }): boolean {
   if (params.inheritedExpandIntent) return true;
+  if (params.isStopped) return false;
   const totalCount = params.processEntryCount + params.mountEventCount;
   if (totalCount === 0) return false;
   if (params.finalText !== null) return false;

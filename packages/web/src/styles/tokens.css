@@ -1,91 +1,113 @@
 /*
- * Vael Brand Palette (Recalibrated 90/8/2 ratio):
- * - Forged Obsidian / Archival Paper neutral foundation
- * - High-contrast inverted ink primary CTAs
- * - Forged Brass (#E5A93C / #B87A14) reserved strictly as the focal attention edge
- * - Verdigris / Deep Moss (#3B7A5E / #235340) reserved strictly for live & verified status
+ * Vael Design Token System — Default Palette: Velvet Spectrum
+ * Three-tier parametric architecture:
+ *   1. Tinted Neutral Base (~88%): Deep Ink Obsidian (dark) / Crisp Ice Paper (light)
+ *   2. Primary Theme (~6%): Iris Indigo (#8287F7 / #4F46E5) — live frontier, active focus, hover cues
+ *   3. Companion Accent (~3%): Soft Lavender (#B38CFA / #784BF2) — subagents, steer, human decisions
+ *   4. Calibrated Semantics (<3%): Mint Emerald (online/pass), Rose Coral (errors/destructive)
+ *
+ * All tokens below are also dynamically overridden at runtime by `src/lib/palette.ts`
+ * when the user switches curated presets or tunes a custom OKLCH palette.
  */
 
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --vael-parchment: #f2efe9;
-  --vael-iron: #111110;
-  --vael-moss: #233d32;
-  --vael-amber: #e5a93c;
+  --vael-parchment: #f3f2fc;
+  --vael-iron: #0e0f14;
+  --vael-moss: #4ec49c;
+  --vael-amber: #b38cfa;
 
-  --bg-canvas: #111110;
-  --bg-rail: #161614;
-  --bg-surface: #1b1b19;
-  --bg-surface-hover: #22221f;
-  --bg-surface-raised: #272724;
-  --bg-input: #141412;
-  --bg-code: #141412;
+  --bg-canvas: #0e0f14;
+  --bg-rail: #14151c;
+  --bg-surface: #1a1b24;
+  --bg-surface-hover: #21222f;
+  --bg-surface-raised: #292a3a;
+  --bg-input: #12131a;
+  --bg-code: #12131a;
+  --bg-user-turn: #171822;
+  --bg-task-selected: #20212e;
 
-  --border-hairline: rgba(242, 239, 233, 0.06);
-  --border-subtle: rgba(242, 239, 233, 0.1);
-  --border-strong: rgba(242, 239, 233, 0.17);
+  --border-hairline: rgba(242, 240, 255, 0.065);
+  --border-subtle: rgba(242, 240, 255, 0.105);
+  --border-strong: rgba(242, 240, 255, 0.19);
 
-  --text-primary: #f2efe9;
-  --text-secondary: #a8a49c;
-  --text-muted: #706d66;
+  --text-primary: #f3f2fc;
+  --text-secondary: #a2a0b8;
+  --text-muted: #6d6b85;
 
-  /* Crisp inverted parchment ink CTA on obsidian */
-  --accent: #f2efe9;
+  /* Crisp inverted ink primary CTA */
+  --accent: #f3f2fc;
   --accent-hover: #ffffff;
-  --accent-soft: rgba(242, 239, 233, 0.07);
-  --accent-fg: #111110;
-  --accent-interactive: #6b9eff;
-  --accent-interactive-soft: rgba(107, 158, 255, 0.14);
-  --brand-gold: #e5a93c;
+  --accent-soft: rgba(242, 240, 255, 0.075);
+  --accent-fg: #0e0f14;
+  --accent-disabled-bg: #21222f;
+  --accent-disabled-fg: #6d6b85;
 
-  /* Restrained semantic statuses */
-  --status-decision: #e5a93c;
-  --status-decision-bg: rgba(229, 169, 60, 0.07);
-  --status-review: #58b88a;
-  --status-review-bg: rgba(59, 122, 94, 0.15);
-  --status-active: #7eb89b;
-  --status-active-bg: rgba(59, 122, 94, 0.11);
-  --status-failed: #e06c5b;
-  --status-failed-bg: rgba(224, 108, 91, 0.1);
-  --status-closed: #7a7770;
-  --status-closed-bg: rgba(122, 119, 112, 0.12);
+  /* Primary Theme & Companion Accent */
+  --accent-theme: #8287f7;
+  --accent-theme-soft: rgba(130, 135, 247, 0.14);
+  --accent-theme-border: rgba(130, 135, 247, 0.42);
+  --accent-companion: #b38cfa;
+  --accent-companion-soft: rgba(179, 140, 250, 0.14);
+  --accent-companion-border: rgba(179, 140, 250, 0.38);
+
+  /* Interactive & focal aliases */
+  --accent-interactive: var(--accent-theme);
+  --accent-interactive-soft: var(--accent-theme-soft);
+  --brand-gold: var(--accent-companion);
+
+  /* Calibrated semantic statuses (Scheme 1: decisions use Companion Accent, zero muddy ochre) */
+  --status-decision: var(--accent-companion);
+  --status-decision-bg: var(--accent-companion-soft);
+  --status-active: var(--accent-theme);
+  --status-active-bg: var(--accent-theme-soft);
+  --status-review: #4ec49c;
+  --status-review-bg: rgba(78, 196, 156, 0.13);
+  --status-failed: #eb6b7d;
+  --status-failed-bg: rgba(235, 107, 125, 0.13);
+  --status-closed: #76748c;
+  --status-closed-bg: rgba(118, 116, 140, 0.12);
 
   /* Live response frontier (Living Ledger & Active Frontier) */
-  --frontier-live: #58b88a;
-  --frontier-live-soft: rgba(88, 184, 138, 0.14);
-  --frontier-spine: rgba(242, 239, 233, 0.11);
-  --frontier-shimmer-base: #c6c2b9;
-  --frontier-shimmer-peak: #f7f4ee;
+  --frontier-live: var(--accent-theme);
+  --frontier-live-end: var(--accent-companion);
+  --frontier-live-soft: rgba(130, 135, 247, 0.15);
+  --frontier-spine: var(--border-subtle);
+  --frontier-done-node: var(--border-strong);
+  --frontier-shimmer-base: #aaa8c2;
+  --frontier-shimmer-peak: #f7f6ff;
 
-  /* Inline reference tokens ($skill, @repo, @task, /command) */
-  --ref-skill-fg: #ecc065;
-  --ref-skill-hover: rgba(236, 192, 101, 0.11);
+  /* Inline reference tokens (quiet ink + subtle semantic prefix) */
+  --ref-skill-fg: var(--text-primary);
+  --ref-skill-prefix: var(--accent-companion);
+  --ref-skill-hover: var(--accent-companion-soft);
 
-  --ref-repo-fg: #6bcb9c;
-  --ref-repo-hover: rgba(107, 203, 156, 0.11);
+  --ref-repo-fg: var(--text-primary);
+  --ref-repo-prefix: var(--accent-theme);
+  --ref-repo-hover: var(--accent-theme-soft);
 
-  --ref-task-fg: #82b6f0;
-  --ref-task-hover: rgba(130, 182, 240, 0.11);
+  --ref-task-fg: var(--text-primary);
+  --ref-task-prefix: var(--accent-theme);
+  --ref-task-hover: var(--accent-theme-soft);
 
-  --ref-cmd-fg: #dbd5cb;
-  --ref-cmd-bg: rgba(242, 239, 233, 0.065);
-  --ref-cmd-border: rgba(242, 239, 233, 0.13);
+  --ref-cmd-fg: #d6d5e3;
+  --ref-cmd-bg: rgba(242, 240, 255, 0.06);
+  --ref-cmd-border: rgba(242, 240, 255, 0.13);
 
-  /* Clickable workspace file preview references (Markdown links & verified inline refs) */
-  --ref-file-fg: #93b8ff;
-  --ref-file-fg-hover: #bdd4ff;
-  --ref-file-glyph: #6b9eff;
-  --ref-file-bg: rgba(107, 158, 255, 0.08);
-  --ref-file-hover: rgba(107, 158, 255, 0.16);
-  --ref-file-underline: rgba(107, 158, 255, 0.45);
+  /* Clickable workspace file preview references (calm ink at rest, primary theme on hover) */
+  --ref-file-fg: #e5e5f0;
+  --ref-file-fg-hover: var(--accent-theme);
+  --ref-file-glyph: #8d8ca3;
+  --ref-file-bg: rgba(242, 240, 255, 0.055);
+  --ref-file-hover: var(--accent-theme-soft);
+  --ref-file-underline: rgba(242, 240, 255, 0.26);
 
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--border-hairline);
-  --shadow-composer: 0 12px 32px rgba(0, 0, 0, 0.38), 0 0 0 1px var(--border-subtle);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.34), 0 0 0 1px var(--border-hairline);
+  --shadow-composer: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--border-subtle);
   --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-subtle);
 
-  --font-sans:
-    "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
 
   --radius-sm: 6px;
@@ -98,80 +120,94 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --vael-parchment: #f7f7f6;
-  --vael-iron: #18191b;
-  --vael-moss: #1e5a43;
-  --vael-amber: #c48212;
+  --vael-parchment: #fdfdff;
+  --vael-iron: #151422;
+  --vael-moss: #177f5d;
+  --vael-amber: #784bf2;
 
-  --bg-canvas: #ffffff;
-  --bg-rail: #f7f7f6;
+  --bg-canvas: #fdfdff;
+  --bg-rail: #f4f4fa;
   --bg-surface: #ffffff;
-  --bg-surface-hover: #f3f3f2;
-  --bg-surface-raised: #ececeb;
+  --bg-surface-hover: #f5f4fc;
+  --bg-surface-raised: #ebe9f6;
   --bg-input: #ffffff;
-  --bg-code: #f9f9f8;
+  --bg-code: #f7f6fc;
+  --bg-user-turn: #f3f2fa;
+  --bg-task-selected: #ffffff;
 
-  --border-hairline: rgba(24, 25, 27, 0.06);
-  --border-subtle: rgba(24, 25, 27, 0.09);
-  --border-strong: rgba(24, 25, 27, 0.16);
+  --border-hairline: rgba(22, 18, 42, 0.065);
+  --border-subtle: rgba(22, 18, 42, 0.1);
+  --border-strong: rgba(22, 18, 42, 0.19);
 
-  --text-primary: #18191b;
-  --text-secondary: #5c6068;
-  --text-muted: #8e939d;
+  --text-primary: #151422;
+  --text-secondary: #585572;
+  --text-muted: #8a86a3;
 
-  /* Crisp Forged Iron CTA on pure white */
-  --accent: #18191b;
-  --accent-hover: #2d3035;
-  --accent-soft: rgba(24, 25, 27, 0.055);
+  --accent: #151422;
+  --accent-hover: #29263e;
+  --accent-soft: rgba(22, 18, 42, 0.055);
   --accent-fg: #ffffff;
-  --accent-interactive: #2f6fed;
-  --accent-interactive-soft: rgba(47, 111, 237, 0.09);
-  --brand-gold: #c48212;
+  --accent-disabled-bg: #efeff5;
+  --accent-disabled-fg: #9f9cb2;
 
-  --status-decision: #a46a08;
-  --status-decision-bg: rgba(196, 130, 18, 0.08);
-  --status-review: #1e5a43;
-  --status-review-bg: rgba(30, 90, 67, 0.085);
-  --status-active: #256f53;
-  --status-active-bg: rgba(30, 90, 67, 0.075);
-  --status-failed: #c23b2b;
-  --status-failed-bg: rgba(194, 59, 43, 0.075);
-  --status-closed: #6c707a;
-  --status-closed-bg: rgba(108, 112, 122, 0.09);
+  --accent-theme: #4f46e5;
+  --accent-theme-soft: rgba(79, 70, 229, 0.09);
+  --accent-theme-border: rgba(79, 70, 229, 0.34);
+  --accent-companion: #784bf2;
+  --accent-companion-soft: rgba(120, 75, 242, 0.09);
+  --accent-companion-border: rgba(120, 75, 242, 0.32);
 
-  /* Live response frontier (Living Ledger & Active Frontier) */
-  --frontier-live: #1e5a43;
-  --frontier-live-soft: rgba(30, 90, 67, 0.1);
-  --frontier-spine: rgba(24, 25, 27, 0.11);
-  --frontier-shimmer-base: #5c6068;
-  --frontier-shimmer-peak: #18191b;
+  --accent-interactive: var(--accent-theme);
+  --accent-interactive-soft: var(--accent-theme-soft);
+  --brand-gold: var(--accent-companion);
 
-  /* Inline reference tokens ($skill, @repo, @task, /command) */
-  --ref-skill-fg: #9f6506;
-  --ref-skill-hover: rgba(196, 130, 18, 0.09);
+  --status-decision: var(--accent-companion);
+  --status-decision-bg: var(--accent-companion-soft);
+  --status-active: var(--accent-theme);
+  --status-active-bg: var(--accent-theme-soft);
+  --status-review: #177f5d;
+  --status-review-bg: rgba(23, 127, 93, 0.09);
+  --status-failed: #c9384d;
+  --status-failed-bg: rgba(201, 56, 77, 0.09);
+  --status-closed: #706d85;
+  --status-closed-bg: rgba(112, 109, 133, 0.09);
 
-  --ref-repo-fg: #1b5e43;
-  --ref-repo-hover: rgba(30, 90, 67, 0.09);
+  --frontier-live: var(--accent-theme);
+  --frontier-live-end: var(--accent-companion);
+  --frontier-live-soft: rgba(79, 70, 229, 0.1);
+  --frontier-spine: var(--border-subtle);
+  --frontier-done-node: var(--border-strong);
+  --frontier-shimmer-base: #585572;
+  --frontier-shimmer-peak: #151422;
 
-  --ref-task-fg: #21548e;
-  --ref-task-hover: rgba(33, 84, 142, 0.09);
+  --ref-skill-fg: var(--text-primary);
+  --ref-skill-prefix: var(--accent-companion);
+  --ref-skill-hover: var(--accent-companion-soft);
 
-  --ref-cmd-fg: #34373e;
-  --ref-cmd-bg: rgba(24, 25, 27, 0.055);
-  --ref-cmd-border: rgba(24, 25, 27, 0.11);
+  --ref-repo-fg: var(--text-primary);
+  --ref-repo-prefix: var(--accent-theme);
+  --ref-repo-hover: var(--accent-theme-soft);
 
-  --ref-file-fg: #2255c2;
-  --ref-file-fg-hover: #19419a;
-  --ref-file-glyph: #2f6fed;
-  --ref-file-bg: rgba(47, 111, 237, 0.06);
-  --ref-file-hover: rgba(47, 111, 237, 0.13);
-  --ref-file-underline: rgba(47, 111, 237, 0.42);
+  --ref-task-fg: var(--text-primary);
+  --ref-task-prefix: var(--accent-theme);
+  --ref-task-hover: var(--accent-theme-soft);
 
-  --shadow-card: 0 1px 2px rgba(24, 25, 27, 0.04), 0 0 0 1px var(--border-subtle);
+  --ref-cmd-fg: #303042;
+  --ref-cmd-bg: rgba(22, 18, 42, 0.05);
+  --ref-cmd-border: rgba(22, 18, 42, 0.11);
+
+  --ref-file-fg: #222230;
+  --ref-file-fg-hover: var(--accent-theme);
+  --ref-file-glyph: #76768c;
+  --ref-file-bg: rgba(22, 18, 42, 0.045);
+  --ref-file-hover: var(--accent-theme-soft);
+  --ref-file-underline: rgba(22, 18, 42, 0.26);
+
+  --shadow-card: 0 1px 2px rgba(22, 18, 42, 0.04), 0 0 0 1px var(--border-subtle);
   --shadow-composer:
-    0 2px 6px rgba(24, 25, 27, 0.03), 0 8px 24px rgba(24, 25, 27, 0.05),
-    0 0 0 1px rgba(24, 25, 27, 0.1);
+    0 2px 6px rgba(22, 18, 42, 0.03), 0 10px 26px rgba(22, 18, 42, 0.055),
+    0 0 0 1px rgba(22, 18, 42, 0.095);
   --shadow-popup:
-    0 4px 12px rgba(24, 25, 27, 0.06), 0 16px 40px rgba(24, 25, 27, 0.1),
-    0 0 0 1px rgba(24, 25, 27, 0.09);
+    0 4px 12px rgba(22, 18, 42, 0.06), 0 16px 40px rgba(22, 18, 42, 0.1),
+    0 0 0 1px rgba(22, 18, 42, 0.09);
 }

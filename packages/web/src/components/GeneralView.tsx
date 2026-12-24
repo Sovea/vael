@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
+import { CURATED_PALETTE_PRESETS } from "../lib/palette.js";
 import {
   getExistingPushSubscription,
   getPwaEnvironment,
@@ -45,7 +46,7 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
-import { ThemeSpecimenPicker } from "./ThemeControls.js";
+import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
 const EXPAND_OPTIONS: Array<{
   value: DiffDefaultExpand;
@@ -146,9 +147,12 @@ function formatCheckedAt(ts: number | null): string {
 }
 
 export function GeneralView() {
+  const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
+  const palettePreference = useVaelStore((s) => s.palettePreference);
+  const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -474,7 +478,7 @@ export function GeneralView() {
               <div className={styles.serverTopRow}>
                 <div className={styles.serverIdentity}>
                   <div className={styles.versionHeadline}>
-                    <Server size={15} color="var(--accent-interactive)" />
+                    <Server size={15} color="var(--text-muted)" />
                     <span className={styles.versionPrimary}>
                       {BRAND.name} Server <span className="mono">v{displayVersion}</span>
                     </span>
@@ -622,7 +626,7 @@ export function GeneralView() {
                 <div className={styles.rowTop}>
                   <div className={styles.rowCopy}>
                     <div className={ui.row} style={{ gap: 7 }}>
-                      <KeyRound size={14} color="var(--accent-interactive)" />
+                      <KeyRound size={14} color="var(--text-muted)" />
                       <strong className={styles.rowTitle}>Hub authentication</strong>
                       <span className={ui.badge} data-tone={hubAuthRequired ? "review" : "closed"}>
                         {hubAuthRequired ? "Token protected" : "Local open"}
@@ -713,7 +717,7 @@ export function GeneralView() {
                 <div className={styles.rowTop}>
                   <div className={styles.rowCopy}>
                     <div className={ui.row} style={{ gap: 7 }}>
-                      <Bell size={14} color="var(--accent-interactive)" />
+                      <Bell size={14} color="var(--text-muted)" />
                       <strong className={styles.rowTitle}>Background push notifications</strong>
                       {pushStatus?.subscribed && (
                         <span className={ui.badge} data-tone="review">
@@ -791,7 +795,7 @@ export function GeneralView() {
               <div className={styles.row}>
                 <div className={styles.rowCopy}>
                   <div className={ui.row} style={{ gap: 7 }}>
-                    <RefreshCw size={14} color="var(--accent-interactive)" />
+                    <RefreshCw size={14} color="var(--text-muted)" />
                     <strong className={styles.rowTitle}>
                       Auto-resume interrupted runs on restart
                     </strong>
@@ -826,7 +830,7 @@ export function GeneralView() {
             <div className={styles.ledger}>
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
-                  <FolderOpen size={14} color="var(--accent-interactive)" />
+                  <FolderOpen size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default repository mount mode</strong>
                 </div>
                 <div className={styles.optionGridWide}>
@@ -855,7 +859,7 @@ export function GeneralView() {
 
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
-                  <GitBranch size={14} color="var(--accent-interactive)" />
+                  <GitBranch size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default base branch for new worktrees</strong>
                 </div>
                 <div className={styles.optionGridWide}>
@@ -915,20 +919,52 @@ export function GeneralView() {
                 <div className={styles.rowCopy}>
                   <strong className={styles.rowTitle}>Appearance</strong>
                   <span className={styles.rowDesc}>
-                    Choose how {BRAND.name} renders in this browser.
+                    Choose dark, light, or follow your OS in this browser.
                   </span>
                 </div>
                 <ThemeSpecimenPicker
                   preference={themePreference}
                   systemTheme={systemTheme}
+                  palettePreference={palettePreference}
                   onChange={setThemePreference}
+                />
+              </div>
+
+              {/* Color Palette (L2 Parametric Customizer) */}
+              <div className={styles.rowStack}>
+                <div className={styles.row} style={{ padding: 0, borderTop: 0 }}>
+                  <div className={styles.rowCopy}>
+                    <strong className={styles.rowTitle}>Color palette</strong>
+                    <span className={styles.rowDesc}>
+                      Pick a calibrated preset or tune your own primary hue with automatic WCAG AA
+                      contrast guardrails.
+                    </span>
+                  </div>
+                  {palettePreference.id !== "custom" && (
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      onClick={() => {
+                        if (palettePreference.id === "custom") return;
+                        const seed = CURATED_PALETTE_PRESETS[palettePreference.id].seed;
+                        setPalettePreference({ id: "custom", custom: { ...seed } });
+                      }}
+                    >
+                      Customize…
+                    </button>
+                  )}
+                </div>
+                <PalettePicker
+                  preference={palettePreference}
+                  resolvedTheme={theme}
+                  onChange={setPalettePreference}
                 />
               </div>
 
               {/* Diff Default Expansion */}
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
-                  <FileDiff size={14} color="var(--accent-interactive)" />
+                  <FileDiff size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Diff default file expansion</strong>
                 </div>
                 <div className={styles.optionGrid}>

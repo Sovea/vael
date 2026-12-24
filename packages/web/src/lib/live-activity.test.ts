@@ -9,6 +9,7 @@ import {
   formatElapsedClock,
   formatStepDuration,
   formatToolFrontierLine,
+  isUserStoppedRun,
   segmentTurnBlocks,
   shouldAutoExpandSettledReceipt,
 } from "./live-activity.js";
@@ -17,7 +18,13 @@ function makeRun(
   overrides: Partial<RunRecord> = {},
 ): Pick<
   RunRecord,
-  "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "interruptedReason"
+  | "status"
+  | "startedAt"
+  | "endedAt"
+  | "createdAt"
+  | "waitingForRunIds"
+  | "interruptedReason"
+  | "errorMessage"
 > {
   return {
     status: "running",
@@ -26,6 +33,7 @@ function makeRun(
     endedAt: null,
     waitingForRunIds: [],
     interruptedReason: null,
+    errorMessage: null,
     ...overrides,
   };
 }
@@ -396,5 +404,50 @@ describe("computeLedgerWindow & shouldAutoExpandSettledReceipt", () => {
         mountEventCount: 0,
       }),
     ).toBe(false);
+    expect(
+      shouldAutoExpandSettledReceipt({
+        finalText: null,
+        processEntryCount: 2,
+        mountEventCount: 0,
+        isStopped: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("classifies plain user-stopped runs separately from errors, restarts, and steers", () => {
+    expect(isUserStoppedRun(makeRun({ status: "cancelled" }))).toBe(true);
+    expect(isUserStoppedRun(makeRun({ status: "cancelled", interruptedReason: "steered" }))).toBe(
+      false,
+    );
+    expect(
+      isUserStoppedRun(makeRun({ status: "cancelled", interruptedReason: "node_restarted" })),
+    ).toBe(false);
+    expect(
+      isUserStoppedRun(makeRun({ status: "cancelled", errorMessage: "Process crashed" })),
+    ).toBe(false);
+    expect(isUserStoppedRun(makeRun({ status: "failed" }))).toBe(false);
+
+    const instantStopped = deriveRunLiveState({
+      run: makeRun({ status: "cancelled", startedAt: 1_000, endedAt: 3_500 }),
+      blocks: [],
+    });
+    expect(instantStopped.isStopped).toBe(true);
+    expect(instantStopped.receiptLabel).toBe("Stopped");
+
+    const midWorkStopped = deriveRunLiveState({
+      run: makeRun({ status: "cancelled", startedAt: 1_000, endedAt: 12_000 }),
+      blocks: [
+        {
+          kind: "tool",
+          tool: { id: "t1", name: "read_file", status: "completed", input: { path: "a.ts" } },
+        },
+        {
+          kind: "tool",
+          tool: { id: "t2", name: "read_file", status: "completed", input: { path: "b.ts" } },
+        },
+      ],
+    });
+    expect(midWorkStopped.isStopped).toBe(true);
+    expect(midWorkStopped.receiptLabel).toBe("Stopped after 11s — 2 steps");
   });
 });
