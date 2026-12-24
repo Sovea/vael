@@ -1,7 +1,7 @@
 import WebSocket from "ws";
 import { type Address, type Channel, type Delivery, digest, type Incoming } from "../channel.js";
 import { DingTalkApi } from "./api.js";
-import { type DingTalkOptions, handleFrame, mailbox } from "./protocol.js";
+import { type DingTalkOptions, destination, GroupId, handleFrame } from "./protocol.js";
 
 export type { DingTalkOptions } from "./protocol.js";
 
@@ -18,6 +18,9 @@ export class DingTalkChannel implements Channel {
     const { clientId, corpId, staffId, clientSecret, cardTemplate } = options;
     if ([clientId, corpId, staffId, clientSecret].some((field) => !field.trim()))
       throw new Error("Missing DingTalk credentials or owner.");
+    if (options.groupIds?.some((id) => !GroupId.safeParse(id).success))
+      throw new Error("Use exact DingTalk conversation IDs from @bot /group-id.");
+    // Changes to the allowlist must preserve the owner's existing direct task bindings.
     this.installation = digest("dingtalk", clientId, corpId, staffId);
     this.capabilities = { buttons: Boolean(cardTemplate), replies: false, maxTextBytes: 3500 };
     this.api = new DingTalkApi(options);
@@ -57,7 +60,9 @@ export class DingTalkChannel implements Channel {
         if (this.stopped) return;
         alive = true;
         try {
-          const ack = handleFrame(this.options, raw.toString(), accept);
+          const ack = handleFrame(this.options, raw.toString(), accept, (id, session) =>
+            this.api.rememberSession(id, session),
+          );
           if (ack === "disconnect") socket.close();
           else if (ack) socket.send(ack);
         } catch {
@@ -82,16 +87,15 @@ export class DingTalkChannel implements Channel {
     this.socket?.terminate();
   }
 
+  allows(to: Address) {
+    return destination(this.options, to) !== undefined;
+  }
+
   async send(to: Address, message: Delivery) {
-    const owner = mailbox(this.options);
-    if (
-      to.sender !== owner.sender ||
-      to.tenant !== owner.tenant ||
-      to.conversation !== owner.conversation
-    ) {
-      throw new Error("Recipient outside this installation.");
-    }
-    await this.api.send(message);
+    const target = destination(this.options, to);
+    if (!target) throw new Error("Recipient outside this installation.");
+    if (target.kind === "group") await this.api.sendGroup(target.id, message.text);
+    else await this.api.sendDirect(message);
     return {};
   }
 

@@ -7,7 +7,7 @@ import type {
   IntegrationPermission,
 } from "@vael/shared";
 import Database from "better-sqlite3";
-import { type Address, type Delivery, digest, type Incoming } from "./channel.js";
+import { type Address, type Channel, type Delivery, digest, type Incoming } from "./channel.js";
 
 export interface Task {
   number: number;
@@ -22,6 +22,7 @@ export interface Pending {
   id: string;
   number: number;
   actor: string;
+  address: string;
   command: string;
   media: string | null;
   busy: number;
@@ -41,6 +42,7 @@ export class Store {
     path: string,
     identity: string,
     private readonly maxTextBytes?: number,
+    channel?: Pick<Channel, "allows">,
   ) {
     if (path !== ":memory:") {
       const fd = openSync(
@@ -60,6 +62,10 @@ export class Store {
     const db = new Database(path);
     this.db = db;
     try {
+      // Filter before both queue limits without persisting the channel's policy.
+      db.function("contact_allowed", (address: string) =>
+        !channel?.allows || channel.allows(JSON.parse(address) as Address) ? 1 : 0,
+      );
       // One consumer owns both the local checkpoint and all pending deliveries.
       db.pragma("locking_mode = EXCLUSIVE");
       db.pragma("synchronous = FULL");
@@ -149,8 +155,9 @@ export class Store {
     // Controls bypass pending prompts. Only the oldest prompt for each idle task can run.
     return this.db
       .prepare(`
-        SELECT i.* FROM inbox i JOIN tasks t USING(number)
-        WHERE i.command IS NOT NULL AND i.nextTry <= ? AND (
+        SELECT i.*, c.address FROM inbox i JOIN tasks t USING(number)
+        JOIN contacts c ON c.actor = i.actor
+        WHERE i.command IS NOT NULL AND i.nextTry <= ? AND contact_allowed(c.address) AND (
           json_extract(i.command, '$.kind') != 'submit' OR (
             t.turnId IS NULL AND NOT EXISTS (
               SELECT 1 FROM inbox prev WHERE prev.number = i.number AND prev.rowid < i.rowid
@@ -169,7 +176,7 @@ export class Store {
     return this.db
       .prepare(`
       SELECT o.*, c.address FROM outbox o JOIN contacts c USING(actor)
-      WHERE payload IS NOT NULL AND nextTry <= ? AND NOT EXISTS (
+      WHERE payload IS NOT NULL AND nextTry <= ? AND contact_allowed(c.address) AND NOT EXISTS (
         SELECT 1 FROM outbox old WHERE old.actor = o.actor AND old.rowid < o.rowid
           AND old.payload IS NOT NULL AND old.attempts < 8
       )

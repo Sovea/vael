@@ -1,7 +1,7 @@
 import { BRAND } from "@vael/shared";
 import { z } from "zod";
 import { type Delivery, MediaUnavailable } from "../channel.js";
-import { CARD_TOPIC, type DingTalkOptions, ROBOT_TOPIC } from "./protocol.js";
+import { CARD_TOPIC, type DingTalkOptions, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
 
 const base = "https://api.dingtalk.com/v1.0";
 const maxFileBytes = 25 * 1024 * 1024;
@@ -30,8 +30,13 @@ async function post(path: string, body: unknown, token?: string) {
   return response.json();
 }
 
+function textPayload(robotCode: string, content: string) {
+  return { robotCode, msgKey: "sampleText", msgParam: JSON.stringify({ content }) };
+}
+
 export class DingTalkApi {
   private token?: { value: string; expires: number };
+  private readonly sessions = new Map<string, { url: URL; expires: number }>();
   constructor(private readonly options: DingTalkOptions) {}
 
   async streamUrl() {
@@ -79,7 +84,64 @@ export class DingTalkApi {
     }
   }
 
-  async send(message: Delivery) {
+  rememberSession(groupId: string, session: GroupSession) {
+    const expires = session.sessionWebhookExpiredTime;
+    if (expires <= Date.now() || expires < (this.sessions.get(groupId)?.expires ?? 0)) return;
+    const url = URL.parse(session.sessionWebhook);
+    if (
+      url?.origin !== "https://oapi.dingtalk.com" ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      url.pathname !== "/robot/sendBySession" ||
+      url.searchParams.size !== 1 ||
+      !url.searchParams.get("session")
+    )
+      return;
+    this.sessions.set(groupId, { url, expires });
+  }
+
+  async sendGroup(groupId: string, text: string) {
+    const session = this.sessions.get(groupId);
+    if (session && session.expires > Date.now()) {
+      // The session URL is itself a credential. Never attach the app token or follow redirects.
+      const response = await fetch(session.url, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ msgtype: "text", text: { content: text } }),
+      });
+      if (response.ok) {
+        const { errcode } = z.object({ errcode: z.number() }).parse(await response.json());
+        if (errcode === 0) return;
+        // An invalid session can expire before the advertised deadline. Other errors
+        // (including throttling) stay on the normal outbox retry path.
+        if (errcode !== 300001) throw new Error("DingTalk rejected the session reply.");
+      } else {
+        await response.body?.cancel();
+        if (![401, 403, 404, 410].includes(response.status)) throw new ApiError(response.status);
+      }
+    }
+    // A newer mention may have arrived while the previous session was in flight.
+    if (this.sessions.get(groupId) === session) this.sessions.delete(groupId);
+    try {
+      const result = await this.authorized("/robot/groupMessages/send", {
+        openConversationId: groupId,
+        ...textPayload(this.options.clientId, text),
+      });
+      z.object({ processQueryKey: z.string().min(1) }).parse(result);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        this.options.warn?.(
+          "DingTalk denied proactive group delivery. Check qyapi_robot_sendmsg or mention the robot again in the same group to refresh its session.",
+        );
+      }
+      throw error;
+    }
+  }
+
+  async sendDirect(message: Delivery) {
     const { staffId, clientId: robotCode, cardTemplate, warn } = this.options;
     const { action, text } = message;
     if (cardTemplate && action?.labels.length === 2) {
@@ -116,10 +178,8 @@ export class DingTalkApi {
       })
       .parse(
         await this.authorized("/robot/oToMessages/batchSend", {
-          robotCode,
           userIds: [staffId],
-          msgKey: "sampleText",
-          msgParam: JSON.stringify({ content: text }),
+          ...textPayload(robotCode, text),
         }),
       );
     if (result.invalidStaffIdList?.length || result.flowControlledStaffIdList?.length)

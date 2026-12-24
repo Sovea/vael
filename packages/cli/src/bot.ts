@@ -27,6 +27,7 @@ type ServeOptions = {
   clientId?: string;
   corpId?: string;
   staffId?: string;
+  groupId?: string[];
   cardTemplate?: string;
 };
 type PrintOutput = (data: unknown, human: () => void) => void;
@@ -129,6 +130,10 @@ export function registerBotCommands(
     .option("--client-id <id>", "DingTalk application client ID")
     .option("--corp-id <id>", "DingTalk enterprise ID")
     .option("--staff-id <id>", "Only this employee may use the bot")
+    .option(
+      "--group-id <ids...>",
+      "Allow owner @mentions in these DingTalk groups (use @bot /group-id to identify one)",
+    )
     .option("--card-template <id>", "Optional two-choice interactive card template")
     .action(async (opts: ServeOptions) => {
       const { Gateway, connectHub, MockChannel, DingTalkChannel } = await import("@vael/bot");
@@ -147,6 +152,7 @@ export function registerBotCommands(
           clientSecret,
           corpId: opts.corpId,
           staffId: opts.staffId,
+          groupIds: opts.groupId,
           cardTemplate: opts.cardTemplate,
           warn,
         });

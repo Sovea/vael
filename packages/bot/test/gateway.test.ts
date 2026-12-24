@@ -70,6 +70,7 @@ class StubHub implements Integration {
 class StubChannel implements Channel {
   installation = "test";
   capabilities = { buttons: true, replies: true };
+  allows?: (address: Address) => boolean;
   deliveries: Delivery[] = [];
   start = vi.fn(async () => {});
   stop = vi.fn();
@@ -90,6 +91,11 @@ describe("Standalone gateway", () => {
   function reopen() {
     gateway.close();
     gateway = new Gateway({ hub, channel, database });
+  }
+  function reopenWithAccess(...conversations: string[]) {
+    channel = new StubChannel();
+    channel.allows = ({ conversation }) => conversations.includes(conversation);
+    reopen();
   }
   beforeEach(async () => {
     dir = await mkdtemp(path.join(os.tmpdir(), "gateway-"));
@@ -129,6 +135,73 @@ describe("Standalone gateway", () => {
     expect(channel.deliveries.filter((d) => d.text.includes("The result"))).toHaveLength(1);
     expect(hub.commands).toHaveLength(3);
     if (process.platform !== "win32") expect((await stat(database)).mode & 0o077).toBe(0);
+  });
+
+  it("skips a full batch of blocked commands and resumes only previously accepted work", async () => {
+    const group = { ...address, conversation: "group" };
+    reopenWithAccess("dm", "group");
+    send("File", { address: group, media: { reference: "ref", name: "note.txt" } });
+    for (let i = 1; i < 32; i++) send(`/new Work ${i}`, { address: group });
+    send("Direct");
+
+    reopenWithAccess("dm");
+    send("/new Ignored", { address: group });
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "Direct" }]);
+    expect(channel.download).not.toHaveBeenCalled();
+    expect(hub.upload).not.toHaveBeenCalled();
+
+    reopenWithAccess("dm", "group");
+    await gateway.tick();
+    await gateway.tick();
+    expect(hub.commands).toHaveLength(33);
+    expect(hub.commands[1]).toMatchObject({ prompt: "File", attachmentIds: ["upload"] });
+    expect(hub.commands.at(-1)).toMatchObject({ prompt: "Work 31" });
+    expect(channel.download).toHaveBeenCalledExactlyOnceWith("ref");
+    expect(hub.upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks access if the channel restricts a conversation during a batch", async () => {
+    const group = { ...address, conversation: "group" };
+    reopenWithAccess("dm", "group");
+    send("Direct");
+    send("File", { address: group, media: { reference: "ref", name: "note.txt" } });
+    send("/tasks", { address: group });
+    const execute = hub.execute.getMockImplementation();
+    if (!execute) throw new Error("Missing mock");
+    hub.execute.mockImplementationOnce(async (command) => {
+      channel.allows = (to) => to.conversation === "dm";
+      return execute(command);
+    });
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "Direct" }]);
+    expect(channel.download).not.toHaveBeenCalled();
+    expect(channel.send).toHaveBeenCalledExactlyOnceWith(address, expect.anything());
+  });
+
+  it("pauses a queued result across restart without blocking other deliveries", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const group = { ...address, conversation: "group" };
+    reopenWithAccess("dm", "group");
+    send("First", { address: group });
+    await gateway.tick();
+    hub.finish();
+    channel.send.mockRejectedValueOnce(new Error("offline"));
+    await gateway.tick();
+    const result = channel.send.mock.calls.at(-1)?.[1];
+    expect(result?.text).toContain("The result");
+
+    vi.setSystemTime(Date.now() + 2000);
+    reopenWithAccess("dm");
+    send("Direct");
+    await gateway.tick();
+    await gateway.tick();
+    expect(channel.send).toHaveBeenCalledExactlyOnceWith(address, expect.anything());
+
+    reopenWithAccess("dm", "group");
+    await gateway.tick();
+    await gateway.tick();
+    expect(channel.send).toHaveBeenCalledExactlyOnceWith(group, result);
   });
 
   it("resolves trusted replies within the originating conversation and rejects missing or conflicting references", async () => {

@@ -24,6 +24,8 @@ export interface Delivery {
 export interface Channel {
   readonly installation: string;
   readonly capabilities: { buttons: boolean; replies: boolean; maxTextBytes?: number };
+  /** Check current access for both incoming messages and persisted work. */
+  allows?(address: Address): boolean;
   start(accept: (message: Incoming) => void): Promise<void>;
   stop(): void;
   send(to: Address, message: Delivery): Promise<{ messageId?: string }>;

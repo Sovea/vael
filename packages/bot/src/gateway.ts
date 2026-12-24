@@ -28,16 +28,21 @@ export class Gateway {
       options.database,
       digest(options.hub.identity, options.channel.installation),
       options.channel.capabilities.maxTextBytes,
+      options.channel,
     );
   }
 
   // This synchronous commit is the channel's ACK boundary.
   accept(message: Incoming) {
-    accept(this.store, this.options.channel.installation, message);
+    const { channel } = this.options;
+    if (channel.allows && !channel.allows(message.address)) return;
+    accept(this.store, channel.installation, message);
   }
 
   private async dispatch(item: Pending) {
     const { hub, channel } = this.options;
+    // Access may have changed while awaiting an earlier command in this batch.
+    if (channel.allows && !channel.allows(JSON.parse(item.address) as Address)) return;
     const store = this.store;
     const { db } = store;
     const task = store.task(item.actor, item.number);

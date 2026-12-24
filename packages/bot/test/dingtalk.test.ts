@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import type { IntegrationCommand, IntegrationPermission } from "@vael/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
 import { DingTalkApi } from "../src/dingtalk/api.js";
@@ -261,5 +262,332 @@ describe("DingTalk private Stream channel", () => {
     expect(fetch.mock.calls[4]?.[1]?.headers).toBeUndefined();
     expect(fetch.mock.calls[4]?.[1]?.redirect).toBe("manual");
     await expect(channel.download("large")).rejects.toBeInstanceOf(MediaUnavailable);
+  });
+});
+
+const group = {
+  ...robot,
+  conversationType: "2",
+  conversationId: "cidA+/==",
+  isInAtList: true,
+  chatbotUserId: "robot-id",
+  robotCode: "app",
+  sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=temporary",
+};
+const groups = { ...options, groupIds: [group.conversationId, "cidB"] };
+const session = () => ({
+  sessionWebhook: group.sessionWebhook,
+  sessionWebhookExpiredTime: Date.now() + 60_000,
+});
+
+describe("DingTalk group mentions", () => {
+  it("requires an enabled group, the owner and a verified mention before accepting or caching a session", () => {
+    const accept = vi.fn();
+    const remember = vi.fn();
+    const message = { ...group, ...session() };
+    handleFrame(options, frame(ROBOT_TOPIC, message), accept, remember);
+    for (const patch of [
+      { conversationId: "cidOther" },
+      { conversationId: "" },
+      { conversationId: undefined },
+      { conversationType: "3" },
+      { senderStaffId: "other" },
+      { senderStaffId: undefined },
+      { senderCorpId: "other" },
+      { chatbotCorpId: "other" },
+      { robotCode: "other" },
+      { isInAtList: false, atUsers: [{ dingtalkId: "robot-id" }] },
+      { isInAtList: undefined, atUsers: [{ dingtalkId: "other" }] },
+      { isInAtList: undefined, text: { content: "@bot /stop" } },
+    ]) {
+      const ack = handleFrame(
+        groups,
+        frame(ROBOT_TOPIC, { ...message, ...patch }),
+        accept,
+        remember,
+      );
+      expect(JSON.parse(String(ack)).code).toBe(200);
+    }
+    expect(accept).not.toHaveBeenCalled();
+    expect(remember).not.toHaveBeenCalled();
+
+    expect(() =>
+      handleFrame(
+        groups,
+        frame(ROBOT_TOPIC, message),
+        () => {
+          throw new Error("commit failed");
+        },
+        remember,
+      ),
+    ).toThrow("commit failed");
+    expect(remember).not.toHaveBeenCalled();
+    handleFrame(groups, frame(ROBOT_TOPIC, message), accept, remember);
+    handleFrame(
+      groups,
+      frame(ROBOT_TOPIC, {
+        ...message,
+        isInAtList: undefined,
+        atUsers: [{ dingtalkId: "robot-id" }],
+      }),
+      accept,
+      remember,
+    );
+    expect(accept).toHaveBeenCalledTimes(2);
+    expect(accept).toHaveBeenCalledWith({
+      address: { tenant: "corp", sender: "staff", conversation: "group:cidA+/==" },
+      messageId: "message:id",
+      text: "Hello",
+    });
+    expect(remember).toHaveBeenCalledTimes(2);
+    expect(accept).toHaveBeenCalledBefore(remember);
+  });
+
+  it("reports only the group ID locally on explicit owner request even before enrollment", () => {
+    const warn = vi.fn();
+    const accept = vi.fn();
+    const discover = { ...group, ...session(), text: { content: " /group-id " } };
+    for (const patch of [
+      { senderStaffId: "other" },
+      { senderCorpId: "other" },
+      { isInAtList: false },
+      { conversationId: "cid\nlog injection" },
+      {},
+    ]) {
+      handleFrame({ ...options, warn }, frame(ROBOT_TOPIC, { ...discover, ...patch }), accept);
+    }
+    expect(accept).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledExactlyOnceWith("DingTalk group ID: cidA+/==");
+    expect(() => new DingTalkChannel({ ...options, groupIds: ["*"] })).toThrow("exact DingTalk");
+  });
+
+  it("isolates private tasks, group task lists, redeliveries and approval codes by conversation", async () => {
+    const channel = new DingTalkChannel(groups);
+    const send = vi.spyOn(channel, "send").mockResolvedValue({});
+    const commands: IntegrationCommand[] = [];
+    const permissions: IntegrationPermission[] = [];
+    const gateway = new Gateway({
+      database: ":memory:",
+      channel,
+      hub: {
+        identity: "test",
+        execute: async (cmd) => {
+          const n = commands.push(cmd);
+          return {
+            status: cmd.kind === "submit" ? "accepted" : "answered",
+            taskId: cmd.taskId ?? `task${n}`,
+            runId: `run${n}`,
+            turnId: `turn${n}`,
+          };
+        },
+        poll: async () => ({ cursor: 0, hasMore: false, events: [], permissions }),
+        upload: vi.fn(),
+      },
+    });
+    const mention = (body: typeof robot, content: string, msgId: string) =>
+      handleFrame(groups, frame(ROBOT_TOPIC, { ...body, msgId, text: { content } }), (msg) =>
+        gateway.accept(msg),
+      );
+    const other = { ...group, conversationId: "cidB" };
+    try {
+      mention(robot, "Private", "same");
+      mention(group, "Alpha", "same");
+      mention(group, "Alpha", "same");
+      mention(other, "Beta", "same");
+      await gateway.tick();
+      expect(commands).toMatchObject([
+        { prompt: "Private" },
+        { prompt: "Alpha" },
+        { prompt: "Beta" },
+      ]);
+      expect(new Set(commands.map((cmd) => cmd.actorId)).size).toBe(3);
+      const alpha = commands[1];
+      if (!alpha) throw new Error("Missing Alpha");
+      permissions.push({
+        actorId: alpha.actorId,
+        taskId: "task2",
+        turnId: "turn2",
+        runId: "run2",
+        permissionId: "check",
+        toolTitle: "Read",
+        options: [{ id: "once", label: "Allow", kind: "allow_once" }],
+      });
+      send.mockClear();
+      mention(group, " /tasks", "list");
+      await gateway.tick();
+      expect(send.mock.calls.map(([to]) => to)).toEqual([
+        mailbox(groups, group.conversationId),
+        mailbox(groups, group.conversationId),
+      ]);
+      expect(send.mock.calls[0]?.[1].text).toBe("* #2 Alpha · running");
+      const code = send.mock.calls[1]?.[1].action?.code;
+      if (!code) throw new Error("Expected permission request");
+      const answer = `/answer ${code} 1`;
+      mention(robot, answer, "answer");
+      mention(other, answer, "answer");
+      mention(other, "#2 cross-group prompt", "cross");
+      await gateway.tick();
+      expect(commands).toHaveLength(3);
+      mention(group, answer, "answer");
+      await gateway.tick();
+      expect(commands).toHaveLength(4);
+      expect(commands.at(-1)).toMatchObject({
+        kind: "permission",
+        actorId: alpha.actorId,
+        taskId: "task2",
+      });
+    } finally {
+      gateway.close();
+    }
+  });
+
+  it("replies over a live group session from Stream without an OAuth token or a private card", async () => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listener");
+    const stream = vi
+      .spyOn(DingTalkApi.prototype, "streamUrl")
+      .mockResolvedValue(new URL(`ws://127.0.0.1:${address.port}`));
+    const fetch = mockFetch({ errcode: 0 });
+    const channel = new DingTalkChannel(groups);
+    const accepted: Incoming[] = [];
+    try {
+      const connected = once(server, "connection");
+      await channel.start((msg) => accepted.push(msg));
+      const [socket] = (await connected) as [WebSocket];
+      const ack = once(socket, "message");
+      socket.send(frame(ROBOT_TOPIC, { ...group, ...session() }));
+      expect(JSON.parse(String((await ack)[0])).code).toBe(200);
+      expect(JSON.stringify(accepted)).not.toContain("temporary");
+      const msg = accepted[0];
+      if (!msg) throw new Error("Missing group message");
+      await channel.send(msg.address, delivery);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, request] = fetch.mock.calls[0] ?? [];
+      expect(String(url)).toBe(group.sessionWebhook);
+      expect(request?.redirect).toBe("error");
+      expect(request?.headers).toEqual({ "Content-Type": "application/json" });
+      expect(JSON.parse(String(request?.body))).toEqual({
+        msgtype: "text",
+        text: { content: "Choose" },
+      });
+    } finally {
+      channel.stop();
+      stream.mockRestore();
+      for (const socket of server.clients) socket.terminate();
+      server.close();
+    }
+  });
+
+  it("uses group OpenAPI after restart and never sends group choices as direct messages", async () => {
+    const channel = new DingTalkChannel(groups);
+    const fetch = mockFetch(oauth, { processQueryKey: "key" }, { error: "no receipt" });
+    expect(channel.installation).toBe(new DingTalkChannel(options).installation);
+    const to = mailbox(groups, group.conversationId);
+    for (const invalid of [
+      { ...to, tenant: "other" },
+      { ...to, sender: "other" },
+      mailbox(groups, "cidOther"),
+      { ...to, conversation: group.conversationId },
+    ]) {
+      await expect(channel.send(invalid, delivery)).rejects.toThrow("outside");
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await channel.send(to, delivery);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [url, request] = fetch.mock.calls[1] ?? [];
+    expect(url).toBe("https://api.dingtalk.com/v1.0/robot/groupMessages/send");
+    expect(request?.headers).toMatchObject({ "x-acs-dingtalk-access-token": "short-lived" });
+    expect(JSON.parse(String(request?.body))).toEqual({
+      robotCode: "app",
+      openConversationId: "cidA+/==",
+      msgKey: "sampleText",
+      msgParam: '{"content":"Choose"}',
+    });
+    await expect(channel.send(to, delivery)).rejects.toThrow();
+  });
+});
+
+describe("DingTalk group session lifetime", () => {
+  it("can retry a denied proactive send through a fresh mention after the cached session expires", async () => {
+    const warn = vi.fn();
+    const api = new DingTalkApi({ ...groups, warn });
+    const fetch = mockFetch(oauth, new Response(null, { status: 403 }), { errcode: 0 });
+    const live = session();
+    api.rememberSession(group.conversationId, live);
+    const now = vi.spyOn(Date, "now").mockReturnValue(live.sessionWebhookExpiredTime);
+    try {
+      await expect(api.sendGroup(group.conversationId, "Late result")).rejects.toThrow("403");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("qyapi_robot_sendmsg"));
+      const fresh = { ...session(), sessionWebhook: `${live.sessionWebhook}-new` };
+      api.rememberSession(group.conversationId, fresh);
+      await api.sendGroup(group.conversationId, "Late result");
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(String(fetch.mock.calls.at(-1)?.[0])).toBe(fresh.sessionWebhook);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("rejects expired or untrusted URLs and keeps sessions scoped to one group", async () => {
+    const api = new DingTalkApi(groups);
+    const live = session();
+    const fetch = mockFetch(
+      oauth,
+      { processQueryKey: "a" },
+      { processQueryKey: "b" },
+      { errcode: 0 },
+    );
+    const groupId = group.conversationId;
+    api.rememberSession(groupId, { ...live, sessionWebhookExpiredTime: Date.now() - 1 });
+    for (const url of [
+      "not a URL",
+      "https://127.0.0.1/robot/sendBySession?session=bad",
+      "https://oapi.dingtalk.com.example.com/robot/sendBySession?session=bad",
+      "https://user@oapi.dingtalk.com/robot/sendBySession?session=bad",
+      "https://oapi.dingtalk.com/robot/send?access_token=bad",
+      "https://oapi.dingtalk.com/robot/sendBySession?session=bad&x=1",
+      "http://oapi.dingtalk.com/robot/sendBySession?session=bad",
+    ])
+      api.rememberSession(groupId, { ...live, sessionWebhook: url });
+    await api.sendGroup(groupId, "First");
+    api.rememberSession(groupId, live);
+    api.rememberSession(groupId, {
+      sessionWebhook: `${live.sessionWebhook}-older`,
+      sessionWebhookExpiredTime: live.sessionWebhookExpiredTime - 1000,
+    });
+    await api.sendGroup("cidB", "Other");
+    await api.sendGroup(groupId, "Next");
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://api.dingtalk.com/v1.0/oauth2/accessToken",
+      "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
+      "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
+      live.sessionWebhook,
+    ]);
+    expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body)).openConversationId).toBe("cidB");
+  });
+
+  it("falls back only on session expiry, leaving ambiguous failures to the outbox", async () => {
+    const api = new DingTalkApi(groups);
+    const fetch = mockFetch(
+      new Response(null, { status: 503 }),
+      { errcode: 300001 },
+      oauth,
+      { processQueryKey: "first" },
+      { processQueryKey: "second" },
+    );
+    api.rememberSession(group.conversationId, session());
+    await expect(api.sendGroup(group.conversationId, "Test")).rejects.toThrow("503");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await api.sendGroup(group.conversationId, "Test");
+    await api.sendGroup(group.conversationId, "Again");
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      group.sessionWebhook,
+      group.sessionWebhook,
+      "https://api.dingtalk.com/v1.0/oauth2/accessToken",
+      "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
+      "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
+    ]);
   });
 });

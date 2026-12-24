@@ -1,6 +1,6 @@
 # Bot gateway
 
-Run a private conversation with an existing Vael Hub from a terminal or a DingTalk enterprise bot. The gateway is a foreground process. The Hub and the selected execution node must be available for a task to run. A browser, a Web session and a public callback server are unnecessary.
+Connect a terminal or a DingTalk enterprise bot to an existing Vael Hub. The gateway is a foreground process. The Hub and the selected execution node must be available for a task to run. A browser, a Web session and a public callback server are unnecessary.
 
 ## Try it locally
 
@@ -37,8 +37,8 @@ Every new task mounts the granted repositories as worktrees. Only the administra
 
 ## Connect DingTalk
 
-1. Create an internal enterprise application, enable its robot, choose [Stream mode](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol/) for receiving messages, and restrict the published application to the intended employee. Allow proactive one-to-one robot messages. Enable robot file downloads and interactive cards if needed.
-2. Obtain the client ID, secret, enterprise ID and the owner's employee user ID. The identity check uses the [incoming message fields](https://open-dingtalk.github.io/developerpedia/docs/learn/bot/message/) `senderCorpId` and `senderStaffId`. Group messages, other users and other enterprises are ignored.
+1. Create an internal enterprise application, enable its robot, choose [Stream mode](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol/) for receiving messages, and publish the application to the intended employee. Enable robot file downloads and interactive cards if needed.
+2. Obtain the client ID, secret, enterprise ID and the owner's employee user ID. The identity check uses the [incoming message fields](https://open.dingtalk.com/document/development/robot-message-type.md) `senderCorpId` and `senderStaffId`. The gateway ignores other users and enterprises. By default, only direct messages can start tasks.
 3. Issue a dedicated grant such as `engineering` above. Supply `VAEL_DINGTALK_CLIENT_SECRET` only to the gateway process. Start a single instance for the application.
 
 ```sh
@@ -47,7 +47,28 @@ pnpm vael bot serve --channel dingtalk \
   --client-id "$APP_KEY" --corp-id "$CORP_ID" --staff-id "$STAFF_ID"
 ```
 
-The adapter opens an outbound WebSocket, renews tickets on reconnect and uses the robot OpenAPI for proactive replies. It never saves a session webhook. The application needs outbound connectivity to the DingTalk APIs, the returned Stream endpoint and any signed attachment hosts. For incoming images and files, the adapter downloads a single file up to 25 MiB and uploads it to the Hub. A file alone submits a request to inspect it on the selected task. Send additional instructions as a follow-up.
+If the Hub uses a custom port, set `VAEL_URL` to its origin in both shells or pass `--url` before `bot`. The adapter opens an outbound WebSocket and renews tickets on reconnect. The application needs outbound connectivity to the DingTalk APIs, the returned Stream endpoint and any signed attachment hosts. For incoming images and files, the adapter downloads a single file up to 25 MiB and uploads it to the Hub. A file alone submits a request to inspect it on the selected task. Send additional instructions as a follow-up.
+
+### Enable group mentions
+
+1. Add the published **application robot** to a trusted group. A send-only custom webhook cannot receive commands. All members can read the bot's replies, including task titles, results and approval prompts.
+2. With the gateway running, use the configured employee account to mention the robot with `@bot /group-id`. Select the actual robot in DingTalk's mention picker. The gateway prints `DingTalk group ID: ...` in its local terminal. This command works before enrollment, creates no task and sends nothing to the group.
+3. Stop the gateway and run it again with the same token file and the exact ID, including any trailing `=` characters. Supply multiple IDs after `--group-id` to allow multiple groups.
+
+```sh
+pnpm vael bot serve --channel dingtalk \
+  --token-file "$HOME/.vael-bots/engineering.token" \
+  --client-id "$APP_KEY" --corp-id "$CORP_ID" --staff-id "$STAFF_ID" \
+  --group-id "$GROUP_ID"
+```
+
+Try `@bot /tasks` and then `@bot /new Summarize this week's changes`. Mention the bot on **every** message. Only the configured employee can submit prompts, stop a task or respond to an approval. Each group and the direct conversation have independent task lists, selections and answer codes. Group choices always use text commands such as `@bot /answer <code> 1`.
+
+Removing an ID and restarting pauses queued commands and deliveries for that group. Re-enabling it resumes pending work. Use `/stop` before removal to cancel an active turn.
+
+**Delivery permissions.** A group reply first uses the [temporary session webhook](https://open.dingtalk.com/document/dingstart/robot-reply-and-send-messages.md) from an accepted mention. The URL stays in memory for that group and never enters the gateway database or Hub. When the session is missing or expired, including after a restart, the adapter uses the [group send API](https://open.dingtalk.com/document/development/the-robot-sends-a-group-message.md). Both that API and the [direct message API](https://open.dingtalk.com/document/development/chatbots-send-one-on-one-chat-messages-in-batches.md) require `qyapi_robot_sendmsg`. Enable this permission for direct messages and reliable delivery of delayed group results. Without it, queued group replies can retry after a fresh authorized mention in the same group. The adapter never redirects a group reply to a private chat.
+
+### Direct message cards
 
 **Optional buttons.** Publish a [Stream callback card template](https://opensource.dingtalk.com/developerpedia/docs/explore/tutorials/stream/bot/go/card-callback/) with three string variables `text`, `first` and `second`. Display `text` as the body. Bind the labels of the two callback buttons to `first` and `second`, with action IDs `1` and `2` respectively. Add `--card-template "$TEMPLATE_ID"`. The gateway checks the callback employee, enterprise, card identifier and pending choice. Other choice counts, long prompts and failed card deliveries use text commands.
 
@@ -79,6 +100,6 @@ A plain “yes” is a follow-up. Authorization requires a current code or a ver
 
 ## Add a channel
 
-Implement [Channel](../packages/bot/src/channel.ts) and expose it in the [CLI](../packages/cli/src/bot.ts). Use a stable installation identity, authenticate incoming events, and acknowledge only after the synchronous accept callback succeeds. Supply a stable receipt ID only when native quotes can refer back to it. Declare button, reply and text-size capabilities and provide a download method for supported attachments. Keep platform credentials, APIs, payload parsing and retries in the adapter. The [shared protocol](../packages/shared/src/integrations.ts) contains no platform or browser state.
+Implement [Channel](../packages/bot/src/channel.ts) and expose it in the [CLI](../packages/cli/src/bot.ts). Use a stable installation identity, authenticate incoming events, and acknowledge only after the synchronous accept callback succeeds. Implement the synchronous `allows(address)` check if installation settings can restrict access to previously accepted conversations. Supply a stable receipt ID only when native quotes can refer back to it. Declare button, reply and text-size capabilities and provide a download method for supported attachments. Keep platform credentials, APIs, payload parsing and retries in the adapter. The [shared protocol](../packages/shared/src/integrations.ts) contains no platform or browser state.
 
-Run `pnpm build:core` followed by `pnpm exec vitest run packages/bot/test packages/daemon/test/integrations.test.ts packages/cli/test/bot.test.ts` for a zero-token check. Before rolling out to an enterprise, verify a real direct message, a delayed proactive reply, an attachment, a card click, text fallback, reconnection and rejection of another employee's messages.
+Run `pnpm build:core` followed by `pnpm exec vitest run packages/bot/test packages/daemon/test/integrations.test.ts packages/cli/test/bot.test.ts` for a zero-token check. Before rolling out to an enterprise, verify a real direct message, an authorized group mention, isolation across groups, a delayed proactive reply, an attachment, a card click, text fallback, reconnection and rejection of another employee's messages.
