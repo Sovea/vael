@@ -13,6 +13,7 @@ import {
   modelFamilyLabel,
   type PendingPermissionRequest,
   parseCounselWeighing,
+  type ReopenTaskSkippedMount,
   type ReviewRecord,
   type ReviewVerdict,
   type RunRecord,
@@ -30,11 +31,12 @@ import {
 } from "@vael/shared";
 import {
   AlertCircle,
+  Archive,
+  ArchiveX,
   ArrowDown,
   ArrowRightLeft,
   Brain,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -60,7 +62,6 @@ import {
   Scale,
   Search,
   Shield,
-  Skull,
   Terminal,
   Trash2,
   Wrench,
@@ -2454,6 +2455,11 @@ export function TaskDetailView({
   const [quickMountFetchRemote, setQuickMountFetchRemote] = useState(settings.fetchRemoteOnMount);
   const [preferredCwdScope, setPreferredCwdScope] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
+  const [reopening, setReopening] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [reopenNotice, setReopenNotice] = useState<string | null>(null);
   const [closeWarning, setCloseWarning] = useState<{ message: string; dirty: boolean } | null>(
     null,
   );
@@ -3757,7 +3763,10 @@ export function TaskDetailView({
     if (taskChanged) {
       pendingJumpRunIdRef.current = null;
       setKillConfirmOpen(false);
+      setDeleteConfirmOpen(false);
+      setDeleteError(null);
       setCloseWarning(null);
+      setReopenNotice(null);
       if (!useVaelStore.getState().targetRunId) {
         enterFollowing({ twoPass: true });
       }
@@ -4012,11 +4021,32 @@ export function TaskDetailView({
     ],
   );
 
+  const hasActiveWorktreeMount = activeMounts.some((m) => m.mountMode !== "direct");
+  const hasActiveDirectMount = activeMounts.some((m) => m.mountMode === "direct");
+  const hadWorktreeMount = task.mounts.some((m) => m.mountMode !== "direct");
+  const hadDirectMount = task.mounts.some((m) => m.mountMode === "direct");
+
+  const archiveButtonTooltip = hasActiveWorktreeMount
+    ? "Archive task and clean up temporary worktrees (branches preserved)"
+    : hasActiveDirectMount
+      ? "Archive task and release local repository lock (local files untouched)"
+      : "Archive task and release workspace resources";
+
+  const closedBannerText =
+    task.status === "killed"
+      ? "Task discarded. Temporary worktrees and task branches were removed."
+      : hadWorktreeMount
+        ? "Task archived. Temporary worktrees were cleaned up; task branches were preserved."
+        : hadDirectMount
+          ? "Task archived. Local repository lock and workspace resources were released."
+          : "Task archived. Workspace resources were released.";
+
   async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
     setKillConfirmOpen(false);
     setClosing(true);
     setCloseWarning(null);
+    setReopenNotice(null);
     try {
       await vaelApi.closeTask(task.id, mode, mode === "killed", force);
       deleteComposerDraft(task.id);
@@ -4030,6 +4060,65 @@ export function TaskDetailView({
       });
     } finally {
       setClosing(false);
+    }
+  }
+
+  async function handleReopen() {
+    if (reopening) return;
+    setMenuOpen(false);
+    setReopening(true);
+    setCloseWarning(null);
+    setReopenNotice(null);
+    try {
+      const res = await vaelApi.reopenTask(task.id);
+      await refreshTasks();
+      const notes: string[] = [];
+      for (const m of res.restoredMounts) {
+        if (m.fallbackReason === "local_mount_in_use") {
+          notes.push(`${m.mountSlug} switched to a worktree (local checkout in use)`);
+        }
+      }
+      for (const s of res.skippedMounts as ReopenTaskSkippedMount[]) {
+        if (s.reason === "branch_discarded") {
+          notes.push(`${s.mountSlug} was not remounted (branch was discarded)`);
+        } else if (s.reason === "branch_missing") {
+          notes.push(`${s.mountSlug} was not remounted (branch no longer exists)`);
+        } else if (s.reason === "node_offline") {
+          notes.push(`${s.mountSlug} skipped (machine offline)`);
+        } else if (s.reason === "repo_removed") {
+          notes.push(`${s.mountSlug} skipped (repository removed)`);
+        } else {
+          notes.push(`${s.mountSlug} skipped (${s.message})`);
+        }
+      }
+      if (notes.length > 0) {
+        setReopenNotice(`Task reopened: ${notes.join("; ")}.`);
+      }
+    } catch (err) {
+      setCloseWarning({
+        message: err instanceof Error ? err.message : String(err),
+        dirty: false,
+      });
+    } finally {
+      setReopening(false);
+    }
+  }
+
+  async function handleDeleteTask() {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await vaelApi.deleteTask(task.id, { deleteBranches: true, force: true });
+      deleteComposerDraft(task.id);
+      setDeleteConfirmOpen(false);
+      openNewTaskDraft();
+      onTaskClosed?.();
+      await refreshTasks();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -4211,65 +4300,90 @@ export function TaskDetailView({
           </div>
 
           <div className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-            {!isClosed && (
+            {!isClosed ? (
               <>
                 <div className={styles.headerLifecycleGroup}>
                   <button
                     type="button"
                     className={`${ui.btn} ${styles.headerApproveBtn}`}
-                    title="Approve task and clean up worktrees"
-                    aria-label="Approve and clean up"
+                    title={archiveButtonTooltip}
+                    aria-label="Archive task"
                     disabled={closing}
                     onClick={() => void handleClose("completed")}
                   >
-                    <CheckCircle2 size={14} color="var(--status-review)" />
-                    <span className={styles.headerBtnLabel}>Approve</span>
+                    <Archive size={14} color="var(--status-review)" />
+                    <span className={styles.headerBtnLabel}>
+                      {closing ? "Archiving..." : "Archive"}
+                    </span>
                   </button>
 
-                  <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
-                    <Popover.Trigger
-                      className={`${ui.btn} ${styles.headerKillBtn}`}
-                      title="Kill task and discard worktrees"
-                      aria-label="Kill and discard"
-                      disabled={closing}
-                    >
-                      <Skull size={14} />
-                      <span className={styles.headerBtnLabel}>Kill</span>
-                    </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Positioner sideOffset={6} align="end">
-                        <Popover.Popup
-                          className={styles.killConfirmPopup}
-                          initialFocus={skipTouchInitialFocus}
-                        >
-                          <div className={styles.killConfirmTitle}>Kill &amp; discard task?</div>
-                          <div className={styles.killConfirmDesc}>
-                            Stops active runs and removes temporary worktrees and task branches.
-                          </div>
-                          <div className={styles.killConfirmActions}>
-                            <button
-                              type="button"
-                              className={`${ui.btn} ${ui.btnGhost}`}
-                              onClick={() => setKillConfirmOpen(false)}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              className={`${ui.btn} ${ui.btnDanger}`}
-                              disabled={closing}
-                              onClick={() => void handleClose("killed")}
-                            >
-                              <Skull size={13} />
-                              <span>{closing ? "Killing..." : "Kill & discard"}</span>
-                            </button>
-                          </div>
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
-                  </Popover.Root>
+                  {hasActiveWorktreeMount && (
+                    <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
+                      <Popover.Trigger
+                        className={`${ui.btn} ${styles.headerKillBtn}`}
+                        title="Discard temporary worktrees and task branches"
+                        aria-label="Discard worktrees"
+                        disabled={closing}
+                      >
+                        <ArchiveX size={14} />
+                        <span className={styles.headerBtnLabel}>Discard</span>
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Positioner sideOffset={6} align="end">
+                          <Popover.Popup
+                            className={styles.killConfirmPopup}
+                            initialFocus={skipTouchInitialFocus}
+                          >
+                            <div className={styles.killConfirmTitle}>
+                              Discard worktrees &amp; archive?
+                            </div>
+                            <div className={styles.killConfirmDesc}>
+                              {hasActiveDirectMount
+                                ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
+                                : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."}
+                            </div>
+                            <div className={styles.killConfirmActions}>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnGhost}`}
+                                onClick={() => setKillConfirmOpen(false)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnDanger}`}
+                                disabled={closing}
+                                onClick={() => void handleClose("killed")}
+                              >
+                                <ArchiveX size={13} />
+                                <span>{closing ? "Discarding..." : "Discard & archive"}</span>
+                              </button>
+                            </div>
+                          </Popover.Popup>
+                        </Popover.Positioner>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  )}
                 </div>
 
+                <span className={styles.headerDivider} aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${styles.headerApproveBtn}`}
+                  title="Reopen task and restore workspace"
+                  aria-label="Reopen task"
+                  disabled={reopening}
+                  onClick={() => void handleReopen()}
+                >
+                  <RotateCcw size={13} color="var(--status-review)" />
+                  <span className={styles.headerBtnLabel}>
+                    {reopening ? "Reopening..." : "Reopen"}
+                  </span>
+                </button>
                 <span className={styles.headerDivider} aria-hidden="true" />
               </>
             )}
@@ -4320,34 +4434,34 @@ export function TaskDetailView({
               )}
             </button>
 
-            {!isClosed && (
-              <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-                <Popover.Trigger
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  style={{ padding: "6px 7px" }}
-                  aria-label="More task actions"
-                >
-                  <MoreHorizontal size={15} />
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner sideOffset={6} align="end">
-                    <Popover.Popup
-                      className={prim.menuPopup}
-                      style={{ minWidth: 184 }}
-                      initialFocus={skipTouchInitialFocus}
+            <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
+              <Popover.Trigger
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "6px 7px" }}
+                aria-label="More task actions"
+              >
+                <MoreHorizontal size={15} />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner sideOffset={6} align="end">
+                  <Popover.Popup
+                    className={prim.menuPopup}
+                    style={{ minWidth: 184 }}
+                    initialFocus={skipTouchInitialFocus}
+                  >
+                    <button
+                      type="button"
+                      className={prim.menuItem}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setEditingTitle(true);
+                      }}
                     >
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setEditingTitle(true);
-                        }}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <Pencil size={13} /> Rename task
-                        </span>
-                      </button>
+                      <span className={ui.row} style={{ gap: 8 }}>
+                        <Pencil size={13} /> Rename task
+                      </span>
+                    </button>
+                    {!isClosed ? (
                       <button
                         type="button"
                         className={prim.menuItem}
@@ -4360,11 +4474,43 @@ export function TaskDetailView({
                           <Plus size={13} /> Mount repository
                         </span>
                       </button>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
-            )}
+                    ) : (
+                      <button
+                        type="button"
+                        className={prim.menuItem}
+                        disabled={reopening}
+                        onClick={() => void handleReopen()}
+                      >
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <RotateCcw size={13} /> {reopening ? "Reopening..." : "Reopen task"}
+                        </span>
+                      </button>
+                    )}
+                    <div
+                      style={{
+                        height: 1,
+                        background: "var(--border-hairline)",
+                        margin: "4px 6px",
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={prim.menuItem}
+                      style={{ color: "var(--status-failed)" }}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setDeleteError(null);
+                        setDeleteConfirmOpen(true);
+                      }}
+                    >
+                      <span className={ui.row} style={{ gap: 8 }}>
+                        <Trash2 size={13} /> Delete task
+                      </span>
+                    </button>
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
           </div>
         </div>
 
@@ -4889,7 +5035,7 @@ export function TaskDetailView({
                 <div className={ui.decisionCard}>
                   <div className={ui.rowBetween}>
                     <strong style={{ fontSize: 13.5 }}>
-                      {closeWarning.dirty ? "Uncommitted changes detected" : "Could not close task"}
+                      {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
                     </strong>
                     <button
                       type="button"
@@ -4921,10 +5067,24 @@ export function TaskDetailView({
                         disabled={closing}
                         onClick={() => void handleClose("completed", true)}
                       >
-                        Discard uncommitted & clean up
+                        Discard uncommitted &amp; archive
                       </button>
                     </div>
                   )}
+                </div>
+              )}
+
+              {reopenNotice && (
+                <div className={styles.closedBanner} style={{ marginTop: 6 }}>
+                  <span>{reopenNotice}</span>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
+                    onClick={() => setReopenNotice(null)}
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -4955,9 +5115,17 @@ export function TaskDetailView({
         <div className={styles.composerDockInner}>
           {isClosed ? (
             <div className={styles.closedBanner}>
-              <span>
-                Task {task.status}. Temporary worktrees and port leases have been cleaned up.
-              </span>
+              <span>{closedBannerText}</span>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ flexShrink: 0 }}
+                disabled={reopening}
+                onClick={() => void handleReopen()}
+              >
+                <RotateCcw size={13} />
+                <span>{reopening ? "Reopening..." : "Reopen"}</span>
+              </button>
             </div>
           ) : (
             <>
@@ -5031,6 +5199,62 @@ export function TaskDetailView({
           )}
         </div>
       </div>
+
+      {/* Delete Task Confirmation Dialog */}
+      <Dialog.Root
+        open={deleteConfirmOpen}
+        onOpenChange={(open) => {
+          if (!deleting) {
+            setDeleteConfirmOpen(open);
+            if (!open) setDeleteError(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup
+            className={ui.dialogPopup}
+            style={{ width: "min(440px, calc(100vw - 28px))" }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <Dialog.Title className={ui.dialogTitle}>Delete task permanently?</Dialog.Title>
+                <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
+                  Permanently deletes this task, its conversation history, runs, and attachments.
+                  {hasActiveWorktreeMount
+                    ? " Temporary worktrees and task branches will also be removed."
+                    : ""}
+                  {hasActiveDirectMount
+                    ? " Local direct repository checkouts and branches will not be touched."
+                    : ""}
+                </Dialog.Description>
+              </div>
+              {deleteError && (
+                <div style={{ fontSize: 12.5, color: "var(--status-failed)" }}>{deleteError}</div>
+              )}
+              <div className={ui.row} style={{ justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  disabled={deleting}
+                  onClick={() => setDeleteConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnDanger}`}
+                  disabled={deleting}
+                  onClick={() => void handleDeleteTask()}
+                >
+                  <Trash2 size={13} />
+                  <span>{deleting ? "Deleting..." : "Delete permanently"}</span>
+                </button>
+              </div>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Rewind & Code Snapshot Confirmation Dialog */}
       <Dialog.Root

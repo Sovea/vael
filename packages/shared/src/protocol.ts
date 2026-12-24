@@ -240,6 +240,37 @@ export const CloseTaskInputSchema = z.object({
 });
 export type CloseTaskInput = z.infer<typeof CloseTaskInputSchema>;
 
+export const DeleteTaskInputSchema = z.object({
+  deleteBranches: z.boolean().default(true),
+  force: z.boolean().default(true),
+});
+export type DeleteTaskInput = z.infer<typeof DeleteTaskInputSchema>;
+
+export const ReopenTaskSkippedMountSchema = z.object({
+  mountSlug: z.string(),
+  repoId: z.string(),
+  mountMode: MountModeSchema,
+  branchName: z.string(),
+  reason: z.enum([
+    "branch_discarded",
+    "branch_missing",
+    "node_offline",
+    "repo_removed",
+    "mount_failed",
+  ]),
+  message: z.string(),
+});
+export type ReopenTaskSkippedMount = z.infer<typeof ReopenTaskSkippedMountSchema>;
+
+export const ReopenTaskRestoredMountSchema = z.object({
+  mountSlug: z.string(),
+  repoId: z.string(),
+  mountMode: MountModeSchema,
+  branchName: z.string(),
+  fallbackReason: z.string().nullable().optional(),
+});
+export type ReopenTaskRestoredMount = z.infer<typeof ReopenTaskRestoredMountSchema>;
+
 export const StartRunInputSchema = z
   .object({
     parentRunId: z.string().optional(),
@@ -417,6 +448,7 @@ export const NodeMountRepoRequestSchema = z.object({
   remoteUrl: z.string().nullable(),
   defaultBranch: z.string(),
   baseRef: z.string().optional(),
+  existingBranchName: z.string().min(1).optional(),
   baseStrategy: DefaultBaseStrategySchema.default("remote_default"),
   envCopyPatterns: z.array(z.string()).default([]),
   fetchRemote: z.boolean().default(false),
@@ -503,6 +535,7 @@ export const NodeCleanupTaskRequestSchema = z.object({
   mode: z.enum(["completed", "killed"]),
   force: z.boolean().optional(),
   deleteBranches: z.boolean().default(true),
+  removeTaskDir: z.boolean().optional(),
   mounts: z.array(
     z.object({
       repoId: z.string(),

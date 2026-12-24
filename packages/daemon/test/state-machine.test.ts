@@ -20,7 +20,7 @@ describe("run / task state machine tables", () => {
     expect(Object.keys(TASK_TRANSITIONS).sort()).toEqual([...TaskStatusSchema.options].sort());
   });
 
-  it("makes terminal run statuses and closed task statuses final", () => {
+  it("makes terminal run statuses final and restricts closed tasks to explicit reopen", () => {
     for (const from of TERMINAL_RUN_STATUSES) {
       for (const to of RunStatusSchema.options) {
         expect(canTransitionRun(from, to)).toBe(false);
@@ -28,7 +28,7 @@ describe("run / task state machine tables", () => {
     }
     for (const from of ["completed", "killed"] as const) {
       for (const to of TaskStatusSchema.options) {
-        expect(canTransitionTask(from, to)).toBe(false);
+        expect(canTransitionTask(from, to)).toBe(to === "active");
       }
     }
   });
