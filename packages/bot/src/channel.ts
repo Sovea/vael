@@ -94,7 +94,7 @@ export interface ManagedChannel extends Channel {
 export interface Integration {
   readonly identity: string;
   execute(command: IntegrationCommand): Promise<IntegrationReceipt>;
-  poll(after: number, live?: boolean): Promise<IntegrationEventPage>;
+  poll(after: number, live?: boolean, watch?: string): Promise<IntegrationEventPage>;
   upload(actorId: string, file: Blob, name: string): Promise<string>;
 }
 

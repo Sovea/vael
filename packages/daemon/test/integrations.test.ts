@@ -11,6 +11,7 @@ import {
   IntegrationReceiptSchema,
   type NodeExecuteRunRequest,
   type NormalizedRunEvent,
+  type ReplyMode,
   UpsertAgentProfileInputSchema,
 } from "@vael/shared";
 import Database from "better-sqlite3";
@@ -410,9 +411,17 @@ describe("Scoped integration HTTP API", () => {
     expect(cp.getRun(String(next.runId))).toMatchObject({ readOnly: true, permissionMode: "ask" });
   });
 
-  async function startLiveRun(agentId: string) {
+  async function startLiveRun(agentId: string, mode: ReplyMode | null = "unphased") {
     cp.updateSettings({ defaultLeadAgentId: agentId });
-    vi.spyOn(node.acpAdapter, "execute").mockImplementation((ctx) => mock.execute(ctx));
+    vi.spyOn(node.acpAdapter, "execute").mockImplementation((ctx) =>
+      mock.execute({
+        ...ctx,
+        onEvent: (event) =>
+          ctx.onEvent(
+            event.kind === "started" ? { ...event, replyMode: mode ?? undefined } : event,
+          ),
+      }),
+    );
     const ready = Promise.withResolvers<NodeExecuteRunRequest>();
     const done = Promise.withResolvers<void>();
     mock.setHandler(async ({ request, onEvent }) => {
@@ -473,6 +482,54 @@ describe("Scoped integration HTTP API", () => {
     });
   });
 
+  it.each(["Answer", ""])(
+    "keeps text from overlapping tools out of the final reply %j",
+    async (answer) => {
+      const { base, emit, finish } = await startLiveRun("fixture-acp");
+      const delta = { kind: "delta", channel: "assistant" } as const;
+      try {
+        for (const toolCallId of ["a", "b"]) {
+          await emit({ kind: "tool_use", toolCallId, name: "lookup" });
+        }
+        await emit({ ...delta, text: "Searching" });
+        await emit({ kind: "tool_result", toolCallId: "b", status: "completed" });
+        await emit({ ...delta, text: "Checking" });
+        await emit({ kind: "tool_result", toolCallId: "a", status: "failed" });
+        expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
+        if (answer) {
+          await emit({ ...delta, text: answer });
+          expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: answer }]);
+        }
+      } finally {
+        await finish();
+      }
+      expect((await poll()).events.at(-1)).toMatchObject({ kind: "turn.completed", text: answer });
+    },
+  );
+
+  it("keeps both parts of a reply across private thoughts and journal recovery", async () => {
+    const { base, emit, finish } = await startLiveRun("fixture-acp");
+    try {
+      await emit({ kind: "delta", channel: "assistant", text: "First" });
+      await emit({ kind: "delta", channel: "thought", text: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "First" }]);
+      // biome-ignore lint/complexity/useLiteralKeys: Drop private run state without stopping the test node.
+      cp["services"].runs.dispose();
+      await cp.getRunLiveSnapshot(base.runId);
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      await emit({ kind: "delta", channel: "assistant", text: "Second" });
+      expect((await livePage()).live).toEqual([
+        { ...base, state: "writing", text: "First\n\nSecond" },
+      ]);
+    } finally {
+      await finish();
+    }
+    expect((await poll()).events.at(-1)).toMatchObject({
+      kind: "turn.completed",
+      text: "First\n\nSecond",
+    });
+  });
+
   it.each(["commentary", "final_answer"] as const)(
     "requires explicit answers after a late %s label, even after tools and recovery",
     async (phase) => {
@@ -488,7 +545,7 @@ describe("Scoped integration HTTP API", () => {
         ]);
         await emit({ kind: "tool_use", toolCallId: "call", name: "private" });
         await emit({ ...delta, text: "private" });
-        expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+        expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
         await emit({ ...delta, text: "Revised", phase: "final_answer" });
         expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "Revised" }]);
         // biome-ignore lint/complexity/useLiteralKeys: Drop private run state without stopping the test node.
@@ -503,14 +560,93 @@ describe("Scoped integration HTTP API", () => {
     },
   );
 
-  it("opts in to bounded, dispatch-scoped Codex final answer previews without advancing the durable cursor", async () => {
+  it("defers unmarked drafts from older nodes but keeps the completed answer", async () => {
+    const { base, emit, finish } = await startLiveRun("older-node", null);
+    try {
+      await emit({ kind: "delta", channel: "assistant", text: "Answer" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+    } finally {
+      await finish();
+    }
+    expect((await poll()).events.at(-1)).toMatchObject({ kind: "turn.completed", text: "Answer" });
+  });
+
+  it("wakes a scoped watcher on text without moving its durable cursor and rechecks revocation", async () => {
+    const { base, emit, finish } = await startLiveRun("fixture-acp");
+    const cursor = cp.getLatestEventSeq();
+    const url = `${INTEGRATION_API}/events?after=${cursor}&live=1&watch=`;
+    const read = async (res: Response) => {
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      return IntegrationEventPageSchema.parse(await res.json());
+    };
+    try {
+      const initial = await read(await request(url));
+      expect(initial.liveRevision).toBeTruthy();
+      const watch = vi.spyOn(cp.integrations, "watchReplies");
+      const changed = request(url + initial.liveRevision);
+      await vi.waitFor(() => expect(watch).toHaveBeenCalledTimes(1));
+      const wake = vi.spyOn(cp.integrations, "replyChanged");
+      await emit({ kind: "delta", channel: "thought", text: "private" });
+      await emit({ kind: "delta", channel: "assistant", phase: "commentary", text: "private" });
+      expect(wake).not.toHaveBeenCalled();
+      await emit({ kind: "delta", channel: "assistant", phase: "final_answer", text: "First" });
+      expect(wake).toHaveBeenCalledOnce();
+      const next = await read(await changed);
+      expect(next).toMatchObject({
+        cursor,
+        events: [],
+        live: [{ ...base, state: "writing", text: "First" }],
+      });
+      expect(next.liveRevision).not.toEqual(initial.liveRevision);
+      const revoked = request(url + next.liveRevision);
+      await vi.waitFor(() => expect(watch).toHaveBeenCalledTimes(2));
+      await request(`${admin}/pilot`, hub, undefined, "DELETE");
+      await emit({ kind: "delta", channel: "assistant", phase: "final_answer", text: "private" });
+      const response = await revoked;
+      expect(response.status).toBe(401);
+      expect(await response.text()).not.toContain("private");
+    } finally {
+      await finish();
+    }
+  });
+
+  it("keeps message revisions ordered through coalescing, replay and settlement", async () => {
+    const { base, emit, finish } = await startLiveRun("snapshot-acp");
+    const delta = { kind: "delta", channel: "assistant", messageId: "m" } as const;
+    try {
+      await emit({ ...delta, text: "A" });
+      await emit({ ...delta, text: "B", replace: true });
+      await emit({ ...delta, text: "C" });
+      await emit({ ...delta, text: "private", channel: "thought" });
+      await emit({ ...delta, messageId: "after", text: "D" });
+      expect((await livePage()).live?.[0]?.text).toBe("BC\n\nD");
+      // biome-ignore lint/complexity/useLiteralKeys: Simulate a restart while the node is active.
+      cp["services"].runs.dispose();
+      const recovered = await cp.getRunLiveSnapshot(base.runId);
+      expect(recovered.transcript).toMatchObject({
+        assistantText: "BC\n\nD",
+        thoughtText: "private",
+      });
+      await emit({ ...delta, text: "Updated", replace: true });
+      expect((await livePage()).live?.[0]?.text).toBe("Updated\n\nD");
+      await emit({ ...delta, text: "", replace: true });
+      expect((await livePage()).live?.[0]?.text).toBe("D");
+      await emit({ ...delta, messageId: "after", text: "D", phase: "commentary", replace: true });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+    } finally {
+      await finish();
+    }
+    expect((await poll()).events.at(-1)).toMatchObject({ kind: "turn.completed", text: "" });
+  });
+
+  it("opts in to bounded, dispatch-scoped phased previews without advancing the durable cursor", async () => {
     const other = "second-bearer";
     await request(admin, hub, {
       ...grant,
       id: "second",
       tokenHash: createHash("sha256").update(other).digest("hex"),
     });
-    const { base, emit, finish } = await startLiveRun("codex-acp");
+    const { base, emit, finish } = await startLiveRun("custom-alias", "phased");
     const delta = {
       kind: "delta",
       channel: "assistant",
@@ -550,11 +686,14 @@ describe("Scoped integration HTTP API", () => {
       expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
       await emit(delta);
       await emit({ kind: "delta", channel: "assistant", text: "private" });
-      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "Hello" }]);
+      await emit({ ...delta, phase: "commentary", text: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "writing", text: "Hello" }]);
       await emit({ ...delta, text: "x".repeat(65_000) });
-      expect((await livePage()).live?.[0]?.text).toBe("x".repeat(64_000));
+      const bounded = `Hello\n\n${"x".repeat(63_993)}`;
+      expect((await livePage()).live?.[0]?.text).toBe(bounded);
       await emit({ ...delta, channel: "thought", text: "private" });
-      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      expect((await livePage()).live?.[0]?.text).toBe(bounded);
     } finally {
       await finish();
     }

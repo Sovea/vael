@@ -4,6 +4,9 @@ import type {
   RunTranscript,
   RunTranscriptBlock,
 } from "./domain.js";
+import type { NormalizedRunEvent } from "./protocol.js";
+
+type TextDelta = Extract<NormalizedRunEvent, { kind: "delta" }>;
 
 /**
  * One transcript-affecting operation of a live run. The hub streams these to clients
@@ -11,7 +14,7 @@ import type {
  * {@link TranscriptAccumulator.applyStreamOp}.
  */
 export type RunStreamOp =
-  | { kind: "delta"; channel: "assistant" | "thought"; text: string; phase?: AssistantPhase }
+  | TextDelta
   | { kind: "tool_use"; toolCallId: string; name: string; input?: unknown }
   | { kind: "tool_result"; toolCallId: string; status: "completed" | "failed"; output?: unknown };
 
@@ -32,19 +35,21 @@ export interface RunLiveSnapshot {
   transcript: RunTranscript | null;
 }
 
-/** Appends a delta to an op list, merging it into a trailing delta of the same channel. */
-export function appendDeltaOp(
-  ops: RunStreamOp[],
-  channel: "assistant" | "thought",
-  text: string,
-  phase?: AssistantPhase,
-): void {
-  if (!text) return;
-  const last = ops[ops.length - 1];
-  if (last?.kind === "delta" && last.channel === channel && last.phase === phase) {
-    last.text += text;
+/** Keep revision, identity and visibility boundaries intact when coalescing. */
+export function appendDeltaOp(ops: RunStreamOp[], op: TextDelta): void {
+  if (!op.text && !op.replace) return;
+  const last = ops.at(-1);
+  if (
+    !op.replace &&
+    last?.kind === "delta" &&
+    last.channel === op.channel &&
+    last.phase === op.phase &&
+    last.messageId === op.messageId
+  ) {
+    last.text += op.text;
   } else {
-    ops.push({ kind: "delta", channel, text, ...(phase && { phase }) });
+    // Each queue coalesces independently and may have a different flush interval.
+    ops.push({ ...op });
   }
 }
 
@@ -64,13 +69,24 @@ export class TranscriptAccumulator {
   private readonly blocks: RunTranscriptBlock[] = [];
   private readonly toolMap = new Map<string, RunToolCallRecord>();
   private lastDeltaChunks: string[] = [];
+  private lastToolBoundary = 0;
 
-  pushDelta(channel: "assistant" | "thought", text: string, phase?: AssistantPhase): void {
+  /** The current segment excludes text emitted while a tool was completing. */
+  currentSegment(): readonly RunTranscriptBlock[] {
+    return this.blocks.slice(this.lastToolBoundary);
+  }
+
+  pushDelta(
+    channel: "assistant" | "thought",
+    text: string,
+    phase?: AssistantPhase,
+    messageId?: string,
+  ): void {
     if (!text) return;
-    const last = this.blocks[this.blocks.length - 1];
+    const last = this.blocks.length > this.lastToolBoundary ? this.blocks.at(-1) : undefined;
 
     if (channel === "assistant") {
-      if (last?.kind === "text" && last.phase === phase) {
+      if (last?.kind === "text" && last.phase === phase && last.messageId === messageId) {
         last.text += text;
       } else {
         if (this.lastDeltaChunks.length > 0) {
@@ -79,7 +95,12 @@ export class TranscriptAccumulator {
             this.lastDeltaChunks.push(prevChunk.endsWith("\n") ? "\n" : "\n\n");
           }
         }
-        this.blocks.push({ kind: "text", text, ...(phase && { phase }) });
+        this.blocks.push({
+          kind: "text",
+          text,
+          ...(phase && { phase }),
+          ...(messageId !== undefined && { messageId }),
+        });
       }
       this.lastDeltaChunks.push(text);
       if (this.lastDeltaChunks.length > 50) {
@@ -88,10 +109,32 @@ export class TranscriptAccumulator {
       return;
     }
 
-    if (last?.kind === "thought") {
+    if (last?.kind === "thought" && last.messageId === messageId) {
       last.text += text;
     } else {
-      this.blocks.push({ kind: "thought", text });
+      this.blocks.push({ kind: "thought", text, ...(messageId !== undefined && { messageId }) });
+    }
+  }
+
+  /** Edit at the original position so an old message cannot jump across a tool boundary. */
+  private replaceMessage(op: TextDelta): void {
+    if (op.messageId === undefined) return;
+    const kind = op.channel === "assistant" ? "text" : "thought";
+    let found = false;
+    for (const block of this.blocks) {
+      if (block.kind !== kind || block.messageId !== op.messageId) continue;
+      // One message may have been split into multiple phases or interrupted by a thought.
+      block.text = found ? "" : op.text;
+      if (block.kind === "text") block.phase = op.phase;
+      found = true;
+    }
+    if (!found) {
+      this.pushDelta(op.channel, op.text, op.phase, op.messageId);
+    } else if (kind === "text") {
+      this.lastDeltaChunks = this.blocks
+        .flatMap((block) => (block.kind === "text" && block.text ? [block.text] : []))
+        .slice(-50)
+        .map((text, index) => (index === 0 ? text : `\n\n${text}`));
     }
   }
 
@@ -102,6 +145,7 @@ export class TranscriptAccumulator {
       existing.name = name || existing.name;
       if (input !== undefined) existing.input = input;
       existing.status = "running";
+      this.lastToolBoundary = this.blocks.length;
       return;
     }
     const tool: RunToolCallRecord = {
@@ -112,6 +156,7 @@ export class TranscriptAccumulator {
     };
     this.toolMap.set(id, tool);
     this.blocks.push({ kind: "tool", tool });
+    this.lastToolBoundary = this.blocks.length;
   }
 
   pushToolResult(toolCallId: string, status: "completed" | "failed", output?: unknown): void {
@@ -120,6 +165,7 @@ export class TranscriptAccumulator {
     if (existing) {
       existing.status = status;
       existing.output = output;
+      this.lastToolBoundary = this.blocks.length;
       return;
     }
     const tool: RunToolCallRecord = {
@@ -130,6 +176,7 @@ export class TranscriptAccumulator {
     };
     this.toolMap.set(toolCallId, tool);
     this.blocks.push({ kind: "tool", tool });
+    this.lastToolBoundary = this.blocks.length;
   }
 
   applyVaelEvent(ev: { type: string; payload: Record<string, unknown>; seq?: number }): void {
@@ -156,7 +203,8 @@ export class TranscriptAccumulator {
 
   applyStreamOp(op: RunStreamOp): void {
     if (op.kind === "delta") {
-      this.pushDelta(op.channel, op.text, op.phase);
+      if (op.replace) this.replaceMessage(op);
+      else this.pushDelta(op.channel, op.text, op.phase, op.messageId);
     } else if (op.kind === "tool_use") {
       this.pushToolUse(op.toolCallId, op.name, op.input);
     } else {
@@ -181,12 +229,9 @@ export class TranscriptAccumulator {
     for (const tool of transcript.tools ?? []) {
       if (!acc.toolMap.has(tool.id)) acc.toolMap.set(tool.id, { ...tool });
     }
+    acc.lastToolBoundary = toolBoundary(acc.blocks, transcript);
     acc.lastDeltaChunks = acc.lastDeltaChunks.slice(-50);
     return acc;
-  }
-
-  hasAssistantPhases(): boolean {
-    return this.blocks.some((block) => block.kind === "text" && block.phase !== undefined);
   }
 
   getFallbackSummary(): string {
@@ -197,8 +242,9 @@ export class TranscriptAccumulator {
     const normalizedBlocks: RunTranscriptBlock[] = [];
     const textSegments: string[] = [];
     const thoughtSegments: string[] = [];
+    let boundary = 0;
 
-    for (const block of this.blocks) {
+    for (const [index, block] of this.blocks.entries()) {
       if (block.kind === "text") {
         if (block.text.trim().length === 0) continue;
         textSegments.push(block.text.trim());
@@ -206,10 +252,11 @@ export class TranscriptAccumulator {
       } else if (block.kind === "thought") {
         if (block.text.trim().length === 0) continue;
         thoughtSegments.push(block.text.trim());
-        normalizedBlocks.push({ kind: "thought", text: block.text });
+        normalizedBlocks.push({ ...block });
       } else {
         normalizedBlocks.push({ kind: "tool", tool: { ...block.tool } });
       }
+      if (index < this.lastToolBoundary) boundary = normalizedBlocks.length;
     }
 
     const assistantText = (textSegments.join("\n\n") || fallbackSummary || "").slice(
@@ -223,14 +270,24 @@ export class TranscriptAccumulator {
       normalizedBlocks.length === 0 && assistantText
         ? [{ kind: "text", text: assistantText }]
         : normalizedBlocks.slice(-MAX_BLOCKS);
+    const start = boundary - Math.max(0, normalizedBlocks.length - MAX_BLOCKS);
 
     return {
       assistantText,
       thoughtText,
       tools,
       blocks: boundedBlocks,
+      ...(start > 0 && boundedBlocks[start - 1]?.kind !== "tool" && { lastToolBoundary: start }),
     };
   }
+}
+
+/** Older transcripts only identify tools by where their calls started. */
+export function toolBoundary(
+  blocks: readonly RunTranscriptBlock[],
+  transcript: RunTranscript | null,
+) {
+  return transcript?.lastToolBoundary ?? blocks.findLastIndex((block) => block.kind === "tool") + 1;
 }
 
 export function buildTranscriptFromEvents(

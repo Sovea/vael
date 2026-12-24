@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AssistantPhase, NormalizedRunEvent } from "@vael/shared";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -100,51 +101,36 @@ const MESSAGE_CHANNELS: Record<string, "assistant" | "thought"> = {
 /**
  * Translates ACP `session/update` payloads of one session (v1 and v2 shapes) into Vael run
  * events. Stateful per run:
- * - v2 message upserts (`agent_message` / `agent_thought` with full `content`) only emit the
- *   text not already emitted for that `messageId`;
+ * - v2 upserts emit an append for an extension and a replacement for a revision;
  * - a tool call is reported once as `tool_use` (from v1 `tool_call` or the first v2
  *   `tool_call_update` upsert) and once as `tool_result` when it reaches a final status.
  * Updates that do not affect the run transcript (plans, commands, notices, …) yield nothing.
  */
 export class SessionUpdateNormalizer {
-  private readonly messageText = new Map<string, string>();
+  private readonly messages = new Map<
+    string,
+    { text: string; phase?: AssistantPhase; commentary: boolean; mixed: boolean }
+  >();
+  private tailMessage?: string;
+  private anonymousMessage?: string;
   private readonly startedTools = new Set<string>();
   private readonly finishedTools = new Set<string>();
 
   normalize(update: Record<string, unknown>): NormalizedRunEvent[] {
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 
-    const delta = (channel: "assistant" | "thought", text: string): NormalizedRunEvent[] => {
-      const phase = channel === "assistant" ? messagePhase(update._meta) : undefined;
-      return [{ kind: "delta", channel, text, ...(phase && { phase }) }];
-    };
     const chunkChannel = CHUNK_CHANNELS[kind];
-    if (chunkChannel) {
-      const text = textOfBlock(update.content);
-      if (!text) return [];
-      const messageId = nonEmptyString(update.messageId);
-      if (messageId) {
-        this.messageText.set(messageId, (this.messageText.get(messageId) ?? "") + text);
-      }
-      return delta(chunkChannel, text);
-    }
-
     const messageChannel = MESSAGE_CHANNELS[kind];
-    if (messageChannel) {
-      // Patch semantics: omitted content leaves the message unchanged.
-      if (update.content === undefined) return [];
-      const messageId = nonEmptyString(update.messageId) ?? "";
-      const full = textOfBlocks(update.content);
-      const emitted = this.messageText.get(messageId) ?? "";
-      this.messageText.set(messageId, full);
-      // A transcript is append-only: emit the extension of what was already shown. A rewrite of
-      // already emitted text cannot be retracted and is skipped.
-      if (!full.startsWith(emitted) || full.length === emitted.length) return [];
-      return delta(messageChannel, full.slice(emitted.length));
-    }
+    if (chunkChannel) return this.normalizeText(update, chunkChannel, false);
+    if (messageChannel) return this.normalizeText(update, messageChannel, true);
 
     if (kind === "tool_call" || kind === "tool_call_update") {
-      return this.normalizeToolCall(update, kind === "tool_call");
+      const events = this.normalizeToolCall(update, kind === "tool_call");
+      if (events.length) {
+        this.tailMessage = undefined;
+        this.anonymousMessage = undefined;
+      }
+      return events;
     }
 
     if (kind === "usage_update" || kind === "usage") {
@@ -161,6 +147,62 @@ export class SessionUpdateNormalizer {
     }
 
     return [];
+  }
+
+  private normalizeText(
+    update: Record<string, unknown>,
+    channel: "assistant" | "thought",
+    snapshot: boolean,
+  ): NormalizedRunEvent[] {
+    // Anonymous upserts share an identity within one tool segment. Chunks are append-only.
+    let messageId = nonEmptyString(update.messageId) ?? undefined;
+    if (messageId === undefined && snapshot) {
+      this.anonymousMessage ??= randomUUID();
+      messageId = this.anonymousMessage;
+    }
+    const key = messageId === undefined ? undefined : `${channel}:${messageId}`;
+    const prev = key === undefined ? undefined : this.messages.get(key);
+    const before = prev?.text ?? "";
+    let phase = channel === "assistant" ? messagePhase(update._meta) : undefined;
+    let text = textOfBlock(update.content);
+    let replace = false;
+    if (snapshot) {
+      // Missing content is a patch. A late visibility label can still revise a message.
+      const full = update.content === undefined ? before : textOfBlocks(update.content);
+      const rewrite = !full.startsWith(before);
+      const retag =
+        phase !== undefined &&
+        phase !== prev?.phase &&
+        (phase === "commentary" || (full === before && !prev?.commentary));
+      // A late upsert belongs at its earlier position. Never promote a known
+      // commentary prefix when the same message continues in the answer phase.
+      const earlier =
+        key !== this.tailMessage && full !== before && phase === prev?.phase && !prev?.mixed;
+      replace = !!prev && (rewrite || retag || earlier);
+      text = replace ? full : full.slice(before.length);
+      // A revision without metadata must not make previous commentary public.
+      if (replace && !phase && prev?.commentary) phase = "commentary";
+    }
+    if (!text && !replace) return [];
+    if (!replace) this.tailMessage = key;
+    if (key !== undefined) {
+      this.messages.set(key, {
+        text: replace ? text : before + text,
+        phase,
+        commentary: phase === "commentary" || (!replace && !!prev?.commentary),
+        mixed: !replace && !!prev && (prev.mixed || prev.phase !== phase),
+      });
+    }
+    return [
+      {
+        kind: "delta",
+        channel,
+        text,
+        ...(messageId !== undefined && { messageId }),
+        ...(phase && { phase }),
+        ...(replace && { replace: true }),
+      },
+    ];
   }
 
   private normalizeToolCall(

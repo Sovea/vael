@@ -10,6 +10,7 @@ type Target = {
   format: BotResponse["format"] | null;
   revision: number | null;
   signature: string | null;
+  nextTry: number | null;
 };
 
 const progress = {
@@ -53,27 +54,39 @@ export class LiveReplies {
   }
 
   async update(snapshots: IntegrationLive[]) {
+    // A deferred frame needs a fresh snapshot at the deadline even if the Hub stays quiet.
+    let due = Infinity;
     for (const snapshot of snapshots) {
       if (!this.enabled) break;
       const { actorId, taskId, turnId, startedAt, state } = snapshot;
       const now = Date.now();
-      if (now - startedAt < 1000) continue;
+      if (now - startedAt < 1000) {
+        due = Math.min(due, startedAt + 1000);
+        continue;
+      }
       const settings = this.store.response?.();
       const answer = state === "writing" && snapshot.text?.trim() ? snapshot.text : undefined;
-      if (!answer && settings?.progress === false) continue;
+      const clear = !answer && settings?.progress === false;
       const { db } = this.store;
       const target = db
-        .prepare(`SELECT c.address,r.trackId,r.format,r.revision,r.signature
+        .prepare(`SELECT c.address,r.trackId,r.format,r.revision,r.signature,r.nextTry
         FROM tasks t JOIN contacts c USING(actor)
         LEFT JOIN reply_cards r ON r.turnId=t.turnId AND r.actor=t.actor
         WHERE t.actor=? AND t.taskId=? AND t.turnId=? AND t.state='running'
-          AND contact_allowed(c.address) AND (r.turnId IS NULL OR (r.disabled=0 AND r.nextTry<=?))`)
-        .get(actorId, taskId, turnId, now) as Target | undefined;
-      if (!target) continue;
+          AND contact_allowed(c.address) AND (r.turnId IS NULL OR r.disabled=0)`)
+        .get(actorId, taskId, turnId) as Target | undefined;
+      // A reset may clear an existing draft. It must never create an empty card.
+      if (!target || (clear && !target.trackId)) continue;
+      if (target.nextTry && target.nextTry > now) {
+        due = Math.min(due, target.nextTry);
+        continue;
+      }
       const format = target.format ?? settings?.format ?? "auto";
-      const part = this.channel.renderCard?.(answer ?? progress[state], format);
+      const part = clear
+        ? { text: "" }
+        : this.channel.renderCard?.(answer ?? progress[state], format);
       if (!part) continue;
-      const signature = digest(state, part.text);
+      const signature = digest(clear ? "clear" : state, part.text);
       if (target.signature === signature) continue;
       const trackId = target.trackId ?? digest(this.channel.installation, actorId, turnId);
       const revision = (target.revision ?? 0) + 1;
@@ -112,5 +125,6 @@ export class LiveReplies {
         // A network failure is ambiguous. Leave the reservation in place.
       }
     }
+    return due;
   }
 }

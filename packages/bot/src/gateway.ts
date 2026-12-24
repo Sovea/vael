@@ -257,23 +257,31 @@ export class Gateway {
     }
   }
 
-  async tick() {
+  async tick(watch?: string) {
     if (this.ticking) throw new Error("A gateway cycle is already running.");
     this.ticking = true;
     try {
       for (const item of this.store.ready(Date.now())) await this.dispatch(item);
       // Poll also validates revocation before releasing any stored replies.
       let live: IntegrationLive[] | undefined;
+      let revision: string | undefined;
       for (let n = 0; n < 8; n++) {
-        const page = await this.options.hub.poll(this.store.cursor, this.live.enabled);
+        const page =
+          n === 0 && watch !== undefined && this.live.enabled
+            ? await this.options.hub.poll(this.store.cursor, true, watch)
+            : await this.options.hub.poll(this.store.cursor, this.live.enabled);
         this.store.apply(page);
         if (!page.hasMore) {
           live = page.live;
+          revision = page.liveRevision;
           break;
         }
       }
       await this.deliver();
-      if (live?.length) await this.live.update(live);
+      if (live?.length) {
+        const due = await this.live.update(live);
+        if (revision) return { revision, due };
+      }
     } finally {
       this.ticking = false;
     }
@@ -284,18 +292,26 @@ export class Gateway {
     try {
       await channel.start((message) => this.accept(message));
       let failures = 0;
+      let watch = "";
       while (!signal.aborted) {
+        let delay = 1000;
         try {
-          await this.tick();
+          const active = await this.tick(watch);
+          // Long-poll only while an editable reply is active. A deferred frame
+          // and an older Hub both need a regular nonblocking read on the next cycle.
+          watch = active && !Number.isFinite(active.due) ? active.revision : "";
+          if (active) delay = watch ? 25 : Math.max(25, Math.min(1000, active.due - Date.now()));
           void this.groups.probe().catch(() => warn?.("Group membership could not be recorded."));
           failures = 0;
         } catch (error) {
           if (error instanceof HubError && (error.status === 401 || error.status === 403))
             throw error;
           failures++;
+          watch = "";
+          delay = Math.min(30000, 1000 * 2 ** failures);
           warn?.("Gateway cycle failed. Retrying without discarding pending messages.");
         }
-        await sleep(Math.min(30000, 1000 * 2 ** failures), undefined, { signal }).catch(() => {});
+        await sleep(delay, undefined, { signal }).catch(() => {});
       }
     } finally {
       channel.stop();

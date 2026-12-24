@@ -52,6 +52,7 @@ import {
   tasks,
 } from "../db/index.js";
 import type { ProviderHandoffMetadata } from "../handoff.js";
+import type { RunJournalOp } from "../integration-reply.js";
 import { deriveRunRouting } from "../routing.js";
 import type { CancelRunCommandPayload, StartRunCommandPayload } from "../run-dispatcher.js";
 import {
@@ -83,32 +84,6 @@ const JOURNAL_FLUSH_CHARS = 8_000;
 
 function isIntegrationLead(run: typeof runs.$inferSelect) {
   return run.integrationTurnId && run.role === "lead" && run.parentRunId === null;
-}
-
-function updateIntegrationLive(ctx: RunIngestionContext, ev: NormalizedRunEvent) {
-  if (ev.kind === "usage" || ev.kind === "cursor") return;
-  if (ev.kind === "tool_use" || ev.kind === "tool_result") {
-    ctx.integrationLive = { state: "tools" };
-    return;
-  }
-  if (ev.kind !== "delta" || ev.channel !== "assistant" || typeof ev.text !== "string") {
-    ctx.integrationLive = undefined;
-    return;
-  }
-
-  // A provider may start tagging messages mid-run. Discard the untagged draft
-  // and require explicit final answers for the rest of this dispatch.
-  if (ev.phase !== undefined && !ctx.integrationRequiresPhase) {
-    ctx.integrationRequiresPhase = true;
-    ctx.integrationLive = undefined;
-  }
-  if (ctx.integrationRequiresPhase && ev.phase !== "final_answer") {
-    ctx.integrationLive = undefined;
-    return;
-  }
-  const previous = ctx.integrationLive?.text ?? "";
-  const text = previous + ev.text.slice(0, 64_000 - previous.length);
-  ctx.integrationLive = { state: "writing", ...(text && { text }) };
 }
 
 export class RunService extends ControlPlaneService {
@@ -297,11 +272,11 @@ export class RunService extends ControlPlaneService {
   // --- Live transcript stream + crash-recovery journal ---
 
   /** Folds a transcript op into the run and queues it for the client stream and the journal. */
-  private recordRunOp(ctx: RunIngestionContext, op: RunStreamOp, nodeEventSeq?: number): void {
+  private recordRunOp(ctx: RunIngestionContext, op: RunStreamOp, nodeEventSeq?: number) {
     ctx.transcript.applyStreamOp(op);
     if (op.kind === "delta") {
-      appendDeltaOp(ctx.streamPending, op.channel, op.text, op.phase);
-      appendDeltaOp(ctx.journalPending, op.channel, op.text, op.phase);
+      appendDeltaOp(ctx.streamPending, op);
+      appendDeltaOp(ctx.journalPending, op);
       ctx.journalPendingChars += op.text.length;
     } else {
       ctx.streamPending.push(op);
@@ -310,6 +285,7 @@ export class RunService extends ControlPlaneService {
     if (nodeEventSeq !== undefined) {
       ctx.journalPendingSeq = nodeEventSeq;
     }
+    return ctx.reply?.apply(op);
   }
 
   /** Broadcasts buffered ops on `vael.runStream` (transient: clients resync via snapshots). */
@@ -1326,26 +1302,8 @@ export class RunService extends ControlPlaneService {
       enableVaelMcp: !isAdviser,
     };
 
-    if (this.runContexts.get(runId)?.dispatchId !== dispatchId) {
-      this.dropRunContext(runId);
-      this.runContexts.set(
-        runId,
-        createRunIngestionContext(
-          {
-            runId,
-            taskId,
-            dispatchId,
-            nodeId,
-            alias,
-            agentId: effectiveAgentId,
-            model: effectiveModel,
-          },
-          // A redelivered start (hub restart mid-dispatch) resumes from the dispatch's journal.
-          this.replayRunJournal(runId, dispatchId) ?? new TranscriptAccumulator(),
-          0,
-        ),
-      );
-    }
+    // Redelivery after a restart resumes the same dispatch from its journal.
+    this.getOrRehydrateRunContext(run, false);
 
     if (run.integrationTurnId) {
       this.services.integrations.assertDispatchAllowed(
@@ -1407,34 +1365,15 @@ export class RunService extends ControlPlaneService {
     }
   }
 
-  private getOrRehydrateRunContext(row: typeof runs.$inferSelect): RunIngestionContext {
+  private getOrRehydrateRunContext(
+    row: typeof runs.$inferSelect,
+    allowLegacyEvents = true,
+  ): RunIngestionContext {
     const existing = this.runContexts.get(row.id);
-    if (existing && existing.dispatchId === row.currentDispatchId) {
-      return existing;
-    }
-
-    const dispatchId = row.currentDispatchId ?? "";
-    // Rehydrate the partial transcript (survives a hub restart mid-run): from the run journal,
-    // or from the run's legacy `run.delta`/tool events if it started before the journal existed.
-    let transcript = this.replayRunJournal(row.id, dispatchId);
-    if (!transcript) {
-      transcript = new TranscriptAccumulator();
-      const pastEvents = this.ctx.db
-        .select()
-        .from(events)
-        .where(eq(events.runId, row.id))
-        .orderBy(asc(events.seq))
-        .all();
-      for (const evRow of pastEvents) {
-        transcript.applyVaelEvent({
-          type: evRow.type,
-          payload: parseJsonRecord(evRow.payloadJson),
-          seq: evRow.seq,
-        });
-      }
-    }
+    if (existing && existing.dispatchId === row.currentDispatchId) return existing;
 
     this.dropRunContext(row.id);
+    const dispatchId = row.currentDispatchId ?? "";
     const ctx = createRunIngestionContext(
       {
         runId: row.id,
@@ -1445,31 +1384,44 @@ export class RunService extends ControlPlaneService {
         agentId: row.agentId,
         model: row.model,
       },
-      transcript,
+      new TranscriptAccumulator(),
       row.lastNodeEventSeq,
+      Boolean(isIntegrationLead(row)),
     );
-    this.runContexts.set(row.id, ctx);
-    return ctx;
-  }
-
-  /** Rebuilds a dispatch's transcript from its journal, or returns null when it has none. */
-  private replayRunJournal(runId: string, dispatchId: string): TranscriptAccumulator | null {
-    const rows = this.ctx.db
+    const journal = this.ctx.db
       .select({ opJson: runJournal.opJson })
       .from(runJournal)
-      .where(and(eq(runJournal.runId, runId), eq(runJournal.dispatchId, dispatchId)))
+      .where(and(eq(runJournal.runId, row.id), eq(runJournal.dispatchId, dispatchId)))
       .orderBy(asc(runJournal.id))
       .all();
-    if (rows.length === 0) return null;
-    const transcript = new TranscriptAccumulator();
-    for (const row of rows) {
+    for (const { opJson } of journal) {
       try {
-        transcript.applyStreamOp(JSON.parse(row.opJson) as RunStreamOp);
+        const op = JSON.parse(opJson) as RunJournalOp;
+        if (op.kind !== "reply_mode") ctx.transcript.applyStreamOp(op);
+        ctx.reply?.apply(op);
       } catch (err) {
-        this.ctx.logger.warn({ err, runId }, "Skipping unreadable run journal entry");
+        this.ctx.logger.warn({ err, runId: row.id }, "Skipping unreadable run journal entry");
       }
     }
-    return transcript;
+    ctx.reply?.hide();
+    // Runs started before journaling used durable delta and tool events.
+    if (allowLegacyEvents && !journal.length) {
+      const pastEvents = this.ctx.db
+        .select()
+        .from(events)
+        .where(eq(events.runId, row.id))
+        .orderBy(asc(events.seq))
+        .all();
+      for (const evRow of pastEvents) {
+        ctx.transcript.applyVaelEvent({
+          type: evRow.type,
+          payload: parseJsonRecord(evRow.payloadJson),
+          seq: evRow.seq,
+        });
+      }
+    }
+    this.runContexts.set(row.id, ctx);
+    return ctx;
   }
 
   async failRunIfCurrent(runId: string, dispatchId: string, msg: string): Promise<void> {
@@ -1496,7 +1448,7 @@ export class RunService extends ControlPlaneService {
 
   integrationProgress(runId: string, dispatchId: string | null) {
     const ctx = this.runContexts.get(runId);
-    return ctx?.dispatchId === dispatchId ? ctx.integrationLive : undefined;
+    return ctx?.dispatchId === dispatchId ? ctx.reply?.snapshot(ctx.transcript) : undefined;
   }
 
   async handleNodeRunEvent(
@@ -1517,6 +1469,7 @@ export class RunService extends ControlPlaneService {
       const current = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (
         !current ||
+        current.nodeId !== nodeId ||
         current.currentDispatchId !== dispatchId ||
         terminalStatuses.has(current.status)
       ) {
@@ -1547,15 +1500,16 @@ export class RunService extends ControlPlaneService {
       }
       const now = Date.now();
 
-      const integrationLead = isIntegrationLead(current) && current.nodeId === nodeId;
-      if (integrationLead) updateIntegrationLive(ctx, ev);
+      const integrationLead = isIntegrationLead(current);
       if (ev.kind === "delta") {
-        this.recordRunOp(
+        const replyChanged = this.recordRunOp(
           ctx,
           {
             kind: "delta",
             channel: ev.channel === "thought" ? "thought" : "assistant",
             text: ev.text,
+            ...(ev.messageId !== undefined && { messageId: ev.messageId }),
+            ...(ev.replace && { replace: true }),
             ...(integrationLead && ev.channel === "assistant" && ev.phase
               ? { phase: ev.phase }
               : {}),
@@ -1569,6 +1523,7 @@ export class RunService extends ControlPlaneService {
         } else {
           this.scheduleRunJournalFlush(ctx);
         }
+        if (replyChanged) this.services.integrations.replyChanged(runId);
         return;
       }
 
@@ -1585,6 +1540,19 @@ export class RunService extends ControlPlaneService {
 
       if (ev.kind === "started") {
         this.ctx.uow.run(() => {
+          if (ctx.reply && ev.replyMode) {
+            const op = { kind: "reply_mode", mode: ev.replyMode } as const;
+            ctx.reply.apply(op);
+            this.ctx.db
+              .insert(runJournal)
+              .values({
+                runId,
+                dispatchId,
+                opJson: JSON.stringify(op),
+                createdAt: now,
+              })
+              .run();
+          }
           const startedPatch = {
             providerSessionId: ev.providerSessionId,
             ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
@@ -1746,7 +1714,9 @@ export class RunService extends ControlPlaneService {
       } else if (ev.kind === "finished") {
         const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
         // A provider summary is not a user-facing answer.
-        const transcriptJson = this.buildTranscriptJson(ctx, integrationLead ? undefined : summary);
+        const transcriptJson = ctx.reply
+          ? JSON.stringify(ctx.reply.finalize(ctx.transcript))
+          : this.buildTranscriptJson(ctx, summary);
         this.ctx.uow.run((tx) => {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
           if (
@@ -1915,6 +1885,9 @@ export class RunService extends ControlPlaneService {
       }
 
       // Settled runs release their in-memory handles via afterCommit hooks (before broadcast).
+      if (integrationLead && ev.kind !== "cursor" && ev.kind !== "usage") {
+        this.services.integrations.replyChanged(runId);
+      }
     });
 
     if (ackPayload) {
@@ -1953,8 +1926,9 @@ export class RunService extends ControlPlaneService {
     )
       return;
     const ctx = this.runContexts.get(runId);
-    if (ctx && ctx.dispatchId === dispatchId) ctx.integrationLive = undefined;
+    if (ctx && ctx.dispatchId === dispatchId) ctx.reply?.hide();
     this.pendingPermissions.set(req.requestId, req);
+    if (ctx?.reply) this.services.integrations.replyChanged(runId);
     this.ctx.emitTransient("vael.permissionRequest", req);
     this.ctx.dispatchPushAsync({
       title: `${BRAND.name} — Permission requested`,

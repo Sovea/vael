@@ -94,6 +94,7 @@ rl.on("line", async (line) => {
     const air = params.clientCapabilities?._meta?.jetbrains?.air;
     if (air?.version === 1 && air.capabilities.length === 0)
       replyMeta={jetbrains:{air:{version:1,phase:"final_answer"}}};
+    else replyMeta=undefined;
     if (mode === "hang-init") {
       // Never respond; keep process alive to verify timeout + process-group disposal
       setInterval(() => {}, 60_000);
@@ -522,7 +523,7 @@ describe("SessionUpdateNormalizer message phases", () => {
     messageId: "msg_1",
     content: { type: "text", text: "Done" },
   };
-  const delta = { kind: "delta", channel: "assistant", text: "Done" };
+  const delta = { kind: "delta", channel: "assistant", messageId: "msg_1", text: "Done" };
 
   it.each([
     { codex: { phase: "final_answer" } },
@@ -552,6 +553,62 @@ describe("SessionUpdateNormalizer message phases", () => {
       { ...delta, text: ". Passed.", phase: "final_answer" },
     ]);
     expect(normalizer.normalize(upsert)).toStrictEqual([]);
+  });
+
+  it("updates a message in place, including a clear and a metadata-only revision", () => {
+    const normalizer = new SessionUpdateNormalizer();
+    const snapshot = (text: string) => ({
+      sessionUpdate: "agent_message",
+      messageId: "msg_1",
+      content: [{ type: "text", text }],
+    });
+    expect(normalizer.normalize(snapshot("A"))).toEqual([{ ...delta, text: "A" }]);
+    expect(normalizer.normalize({ ...snapshot("A"), sessionUpdate: "agent_thought" })).toEqual([
+      { ...delta, channel: "thought", text: "A" },
+    ]);
+    expect(normalizer.normalize(snapshot("B"))).toEqual([{ ...delta, replace: true, text: "B" }]);
+    expect(normalizer.normalize(snapshot("BC"))).toEqual([{ ...delta, text: "BC", replace: true }]);
+    const hide = {
+      sessionUpdate: "agent_message",
+      messageId: "msg_1",
+      _meta: { codex: { phase: "commentary" } },
+    };
+    expect(normalizer.normalize(hide)).toEqual([
+      { ...delta, replace: true, text: "BC", phase: "commentary" },
+    ]);
+    expect(normalizer.normalize(hide)).toEqual([]);
+    expect(normalizer.normalize(snapshot(""))).toEqual([
+      { ...delta, replace: true, text: "", phase: "commentary" },
+    ]);
+  });
+
+  it("keeps a late snapshot extension before the tool and never relabels its draft prefix", () => {
+    const normalizer = new SessionUpdateNormalizer();
+    const upsert = { ...chunk, sessionUpdate: "agent_message" };
+    normalizer.normalize(upsert);
+    normalizer.normalize({ sessionUpdate: "tool_call", toolCallId: "tool", title: "Lookup" });
+    const longer = { ...upsert, content: [{ type: "text", text: "Done searching" }] };
+    expect(normalizer.normalize(longer)).toEqual([
+      { ...delta, text: "Done searching", replace: true },
+    ]);
+    expect(
+      normalizer.normalize({
+        ...longer,
+        content: [{ type: "text", text: "Done searching. Answer" }],
+        _meta: { codex: { phase: "final_answer" } },
+      }),
+    ).toEqual([{ ...delta, phase: "final_answer", text: ". Answer" }]);
+  });
+
+  it("starts a new anonymous upsert after a tool even if the content is identical", () => {
+    const normalizer = new SessionUpdateNormalizer();
+    const update = { sessionUpdate: "agent_message", content: [chunk.content] };
+    const first = normalizer.normalize(update)[0];
+    expect(normalizer.normalize(update)).toEqual([]);
+    normalizer.normalize({ sessionUpdate: "tool_call", toolCallId: "x", title: "Lookup" });
+    const second = normalizer.normalize(update)[0];
+    expect(second).toMatchObject({ kind: "delta", text: "Done" });
+    expect(second).not.toEqual(first);
   });
 
   it.each([
@@ -971,11 +1028,37 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
         { agentId: "fake-agent", botReplyPhases: true as const },
       ]) {
         const events = await execute(options);
+        const started = events.find((e) => e.kind === "started");
+        expect(started?.replyMode).toBe(
+          options.botReplyPhases
+            ? options.agentId === "codex-acp"
+              ? "phased"
+              : "unphased"
+            : undefined,
+        );
         const answer = events.find((e) => e.kind === "delta" && e.channel === "assistant");
         expect(answer?.kind === "delta" && answer.phase).toBe(
           options.agentId === "codex-acp" && options.botReplyPhases ? "final_answer" : undefined,
         );
       }
+    });
+
+    it("reports the effective reply mode after capability fallback and for aliased launches", async () => {
+      const fallback = await execute({
+        agentId: "codex-acp",
+        botReplyPhases: true,
+        hostEnv: { FAKE_AGENT_MODE: "v1-empty-caps" },
+      });
+      expect(fallback[0]).toMatchObject({ kind: "started", replyMode: "unphased" });
+      expect(
+        fallback.find((e) => e.kind === "delta" && e.channel === "assistant"),
+      ).not.toHaveProperty("phase");
+      const alias = await execute({
+        agentId: "personal",
+        botReplyPhases: true,
+        argsOverride: [fakeAgentPath, "@zed-industries/codex-acp@1.0"],
+      });
+      expect(alias[0]).toMatchObject({ kind: "started", replyMode: "phased" });
     });
 
     it.each([
@@ -1101,9 +1184,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       const body = events.filter((e) => e.kind !== "started" && e.kind !== "finished");
       expect(body).toEqual([
         { kind: "cursor", cursorId: "cur_9", canFork: true },
-        { kind: "delta", channel: "assistant", text: "Hello" },
-        { kind: "delta", channel: "assistant", text: " world" },
-        { kind: "delta", channel: "assistant", text: "!" },
+        { kind: "delta", channel: "assistant", messageId: "m1", text: "Hello" },
+        { kind: "delta", channel: "assistant", messageId: "m1", text: " world" },
+        { kind: "delta", channel: "assistant", messageId: "m2", text: "!" },
         { kind: "tool_use", toolCallId: "tc_v2", name: "Grep", input: { q: "x" } },
         { kind: "tool_result", toolCallId: "tc_v2", status: "completed", output: "found" },
         { kind: "tool_use", toolCallId: "tc_untitled", name: "execute", input: undefined },

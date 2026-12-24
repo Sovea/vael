@@ -511,6 +511,7 @@ describe("Managed bot connections", () => {
         name: "tool",
         input: "private input",
       });
+      await onEvent({ kind: "delta", channel: "assistant", text: "Still checking" });
       await onEvent({
         kind: "tool_result",
         toolCallId: "private",

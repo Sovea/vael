@@ -36,7 +36,7 @@ export function registerIntegrationRoutes(
     return service.authenticate(token);
   };
   app.get(`${INTEGRATION_API}/me`, (c) => c.json({ client: authenticate(c) }));
-  app.get(`${INTEGRATION_API}/events`, (c) => {
+  app.get(`${INTEGRATION_API}/events`, async (c) => {
     const client = authenticate(c);
     const after = z
       .string()
@@ -46,7 +46,12 @@ export function registerIntegrationRoutes(
       .parse(c.req.query("after") ?? "0");
     const live = c.req.query("live") === "1";
     if (live) c.header("Cache-Control", "no-store");
-    return c.json(service.events(client.id, Math.max(after, client.startSeq), live));
+    const cursor = Math.max(after, client.startSeq);
+    const watch = c.req.query("watch");
+    if (live && watch !== undefined) {
+      return c.json(await service.watchReplies(client.id, cursor, watch, c.req.raw.signal));
+    }
+    return c.json(service.events(client.id, cursor, live));
   });
   app.post(`${INTEGRATION_API}/commands`, async (c) => {
     const client = authenticate(c);

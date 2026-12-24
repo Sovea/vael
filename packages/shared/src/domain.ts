@@ -270,11 +270,13 @@ export type AssistantPhase = z.infer<typeof AssistantPhaseSchema>;
 export const RunTranscriptBlockSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("text"),
+    messageId: z.string().optional(),
     phase: AssistantPhaseSchema.optional(),
     text: z.string(),
   }),
   z.object({
     kind: z.literal("thought"),
+    messageId: z.string().optional(),
     text: z.string(),
   }),
   z.object({
@@ -289,6 +291,10 @@ export const RunTranscriptSchema = z.object({
   thoughtText: z.string().default(""),
   tools: z.array(RunToolCallRecordSchema).default([]),
   blocks: z.array(RunTranscriptBlockSchema).optional(),
+  /** Index after the latest tool event when a result updated an earlier block in place. */
+  lastToolBoundary: z.number().int().nonnegative().optional(),
+  /** Only needed when the bounded block list cannot represent the complete integration reply. */
+  integrationReply: z.string().optional(),
 });
 export type RunTranscript = z.infer<typeof RunTranscriptSchema>;
 

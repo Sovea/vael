@@ -1,11 +1,9 @@
 import crypto from "node:crypto";
-import { requestsBotReplyPhases } from "@vael/node";
 import type {
   AgentAuthMethod,
   AgentConfigOption,
   AgentSlashCommand,
   DiscoveredSkill,
-  IntegrationLive,
   NodeExecutor,
   PermissionMode,
   RunRole,
@@ -19,6 +17,7 @@ import type {
 } from "@vael/shared";
 import type { Logger } from "pino";
 import type { runs } from "../db/index.js";
+import { ReplyProjector } from "../integration-reply.js";
 import type { PushSender } from "../push.js";
 import type { RunRouting } from "../routing.js";
 
@@ -57,9 +56,7 @@ export interface RunIngestionContext {
   agentId: string;
   model: string;
   transcript: TranscriptAccumulator;
-  /** A recovered dispatch can retain its phase requirement, never its preview text. */
-  integrationRequiresPhase: boolean;
-  integrationLive?: Pick<IntegrationLive, "state" | "text">;
+  reply?: ReplyProjector;
   /** Highest node event seq folded into `transcript` (durable or still buffered). */
   lastSeenNodeSeq: number;
   /** Ops not yet written to `run_journal`, and the highest node seq they cover. */
@@ -79,12 +76,12 @@ export function createRunIngestionContext(
   >,
   transcript: TranscriptAccumulator,
   lastSeenNodeSeq: number,
+  integrationLead: boolean,
 ): RunIngestionContext {
   return {
     ...base,
     transcript,
-    integrationRequiresPhase:
-      requestsBotReplyPhases(base.agentId) || transcript.hasAssistantPhases(),
+    ...(integrationLead && { reply: new ReplyProjector() }),
     lastSeenNodeSeq,
     journalPending: [],
     journalPendingChars: 0,

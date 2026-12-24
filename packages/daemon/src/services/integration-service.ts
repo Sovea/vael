@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   type BotPolicy,
   CreateTaskInputSchema,
@@ -67,6 +67,54 @@ function onceOptions(pending: PendingPermissionRequest): IntegrationPermission["
 
 export class IntegrationService extends ControlPlaneService {
   private readonly requests = new KeyedAsyncLock();
+  private readonly replyWaiters = new Map<string, Set<() => void>>();
+
+  /** Wake only requests that were authorized to see this lead in their last snapshot. */
+  replyChanged(runId: string) {
+    const waiting = this.replyWaiters.get(runId);
+    if (waiting) for (const wake of waiting) wake();
+  }
+
+  private waitForReply(live: IntegrationLive[], signal: AbortSignal) {
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
+        for (const { runId } of live) {
+          const group = this.replyWaiters.get(runId);
+          group?.delete(wake);
+          if (!group?.size) this.replyWaiters.delete(runId);
+        }
+        resolve();
+      };
+      // Bound the wait to the regular gateway cycle, including for revocation and shutdown.
+      const timer = setTimeout(wake, 1000);
+      for (const { runId } of live) {
+        const group = this.replyWaiters.get(runId) ?? new Set();
+        group.add(wake);
+        this.replyWaiters.set(runId, group);
+      }
+      signal.addEventListener("abort", wake, { once: true });
+      if (signal.aborted) wake();
+    });
+  }
+
+  async watchReplies(clientId: string, after: number, revision: string, signal: AbortSignal) {
+    const read = () => {
+      const page = this.events(clientId, after, true);
+      page.liveRevision = createHash("sha256")
+        .update(JSON.stringify([page.live, page.permissions]))
+        .digest("hex");
+      return page;
+    };
+    const page = read();
+    if (!page.live?.length || page.hasMore || page.events.length || page.liveRevision !== revision)
+      return page;
+    await this.waitForReply(page.live, signal);
+    // Never release an earlier snapshot after a wait. Recheck the grant and current actors.
+    this.activeGrant(clientId);
+    return read();
+  }
 
   private resolvePolicy(config: BotPolicy) {
     if (config.nodeId) this.services.nodes.getNode(config.nodeId);

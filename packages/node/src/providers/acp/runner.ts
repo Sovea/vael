@@ -288,9 +288,13 @@ interface ActiveAuthFlow {
   cancelled: boolean;
 }
 
-/** Keep phase negotiation and the Hub's first-chunk delivery policy in sync. */
-export function requestsBotReplyPhases(agentId: string): boolean {
-  return agentId === "codex-acp";
+/** Aliases can launch the same ACP executable under a different registry ID. */
+function supportsAirPhases(agentId: string, command: string, args: string[]): boolean {
+  return (
+    agentId === "codex-acp" ||
+    /(?:^|[\\/])codex-acp(?:\.exe|\.cmd)?$/i.test(command) ||
+    args.some((arg) => /^@zed-industries\/codex-acp(?:@[^/]+)?$/.test(arg))
+  );
 }
 
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
@@ -345,7 +349,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         clientCapabilities: {
           // Codex ACP gates message phases on the AIR metadata dialect. Keep
           // our own clientInfo and request none of its optional UI extensions.
-          ...(ctx.request.botReplyPhases && requestsBotReplyPhases(ctx.request.agentId)
+          ...(ctx.request.botReplyPhases &&
+          supportsAirPhases(ctx.request.agentId, launch.command, launch.args)
             ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } }
             : {}),
           session: {
@@ -399,6 +404,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       await emit({
         kind: "started",
         providerSessionId: sessionId,
+        ...(ctx.request.botReplyPhases && {
+          replyMode: acp.clientCapabilities._meta ? ("phased" as const) : ("unphased" as const),
+        }),
         acpProtocolVersion: acp.capabilities.effectiveProtocolVersion,
         pgid: acp.pgid,
         configOptions: configOptions.length > 0 ? configOptions : undefined,

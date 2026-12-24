@@ -517,6 +517,8 @@ export interface AcpProcessHandle {
 
 export interface AcpConnection extends AcpProcessHandle {
   readonly initResponse: AcpInitializeResponse;
+  /** Capabilities actually sent on the successful initialize attempt. */
+  readonly clientCapabilities: Record<string, unknown>;
   readonly capabilities: AcpNegotiatedCapabilities;
 }
 
@@ -573,35 +575,34 @@ async function initializeAcpWithFallback(
     clientInfo: { name: string; version: string };
     clientCapabilities: Record<string, unknown>;
   },
-): Promise<AcpInitializeResponse> {
+) {
   // Using a wider string binding selects the SDK's generic request<Response, Params> overload,
   // allowing v2/extension clientCapabilities (such as session.cursors) without unsafe casts.
   const initializeMethod: string = acpV1.methods.agent.initialize;
 
-  try {
-    return await conn.agent.request<AcpInitializeResponse>(initializeMethod, {
-      protocolVersion: acpV2.PROTOCOL_VERSION,
+  const initialize = async (
+    protocolVersion: number,
+    clientCapabilities = params.clientCapabilities,
+  ) => ({
+    initResponse: await conn.agent.request<AcpInitializeResponse>(initializeMethod, {
+      protocolVersion,
       clientInfo: params.clientInfo,
-      clientCapabilities: params.clientCapabilities,
-    });
+      clientCapabilities,
+    }),
+    clientCapabilities,
+  });
+  try {
+    return await initialize(acpV2.PROTOCOL_VERSION);
   } catch (err) {
     if (
       String(acpV2.PROTOCOL_VERSION) !== String(acpV1.PROTOCOL_VERSION) &&
       isJsonRpcInvalidParams(err)
     ) {
       try {
-        return await conn.agent.request<AcpInitializeResponse>(initializeMethod, {
-          protocolVersion: acpV1.PROTOCOL_VERSION,
-          clientInfo: params.clientInfo,
-          clientCapabilities: params.clientCapabilities,
-        });
+        return await initialize(acpV1.PROTOCOL_VERSION);
       } catch (v1Err) {
         if (Object.keys(params.clientCapabilities).length > 0 && isJsonRpcInvalidParams(v1Err)) {
-          return await conn.agent.request<AcpInitializeResponse>(initializeMethod, {
-            protocolVersion: acpV1.PROTOCOL_VERSION,
-            clientInfo: params.clientInfo,
-            clientCapabilities: {},
-          });
+          return await initialize(acpV1.PROTOCOL_VERSION, {});
         }
         throw v1Err;
       }
@@ -761,7 +762,7 @@ export async function createAcpConnection(
       clientCapabilities,
     });
 
-    const racers: Array<Promise<AcpInitializeResponse>> = [initPromise];
+    const racers: Array<typeof initPromise> = [initPromise];
 
     if (options.initializeTimeoutMs !== undefined) {
       const timeoutMs = options.initializeTimeoutMs;
@@ -799,12 +800,13 @@ export async function createAcpConnection(
       );
     }
 
-    const initResponse = racers.length > 1 ? await Promise.race(racers) : await initPromise;
+    const { initResponse, clientCapabilities: activeCapabilities } = await Promise.race(racers);
 
     const safeInitResponse: AcpInitializeResponse = isRecord(initResponse) ? initResponse : {};
     return {
       ...processHandle,
       initResponse: safeInitResponse,
+      clientCapabilities: activeCapabilities,
       capabilities: extractNegotiatedCapabilities(safeInitResponse),
     };
   } catch (err) {

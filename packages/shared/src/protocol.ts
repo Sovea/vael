@@ -327,10 +327,15 @@ export const ProviderSessionContinuitySchema = z.enum([
 ]);
 export type ProviderSessionContinuity = z.infer<typeof ProviderSessionContinuitySchema>;
 
+export const ReplyModeSchema = z.enum(["phased", "unphased"]);
+export type ReplyMode = z.infer<typeof ReplyModeSchema>;
+
 export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("started"),
     providerSessionId: z.string(),
+    /** The node's effective reply policy after initialization. Older nodes omit it. */
+    replyMode: ReplyModeSchema.optional(),
     acpProtocolVersion: z.string().optional(),
     pgid: z.number().int().optional(),
     configOptions: z.array(AgentConfigOptionSchema).optional(),
@@ -341,6 +346,9 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("delta"),
+    /** A revision supersedes the prior contents of this message within its channel. */
+    messageId: z.string().optional(),
+    replace: z.literal(true).optional(),
     phase: AssistantPhaseSchema.optional(),
     channel: z.enum(["assistant", "thought"]).default("assistant"),
     text: z.string(),

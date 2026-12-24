@@ -111,5 +111,7 @@ export const IntegrationEventPageSchema = z.strictObject({
   events: z.array(IntegrationEventSchema),
   permissions: z.array(IntegrationPermissionSchema),
   live: z.array(IntegrationLiveSchema).optional(),
+  /** Only returned to watchers. Independent of the durable event cursor. */
+  liveRevision: z.string().optional(),
 });
 export type IntegrationEventPage = z.infer<typeof IntegrationEventPageSchema>;

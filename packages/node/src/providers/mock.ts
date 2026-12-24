@@ -68,6 +68,7 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
 
     await ctx.onEvent({
       kind: "started",
+      ...(ctx.request.botReplyPhases && { replyMode: "unphased" as const }),
       providerSessionId,
       acpProtocolVersion: "mock-v2",
     });

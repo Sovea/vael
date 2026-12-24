@@ -226,6 +226,12 @@ describe("Standalone gateway", () => {
       await advance();
       hub.live = [{ ...hub.origin(), startedAt: 1, state: "tools" }];
       await advance();
+      expect(channel.deliveries.at(-1)?.card).toMatchObject({
+        create: false,
+        phase: "tools",
+        text: "",
+      });
+      await advance();
       hub.live = [{ ...hub.origin(), startedAt: 1, state: "writing", text: "replacement" }];
       await advance();
       response.streaming = "off";
@@ -233,11 +239,40 @@ describe("Standalone gateway", () => {
       await advance();
       expect(channel.deliveries.map((m) => m.card?.text)).toEqual([
         "partial",
+        "",
         "replacement",
         "Stopped.",
       ]);
       expect(new Set(channel.deliveries.map((m) => m.card?.trackId)).size).toBe(1);
       expect(channel.deliveries.at(-1)?.card?.phase).toBe("cancelled");
+    });
+
+    it("watches only active replies and refreshes deferred text at the card deadline", async () => {
+      const rev = "next";
+      hub.poll.mockImplementation(async (after, live) => ({
+        cursor: after,
+        live: live ? hub.live : undefined,
+        events: [],
+        permissions: [],
+        hasMore: false,
+        liveRevision: rev,
+      }));
+      const initial = await gateway.tick("");
+      expect(initial?.due).toBe(Date.now() + 1000);
+      vi.advanceTimersByTime(1000);
+      const ready = await gateway.tick("");
+      expect(ready).toEqual({ revision: rev, due: Infinity });
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "writing", text: "First" }];
+      const deferred = await gateway.tick(ready?.revision);
+      expect(hub.poll).toHaveBeenLastCalledWith(1, true, rev);
+      expect(deferred?.due).toBe(Date.now() + 900);
+      expect(channel.deliveries).toHaveLength(1);
+      vi.advanceTimersByTime(900);
+      await gateway.tick("");
+      expect(channel.deliveries.at(-1)?.card?.text).toBe("First");
+      response.streaming = "off";
+      expect(await gateway.tick(rev)).toBeUndefined();
+      expect(hub.poll).toHaveBeenLastCalledWith(1, false);
     });
     it("backs off after card scope denial without marking the group unavailable", async () => {
       channel.send.mockRejectedValueOnce(new CardRejected("permission"));
