@@ -62,7 +62,11 @@ export function accept(store: Store, installation: string, message: Incoming) {
       return;
     }
     if (/^\/(?:answer|reply)\b/.test(body)) return reply(expired);
-    const isNew = /^\/new(?:\s|$)/.test(body);
+    // Recognize only an explicit topic reset, never infer one from a change of subject.
+    const reset = /^(?:\/new(?=\s|$)|\u6362\u4e2a\u8bdd\u9898(?=[,\uff0c\s]|$)[,\uff0c]?)/u.exec(
+      body,
+    );
+    const isNew = !!reset;
     const explicit = /^#(\d+)\s+([\s\S]+)/.exec(body);
     let selected = db.prepare("SELECT focus FROM contacts WHERE actor=?").pluck().get(actor) as
       | number
@@ -82,7 +86,7 @@ export function accept(store: Store, installation: string, message: Incoming) {
       selected = target;
     }
     if (explicit) selected = Number(explicit[1]);
-    const focus = (number: number) =>
+    const focus = (number: number | null) =>
       db.prepare("UPDATE contacts SET focus=? WHERE actor=?").run(number, actor);
     let task = selected ? store.task(actor, selected) : undefined;
     if (body === "/tasks") {
@@ -137,10 +141,18 @@ export function accept(store: Store, installation: string, message: Incoming) {
     if (body.startsWith("/") && !isNew) return reply(usage);
     if ((body.startsWith("#") && /^#\d/.test(body) && !explicit) || (explicit && !task))
       return reply(unknown);
-    const prompt = isNew ? body.slice(4).trim() : (explicit?.[2]?.trim() ?? body);
-    if (!prompt && !message.media) return reply(usage);
-    if (!isNew && task?.state === "rejected")
-      return reply("Use /new <prompt> to start another task.");
+    const prompt = reset ? body.slice(reset[0].length).trim() : (explicit?.[2]?.trim() ?? body);
+    if (!prompt && !message.media) {
+      if (!isNew) return reply(usage);
+      focus(null);
+      return reply("Your next message will start a new topic.");
+    }
+    // Older gateways could leave a rejected first turn selected across restarts.
+    // A quote or explicit task reference must never be silently redirected.
+    if (task?.state === "rejected") {
+      if (explicit || message.replyTo !== undefined) return reply(unknown);
+      task = undefined;
+    }
     const text = prompt || "Inspect the attached file.";
     if (!task || isNew) {
       const title = text.replace(/\s+/g, " ").slice(0, 64);
@@ -158,12 +170,7 @@ export function accept(store: Store, installation: string, message: Incoming) {
     store.queue(id, task.number, { ...base, kind: "submit", prompt: text }, message.media);
     if (busy) {
       db.prepare("UPDATE inbox SET busy=1 WHERE id=?").run(id);
-      reply(
-        "#" +
-          task.number +
-          " Queued for the next turn. Use /withdraw to remove the last follow-up.",
-        task.number,
-      );
+      reply("Queued for the next turn. Use /withdraw to remove the last follow-up.", task.number);
     }
   })();
 }

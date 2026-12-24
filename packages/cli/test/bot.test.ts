@@ -94,7 +94,8 @@ it("runs the CLI and a private decision conversation against an authenticated Hu
       await waitFor("Answer 2");
       child.stdin.write("Please continue\n");
       await waitFor("Answer 3");
-      expect(text.match(/· completed/g)).toHaveLength(2);
+      expect(text.match(/^Answer \d+$/gm)).toEqual(["Answer 2", "Answer 3"]);
+      expect(text).not.toMatch(/#1|Started ·|· completed|Start a task|Please continue/);
       expect(text).not.toContain("Private reasoning");
       expect(text + log).not.toContain(token);
       expect(mock.traces.at(-1)?.resumed).toBe(true);

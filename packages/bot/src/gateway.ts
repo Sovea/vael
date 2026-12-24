@@ -23,15 +23,15 @@ export interface GatewayOptions {
 // Replies may be visible to an entire group. Never relay a raw Hub error or reason.
 function startFailure(error: unknown) {
   if (error instanceof MediaUnavailable)
-    return "Could not download the attachment. Send it again with /new.";
+    return "Could not download the attachment. Please send it again.";
   if (error instanceof HubError) {
     if (error.reason === "lead_unconfigured")
-      return `No lead provider configured. ${BOT_LEAD_SETUP} Then send /new <prompt>.`;
+      return `No lead provider configured. ${BOT_LEAD_SETUP} Then send your message again.`;
     if (error.status === 413 || error.status === 415)
-      return "Attachment rejected. Check its size and type, then resend it with /new.";
-    return `Could not start (HTTP ${error.status}). Check the bot's execution access and retry with /new <prompt>.`;
+      return "Attachment rejected. Check its size and type, then send it again.";
+    return `Could not start (HTTP ${error.status}). Check the bot's execution access and send your message again.`;
   }
-  return "Could not start. Try again with /new <prompt>.";
+  return "Could not start. Please send your message again.";
 }
 
 export class Gateway {
@@ -72,7 +72,7 @@ export class Gateway {
       return true;
     };
     const announce = (text: string) =>
-      store.out(item.actor, `receipt:${item.id}`, `#${item.number} ${text}`, item.number);
+      store.out(item.actor, `receipt:${item.id}`, text, item.number);
     // A withdrawal can arrive while another task in the ready batch is in flight.
     if (
       !db.prepare("UPDATE inbox SET attempted=1 WHERE id=? AND command IS NOT NULL").run(item.id)
@@ -140,7 +140,7 @@ export class Gateway {
           store.out(
             item.actor,
             `retry:${item.id}`,
-            `#${item.number} Waiting for confirmation. Retrying automatically.`,
+            "Waiting for confirmation. Retrying automatically.",
             item.number,
           );
         this.options.warn?.("Command delivery failed. Retrying the same request.");
@@ -159,18 +159,22 @@ export class Gateway {
             item.id,
           );
           if (!item.busy)
-            store.out(
-              item.actor,
-              item.id,
-              `#${item.number} Queued until the task is idle.`,
-              item.number,
-            );
+            store.out(item.actor, item.id, "Queued until the task is idle.", item.number);
           return;
         }
         if (!task.taskId) {
           db.prepare("UPDATE tasks SET state='rejected' WHERE number=?").run(item.number);
-          db.prepare("UPDATE inbox SET command=NULL,media=NULL WHERE number=?").run(item.number);
-          announce(startFailure(error));
+          db.prepare("UPDATE contacts SET focus=NULL WHERE actor=? AND focus=?").run(
+            item.actor,
+            item.number,
+          );
+          const cleared = db
+            .prepare(
+              "UPDATE inbox SET command=NULL,media=NULL WHERE number=? AND command IS NOT NULL",
+            )
+            .run(item.number);
+          const note = cleared.changes > 1 ? " Queued follow-ups were not sent." : "";
+          announce(startFailure(error) + note);
         } else {
           announce(
             command.kind === "submit"

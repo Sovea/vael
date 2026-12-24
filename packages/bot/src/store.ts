@@ -227,13 +227,24 @@ export class Store {
     const perm = "permissionId" in q;
     const labels = q.options.map((opt) => opt.label + ("kind" in opt ? ` (${opt.kind})` : ""));
     const lines = [
-      `#${number} ${perm ? `Permission requested for ${q.toolTitle}` : q.title}`,
+      this.withTopic(q.actorId, number, perm ? `Permission requested for ${q.toolTitle}` : q.title),
       ...labels.map((label, i) => `${i + 1}. ${label}`),
     ];
     if (labels.length) lines.push(`/answer ${code} <number>`);
     if (!perm && q.allowFreeform) lines.push(`/reply ${code} <text>`);
     if (!labels.length && perm) lines.push("No one-time choice available. Use /stop to cancel.");
     return { labels, text: lines.join("\n") };
+  }
+
+  // Only a reply to a different topic needs context. Never strip or rewrite model output.
+  private withTopic(actor: string, number: number, text: string) {
+    const focus = this.db.prepare("SELECT focus FROM contacts WHERE actor=?").pluck().get(actor);
+    if (focus === number) return text;
+    const title = this.task(actor, number)?.title;
+    if (!title) return text;
+    const chars = Array.from(title);
+    const subject = chars.length > 28 ? `${chars.slice(0, 28).join("")}…` : title;
+    return `Earlier topic “${subject}”\n${text}`;
   }
 
   private resolve(q: { actorId: string; taskId: string }) {
@@ -258,7 +269,7 @@ export class Store {
     this.db
       .prepare("UPDATE tasks SET taskId=?,turnId=?,state='running' WHERE number=?")
       .run(taskId, turnId, number);
-    this.out(actor, `receipt:${id}`, `#${number} Started · ${task.title}`, number);
+    // Admission is durable and visible in /status. The first chat reply is the answer.
     this.clear(id);
   }
 
@@ -285,10 +296,18 @@ export class Store {
         this.db
           .prepare("UPDATE tasks SET state=?,turnId=NULL WHERE number=? AND turnId=?")
           .run(state, task.number, event.turnId);
+        const answer =
+          event.kind === "turn.failed"
+            ? "The run failed. Open the task for details."
+            : event.kind === "turn.cancelled"
+              ? "Stopped."
+              : event.text.trim()
+                ? event.text
+                : "Finished without a text reply.";
         this.out(
           actor,
           `final:${event.turnId}`,
-          `#${task.number} ${task.title} · ${state}\n${event.text}`,
+          this.withTopic(actor, task.number, answer),
           task.number,
         );
       }

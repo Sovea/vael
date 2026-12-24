@@ -111,6 +111,85 @@ describe("Standalone gateway", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it("delivers only the original answer for each ordinary turn, including after restart", async () => {
+    send("How did the test go?");
+    await gateway.tick();
+    expect(channel.deliveries).toEqual([]);
+    hub.finish();
+    await gateway.tick();
+    reopen();
+    send("What failed?");
+    await gateway.tick();
+    const second = hub.events.at(-1);
+    if (second?.kind !== "turn.started") throw new Error("Expected the second turn");
+    const text = "#1 matters here\n\n> a real quote";
+    hub.events.push({ ...second, kind: "turn.completed", seq: 4, text });
+    await gateway.tick();
+    await gateway.tick();
+    expect(hub.commands[1]).toMatchObject({ taskId: "task1", prompt: "What failed?" });
+    expect(channel.deliveries.map((d) => d.text)).toEqual(["The result", text]);
+  });
+
+  it("starts a new topic without an empty task and preserves the selection on a late answer", async () => {
+    send("First");
+    await gateway.tick();
+    send("/new");
+    await gateway.tick();
+    expect(hub.commands).toHaveLength(1);
+    send("Next");
+    await gateway.tick();
+    expect(hub.commands[1]?.taskId).toBeUndefined();
+    hub.finish();
+    await gateway.tick();
+    expect(channel.deliveries.at(-1)?.text).toContain("Earlier topic");
+    send("/status");
+    await gateway.tick();
+    expect(channel.deliveries.at(-1)?.text).toContain("#2 Next");
+    send("\u6362\u4e2a\u8bdd\u9898\uff0cReview the release");
+    await gateway.tick();
+    expect(hub.commands[2]).toMatchObject({ prompt: "Review the release" });
+    expect(hub.commands[2]?.taskId).toBeUndefined();
+  });
+
+  it("never replays dropped follow-ups or sends a rejected retry to a previous topic", async () => {
+    send("First");
+    await gateway.tick();
+    hub.execute.mockRejectedValueOnce(new HubError(400, "lead_unconfigured"));
+    send("/new Rejected");
+    send("Waiting");
+    await gateway.tick();
+    expect(channel.deliveries.at(-1)?.text).toContain("follow-ups were not sent");
+    send("#2 Not a retry");
+    send("Retry");
+    await gateway.tick();
+    expect(hub.commands.map((c) => c.kind === "submit" && c.prompt)).toEqual(["First", "Retry"]);
+    expect(hub.commands[1]?.taskId).toBeUndefined();
+  });
+
+  it("keeps a newer selection when a previous first turn is rejected", async () => {
+    hub.execute.mockRejectedValueOnce(new HubError(400, "lead_unconfigured"));
+    send("First");
+    send("/new Second");
+    await gateway.tick();
+    send("/status");
+    await gateway.tick();
+    expect(channel.deliveries.at(-1)?.text).toContain("#2 Second");
+  });
+
+  it.each([
+    ["turn.failed", "failed"],
+    ["turn.cancelled", "Stopped"],
+    ["turn.completed", "without a text reply"],
+  ] as const)("reports %s without quoting the prompt", async (kind, part) => {
+    send("Original content");
+    await gateway.tick();
+    hub.events.push({ ...hub.origin(), kind, seq: 2, text: "" });
+    await gateway.tick();
+    expect(channel.deliveries).toHaveLength(1);
+    expect(channel.deliveries[0]?.text).toContain(part);
+    expect(channel.deliveries[0]?.text).not.toMatch(/#1|Original content/);
+  });
+
   it("persists routing and deduplication before returning to the channel, including a provisional first task", async () => {
     send("First", { messageId: "one" });
     send("Queued");
@@ -165,6 +244,7 @@ describe("Standalone gateway", () => {
     const group = { ...address, conversation: "group" };
     reopenWithAccess("dm", "group");
     send("Direct");
+    send("/status");
     send("File", { address: group, media: { reference: "ref", name: "note.txt" } });
     send("/tasks", { address: group });
     const execute = hub.execute.getMockImplementation();
@@ -194,6 +274,7 @@ describe("Standalone gateway", () => {
     vi.setSystemTime(Date.now() + 2000);
     reopenWithAccess("dm");
     send("Direct");
+    send("/status");
     await gateway.tick();
     await gateway.tick();
     expect(channel.send).toHaveBeenCalledExactlyOnceWith(address, expect.anything());
@@ -239,10 +320,10 @@ describe("Standalone gateway", () => {
     send("/new Second");
     await gateway.tick();
     send("Wrong", { replyTo: "gone" });
-    send("#2 Ambiguous", { replyTo: "sent2" });
-    send("Foreign", { address: { ...address, sender: "other" }, replyTo: "sent2" });
+    send("#2 Ambiguous", { replyTo: "sent1" });
+    send("Foreign", { address: { ...address, sender: "other" }, replyTo: "sent1" });
     send("#1 Stolen", { address: { ...address, tenant: "other" } });
-    send("Right", { replyTo: "sent2" });
+    send("Right", { replyTo: "sent1" });
     await gateway.tick();
     expect(hub.commands).toHaveLength(3);
     expect(hub.commands[2]).toMatchObject({ prompt: "Right", taskId: "task1" });
@@ -276,9 +357,10 @@ describe("Standalone gateway", () => {
     const text = channel.deliveries[0]?.text;
     expect(text).toContain("Default Lead Provider");
     expect(text).toContain("Settings → Providers → Defaults");
-    expect(text).toContain("/new");
+    expect(text).not.toContain("/new");
     expect(text).not.toMatch(/attachment|grant/);
-    send("/new Hello again", group);
+    reopen();
+    send("Hello again", group);
     await gateway.tick();
     expect(hub.commands).toMatchObject([{ prompt: "Hello again" }]);
   });
@@ -352,8 +434,8 @@ describe("Standalone gateway", () => {
       allowFreeform: true,
     });
     await gateway.tick();
-    const decision = channel.deliveries[1]?.action?.code;
-    const permission = channel.deliveries[2]?.action?.code;
+    const decision = channel.deliveries[0]?.action?.code;
+    const permission = channel.deliveries[1]?.action?.code;
     if (!permission || !decision) throw new Error("No action codes");
     send("ok");
     send(`/answer ${permission} 1`, { address: { ...address, sender: "stranger" } });
@@ -385,9 +467,9 @@ describe("Standalone gateway", () => {
     vi.setSystemTime(Date.now() + 2000);
     hub.poll.mockRejectedValueOnce(new HubError(401));
     await expect(gateway.tick()).rejects.toThrow("401");
-    expect(channel.deliveries).toHaveLength(1);
+    expect(channel.deliveries).toHaveLength(0);
     await gateway.tick();
-    expect(channel.deliveries[1]?.text).toContain("The result");
+    expect(channel.deliveries[0]?.text).toBe("The result");
   });
 
   it("checks for withdrawals that arrive between two submissions in the same cycle", async () => {
@@ -429,7 +511,7 @@ describe("Standalone gateway", () => {
     await gateway.tick();
     const parts = channel.deliveries.map((d) => d.text);
     expect(parts.every((part) => Buffer.byteLength(part) <= 32)).toBe(true);
-    expect(parts.join("")).toBe(`#1 First · completed\n${text}`);
+    expect(parts.join("")).toBe(text);
   });
 
   it("answers only the exact pending one-time permission even after switching tasks", async () => {

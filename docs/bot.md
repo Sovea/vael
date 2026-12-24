@@ -7,7 +7,7 @@ Connect a DingTalk enterprise robot from **Settings → Bots** or a terminal. Th
 Use a running, authenticated Hub with a configured lead agent. Bind the Hub to loopback or a wildcard address so the worker can reach it locally. Use HTTPS for remote administration. After upgrading, restart the Hub to load the new API and worker. In a source checkout, run `pnpm build` and prefix the CLI commands below with `pnpm`.
 
 1. In DingTalk, publish an internal enterprise app with the robot enabled and [Stream mode](https://open-dingtalk.github.io/developerpedia/docs/learn/stream/protocol/) selected. A custom webhook cannot receive messages. Stop any foreground gateway for this application.
-2. Open **Settings → Bots** or run `vael bot connect dingtalk`. Enter the app's client ID and secret. The terminal hides the secret. Choose an existing verified grant if you have one. Otherwise the Hub creates a scoped grant when you approve.
+2. Open **Settings → Bots → Channels**, choose **Connect bot** under DingTalk, or run `vael bot connect dingtalk`. Enter the app's client ID and secret. The terminal hides the secret. Choose an existing verified grant if you have one. Otherwise the Hub creates a scoped grant when you approve.
 3. Wait for the robot to come online. For a group, add it to the group, select the robot in DingTalk's @ picker and send the displayed `/bind` command with its six-digit code. For a direct chat send the same command to the robot. Either can be the first chat. You do not have to copy enterprise, employee or conversation IDs.
 4. Check the sender, employee ID, enterprise and chat on the trusted Hub or terminal. Everyone in a group can see the bot's replies and approval prompts. Only the approved owner can issue commands. Reject an unexpected request and use the replacement code.
 5. Confirm the execution policy and approve. The default is read-only with no repositories and the Hub's default lead and machine. **Test connection** sends a visible message without starting a task. In a group, mention the bot on every request.
@@ -20,7 +20,7 @@ The test checks message delivery without running an agent. Unless the bot has an
 
 Open **Settings → Providers → Defaults**, choose a provider available on the bot's execution machine, select a model and click **Save Defaults**. This changes the Hub default for other new tasks too. To limit the choice to a bot with editable access, select an **Agent preset** under **Bots → Execution access → Edit** instead. Reused grants keep their original policy.
 
-Check **Settings → Bots** or `vael bot status`. After correcting the configuration, mention the robot in the group and send `/new Reply with OK`. The new task uses the saved settings immediately, without a restart or another pairing.
+Check **Settings → Bots** or `vael bot status`. After correcting the configuration, mention the robot in the group and send `Reply with OK`. The new task uses the saved settings immediately, without a restart or another pairing.
 
 ### Connect with a previous grant
 
@@ -136,11 +136,24 @@ Removing an ID and restarting pauses queued commands and deliveries for that gro
 
 **Optional buttons.** Publish a [Stream callback card template](https://opensource.dingtalk.com/developerpedia/docs/explore/tutorials/stream/bot/go/card-callback/) with three string variables `text`, `first` and `second`. Display `text` as the body. Bind the labels of the two callback buttons to `first` and `second`, with action IDs `1` and `2` respectively. Add `--card-template "$TEMPLATE_ID"`. The gateway checks the callback employee, enterprise, card identifier and pending choice. Other choice counts, long prompts and failed card deliveries use text commands.
 
+## Manage channels and conversations
+
+**Settings → Bots → Channels** groups connections by channel. Use **Connect bot** for another app, **Pair chat** for another group or direct chat on an existing connection, or **Manage** to change access. Expand a bot to see its paired chats, including ones without messages.
+
+**Bot conversations** in the sidebar opens the same history as **Settings → Bots → Conversations**. The number counts pending decisions and permission requests, including those in earlier topics. Use **Needs you** to find them. Confirm a decision in the conversation or open the task to review a tool approval. A resumed run can post its answer to the group.
+
+Search by chat, bot or topic. One chat can have several topics. Each topic opens its original task. Switching topics in the browser does not change where chat messages go. History shows requests accepted by the Hub and final generated answers, without delivery receipts, internal tool activity or separate Web prompts. Opening a task gives you the full workspace.
+
+Managed bot topics stay out of personal task groups, counts and automatic selection. The command palette lists matching chats separately. Unpairing or disconnecting preserves attributed history. On upgrade the Hub links old tasks only where it can verify both the grant and chat identity. Unmatched historical tasks and standalone integrations stay in the regular task list.
+
 ## Conversation
+
+For a normal request, the bot sends the answer without an admission notification, task number or repeated prompt. Earlier topics can finish in the background. A late answer from a different topic has a short subject. Ask for `/status` or `/tasks` to see task numbers. If the Hub rejects the first request, fix the problem and send a regular message. The gateway does not replay rejected work or return to an older topic.
 
 | Message                | Effect                                                                         |
 | ---------------------- | ------------------------------------------------------------------------------ |
 | A prompt               | Start the first task or continue the selected one.                             |
+| `/new`                 | Clear the current selection. The next prompt starts a new topic.               |
 | `/new <prompt>`        | Start and select a separate task. Earlier tasks can finish independently.      |
 | `/tasks`               | Show the 30 most recent local tasks. An asterisk marks the selected one.       |
 | `/use #3`              | Select task 3 for later messages.                                              |
