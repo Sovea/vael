@@ -104,6 +104,7 @@ export const tasks = sqliteTable("tasks", {
   preferredNodeId: text("preferred_node_id").references(() => nodes.id),
   defaultAgentId: text("default_agent_id"),
   defaultModel: text("default_model"),
+  queuePausedReason: text("queue_paused_reason"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   closedAt: integer("closed_at"),
@@ -177,6 +178,7 @@ export const runs = sqliteTable("runs", {
     .references(() => nodes.id),
   parentRunId: text("parent_run_id"),
   retriedFromRunId: text("retried_from_run_id"),
+  steeredFromRunId: text("steered_from_run_id"),
   profileId: text("profile_id"),
   alias: text("alias").notNull(),
   role: text("role").notNull(),
@@ -484,4 +486,24 @@ export const taskRewinds = sqliteTable("task_rewinds", {
   prevSessionsJson: text("prev_sessions_json").notNull().default("[]"),
   undoneAt: integer("undone_at"),
   createdAt: integer("created_at").notNull(),
+});
+
+export const taskQueuedMessages = sqliteTable("task_queued_messages", {
+  id: text("id").primaryKey(),
+  taskId: text("task_id")
+    .notNull()
+    .references(() => tasks.id, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  prompt: text("prompt").notNull(),
+  attachmentIdsJson: text("attachment_ids_json").notNull().default("[]"),
+  profileId: text("profile_id"),
+  agentId: text("agent_id").notNull(),
+  model: text("model").notNull(),
+  cwdScope: text("cwd_scope").notNull().default("."),
+  permissionMode: text("permission_mode").notNull().default("auto_edits"),
+  readOnly: integer("read_only").notNull().default(0),
+  providerOptionsJson: text("provider_options_json").notNull().default("{}"),
+  nodeId: text("node_id"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
 });

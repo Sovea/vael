@@ -60,6 +60,251 @@
     0 0 0 1.5px var(--border-strong);
 }
 
+.composerSurface[data-has-tray="true"] {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* Docked Queued Follow-Up Tray tucked flush above composerSurface */
+.queuedTray {
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  border-bottom: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.queuedTray[data-paused="true"] {
+  border-left: 2.5px solid var(--brand-gold);
+}
+
+.queuedTrayHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 38%, var(--bg-rail));
+}
+
+.queuedTray[data-paused="true"] .queuedTrayHeader {
+  background: color-mix(in srgb, var(--brand-gold) 8%, var(--bg-rail));
+}
+
+.queuedTrayTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.queuedTray[data-paused="true"] .queuedTrayTitle {
+  color: var(--brand-gold);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
+  text-transform: none;
+}
+
+.queuedTrayHeaderActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.queuedTrayHeaderBtn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 530;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.queuedTrayHeaderBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.queuedTrayHeaderBtn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.queuedTrayHeaderBtn[data-tone="brass"] {
+  color: var(--brand-gold);
+  border-color: color-mix(in srgb, var(--brand-gold) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--brand-gold) 10%, transparent);
+}
+
+.queuedTrayHeaderBtn[data-tone="brass"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--brand-gold) 18%, transparent);
+  border-color: color-mix(in srgb, var(--brand-gold) 68%, var(--border-subtle));
+  color: var(--text-primary);
+}
+
+.queuedTrayList {
+  display: flex;
+  flex-direction: column;
+  max-height: 152px;
+  overflow-y: auto;
+}
+
+.queuedRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px 6px 12px;
+  min-height: 34px;
+  transition: background-color 110ms var(--ease-out);
+}
+
+.queuedRow + .queuedRow {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.queuedRow:hover {
+  background: var(--bg-surface-hover);
+}
+
+.queuedRowMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.queuedIndex {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.queuedPromptText {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.queuedMetaChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.queuedRowActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 110ms var(--ease-out);
+}
+
+.queuedRowActions:focus-within {
+  opacity: 1;
+}
+
+.queuedRow:hover .queuedRowActions {
+  opacity: 1;
+}
+
+.queuedActionBtn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 530;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.queuedActionBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.queuedActionBtn:hover:not(:disabled) {
+  background: var(--bg-surface-raised);
+  color: var(--text-primary);
+}
+
+.queuedActionBtn[data-kind="steer"] {
+  color: var(--brand-gold);
+}
+
+.queuedActionBtn[data-kind="steer"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--brand-gold) 14%, transparent);
+  border-color: color-mix(in srgb, var(--brand-gold) 45%, transparent);
+  color: var(--text-primary);
+}
+
+.queuedActionBtn[data-kind="icon"] {
+  width: 24px;
+  padding: 0;
+  color: var(--text-muted);
+}
+
+.queuedActionBtn[data-kind="icon"]:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
 .composerBanner {
   display: flex;
   align-items: center;
@@ -1460,6 +1705,71 @@
   font-weight: 600;
 }
 
+.stopIconBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--status-failed) 22%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.stopIconBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.stopIconBtn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--status-failed) 48%, transparent);
+}
+
+.steerBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--brand-gold) 44%, var(--border-subtle));
+  background: color-mix(in srgb, var(--brand-gold) 8%, transparent);
+  color: var(--brand-gold);
+  font-size: 12.5px;
+  font-weight: 580;
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.steerBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.steerBtn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--brand-gold) 16%, transparent);
+  border-color: color-mix(in srgb, var(--brand-gold) 72%, var(--border-subtle));
+  color: var(--text-primary);
+}
+
+.actionKbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  opacity: 0.72;
+  letter-spacing: -0.02em;
+}
+
 /* Active Task Thread Layout */
 .threadShell {
   display: flex;
@@ -1999,6 +2309,15 @@
   gap: 6px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.userTurnSteeredMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 540;
+  color: var(--brand-gold);
 }
 
 /* Composer Edit-from-here quiet inline strip */
@@ -2654,8 +2973,34 @@
     justify-content: center;
   }
 
-  .composerDock .sendBtnLabel {
+  .composerDock .sendBtnLabel,
+  .composerDock .actionKbd {
     display: none;
+  }
+
+  .composerDock .steerBtn {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+  }
+
+  .composerDock .stopIconBtn {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-pill);
+  }
+
+  .composerDock .queuedTray {
+    border-radius: 18px 18px 0 0;
+  }
+
+  .composerDock .composerSurface[data-has-tray="true"] {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .queuedRowActions {
+    opacity: 1;
   }
 
   .composerDock .agentCapsule {

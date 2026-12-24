@@ -8,6 +8,8 @@ import {
   type InitialRepoMountSpec,
   type MountMode,
   type PermissionMode,
+  type QueuedMessageRecord,
+  type QueuePausedReason,
   type RunRole,
   type TaskRepoRecord,
 } from "@vael/shared";
@@ -16,6 +18,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  CornerDownRight,
   FolderGit2,
   FolderOpen,
   FolderPlus,
@@ -24,6 +27,8 @@ import {
   Lock,
   MessageSquare,
   Paperclip,
+  Pencil,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -175,6 +180,9 @@ export function ChatComposer({
   targetNodeId,
   taskMachineMissing = false,
   activeRunId = null,
+  activeRunModel = null,
+  queuedMessages = [],
+  queuePausedReason = null,
   busy = false,
   prefillPrompt,
   prefillAttachments,
@@ -188,6 +196,13 @@ export function ChatComposer({
   onOpenMountPicker,
   onToggleInspector,
   onSubmit,
+  onQueueMessage,
+  onSteerMessage,
+  onPromoteQueuedToSteer,
+  onEditQueuedMessage,
+  onDeleteQueuedMessage,
+  onClearQueuedMessages,
+  onResumeQueue,
   onCancelRun,
 }: {
   mode: "draft" | "reply";
@@ -201,6 +216,9 @@ export function ChatComposer({
   targetNodeId?: string | null;
   taskMachineMissing?: boolean;
   activeRunId?: string | null;
+  activeRunModel?: string | null;
+  queuedMessages?: QueuedMessageRecord[];
+  queuePausedReason?: QueuePausedReason | null;
   busy?: boolean;
   prefillPrompt?: string | null;
   prefillAttachments?: AttachmentRecord[] | null;
@@ -214,6 +232,17 @@ export function ChatComposer({
   onOpenMountPicker?: () => void;
   onToggleInspector?: () => void;
   onSubmit: (payload: ChatComposerSubmitPayload) => Promise<boolean | undefined> | Promise<void>;
+  onQueueMessage?: (
+    payload: ChatComposerSubmitPayload,
+  ) => Promise<boolean | undefined> | Promise<void>;
+  onSteerMessage?: (
+    payload: ChatComposerSubmitPayload,
+  ) => Promise<boolean | undefined> | Promise<void>;
+  onPromoteQueuedToSteer?: (itemId: string) => Promise<void>;
+  onEditQueuedMessage?: (item: QueuedMessageRecord) => Promise<void>;
+  onDeleteQueuedMessage?: (itemId: string) => Promise<void>;
+  onClearQueuedMessages?: () => Promise<void>;
+  onResumeQueue?: () => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -276,6 +305,7 @@ export function ChatComposer({
   const [triggerIdx, setTriggerIdx] = useState(0);
   const [localSubmitting, setLocalSubmitting] = useState(false);
   const [stoppingRun, setStoppingRun] = useState(false);
+  const [queueActionBusyId, setQueueActionBusyId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localAttachments, setLocalAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -1535,7 +1565,7 @@ export function ChatComposer({
     }
   }
 
-  async function submitMessage() {
+  async function submitMessage(intent: "default" | "queue" | "steer" = "default") {
     const trimmed = prompt.trim();
     const hasUploading = attachments.some((a) => a.status === "uploading");
     const hasFailed = attachments.some((a) => a.status === "error");
@@ -1546,12 +1576,27 @@ export function ChatComposer({
       .map((a) => a.record);
     const readyAttachmentIds = readyAttachments.map((a) => a.id);
 
+    const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticRunId(activeRunId));
+    const resolvedAction: "send" | "queue" | "steer" = isLiveRemoteRun
+      ? intent === "steer"
+        ? "steer"
+        : "queue"
+      : "send";
+
+    const targetSubmitHandler =
+      resolvedAction === "steer"
+        ? onSteerMessage
+        : resolvedAction === "queue"
+          ? onQueueMessage
+          : onSubmit;
+
     if (
       (!trimmed && readyAttachmentIds.length === 0) ||
       hasUploading ||
       hasFailed ||
       !activeProvider ||
-      activeRunId ||
+      (activeRunId && isOptimisticRunId(activeRunId)) ||
+      !targetSubmitHandler ||
       isTargetNodeOffline ||
       isTargetNodeDraining ||
       (mode === "draft" && incompatibleStagedRepos.length > 0) ||
@@ -1612,7 +1657,7 @@ export function ChatComposer({
         setOpenBranchPickerSlug(null);
       }
       try {
-        await onSubmit(payload);
+        await targetSubmitHandler(payload);
         finalizeComposerSubmitSuccess(targetDraftKey, snapshot);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1642,7 +1687,7 @@ export function ChatComposer({
         setOpenBranchPickerSlug(null);
       }
       try {
-        await onSubmit(payload);
+        await targetSubmitHandler(payload);
         revokeComposerAttachmentResources(snapshotAttachments);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1673,7 +1718,7 @@ export function ChatComposer({
     setSubmitting(true);
     setError(null);
     try {
-      const outcome = await onSubmit(payload);
+      const outcome = await targetSubmitHandler(payload);
       if (outcome !== false && mountedRef.current) {
         editorRef.current?.clear();
         setPrompt("");
@@ -1734,8 +1779,8 @@ export function ChatComposer({
     }
   }, []);
 
-  const handleEditorSubmit = useCallback(() => {
-    void latestNavHandlersRef.current.submitMessage();
+  const handleEditorSubmit = useCallback((intent?: "default" | "steer") => {
+    void latestNavHandlersRef.current.submitMessage(intent ?? "default");
   }, []);
 
   const handleEditorBlur = useCallback(() => {
@@ -1802,9 +1847,16 @@ export function ChatComposer({
   const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
   const hasErroredAttachments = attachments.some((a) => a.status === "error");
   const hasReadyAttachments = attachments.some((a) => a.status === "ready" && a.record !== null);
+  const hasDraftContent = prompt.trim().length > 0 || hasReadyAttachments;
   const hasIncompatibleRepos = mode === "draft" && incompatibleStagedRepos.length > 0;
+  const isOptimisticActiveRun = Boolean(activeRunId && isOptimisticRunId(activeRunId));
+  const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticActiveRun);
+  const supportsQueueAndSteer = Boolean(mode === "reply" && onQueueMessage && onSteerMessage);
+  const isApplePlatform =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? "");
+  const steerShortcutLabel = isApplePlatform ? "⌘↵" : "Ctrl↵";
   const canSend = Boolean(
-    (prompt.trim().length > 0 || hasReadyAttachments) &&
+    hasDraftContent &&
       !hasUploadingAttachments &&
       !hasErroredAttachments &&
       activeProvider &&
@@ -1815,6 +1867,29 @@ export function ChatComposer({
       !submitting &&
       !busy,
   );
+  const canQueueOrSteer = Boolean(
+    isLiveRemoteRun &&
+      supportsQueueAndSteer &&
+      hasDraftContent &&
+      !hasUploadingAttachments &&
+      !hasErroredAttachments &&
+      activeProvider &&
+      !isTargetNodeOffline &&
+      !isTargetNodeDraining &&
+      !submitting &&
+      !busy,
+  );
+  const showQueuedTray = mode === "reply" && queuedMessages.length > 0;
+  const pausedReasonText =
+    queuePausedReason === "run_failed"
+      ? "Queue paused · previous run failed"
+      : queuePausedReason === "run_cancelled"
+        ? "Queue paused · run stopped"
+        : queuePausedReason === "waiting_decision"
+          ? "Queue paused · waiting for your decision"
+          : queuePausedReason === "waiting_children"
+            ? "Queue paused · waiting for subagents"
+            : null;
 
   return (
     <div className={ws.composerAnchor}>
@@ -1913,10 +1988,184 @@ export function ChatComposer({
         </div>
       )}
 
+      {showQueuedTray && (
+        <section
+          className={styles.queuedTray}
+          data-paused={queuePausedReason ? "true" : "false"}
+          aria-label="Queued follow-up messages"
+        >
+          <div className={styles.queuedTrayHeader}>
+            <span className={styles.queuedTrayTitle}>
+              {pausedReasonText ??
+                (queuedMessages.length === 1 ? "Queued" : `Queued · ${queuedMessages.length}`)}
+            </span>
+            <div className={styles.queuedTrayHeaderActions}>
+              {queuePausedReason && onResumeQueue && (
+                <button
+                  type="button"
+                  className={styles.queuedTrayHeaderBtn}
+                  data-tone="brass"
+                  disabled={queueActionBusyId !== null || isLiveRemoteRun}
+                  onClick={async () => {
+                    setQueueActionBusyId("resume");
+                    try {
+                      await onResumeQueue();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setQueueActionBusyId(null);
+                    }
+                  }}
+                >
+                  <Play size={10} />
+                  <span>{queueActionBusyId === "resume" ? "Sending…" : "Send next"}</span>
+                </button>
+              )}
+              {(queuePausedReason || queuedMessages.length >= 2) && onClearQueuedMessages && (
+                <button
+                  type="button"
+                  className={styles.queuedTrayHeaderBtn}
+                  disabled={queueActionBusyId !== null}
+                  onClick={async () => {
+                    setQueueActionBusyId("clear");
+                    try {
+                      await onClearQueuedMessages();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setQueueActionBusyId(null);
+                    }
+                  }}
+                >
+                  {queuedMessages.length >= 2 && !queuePausedReason ? "Clear all" : "Clear"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className={styles.queuedTrayList}>
+            {queuedMessages.map((item, idx) => {
+              const rowBusy = queueActionBusyId === item.id;
+              const showModelDiff = Boolean(
+                item.model &&
+                  item.model !== "default" &&
+                  activeRunModel &&
+                  item.model !== activeRunModel,
+              );
+              const attachmentCount = item.attachments?.length ?? 0;
+              const displayPrompt =
+                item.prompt.trim().length > 0
+                  ? item.prompt.trim().replace(/\s+/g, " ")
+                  : attachmentCount > 0
+                    ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
+                    : "(empty message)";
+              return (
+                <div key={item.id} className={styles.queuedRow}>
+                  <div className={styles.queuedRowMain}>
+                    {queuedMessages.length >= 2 && (
+                      <span className={styles.queuedIndex}>{idx + 1}</span>
+                    )}
+                    <span className={styles.queuedPromptText} title={item.prompt}>
+                      {displayPrompt}
+                    </span>
+                    {attachmentCount > 0 && item.prompt.trim().length > 0 && (
+                      <span className={styles.queuedMetaChip}>
+                        <Paperclip size={10} />
+                        <span>{attachmentCount}</span>
+                      </span>
+                    )}
+                    {showModelDiff && (
+                      <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
+                        {item.profileId ?? item.model}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className={styles.queuedRowActions}>
+                    {onPromoteQueuedToSteer && (
+                      <button
+                        type="button"
+                        className={styles.queuedActionBtn}
+                        data-kind="steer"
+                        disabled={queueActionBusyId !== null || isOptimisticActiveRun}
+                        title={
+                          isLiveRemoteRun
+                            ? "Redirect current turn and run this immediately"
+                            : "Send this message immediately"
+                        }
+                        onClick={async () => {
+                          setQueueActionBusyId(item.id);
+                          try {
+                            await onPromoteQueuedToSteer(item.id);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setQueueActionBusyId(null);
+                          }
+                        }}
+                      >
+                        <CornerDownRight size={11} />
+                        <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
+                      </button>
+                    )}
+                    {onEditQueuedMessage && (
+                      <button
+                        type="button"
+                        className={styles.queuedActionBtn}
+                        data-kind="icon"
+                        disabled={queueActionBusyId !== null}
+                        aria-label="Edit queued message"
+                        title="Edit in composer"
+                        onClick={async () => {
+                          setQueueActionBusyId(item.id);
+                          try {
+                            await onEditQueuedMessage(item);
+                            focusIfFinePointer(editorRef.current);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setQueueActionBusyId(null);
+                          }
+                        }}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    )}
+                    {onDeleteQueuedMessage && (
+                      <button
+                        type="button"
+                        className={styles.queuedActionBtn}
+                        data-kind="icon"
+                        disabled={queueActionBusyId !== null}
+                        aria-label="Remove queued message"
+                        title="Remove from queue"
+                        onClick={async () => {
+                          setQueueActionBusyId(item.id);
+                          try {
+                            await onDeleteQueuedMessage(item.id);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setQueueActionBusyId(null);
+                          }
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section
         className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
         aria-label="Message composer"
         data-dragging={isDraggingFiles ? "true" : "false"}
+        data-has-tray={showQueuedTray ? "true" : "false"}
         onDragEnter={(e) => {
           if (!e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
@@ -2254,7 +2503,9 @@ export function ChatComposer({
           placeholder={
             mode === "draft"
               ? "Describe what to ship — paste images/files, @ repos, / commands, $ skills"
-              : "Follow up or paste images/files — @ repos, / commands, $ skills"
+              : isLiveRemoteRun && supportsQueueAndSteer
+                ? `Queue a follow-up (↵), or press ${steerShortcutLabel} to steer…`
+                : "Follow up or paste images/files — @ repos, / commands, $ skills"
           }
         />
 
@@ -3414,15 +3665,62 @@ export function ChatComposer({
           </div>
 
           <div className={styles.composerActions}>
-            {activeRunId && onCancelRun ? (
+            {isLiveRemoteRun && supportsQueueAndSteer && hasDraftContent ? (
+              <>
+                {onCancelRun && (
+                  <button
+                    type="button"
+                    className={styles.stopIconBtn}
+                    aria-label="Stop current run"
+                    title="Stop current run"
+                    disabled={stoppingRun}
+                    onClick={async () => {
+                      if (!activeRunId) return;
+                      setStoppingRun(true);
+                      try {
+                        await onCancelRun(activeRunId);
+                      } finally {
+                        setStoppingRun(false);
+                      }
+                    }}
+                  >
+                    <Square size={11} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={styles.steerBtn}
+                  aria-label="Steer current run immediately"
+                  title={`Redirect current turn now (${steerShortcutLabel})`}
+                  disabled={!canQueueOrSteer}
+                  onClick={() => void submitMessage("steer")}
+                >
+                  <CornerDownRight size={13} />
+                  <span>Steer</span>
+                  <span className={styles.actionKbd}>{steerShortcutLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  className={styles.sendBtn}
+                  aria-label="Queue follow-up message"
+                  title="Send automatically when the current turn finishes (Enter)"
+                  disabled={!canQueueOrSteer}
+                  onClick={() => void submitMessage("queue")}
+                >
+                  <ArrowUp size={15} />
+                  <span className={styles.sendBtnLabel}>Queue</span>
+                  <span className={styles.actionKbd}>↵</span>
+                </button>
+              </>
+            ) : activeRunId && onCancelRun ? (
               <button
                 type="button"
                 className={styles.stopBtn}
-                aria-label={isOptimisticRunId(activeRunId) ? "Sending message" : "Stop current run"}
-                title={isOptimisticRunId(activeRunId) ? "Sending message" : "Stop current run"}
-                disabled={stoppingRun || isOptimisticRunId(activeRunId)}
+                aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                disabled={stoppingRun || isOptimisticActiveRun}
                 onClick={async () => {
-                  if (isOptimisticRunId(activeRunId)) return;
+                  if (isOptimisticActiveRun) return;
                   setStoppingRun(true);
                   try {
                     await onCancelRun(activeRunId);
@@ -3433,7 +3731,7 @@ export function ChatComposer({
               >
                 <Square size={12} />
                 <span className={styles.sendBtnLabel}>
-                  {isOptimisticRunId(activeRunId) ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
+                  {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
                 </span>
               </button>
             ) : (
@@ -3443,7 +3741,7 @@ export function ChatComposer({
                 aria-label={mode === "draft" ? "Start task" : "Send message"}
                 title={mode === "draft" ? "Start task" : "Send message"}
                 disabled={!canSend}
-                onClick={() => void submitMessage()}
+                onClick={() => void submitMessage("default")}
               >
                 <ArrowUp size={15} />
                 <span className={styles.sendBtnLabel}>

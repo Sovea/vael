@@ -260,7 +260,7 @@ interface BridgePluginProps {
   triggerOpenRef: React.MutableRefObject<boolean>;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
-  onSubmit: () => void;
+  onSubmit: (intent?: "default" | "steer") => void;
   onBlur: () => void;
   onPasteFiles?: (files: File[]) => void;
   onPasteLongText?: (text: string, lineCount: number) => void;
@@ -536,7 +536,8 @@ function ComposerBridgePlugin({
             return false;
           }
           event.preventDefault();
-          onSubmit();
+          const isSteerShortcut = event.metaKey || event.ctrlKey;
+          onSubmit(isSteerShortcut ? "steer" : "default");
           return true;
         }
         return false;
@@ -617,7 +618,7 @@ export interface ComposerEditorProps {
   onChange: (plainText: string) => void;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
-  onSubmit: () => void;
+  onSubmit: (intent?: "default" | "steer") => void;
   onBlur: () => void;
   onPasteFiles?: (files: File[]) => void;
   onPasteLongText?: (text: string, lineCount: number) => void;

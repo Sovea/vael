@@ -11,13 +11,17 @@ import {
 
 function makeRun(
   overrides: Partial<RunRecord> = {},
-): Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> {
+): Pick<
+  RunRecord,
+  "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "interruptedReason"
+> {
   return {
     status: "running",
     createdAt: 1_000,
     startedAt: 1_000,
     endedAt: null,
     waitingForRunIds: [],
+    interruptedReason: null,
     ...overrides,
   };
 }
@@ -181,7 +185,40 @@ describe("deriveRunLiveState", () => {
     ).toMatchObject({
       phase: "settled",
       tone: "settled",
+      isRedirected: false,
       receiptLabel: "Worked 23s — 2 steps, 1 file edited",
+    });
+
+    expect(
+      deriveRunLiveState({
+        run: makeRun({
+          status: "cancelled",
+          interruptedReason: "steered",
+          startedAt: 1_000,
+          endedAt: 15_000,
+        }),
+        blocks: settledBlocks,
+      }),
+    ).toMatchObject({
+      phase: "settled",
+      isRedirected: true,
+      receiptLabel: "Redirected after 14s — 2 steps, 1 file edited",
+    });
+
+    expect(
+      deriveRunLiveState({
+        run: makeRun({
+          status: "cancelled",
+          interruptedReason: "steered",
+          startedAt: null,
+          endedAt: null,
+        }),
+        blocks: [],
+      }),
+    ).toMatchObject({
+      phase: "settled",
+      isRedirected: true,
+      receiptLabel: "Redirected",
     });
   });
 });

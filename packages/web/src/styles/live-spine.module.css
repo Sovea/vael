@@ -701,6 +701,21 @@ button.frontierTarget:hover {
   color: var(--text-primary);
 }
 
+.receiptRedirectIcon {
+  flex-shrink: 0;
+  color: var(--brand-gold);
+}
+
+.redirectedNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 /* Streaming Reply Ink Caret Indicator */
 .streamingReplyWrap {
   position: relative;

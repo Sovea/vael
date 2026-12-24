@@ -1,5 +1,5 @@
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from "@vael/shared";
-import { ArrowDown, ChevronRight, FileCode2, PanelRightOpen } from "lucide-react";
+import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   deriveRunLiveState,
@@ -611,24 +611,41 @@ export function LiveWorkSpine({
               )}
             </div>
           )
-        : hasProcessHistory && (
+        : (hasProcessHistory || live.isRedirected) && (
             <div className={styles.receiptWrap}>
-              <button
-                type="button"
-                className={styles.receiptToggle}
-                aria-expanded={receiptExpanded}
-                onClick={() => setUserReceiptPref(!receiptExpanded)}
-              >
-                <ChevronRight size={12} className={styles.receiptChevron} />
-                <span className={styles.receiptLabel}>{live.receiptLabel}</span>
-              </button>
+              {hasProcessHistory ? (
+                <>
+                  <button
+                    type="button"
+                    className={styles.receiptToggle}
+                    data-tone={live.isRedirected ? "redirected" : undefined}
+                    aria-expanded={receiptExpanded}
+                    onClick={() => setUserReceiptPref(!receiptExpanded)}
+                  >
+                    {live.isRedirected ? (
+                      <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
+                    ) : (
+                      <ChevronRight size={12} className={styles.receiptChevron} />
+                    )}
+                    <span className={styles.receiptLabel}>{live.receiptLabel}</span>
+                    {live.isRedirected && (
+                      <ChevronRight size={11} className={styles.receiptChevron} />
+                    )}
+                  </button>
 
-              {receiptExpanded && (
-                <div className={styles.workSpine} data-state="settled">
-                  {runMountEvents.map((ev) => (
-                    <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
-                  ))}
-                  <div className={styles.ledgerList}>{allProcessEntries.map(renderEntry)}</div>
+                  {receiptExpanded && (
+                    <div className={styles.workSpine} data-state="settled">
+                      {runMountEvents.map((ev) => (
+                        <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
+                      ))}
+                      <div className={styles.ledgerList}>{allProcessEntries.map(renderEntry)}</div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className={styles.redirectedNote}>
+                  <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
+                  <span>{live.receiptLabel}</span>
                 </div>
               )}
             </div>

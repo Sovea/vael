@@ -47,6 +47,7 @@ export interface RunLiveSummary {
   blockedReason: "permission" | "decision" | null;
   frontierLabel: string;
   receiptLabel: string;
+  isRedirected: boolean;
   stepCount: number;
   editedFileCount: number;
 }
@@ -411,6 +412,7 @@ export function formatToolFrontierLine(tool: RunToolCallRecord): string {
 export function deriveRunLiveState(params: {
   run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
     id?: string;
+    interruptedReason?: string | null;
   };
   blocks: readonly RunTranscriptBlock[];
   mountEventCount?: number;
@@ -552,8 +554,20 @@ export function deriveRunLiveState(params: {
     detailParts.push(`${thoughtCount} reasoning note${thoughtCount === 1 ? "" : "s"}`);
   }
 
+  const isRedirected = run.status === "cancelled" && run.interruptedReason === "steered";
+
   let receiptLabel: string;
-  if (durationText && detailParts.length > 0) {
+  if (isRedirected) {
+    if (durationText && detailParts.length > 0) {
+      receiptLabel = `Redirected after ${durationText} — ${detailParts.join(", ")}`;
+    } else if (detailParts.length > 0) {
+      receiptLabel = `Redirected — ${detailParts.join(", ")}`;
+    } else if (durationText) {
+      receiptLabel = `Redirected after ${durationText}`;
+    } else {
+      receiptLabel = "Redirected";
+    }
+  } else if (durationText && detailParts.length > 0) {
     receiptLabel =
       stepCount === 0 && thoughtCount > 0
         ? `Thought for ${durationText}`
@@ -576,6 +590,7 @@ export function deriveRunLiveState(params: {
     blockedReason,
     frontierLabel,
     receiptLabel,
+    isRedirected,
     stepCount,
     editedFileCount,
   };

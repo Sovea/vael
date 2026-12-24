@@ -91,6 +91,19 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           status TEXT NOT NULL,
           mounted_at INTEGER NOT NULL
         );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE runs (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite

@@ -746,6 +746,33 @@ ALTER TABLE nodes ADD COLUMN detected_system_proxy TEXT;
 ALTER TABLE task_repos ADD COLUMN mount_mode TEXT NOT NULL DEFAULT 'worktree';
 `,
   },
+  {
+    version: 34,
+    name: "034_task_queue_and_steer",
+    sql: `
+ALTER TABLE tasks ADD COLUMN queue_paused_reason TEXT;
+ALTER TABLE runs ADD COLUMN steered_from_run_id TEXT;
+CREATE TABLE IF NOT EXISTS task_queued_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+  profile_id TEXT,
+  agent_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  cwd_scope TEXT NOT NULL DEFAULT '.',
+  permission_mode TEXT NOT NULL DEFAULT 'auto_edits',
+  read_only INTEGER NOT NULL DEFAULT 0,
+  provider_options_json TEXT NOT NULL DEFAULT '{}',
+  node_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_queued_messages_task_pos
+  ON task_queued_messages(task_id, position);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

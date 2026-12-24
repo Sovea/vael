@@ -55,6 +55,7 @@ import {
   applyEventSnapshot,
   isDetailEventType,
   isOptimisticRunId,
+  mergeTaskSnapshot,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
   removeOptimisticRun,
@@ -642,6 +643,8 @@ interface VaelStoreState {
   confirmOptimisticRun: (taskId: string, optimisticId: string, realRun: RunRecord) => void;
   /** Removes an optimistic run if sending failed so the composer can restore the draft. */
   removeOptimisticRun: (taskId: string, optimisticId: string) => void;
+  /** Folds a server TaskDetail snapshot (e.g. from queue mutations) without dropping loaded detail. */
+  applyTaskSnapshot: (task: TaskDetail) => void;
   /** Immediately caches a newly created or fetched TaskDetail in the store. */
   upsertTaskDetail: (task: TaskDetail) => void;
   loadTaskTerminals: (taskId: string) => Promise<TerminalSessionRecord[]>;
@@ -1490,6 +1493,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   removeOptimisticRun(taskId, optimisticId) {
     set((s) => ({
       tasks: removeOptimisticRun(s.tasks, taskId, optimisticId),
+    }));
+  },
+
+  applyTaskSnapshot(task) {
+    set((s) => ({
+      tasks: mergeTaskSnapshot(s.tasks, task, Boolean(s.loadedTaskDetails[task.id])),
     }));
   },
 

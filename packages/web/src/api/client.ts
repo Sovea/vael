@@ -12,6 +12,7 @@ import type {
   ConnectNodeInput,
   CounselOptions,
   CounselRecord,
+  EnqueueMessageInput,
   GlobalSettings,
   GlobalSkillRecord,
   HubAuthStatus,
@@ -34,6 +35,7 @@ import type {
   PushSubscribeInput,
   PushSubscriptionSummary,
   PushTestResult,
+  QueuedMessageRecord,
   RelayAuthCallbackResult,
   ReopenTaskRestoredMount,
   ReopenTaskSkippedMount,
@@ -50,6 +52,7 @@ import type {
   RunRewindPreview,
   SeekCounselInput,
   StartAgentAuthInput,
+  SteerTaskInput,
   SystemUpdateStatus,
   TaskDetail,
   TaskRepoDiff,
@@ -58,6 +61,7 @@ import type {
   TerminalSessionRecord,
   UndoRewindPreview,
   UpdateNodeInput,
+  UpdateQueuedMessageInput,
   UpdateRepoInput,
   UpsertAgentProfileInput,
   VaelEvent,
@@ -881,6 +885,43 @@ export const vaelApi = {
       reuseSession?: boolean;
     },
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
+  enqueueMessage: (taskId: string, input: EnqueueMessageInput) =>
+    apiFetch<{
+      queuedMessage: QueuedMessageRecord | null;
+      run: RunRecord | null;
+      task: TaskDetail;
+    }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/queue`, input),
+  updateQueuedMessage: (taskId: string, itemId: string, input: UpdateQueuedMessageInput) =>
+    apiFetch<{ task: TaskDetail }>(
+      "PATCH",
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(itemId)}`,
+      input,
+    ),
+  deleteQueuedMessage: (taskId: string, itemId: string) =>
+    apiFetch<{ task: TaskDetail }>(
+      "DELETE",
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(itemId)}`,
+    ),
+  clearQueuedMessages: (taskId: string) =>
+    apiFetch<{ task: TaskDetail }>("DELETE", `/api/tasks/${encodeURIComponent(taskId)}/queue`),
+  steerFromQueuedMessage: (taskId: string, itemId: string) =>
+    apiFetch<{ run: RunRecord; redirectedRunId: string | null; task: TaskDetail }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(itemId)}/steer`,
+      {},
+    ),
+  resumeQueuedMessages: (taskId: string) =>
+    apiFetch<{ run: RunRecord | null; task: TaskDetail }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/resume`,
+      {},
+    ),
+  steerTask: (taskId: string, input: SteerTaskInput) =>
+    apiFetch<{ run: RunRecord; redirectedRunId: string | null }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/steer`,
+      input,
+    ),
   uploadAttachment: async (
     file: File | Blob,
     options?: { name?: string; source?: AttachmentSource },

@@ -296,6 +296,7 @@ export const RunRecordSchema = z.object({
   nodeId: z.string(),
   parentRunId: z.string().nullable(),
   retriedFromRunId: z.string().nullable().default(null),
+  steeredFromRunId: z.string().nullable().default(null),
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
@@ -398,6 +399,33 @@ export const ArtifactRecordSchema = z.object({
 });
 export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
 
+export const QueuePausedReasonSchema = z.enum([
+  "run_failed",
+  "run_cancelled",
+  "waiting_decision",
+  "waiting_children",
+]);
+export type QueuePausedReason = z.infer<typeof QueuePausedReasonSchema>;
+
+export const QueuedMessageRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  position: z.number().int(),
+  prompt: z.string(),
+  attachments: z.array(AttachmentRecordSchema).default([]),
+  profileId: z.string().nullable().default(null),
+  agentId: z.string(),
+  model: z.string(),
+  cwdScope: z.string().default("."),
+  permissionMode: PermissionModeSchema.default("auto_edits"),
+  readOnly: z.boolean().default(false),
+  providerOptions: z.record(z.string(), z.string()).default({}),
+  nodeId: z.string().nullable().default(null),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type QueuedMessageRecord = z.infer<typeof QueuedMessageRecordSchema>;
+
 export const TaskRecordSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -406,6 +434,7 @@ export const TaskRecordSchema = z.object({
   preferredNodeId: z.string().nullable(),
   defaultAgentId: z.string().nullable(),
   defaultModel: z.string().nullable(),
+  queuePausedReason: QueuePausedReasonSchema.nullable().default(null),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
   closedAt: z.number().int().nullable(),
@@ -416,6 +445,7 @@ export const RunIndexItemSchema = z.object({
   id: z.string(),
   parentRunId: z.string().nullable(),
   retriedFromRunId: z.string().nullable().default(null),
+  steeredFromRunId: z.string().nullable().default(null),
   profileId: z.string().nullable().default(null),
   alias: z.string(),
   role: RunRoleSchema,
@@ -640,6 +670,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),
   counsels: z.array(CounselRecordSchema).default([]),
+  queuedMessages: z.array(QueuedMessageRecordSchema).default([]),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),
