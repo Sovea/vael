@@ -17,7 +17,6 @@ import {
   type ReviewVerdict,
   type RunRecord,
   type RunRewindPreview,
-  type RunToolCallRecord,
   type RunTranscript,
   type RunTranscriptBlock,
   type RunTriggerKind,
@@ -32,7 +31,6 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowRightLeft,
-  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -40,7 +38,6 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
-  FileCode2,
   FileDiff,
   FolderGit2,
   FolderOpen,
@@ -52,7 +49,6 @@ import {
   MoreHorizontal,
   PanelLeft,
   PanelRight,
-  PanelRightOpen,
   Pencil,
   Plus,
   RefreshCw,
@@ -63,7 +59,6 @@ import {
   Skull,
   Terminal,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -72,6 +67,7 @@ import { ApiError, vaelApi } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
+import { deriveRunLiveState, fileBasename } from "../lib/live-activity.js";
 import {
   classifyRepoForMachine,
   getMachineBeaconState,
@@ -97,6 +93,7 @@ import {
 } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import layout from "../styles/layout.module.css";
+import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
@@ -109,6 +106,7 @@ import {
 } from "./BranchPickerPanel.js";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
+import { LiveElapsedClock, LiveFrontierPill, LiveWorkSpine } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
 import { PromptRichText } from "./PromptRichText.js";
@@ -394,199 +392,6 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
         )}
       </div>
     </div>
-  );
-}
-
-const EXPLICIT_TOOL_PATH_KEYS = [
-  "path",
-  "file_path",
-  "filePath",
-  "Path",
-  "TargetFile",
-  "target_file",
-  "AbsolutePath",
-  "absolute_path",
-] as const;
-
-function extractToolFilePath(input: unknown): string | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const rec = input as Record<string, unknown>;
-  for (const key of EXPLICIT_TOOL_PATH_KEYS) {
-    const val = rec[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return null;
-}
-
-function fileBasename(rawPath: string): string {
-  const clean = rawPath.replace(/[\\/]+$/, "");
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? clean;
-}
-
-function ToolCallItem({
-  tool,
-  onOpenFile,
-  onOpenToolOutput,
-}: {
-  tool: RunToolCallRecord;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenToolOutput?: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-}) {
-  const inputText = formatToolPayload(tool.input);
-  const outputText = formatToolPayload(tool.output);
-  const hasDetails = Boolean(inputText || outputText);
-  const toolFilePath = extractToolFilePath(tool.input);
-
-  const fileChip =
-    toolFilePath && onOpenFile ? (
-      <button
-        type="button"
-        className={ui.monoChip}
-        style={{
-          cursor: "pointer",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 4,
-          fontSize: 11,
-          padding: "1px 6px",
-        }}
-        title={`Open ${toolFilePath} in side panel`}
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onOpenFile({ path: toolFilePath });
-        }}
-      >
-        <FileCode2 size={10} />
-        {fileBasename(toolFilePath)}
-      </button>
-    ) : null;
-
-  if (!hasDetails) {
-    return (
-      <div className={styles.toolRow}>
-        <span className={ui.row} style={{ gap: 6 }}>
-          <span className="mono">{tool.name}</span>
-          {fileChip}
-        </span>
-        <span
-          className={ui.badge}
-          data-tone={
-            tool.status === "completed" ? "review" : tool.status === "failed" ? "failed" : "active"
-          }
-        >
-          {tool.status}
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <details style={{ borderTop: "1px solid var(--border-hairline)", padding: "4px 0" }}>
-      <summary
-        style={{
-          cursor: "pointer",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          fontSize: 12,
-          listStyle: "none",
-        }}
-      >
-        <span className={ui.row} style={{ gap: 6, minWidth: 0 }}>
-          <span className="mono" style={{ color: "var(--text-primary)" }}>
-            {tool.name}
-          </span>
-          {fileChip}
-        </span>
-        <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-          {onOpenToolOutput && (
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "2px 5px", fontSize: 11 }}
-              title="Inspect tool output in side panel"
-              aria-label="Inspect tool output in side panel"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onOpenToolOutput({
-                  toolName: tool.name,
-                  status: tool.status,
-                  inputText,
-                  outputText,
-                });
-              }}
-            >
-              <PanelRightOpen size={11} />
-            </button>
-          )}
-          <span
-            className={ui.badge}
-            data-tone={
-              tool.status === "completed"
-                ? "review"
-                : tool.status === "failed"
-                  ? "failed"
-                  : "active"
-            }
-          >
-            {tool.status}
-          </span>
-        </span>
-      </summary>
-      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-        {inputText && (
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: "7px 9px",
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-canvas)",
-              border: "1px solid var(--border-hairline)",
-              fontSize: 11,
-              color: "var(--text-secondary)",
-              maxHeight: 160,
-              overflow: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {inputText}
-          </pre>
-        )}
-        {outputText && (
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: "7px 9px",
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-hairline)",
-              fontSize: 11,
-              color: "var(--text-muted)",
-              maxHeight: 160,
-              overflow: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {outputText}
-          </pre>
-        )}
-      </div>
-    </details>
   );
 }
 
@@ -996,10 +801,14 @@ function ReviewTurn({
               {tokenLabel}
             </span>
           )}
-          {durationLabel && (
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {durationLabel}
-            </span>
+          {isStreaming ? (
+            <LiveElapsedClock startedAt={run.startedAt} createdAt={run.createdAt} active />
+          ) : (
+            durationLabel && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {durationLabel}
+              </span>
+            )
           )}
           <span
             className={ui.badge}
@@ -1194,144 +1003,15 @@ function RunErrorCard({
   );
 }
 
-type TimelineDisplaySegment =
-  | { kind: "text"; key: string; text: string }
-  | {
-      kind: "activity";
-      key: string;
-      items: Array<
-        { kind: "thought"; key: string; text: string } | { kind: "tool"; tool: RunToolCallRecord }
-      >;
-    };
-
-function extractThoughtHeadline(text: string): string {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => stripMarkdownToPlainText(line).trim())
-    .filter((line) => line.length > 0);
-  const candidate = lines[lines.length - 1] ?? "";
-  return candidate.length > 76 ? `${candidate.slice(0, 75)}…` : candidate;
-}
-
-function groupBlocksIntoSegments(blocks: RunTranscriptBlock[]): TimelineDisplaySegment[] {
-  const segments: TimelineDisplaySegment[] = [];
-  for (let i = 0; i < blocks.length; i += 1) {
-    const block = blocks[i];
-    if (!block) continue;
-    if (block.kind === "text") {
-      if (block.text.trim().length === 0) continue;
-      segments.push({ kind: "text", key: `txt-${i}`, text: block.text });
-      continue;
-    }
-    const prev = segments[segments.length - 1];
-    const item =
-      block.kind === "thought"
-        ? ({ kind: "thought", key: `th-${i}`, text: block.text } as const)
-        : ({ kind: "tool", tool: block.tool } as const);
-    if (prev?.kind === "activity") {
-      prev.items.push(item);
-    } else {
-      segments.push({ kind: "activity", key: `act-${i}`, items: [item] });
-    }
-  }
-  return segments;
-}
-
-function ActivityCluster({
-  items,
-  nested = false,
-  taskId,
-  baseDir,
-  onOpenFile,
-  onOpenToolOutput,
-  knownFileRefs,
-  mountedSlugs,
-}: {
-  items: Extract<TimelineDisplaySegment, { kind: "activity" }>["items"];
-  nested?: boolean;
-  taskId?: string;
-  baseDir?: string;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenToolOutput?: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-  knownFileRefs?: ReadonlySet<string>;
-  mountedSlugs?: readonly string[];
-}) {
-  let toolCount = 0;
-  let runningToolName: string | null = null;
-  let latestThoughtHeadline = "";
-
-  for (const item of items) {
-    if (item.kind === "tool") {
-      toolCount += 1;
-      if (item.tool.status === "running") {
-        runningToolName = item.tool.name;
-      }
-    } else {
-      const headline = extractThoughtHeadline(item.text);
-      if (headline) latestThoughtHeadline = headline;
-    }
-  }
-
-  const primaryLabel =
-    toolCount > 0 ? `${toolCount} tool call${toolCount > 1 ? "s" : ""}` : "Reasoning";
-  const previewText = runningToolName ?? latestThoughtHeadline;
-
-  return (
-    <details
-      className={styles.activityDetails}
-      data-nested={nested ? "true" : "false"}
-      data-active={runningToolName ? "true" : "false"}
-    >
-      <summary className={styles.activitySummary}>
-        <ChevronRight size={12} className={styles.activityChevron} />
-        {runningToolName ? (
-          <span className={styles.activityLiveDot} aria-hidden="true" />
-        ) : toolCount > 0 ? (
-          <Wrench size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
-        ) : (
-          <Brain size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
-        )}
-        <span className={styles.activityCount}>{primaryLabel}</span>
-        {previewText && <span className={styles.activityPreview}>{previewText}</span>}
-      </summary>
-
-      <div className={styles.activityBody}>
-        {items.map((item) =>
-          item.kind === "thought" ? (
-            <div key={item.key} className={styles.thoughtNote}>
-              <MarkdownView
-                content={item.text}
-                className={styles.traceMarkdown}
-                taskId={taskId}
-                baseDir={baseDir}
-                onOpenFile={onOpenFile}
-                knownFileRefs={knownFileRefs}
-                mountedSlugs={mountedSlugs}
-              />
-            </div>
-          ) : (
-            <ToolCallItem
-              key={item.tool.id}
-              tool={item.tool}
-              onOpenFile={onOpenFile}
-              onOpenToolOutput={onOpenToolOutput}
-            />
-          ),
-        )}
-      </div>
-    </details>
-  );
-}
-
 function RunTranscriptTimeline({
+  run,
   blocks,
   runMountEvents,
   delegatedChildren,
+  activeSubagentCount = 0,
+  hasPendingPermission = false,
+  hasPendingDecision = false,
+  hasDeltaContext = false,
   isStreaming,
   idlePlaceholder,
   taskId,
@@ -1343,9 +1023,17 @@ function RunTranscriptTimeline({
   mountedSlugs,
   skillPathByNamespacedName,
 }: {
+  run: Pick<
+    RunRecord,
+    "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "cwdScope"
+  >;
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
   delegatedChildren?: React.ReactNode;
+  activeSubagentCount?: number;
+  hasPendingPermission?: boolean;
+  hasPendingDecision?: boolean;
+  hasDeltaContext?: boolean;
   isStreaming: boolean;
   idlePlaceholder: string;
   taskId?: string;
@@ -1362,164 +1050,36 @@ function RunTranscriptTimeline({
   mountedSlugs?: readonly string[];
   skillPathByNamespacedName: Map<string, string>;
 }) {
-  // Explicit user toggle preference; null follows lifecycle (expanded while streaming,
-  // auto-collapsed once a completed turn has a distinct final answer).
-  const [userTracePref, setUserTracePref] = useState<boolean | null>(null);
-
-  const segments = useMemo(() => groupBlocksIntoSegments(blocks), [blocks]);
-
-  const { processSegments, finalTextSegment, traceSummary, liveToolName } = useMemo(() => {
-    const last = segments[segments.length - 1] ?? null;
-    const hasTrailingText = last?.kind === "text";
-    const preceding = hasTrailingText ? segments.slice(0, -1) : segments;
-    const finalSeg = hasTrailingText ? last : null;
-
-    let updateCount = 0;
-    let toolCount = 0;
-    let thoughtCount = 0;
-    let runningTool: string | null = null;
-
-    for (const seg of preceding) {
-      if (seg.kind === "text") {
-        updateCount += 1;
-      } else {
-        for (const item of seg.items) {
-          if (item.kind === "tool") {
-            toolCount += 1;
-            if (item.tool.status === "running") {
-              runningTool = item.tool.name;
-            }
-          } else {
-            thoughtCount += 1;
-          }
-        }
-      }
-    }
-
-    const summaryParts: string[] = [];
-    if (toolCount > 0) {
-      summaryParts.push(`${toolCount} tool call${toolCount > 1 ? "s" : ""}`);
-    }
-    if (updateCount > 0) {
-      summaryParts.push(`${updateCount} update${updateCount > 1 ? "s" : ""}`);
-    }
-    if (thoughtCount > 0 && toolCount === 0) {
-      summaryParts.push(`${thoughtCount} reasoning note${thoughtCount > 1 ? "s" : ""}`);
-    }
-    if (runMountEvents.length > 0) {
-      summaryParts.push(
-        `${runMountEvents.length} repo${runMountEvents.length > 1 ? "s" : ""} mounted`,
-      );
-    }
-
-    return {
-      processSegments: preceding,
-      finalTextSegment: finalSeg,
-      traceSummary: summaryParts.join(", ") || "Process",
-      liveToolName: runningTool,
-    };
-  }, [segments, runMountEvents.length]);
-
-  if (segments.length === 0 && runMountEvents.length === 0 && !delegatedChildren) {
-    return isStreaming ? (
-      <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{idlePlaceholder}</span>
-    ) : null;
-  }
-
-  const hasTrace = processSegments.length > 0 || runMountEvents.length > 0;
-  const isSingleActivityOnly =
-    runMountEvents.length === 0 &&
-    processSegments.length === 1 &&
-    processSegments[0]?.kind === "activity";
-  const traceActive = isStreaming && finalTextSegment === null;
-  const traceExpanded = userTracePref ?? (isStreaming || finalTextSegment === null);
-
   return (
-    <>
-      {hasTrace &&
-        (isSingleActivityOnly && processSegments[0]?.kind === "activity" ? (
-          <ActivityCluster
-            items={processSegments[0].items}
-            onOpenFile={onOpenFile}
-            onOpenToolOutput={onOpenToolOutput}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-          />
-        ) : (
-          <div className={styles.traceContainer}>
-            <button
-              type="button"
-              className={styles.traceToggle}
-              data-expanded={traceExpanded ? "true" : "false"}
-              data-active={traceActive ? "true" : "false"}
-              aria-expanded={traceExpanded}
-              onClick={() => setUserTracePref(!traceExpanded)}
-            >
-              <ChevronRight size={12} className={styles.traceChevron} />
-              {traceActive && <span className={styles.activityLiveDot} aria-hidden="true" />}
-              <span className={styles.traceLabel}>{traceSummary}</span>
-              {traceActive && liveToolName && (
-                <span className={styles.activityPreview}>{liveToolName}</span>
-              )}
-            </button>
-
-            {traceExpanded && (
-              <div className={styles.traceRail} data-active={traceActive ? "true" : "false"}>
-                {runMountEvents.map((ev) => (
-                  <WorkspaceMountEventCard
-                    key={`mnt-${ev.seq}`}
-                    event={ev}
-                    skillPathByNamespacedName={skillPathByNamespacedName}
-                    onOpenFile={onOpenFile}
-                    onOpenInspectorTool={onOpenInspectorTool}
-                  />
-                ))}
-                {processSegments.map((seg) =>
-                  seg.kind === "text" ? (
-                    <div key={seg.key} className={styles.traceProse}>
-                      <MarkdownView
-                        content={seg.text}
-                        className={styles.traceMarkdown}
-                        taskId={taskId}
-                        baseDir={baseDir}
-                        onOpenFile={onOpenFile}
-                        knownFileRefs={knownFileRefs}
-                        mountedSlugs={mountedSlugs}
-                      />
-                    </div>
-                  ) : (
-                    <ActivityCluster
-                      key={seg.key}
-                      items={seg.items}
-                      nested
-                      taskId={taskId}
-                      baseDir={baseDir}
-                      onOpenFile={onOpenFile}
-                      onOpenToolOutput={onOpenToolOutput}
-                      knownFileRefs={knownFileRefs}
-                      mountedSlugs={mountedSlugs}
-                    />
-                  ),
-                )}
-              </div>
-            )}
-          </div>
-        ))}
-
-      {delegatedChildren && <div className={styles.delegationStack}>{delegatedChildren}</div>}
-
-      {finalTextSegment && (
-        <MarkdownView
-          content={finalTextSegment.text}
-          mode={isStreaming ? "streaming" : "static"}
-          taskId={taskId}
-          baseDir={baseDir}
+    <LiveWorkSpine
+      run={run}
+      blocks={blocks}
+      runMountEvents={runMountEvents}
+      renderMountEvent={(ev) => (
+        <WorkspaceMountEventCard
+          event={ev}
+          skillPathByNamespacedName={skillPathByNamespacedName}
           onOpenFile={onOpenFile}
-          knownFileRefs={knownFileRefs}
-          mountedSlugs={mountedSlugs}
+          onOpenInspectorTool={onOpenInspectorTool}
         />
       )}
-    </>
+      delegatedChildren={
+        delegatedChildren ? <div className={styles.delegationStack}>{delegatedChildren}</div> : null
+      }
+      activeSubagentCount={activeSubagentCount}
+      hasPendingPermission={hasPendingPermission}
+      hasPendingDecision={hasPendingDecision}
+      hasDeltaContext={hasDeltaContext}
+      isStreaming={isStreaming}
+      idlePlaceholder={idlePlaceholder}
+      cwdScope={run.cwdScope}
+      taskId={taskId}
+      baseDir={baseDir}
+      onOpenFile={onOpenFile}
+      onOpenToolOutput={onOpenToolOutput}
+      knownFileRefs={knownFileRefs}
+      mountedSlugs={mountedSlugs}
+    />
   );
 }
 
@@ -1549,6 +1109,7 @@ const RunTurn = memo(function RunTurn({
   eventsByRun,
   mountEventsByRunId,
   decisionsByRun,
+  pendingPermissionsByRunId,
   primaryPendingDecisionId,
   agentById,
   agentNameById,
@@ -1591,6 +1152,7 @@ const RunTurn = memo(function RunTurn({
   eventsByRun: Map<string, VaelEvent[]>;
   mountEventsByRunId: Map<string, VaelEvent[]>;
   decisionsByRun: Map<string, DecisionRecord[]>;
+  pendingPermissionsByRunId: ReadonlyMap<string, PendingPermissionRequest[]>;
   primaryPendingDecisionId: string | null;
   agentById: Map<string, AgentCatalogEntry>;
   agentNameById: Map<string, string>;
@@ -1718,6 +1280,48 @@ const RunTurn = memo(function RunTurn({
 
   const isStreaming =
     run.status === "queued" || run.status === "running" || run.status === "starting";
+  const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
+  const hasPendingDecision = decisions.some((d) => d.status === "pending");
+  const activeSubagentCount = useMemo(
+    () =>
+      (delegatedChildren ?? []).filter(
+        (child) =>
+          child.run.status === "queued" ||
+          child.run.status === "starting" ||
+          child.run.status === "running" ||
+          child.run.status === "waiting_children",
+      ).length,
+    [delegatedChildren],
+  );
+  const runLiveState = useMemo(
+    () =>
+      deriveRunLiveState({
+        run,
+        blocks,
+        mountEventCount: runMountEvents.length,
+        activeSubagentCount,
+        hasPendingPermission,
+        hasPendingDecision,
+        hasDeltaContext,
+      }),
+    [
+      run,
+      blocks,
+      runMountEvents.length,
+      activeSubagentCount,
+      hasPendingPermission,
+      hasPendingDecision,
+      hasDeltaContext,
+    ],
+  );
+  const showLiveClock =
+    isStreaming ||
+    hasPendingPermission ||
+    hasPendingDecision ||
+    run.status === "waiting_decision" ||
+    run.status === "waiting_children";
+  const clockPaused =
+    hasPendingPermission || hasPendingDecision || run.status === "waiting_decision";
   const assistantTextForCopy = useMemo(
     () =>
       blocks
@@ -1788,6 +1392,7 @@ const RunTurn = memo(function RunTurn({
             eventsByRun={eventsByRun}
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
+            pendingPermissionsByRunId={pendingPermissionsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -1829,10 +1434,14 @@ const RunTurn = memo(function RunTurn({
         mountedSlugs={mountedSlugs}
       >
         <RunTranscriptTimeline
+          run={run}
           blocks={blocks}
           runMountEvents={runMountEvents}
+          hasPendingPermission={hasPendingPermission}
+          hasPendingDecision={hasPendingDecision}
+          hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Reading the changes..."
+          idlePlaceholder="Reading the changes"
           taskId={run.taskId}
           baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
@@ -1883,6 +1492,16 @@ const RunTurn = memo(function RunTurn({
                   {ROUTING_SOURCE_TAGS[run.routingSource]}
                 </span>
               )}
+              {showLiveClock && (
+                <span className={liveSpine.subagentLivePreview}>
+                  <span
+                    className={liveSpine.subagentLiveDot}
+                    data-tone={runLiveState.tone === "blocked" ? "blocked" : "live"}
+                    aria-hidden="true"
+                  />
+                  <span>{runLiveState.frontierLabel}</span>
+                </span>
+              )}
             </div>
             <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
               {tokenLabel && (
@@ -1890,25 +1509,37 @@ const RunTurn = memo(function RunTurn({
                   {tokenLabel}
                 </span>
               )}
-              {durationLabel && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {durationLabel}
+              {showLiveClock ? (
+                <LiveElapsedClock
+                  startedAt={run.startedAt}
+                  createdAt={run.createdAt}
+                  active
+                  paused={clockPaused}
+                  showDot={false}
+                />
+              ) : (
+                durationLabel && (
+                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {durationLabel}
+                  </span>
+                )
+              )}
+              {!isStreaming && (
+                <span
+                  className={ui.badge}
+                  data-tone={
+                    run.status === "completed"
+                      ? "review"
+                      : run.status === "failed"
+                        ? "failed"
+                        : run.status === "waiting_decision" || run.status === "waiting_children"
+                          ? "decision"
+                          : "active"
+                  }
+                >
+                  {run.status.replace(/_/g, " ")}
                 </span>
               )}
-              <span
-                className={ui.badge}
-                data-tone={
-                  run.status === "completed"
-                    ? "review"
-                    : run.status === "failed"
-                      ? "failed"
-                      : run.status === "waiting_decision" || run.status === "waiting_children"
-                        ? "decision"
-                        : "active"
-                }
-              >
-                {isStreaming ? "Working" : run.status.replace(/_/g, " ")}
-              </span>
             </div>
           </summary>
 
@@ -1935,11 +1566,16 @@ const RunTurn = memo(function RunTurn({
             </div>
 
             <RunTranscriptTimeline
+              run={run}
               blocks={blocks}
               runMountEvents={runMountEvents}
               delegatedChildren={renderedDelegatedChildren}
+              activeSubagentCount={activeSubagentCount}
+              hasPendingPermission={hasPendingPermission}
+              hasPendingDecision={hasPendingDecision}
+              hasDeltaContext={hasDeltaContext}
               isStreaming={isStreaming}
-              idlePlaceholder="Working..."
+              idlePlaceholder="Waking subagent"
               taskId={run.taskId}
               baseDir={run.cwdScope}
               onOpenFile={handleOpenRunFile}
@@ -2201,7 +1837,7 @@ const RunTurn = memo(function RunTurn({
             {crossMachineName && (
               <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
             )}
-            {run.status !== "completed" && (
+            {run.status !== "completed" && !isStreaming && (
               <span
                 className={ui.badge}
                 data-tone={
@@ -2209,14 +1845,12 @@ const RunTurn = memo(function RunTurn({
                     ? "decision"
                     : run.status === "failed"
                       ? "failed"
-                      : "active"
+                      : "closed"
                 }
               >
-                {isStreaming
-                  ? "Working"
-                  : run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                    ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                    : run.status.replace(/_/g, " ")}
+                {run.status === "waiting_children" && run.waitingForRunIds.length > 0
+                  ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
+                  : run.status.replace(/_/g, " ")}
               </span>
             )}
           </div>
@@ -2251,10 +1885,19 @@ const RunTurn = memo(function RunTurn({
                 {tokenLabel}
               </span>
             )}
-            {durationLabel && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {durationLabel}
-              </span>
+            {showLiveClock ? (
+              <LiveElapsedClock
+                startedAt={run.startedAt}
+                createdAt={run.createdAt}
+                active
+                paused={clockPaused}
+              />
+            ) : (
+              durationLabel && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {durationLabel}
+                </span>
+              )
             )}
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {new Date(run.createdAt).toLocaleTimeString([], {
@@ -2266,11 +1909,16 @@ const RunTurn = memo(function RunTurn({
         </div>
 
         <RunTranscriptTimeline
+          run={run}
           blocks={blocks}
           runMountEvents={runMountEvents}
           delegatedChildren={renderedDelegatedChildren}
+          activeSubagentCount={activeSubagentCount}
+          hasPendingPermission={hasPendingPermission}
+          hasPendingDecision={hasPendingDecision}
+          hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Thinking..."
+          idlePlaceholder="Waking session"
           taskId={run.taskId}
           baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
@@ -2841,6 +2489,20 @@ export function TaskDetailView({
     }
     return map;
   }, [task.decisions]);
+
+  const taskPermissions = useMemo(
+    () => pendingPermissions.filter((p) => p.taskId === task.id),
+    [pendingPermissions, task.id],
+  );
+  const pendingPermissionsByRunId = useMemo(() => {
+    const map = new Map<string, PendingPermissionRequest[]>();
+    for (const perm of taskPermissions) {
+      const list = map.get(perm.runId);
+      if (list) list.push(perm);
+      else map.set(perm.runId, [perm]);
+    }
+    return map;
+  }, [taskPermissions]);
 
   const loadedRunsById = useMemo(() => {
     const map = new Map<string, RunRecord>();
@@ -3820,6 +3482,7 @@ export function TaskDetailView({
   const renderAdviserActivity = useCallback(
     (run: RunRecord) => (
       <RunTranscriptTimeline
+        run={run}
         blocks={getTranscriptBlocks(run.transcript, run.summary ?? undefined)}
         runMountEvents={EMPTY_EVENTS}
         isStreaming={false}
@@ -3902,6 +3565,7 @@ export function TaskDetailView({
             eventsByRun={eventsByRun}
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
+            pendingPermissionsByRunId={pendingPermissionsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -3993,6 +3657,7 @@ export function TaskDetailView({
       eventsByRun,
       mountEventsByRunId,
       decisionsByRun,
+      pendingPermissionsByRunId,
       primaryPendingDecisionId,
       agentById,
       agentNameById,
@@ -4033,7 +3698,35 @@ export function TaskDetailView({
     }
   }
 
-  const taskPermissions = pendingPermissions.filter((p) => p.taskId === task.id);
+  const activeRunFrontier = useMemo(() => {
+    if (!activeRun) return null;
+    const activeEvents = eventsByRun.get(activeRun.id) ?? EMPTY_EVENTS;
+    const transcript =
+      activeRun.transcript ??
+      liveTranscripts[activeRun.id] ??
+      buildTranscriptFromEvents(activeEvents, activeRun.summary ?? undefined);
+    const activeBlocks = getTranscriptBlocks(transcript, activeRun.summary ?? undefined);
+    const startedEvent = activeEvents.find((ev) => ev.type === "run.started");
+    const hasPendingPermission = (pendingPermissionsByRunId.get(activeRun.id)?.length ?? 0) > 0;
+    const hasPendingDecision = (decisionsByRun.get(activeRun.id) ?? EMPTY_DECISIONS).some(
+      (d) => d.status === "pending",
+    );
+    return deriveRunLiveState({
+      run: activeRun,
+      blocks: activeBlocks,
+      mountEventCount: (mountEventsByRunId.get(activeRun.id) ?? EMPTY_EVENTS).length,
+      hasPendingPermission,
+      hasPendingDecision,
+      hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
+    });
+  }, [
+    activeRun,
+    eventsByRun,
+    liveTranscripts,
+    pendingPermissionsByRunId,
+    decisionsByRun,
+    mountEventsByRunId,
+  ]);
 
   const renderedRunIds = new Set(task.runs.map((r) => r.id));
   const knownRunIds = new Set([
@@ -4933,21 +4626,29 @@ export function TaskDetailView({
           </div>
         </div>
 
-        {showScrollToBottom && (
-          <button
-            type="button"
-            className={styles.scrollToBottomBtn}
-            data-unread={hasUnreadBelow || activeRun ? "true" : "false"}
-            aria-label="Scroll to latest message"
-            title="Scroll to latest message"
-            onClick={() => enterFollowing({ twoPass: true })}
-          >
-            {(hasUnreadBelow || Boolean(activeRun)) && (
-              <span className={styles.scrollToBottomDot} aria-hidden="true" />
-            )}
-            <ArrowDown size={14} />
-          </button>
-        )}
+        {showScrollToBottom &&
+          (activeRun && activeRunFrontier ? (
+            <LiveFrontierPill
+              label={activeRunFrontier.frontierLabel}
+              tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+              startedAt={activeRun.startedAt}
+              createdAt={activeRun.createdAt}
+              paused={activeRunFrontier.tone === "blocked"}
+              onClick={() => enterFollowing({ twoPass: true })}
+            />
+          ) : (
+            <button
+              type="button"
+              className={styles.scrollToBottomBtn}
+              data-unread={hasUnreadBelow ? "true" : "false"}
+              aria-label="Scroll to latest message"
+              title="Scroll to latest message"
+              onClick={() => enterFollowing({ twoPass: true })}
+            >
+              {hasUnreadBelow && <span className={styles.scrollToBottomDot} aria-hidden="true" />}
+              <ArrowDown size={14} />
+            </button>
+          ))}
       </div>
 
       {/* Pinned Bottom Composer */}
@@ -5016,6 +4717,13 @@ export function TaskDetailView({
                 targetNodeId={primaryNodeId}
                 taskMachineMissing={taskMachineMissing}
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                activeRunState={
+                  editingTurn || !activeRun
+                    ? "idle"
+                    : activeRunFrontier?.tone === "blocked"
+                      ? "blocked"
+                      : "active"
+                }
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}
                 prefillAttachments={prefillAttachments}

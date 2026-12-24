@@ -1,0 +1,578 @@
+import {
+  type RunRecord,
+  type RunToolCallRecord,
+  type RunTranscriptBlock,
+  stripMarkdownToPlainText,
+} from "@vael/shared";
+
+export type ToolCategory =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "delegate"
+  | "fetch"
+  | "think"
+  | "other";
+
+export interface ToolActivityDescriptor {
+  category: ToolCategory;
+  activeVerb: string;
+  doneVerb: string;
+  failedVerb: string;
+  target: string | null;
+  filePath: string | null;
+  outputPreview: string | null;
+  isMutating: boolean;
+}
+
+export type RunLivePhase =
+  | "waking"
+  | "thinking"
+  | "tools"
+  | "subagents"
+  | "blocked"
+  | "streaming"
+  | "settled";
+
+export interface RunLiveSummary {
+  phase: RunLivePhase;
+  tone: "live" | "blocked" | "settled";
+  wakingLabel: string;
+  activeTools: RunToolCallRecord[];
+  latestThought: string | null;
+  thoughtFocus: string | null;
+  blockedReason: "permission" | "decision" | null;
+  frontierLabel: string;
+  receiptLabel: string;
+  stepCount: number;
+  editedFileCount: number;
+}
+
+const FILE_PATH_KEYS = [
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "TargetFile",
+  "target_file",
+  "AbsolutePath",
+  "absolute_path",
+  "file",
+  "filename",
+  "directory",
+  "DirectoryPath",
+  "dir_path",
+] as const;
+
+const COMMAND_KEYS = ["command", "CommandLine", "cmd", "script"] as const;
+const SEARCH_KEYS = [
+  "query",
+  "Query",
+  "pattern",
+  "Pattern",
+  "regex",
+  "search",
+  "glob",
+  "SearchTerm",
+] as const;
+const URL_KEYS = ["url", "Url", "uri", "href"] as const;
+
+const CATEGORY_VERBS: Record<
+  ToolCategory,
+  { active: string; done: string; failed: string; mutating: boolean }
+> = {
+  read: { active: "Reading", done: "Read", failed: "Read failed", mutating: false },
+  edit: { active: "Editing", done: "Edited", failed: "Edit failed", mutating: true },
+  delete: { active: "Removing", done: "Removed", failed: "Remove failed", mutating: true },
+  move: { active: "Moving", done: "Moved", failed: "Move failed", mutating: true },
+  search: { active: "Searching", done: "Searched", failed: "Search failed", mutating: false },
+  execute: { active: "Running", done: "Ran", failed: "Command failed", mutating: false },
+  delegate: {
+    active: "Delegating",
+    done: "Delegated",
+    failed: "Delegation failed",
+    mutating: false,
+  },
+  fetch: { active: "Fetching", done: "Fetched", failed: "Fetch failed", mutating: false },
+  think: { active: "Thinking", done: "Reasoned", failed: "Reasoning failed", mutating: false },
+  other: { active: "Running", done: "Ran", failed: "Failed", mutating: false },
+};
+
+const ACP_KIND_TO_CATEGORY: Record<string, ToolCategory> = {
+  read: "read",
+  edit: "edit",
+  delete: "delete",
+  move: "move",
+  search: "search",
+  execute: "execute",
+  think: "think",
+  fetch: "fetch",
+};
+
+const PREFORMATTED_TITLE_RE =
+  /^(read|reading|view|viewing|open|opening|list|listing|edit|editing|write|writing|update|updating|patch|patching|create|creating|delete|deleting|remove|removing|move|moving|rename|renaming|search|searching|grep|grepping|find|finding|run|running|exec|executing|fetch|fetching|delegate|delegating)\s+(.+)$/i;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function pickString(rec: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+export function fileBasename(rawPath: string): string {
+  const clean = rawPath.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? clean;
+}
+
+export function extractToolFilePath(input: unknown): string | null {
+  if (!isRecord(input)) return null;
+  return pickString(input, FILE_PATH_KEYS);
+}
+
+function compactCommand(raw: string): string {
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? raw.trim();
+  // Strip noisy leading `cd <dir> && ` prefixes so the real command is immediately readable.
+  const stripped = firstLine.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/, "");
+  return stripped.length > 56 ? `${stripped.slice(0, 55)}…` : stripped;
+}
+
+function compactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const path = u.pathname === "/" ? "" : u.pathname;
+    const combined = `${u.hostname}${path}`;
+    return combined.length > 52 ? `${combined.slice(0, 51)}…` : combined;
+  } catch {
+    return raw.length > 52 ? `${raw.slice(0, 51)}…` : raw;
+  }
+}
+
+function stripToolNamespace(rawName: string): string {
+  // Handles `mcp__vael__vael_spawn_run`, `default_api:read_file`, `functions.bash`, etc.
+  return rawName
+    .replace(/^mcp__[^_]+__/i, "")
+    .replace(/^[a-z0-9_-]+[:./]/i, "")
+    .trim();
+}
+
+function humanizeToolName(rawName: string): string {
+  const cleaned = stripToolNamespace(rawName)
+    .replace(/^vael_/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || rawName;
+}
+
+function classifyByVerbWord(verb: string): ToolCategory | null {
+  const v = verb.toLowerCase();
+  if (
+    v.startsWith("read") ||
+    v.startsWith("view") ||
+    v.startsWith("open") ||
+    v.startsWith("list")
+  ) {
+    return "read";
+  }
+  if (
+    v.startsWith("edit") ||
+    v.startsWith("writ") ||
+    v.startsWith("updat") ||
+    v.startsWith("patch") ||
+    v.startsWith("creat")
+  ) {
+    return "edit";
+  }
+  if (v.startsWith("delet") || v.startsWith("remov")) return "delete";
+  if (v.startsWith("mov") || v.startsWith("renam")) return "move";
+  if (v.startsWith("search") || v.startsWith("grep") || v.startsWith("find")) return "search";
+  if (v.startsWith("run") || v.startsWith("exec")) return "execute";
+  if (v.startsWith("fetch")) return "fetch";
+  if (v.startsWith("delegat")) return "delegate";
+  return null;
+}
+
+function classifyByName(rawName: string): ToolCategory | null {
+  const norm = stripToolNamespace(rawName).toLowerCase();
+  if (
+    /^(read|view|cat|open_file|get_file|list_dir|ls|stat|inspect|file_outline|view_code)/.test(norm)
+  ) {
+    return "read";
+  }
+  if (
+    /^(edit|write|patch|replace|multi_edit|create_file|insert|apply_patch|str_replace|notebook_edit)/.test(
+      norm,
+    ) ||
+    norm.includes("write_to_file") ||
+    norm.includes("replace_file")
+  ) {
+    return "edit";
+  }
+  if (/^(delete|remove|rm|unlink)/.test(norm)) return "delete";
+  if (/^(move|rename|mv)/.test(norm)) return "move";
+  if (
+    /^(grep|search|find|glob|rg|ripgrep|codebase|symbol|locate)/.test(norm) ||
+    norm.includes("search")
+  ) {
+    return norm.includes("web") ? "fetch" : "search";
+  }
+  if (/^(bash|shell|sh|zsh|run_command|exec|terminal|command|cmd|powershell)/.test(norm)) {
+    return "execute";
+  }
+  if (
+    norm.includes("spawn_run") ||
+    norm.includes("subagent") ||
+    norm.includes("delegate") ||
+    norm === "task"
+  ) {
+    return "delegate";
+  }
+  if (/^(fetch|web|http|curl|browse|read_url)/.test(norm)) return "fetch";
+  if (/^(think|plan|reason|todo|update_steps)/.test(norm)) return "think";
+  return null;
+}
+
+function classifyByInputShape(input: unknown): ToolCategory | null {
+  if (!isRecord(input)) return null;
+  if (pickString(input, COMMAND_KEYS)) return "execute";
+  if (pickString(input, URL_KEYS)) return "fetch";
+  if (pickString(input, SEARCH_KEYS)) return "search";
+  if (pickString(input, FILE_PATH_KEYS)) {
+    if (
+      "Replacement" in input ||
+      "ReplacementContent" in input ||
+      "new_string" in input ||
+      "Content" in input ||
+      "content" in input ||
+      "Edits" in input ||
+      "edits" in input
+    ) {
+      return "edit";
+    }
+    return "read";
+  }
+  return null;
+}
+
+function extractOutputPreview(output: unknown): string | null {
+  if (output === null || output === undefined) return null;
+  let text = "";
+  if (typeof output === "string") {
+    text = output;
+  } else if (isRecord(output)) {
+    const candidate =
+      pickString(output, ["summary", "message", "stdout", "text", "output"]) ?? null;
+    if (candidate) text = candidate;
+  }
+  if (!text) return null;
+  const trimmed = text.trim();
+  // Avoid displaying raw JSON blobs as a prose preview line.
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return null;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  const lastLine = lines[lines.length - 1] ?? "";
+  if (!lastLine) return null;
+  return lastLine.length > 96 ? `${lastLine.slice(0, 95)}…` : lastLine;
+}
+
+/**
+ * Translates any ACP / MCP tool call record into a human-readable verb, category, target, and
+ * clickable file path without depending on a single provider's tool naming conventions.
+ */
+export function describeToolActivity(tool: RunToolCallRecord): ToolActivityDescriptor {
+  const inputRec = isRecord(tool.input) ? tool.input : null;
+  const rawKind = tool.kind?.toLowerCase().trim() ?? "";
+  const acpCategory = rawKind ? (ACP_KIND_TO_CATEGORY[rawKind] ?? null) : null;
+
+  // Detect ACP titles that already pair a verb and target (e.g., "Read src/App.tsx").
+  const titleMatch = PREFORMATTED_TITLE_RE.exec(tool.name.trim());
+  const titleVerbCategory = titleMatch?.[1] ? classifyByVerbWord(titleMatch[1]) : null;
+  const titleTarget = titleMatch?.[2]?.trim() || null;
+
+  const category: ToolCategory =
+    acpCategory ??
+    classifyByName(tool.name) ??
+    titleVerbCategory ??
+    classifyByInputShape(tool.input) ??
+    "other";
+
+  const verbs = CATEGORY_VERBS[category];
+  const filePath = extractToolFilePath(tool.input);
+
+  let target: string | null = null;
+  if (category === "execute") {
+    const cmd = inputRec ? pickString(inputRec, COMMAND_KEYS) : null;
+    target = cmd ? compactCommand(cmd) : titleTarget ? compactCommand(titleTarget) : null;
+  } else if (category === "search") {
+    const q = inputRec ? pickString(inputRec, SEARCH_KEYS) : null;
+    if (q) {
+      const shortQ = q.length > 44 ? `${q.slice(0, 43)}…` : q;
+      target = `"${shortQ}"`;
+    } else if (titleTarget) {
+      target = titleTarget.length > 48 ? `${titleTarget.slice(0, 47)}…` : titleTarget;
+    }
+  } else if (category === "fetch") {
+    const url = inputRec ? pickString(inputRec, URL_KEYS) : null;
+    target = url ? compactUrl(url) : titleTarget;
+  } else if (category === "delegate") {
+    const delegateTarget = inputRec
+      ? (pickString(inputRec, ["profileId", "role", "cwdScope", "agentId", "alias"]) ?? null)
+      : null;
+    target = delegateTarget ?? titleTarget;
+  } else if (filePath) {
+    target = fileBasename(filePath);
+  } else if (titleTarget) {
+    target = titleTarget.length > 52 ? `${titleTarget.slice(0, 51)}…` : titleTarget;
+  }
+
+  // Fallback target when a custom or unrecognized tool has no structured input target.
+  if (!target && category === "other") {
+    target = humanizeToolName(tool.name);
+  }
+
+  return {
+    category,
+    activeVerb: verbs.active,
+    doneVerb: verbs.done,
+    failedVerb: verbs.failed,
+    target,
+    filePath,
+    outputPreview: extractOutputPreview(tool.output),
+    isMutating: verbs.mutating,
+  };
+}
+
+/** Formats a live elapsed duration as a compact monotonic clock (e.g., `0:04`, `1:12`). */
+export function formatElapsedClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Formats a settled or per-step duration concisely (`0.4s`, `14s`, `1m 12s`). */
+export function formatStepDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 100) return "0.1s";
+  const secs = ms / 1000;
+  if (secs < 10) return `${secs.toFixed(1)}s`;
+  if (secs < 60) return `${Math.round(secs)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+/**
+ * Extracts a calm short focus headline and clean plain-text tail from streaming thought markdown
+ * for the soft-masked Thought Whisper viewport.
+ */
+export function extractThoughtWhisper(text: string): { focus: string | null; tail: string } {
+  // Check for a bold reasoning heading like `**Checking layout tokens**`.
+  const boldHeadingMatch = /\*\*([^*\n]{3,68})\*\*/g;
+  let lastHeading: string | null = null;
+  for (const match of text.matchAll(boldHeadingMatch)) {
+    const candidate = match[1]?.trim();
+    if (candidate) lastHeading = candidate;
+  }
+
+  const plain = stripMarkdownToPlainText(text).replace(/\s+/g, " ").trim();
+  const tail = plain.length > 360 ? `…${plain.slice(-360).trimStart()}` : plain;
+  return { focus: lastHeading, tail };
+}
+
+/** Formats a single-line human summary for a single active tool (used in pills & subagents). */
+export function formatToolFrontierLine(tool: RunToolCallRecord): string {
+  const desc = describeToolActivity(tool);
+  return desc.target ? `${desc.activeVerb} ${desc.target}` : desc.activeVerb;
+}
+
+/**
+ * Computes the complete live phase, frontier copy, and settled editorial receipt for any run
+ * across Lead turns, delegated subagents, review turns, and floating telemetry pills.
+ */
+export function deriveRunLiveState(params: {
+  run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds">;
+  blocks: readonly RunTranscriptBlock[];
+  mountEventCount?: number;
+  activeSubagentCount?: number;
+  hasPendingPermission?: boolean;
+  hasPendingDecision?: boolean;
+  hasDeltaContext?: boolean;
+  idlePlaceholder?: string;
+}): RunLiveSummary {
+  const {
+    run,
+    blocks,
+    mountEventCount = 0,
+    activeSubagentCount = 0,
+    hasPendingPermission = false,
+    hasPendingDecision = false,
+    hasDeltaContext = false,
+    idlePlaceholder,
+  } = params;
+
+  const isStreaming =
+    run.status === "queued" || run.status === "starting" || run.status === "running";
+
+  const activeTools: RunToolCallRecord[] = [];
+  let toolCount = 0;
+  let thoughtCount = 0;
+  let latestThought: string | null = null;
+  const editedPaths = new Set<string>();
+  let untitledEditCount = 0;
+
+  for (const block of blocks) {
+    if (block.kind === "tool") {
+      toolCount += 1;
+      if (block.tool.status === "running") {
+        activeTools.push(block.tool);
+      }
+      const desc = describeToolActivity(block.tool);
+      if (desc.isMutating && block.tool.status !== "failed") {
+        if (desc.filePath) editedPaths.add(desc.filePath);
+        else untitledEditCount += 1;
+      }
+    } else if (block.kind === "thought") {
+      if (block.text.trim().length > 0) {
+        thoughtCount += 1;
+        latestThought = block.text;
+      }
+    }
+  }
+
+  const lastBlock = blocks[blocks.length - 1] ?? null;
+  const hasTrailingText = lastBlock?.kind === "text" && lastBlock.text.trim().length > 0;
+  const hasTrailingThought = lastBlock?.kind === "thought" && lastBlock.text.trim().length > 0;
+  const editedFileCount = editedPaths.size + untitledEditCount;
+  const stepCount = toolCount + mountEventCount;
+
+  const waitingChildrenCount =
+    activeSubagentCount > 0 ? activeSubagentCount : run.waitingForRunIds.length;
+
+  let blockedReason: "permission" | "decision" | null = null;
+  if (hasPendingPermission) blockedReason = "permission";
+  else if (hasPendingDecision || run.status === "waiting_decision") blockedReason = "decision";
+
+  let wakingLabel = idlePlaceholder?.replace(/\.+$/, "") || "Waking session";
+  if (run.status === "queued") {
+    wakingLabel = "Queued";
+  } else if (run.status === "waiting_node") {
+    wakingLabel = "Waiting for machine";
+  } else if (hasDeltaContext && blocks.length === 0) {
+    wakingLabel = "Syncing context";
+  }
+
+  let phase: RunLivePhase = "settled";
+  if (blockedReason) {
+    phase = "blocked";
+  } else if (isStreaming) {
+    if (activeTools.length > 0) {
+      phase = "tools";
+    } else if (hasTrailingText) {
+      phase = "streaming";
+    } else if (waitingChildrenCount > 0) {
+      phase = "subagents";
+    } else if (hasTrailingThought) {
+      phase = "thinking";
+    } else {
+      phase = "waking";
+    }
+  } else if (run.status === "waiting_children" || waitingChildrenCount > 0) {
+    phase = "subagents";
+  } else if (run.status === "waiting_node") {
+    phase = "waking";
+  }
+
+  const tone: RunLiveSummary["tone"] =
+    phase === "blocked" ? "blocked" : phase === "settled" ? "settled" : "live";
+
+  const whisper = latestThought ? extractThoughtWhisper(latestThought) : null;
+
+  // Concise single-line frontier label for floating pills and collapsed subagent cards.
+  let frontierLabel = wakingLabel;
+  if (phase === "blocked") {
+    frontierLabel =
+      blockedReason === "permission" ? "Approval needed" : "Waiting for your decision";
+  } else if (phase === "tools" && activeTools.length > 0) {
+    const first = activeTools[0];
+    if (first && activeTools.length === 1) {
+      frontierLabel = formatToolFrontierLine(first);
+    } else if (first) {
+      const desc = describeToolActivity(first);
+      frontierLabel = `${desc.activeVerb} (${activeTools.length} active)`;
+    }
+  } else if (phase === "subagents") {
+    frontierLabel =
+      waitingChildrenCount > 0
+        ? `Waiting on ${waitingChildrenCount} subagent${waitingChildrenCount > 1 ? "s" : ""}`
+        : "Coordinating subagents";
+  } else if (phase === "thinking") {
+    frontierLabel = whisper?.focus ? `Thinking — ${whisper.focus}` : "Thinking";
+  } else if (phase === "streaming") {
+    frontierLabel = "Writing response";
+  }
+
+  // Editorial completion receipt (e.g., "Worked 23s — 7 steps, 2 files edited").
+  const durationMs =
+    run.startedAt && run.endedAt && run.endedAt >= run.startedAt
+      ? run.endedAt - run.startedAt
+      : null;
+  const durationText = durationMs !== null ? formatStepDuration(durationMs) : null;
+
+  const detailParts: string[] = [];
+  if (stepCount > 0) {
+    detailParts.push(`${stepCount} step${stepCount === 1 ? "" : "s"}`);
+  }
+  if (editedFileCount > 0) {
+    detailParts.push(`${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`);
+  }
+  if (stepCount === 0 && thoughtCount > 0) {
+    detailParts.push(`${thoughtCount} reasoning note${thoughtCount === 1 ? "" : "s"}`);
+  }
+
+  let receiptLabel: string;
+  if (durationText && detailParts.length > 0) {
+    receiptLabel =
+      stepCount === 0 && thoughtCount > 0
+        ? `Thought for ${durationText}`
+        : `Worked ${durationText} — ${detailParts.join(", ")}`;
+  } else if (detailParts.length > 0) {
+    receiptLabel = detailParts.join(", ");
+  } else if (durationText) {
+    receiptLabel = `Worked ${durationText}`;
+  } else {
+    receiptLabel = "Activity";
+  }
+
+  return {
+    phase,
+    tone,
+    wakingLabel,
+    activeTools,
+    latestThought: whisper?.tail ?? null,
+    thoughtFocus: whisper?.focus ?? null,
+    blockedReason,
+    frontierLabel,
+    receiptLabel,
+    stepCount,
+    editedFileCount,
+  };
+}

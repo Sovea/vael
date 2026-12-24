@@ -1622,12 +1622,20 @@ export class RunService extends ControlPlaneService {
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
         const op: RunStreamOp =
           ev.kind === "tool_use"
-            ? { kind: "tool_use", toolCallId: ev.toolCallId, name: ev.name, input: ev.input }
+            ? {
+                kind: "tool_use",
+                toolCallId: ev.toolCallId,
+                name: ev.name,
+                ...(ev.toolKind ? { toolKind: ev.toolKind } : {}),
+                input: ev.input,
+                ts: now,
+              }
             : {
                 kind: "tool_result",
                 toolCallId: ev.toolCallId,
                 status: ev.status,
                 output: ev.output,
+                ts: now,
               };
         this.recordRunOp(ctx, op, nodeEventSeq);
         this.flushRunStream(ctx);

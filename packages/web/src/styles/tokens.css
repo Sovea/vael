@@ -51,6 +51,13 @@
   --status-closed: #7a7770;
   --status-closed-bg: rgba(122, 119, 112, 0.12);
 
+  /* Live response frontier (Living Ledger & Active Frontier) */
+  --frontier-live: #58b88a;
+  --frontier-live-soft: rgba(88, 184, 138, 0.14);
+  --frontier-spine: rgba(242, 239, 233, 0.11);
+  --frontier-shimmer-base: #c6c2b9;
+  --frontier-shimmer-peak: #f7f4ee;
+
   /* Inline reference tokens ($skill, @repo, @task, /command) */
   --ref-skill-fg: #ecc065;
   --ref-skill-hover: rgba(236, 192, 101, 0.11);
@@ -131,6 +138,13 @@
   --status-failed-bg: rgba(194, 59, 43, 0.075);
   --status-closed: #6c707a;
   --status-closed-bg: rgba(108, 112, 122, 0.09);
+
+  /* Live response frontier (Living Ledger & Active Frontier) */
+  --frontier-live: #1e5a43;
+  --frontier-live-soft: rgba(30, 90, 67, 0.1);
+  --frontier-spine: rgba(24, 25, 27, 0.11);
+  --frontier-shimmer-base: #5c6068;
+  --frontier-shimmer-peak: #18191b;
 
   /* Inline reference tokens ($skill, @repo, @task, /command) */
   --ref-skill-fg: #9f6506;

@@ -20,6 +20,7 @@ import {
   counselProgress,
   joinNames,
 } from "../lib/counsel.js";
+import { formatToolFrontierLine } from "../lib/live-activity.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/counsel.module.css";
 import ui from "../styles/ui.module.css";
@@ -595,11 +596,22 @@ function SealedLetter() {
 
 /** What a working adviser is doing. Never its text, which would break the seal. */
 function AdviserProgress({ runId }: { runId: string }) {
-  const tool = useVaelStore((s) => {
-    const last = getTranscriptBlocks(s.liveTranscripts[runId]).at(-1);
-    return last?.kind === "tool" && last.tool.status === "running" ? last.tool.name : null;
+  const activity = useVaelStore((s) => {
+    const blocks = getTranscriptBlocks(s.liveTranscripts[runId]);
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const block = blocks[i];
+      if (block?.kind === "tool" && block.tool.status === "running") {
+        return formatToolFrontierLine(block.tool);
+      }
+    }
+    return null;
   });
-  return <div className={styles.progress}>{tool ?? "Thinking it through"}</div>;
+  return (
+    <div className={styles.progressLive}>
+      <span className={styles.progressDot} aria-hidden="true" />
+      <span>{activity ?? "Thinking it through"}</span>
+    </div>
+  );
 }
 
 function LeadName({ lead, agentById }: { lead: { agentId: string } | null; agentById: AgentById }) {

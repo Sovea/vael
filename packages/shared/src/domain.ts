@@ -258,8 +258,11 @@ export const RunToolCallRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
   status: z.enum(["running", "completed", "failed"]),
+  kind: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
+  startedAt: z.number().int().optional(),
+  endedAt: z.number().int().optional(),
 });
 export type RunToolCallRecord = z.infer<typeof RunToolCallRecordSchema>;
 

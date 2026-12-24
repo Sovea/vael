@@ -347,6 +347,7 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
     kind: z.literal("tool_use"),
     toolCallId: z.string(),
     name: z.string(),
+    toolKind: z.string().optional(),
     input: z.unknown().optional(),
   }),
   z.object({

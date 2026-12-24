@@ -929,9 +929,21 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
         { kind: "delta", channel: "assistant", text: "Hello" },
         { kind: "delta", channel: "assistant", text: " world" },
         { kind: "delta", channel: "assistant", text: "!" },
-        { kind: "tool_use", toolCallId: "tc_v2", name: "Grep", input: { q: "x" } },
+        {
+          kind: "tool_use",
+          toolCallId: "tc_v2",
+          name: "Grep",
+          toolKind: "search",
+          input: { q: "x" },
+        },
         { kind: "tool_result", toolCallId: "tc_v2", status: "completed", output: "found" },
-        { kind: "tool_use", toolCallId: "tc_untitled", name: "execute", input: undefined },
+        {
+          kind: "tool_use",
+          toolCallId: "tc_untitled",
+          name: "execute",
+          toolKind: "execute",
+          input: undefined,
+        },
         { kind: "tool_result", toolCallId: "tc_untitled", status: "failed", output: undefined },
         { kind: "usage", inputTokens: 5, outputTokens: 6, cachedInputTokens: undefined },
       ]);
