@@ -68,6 +68,7 @@ import {
 } from "../lib/machines.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
+import { isOptimisticRunId } from "../store/event-snapshots.js";
 import { useVaelStore } from "../store/vael-store.js";
 import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
@@ -135,6 +136,7 @@ interface ModelListItem {
 export interface ChatComposerSubmitPayload {
   prompt: string;
   attachmentIds: string[];
+  attachments: AttachmentRecord[];
   profileId?: string;
   agentId: string;
   model: string;
@@ -1539,11 +1541,12 @@ export function ChatComposer({
     const trimmed = prompt.trim();
     const hasUploading = attachments.some((a) => a.status === "uploading");
     const hasFailed = attachments.some((a) => a.status === "error");
-    const readyAttachmentIds = attachments
+    const readyAttachments = attachments
       .filter((a): a is ComposerAttachmentItem & { record: AttachmentRecord } =>
         Boolean(a.status === "ready" && a.record),
       )
-      .map((a) => a.record.id);
+      .map((a) => a.record);
+    const readyAttachmentIds = readyAttachments.map((a) => a.id);
 
     if (
       (!trimmed && readyAttachmentIds.length === 0) ||
@@ -1564,6 +1567,7 @@ export function ChatComposer({
     const payload: ChatComposerSubmitPayload = {
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
+      attachments: readyAttachments,
       profileId: activeProfile?.id,
       agentId: activeProvider.id,
       model: selectedModel || "default",
@@ -3420,10 +3424,11 @@ export function ChatComposer({
               <button
                 type="button"
                 className={styles.stopBtn}
-                aria-label="Stop current run"
-                title="Stop current run"
-                disabled={stoppingRun}
+                aria-label={isOptimisticRunId(activeRunId) ? "Sending message" : "Stop current run"}
+                title={isOptimisticRunId(activeRunId) ? "Sending message" : "Stop current run"}
+                disabled={stoppingRun || isOptimisticRunId(activeRunId)}
                 onClick={async () => {
+                  if (isOptimisticRunId(activeRunId)) return;
                   setStoppingRun(true);
                   try {
                     await onCancelRun(activeRunId);
@@ -3433,7 +3438,9 @@ export function ChatComposer({
                 }}
               >
                 <Square size={12} />
-                <span className={styles.sendBtnLabel}>{stoppingRun ? "Stopping…" : "Stop"}</span>
+                <span className={styles.sendBtnLabel}>
+                  {isOptimisticRunId(activeRunId) ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
+                </span>
               </button>
             ) : (
               <button

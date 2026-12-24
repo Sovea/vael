@@ -87,6 +87,7 @@ import {
   type GroupedRunChain,
   groupRunsIntoTimelineTree,
 } from "../lib/timeline-grouping.js";
+import { isOptimisticRunId, OPTIMISTIC_RUN_ID_PREFIX } from "../store/event-snapshots.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -1026,7 +1027,7 @@ function RunTranscriptTimeline({
 }: {
   run: Pick<
     RunRecord,
-    "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "cwdScope"
+    "id" | "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "cwdScope"
   >;
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
@@ -1279,6 +1280,7 @@ const RunTurn = memo(function RunTurn({
     };
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
+  const isOptimisticRun = isOptimisticRunId(run.id);
   const isStreaming =
     run.status === "queued" || run.status === "running" || run.status === "starting";
   const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
@@ -1785,7 +1787,7 @@ const RunTurn = memo(function RunTurn({
               className={styles.userTurnActions}
               data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
             >
-              {canEditFromHere && (
+              {canEditFromHere && !isOptimisticRun && (
                 <button
                   type="button"
                   className={styles.userTurnIconBtn}
@@ -1796,16 +1798,18 @@ const RunTurn = memo(function RunTurn({
                   <Pencil size={13} />
                 </button>
               )}
-              <button
-                type="button"
-                className={styles.userTurnIconBtn}
-                data-copied={copiedRunLink ? "true" : undefined}
-                title={copiedRunLink ? "Link copied" : "Copy turn link"}
-                aria-label="Copy turn link"
-                onClick={handleCopyRunLink}
-              >
-                {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
-              </button>
+              {!isOptimisticRun && (
+                <button
+                  type="button"
+                  className={styles.userTurnIconBtn}
+                  data-copied={copiedRunLink ? "true" : undefined}
+                  title={copiedRunLink ? "Link copied" : "Copy turn link"}
+                  aria-label="Copy turn link"
+                  onClick={handleCopyRunLink}
+                >
+                  {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
+                </button>
+              )}
               <button
                 type="button"
                 className={styles.userTurnIconBtn}
@@ -2031,6 +2035,9 @@ export function TaskDetailView({
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const addOptimisticRun = useVaelStore((s) => s.addOptimisticRun);
+  const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
+  const removeOptimisticRun = useVaelStore((s) => s.removeOptimisticRun);
   const timelineFocusTarget = useVaelStore((s) => s.timelineFocusTarget);
   const clearTimelineFocusTarget = useVaelStore((s) => s.clearTimelineFocusTarget);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
@@ -2837,23 +2844,71 @@ export function TaskDetailView({
     isFollowingBottomRef.current = true;
     setShowScrollToBottom(false);
     setHasUnreadBelow(false);
-    await vaelApi.startRun(task.id, {
-      prompt: payload.prompt,
-      attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
-      profileId: payload.profileId,
-      agentId: payload.agentId,
-      model: payload.model,
+
+    const now = Date.now();
+    const optimisticId = `${OPTIMISTIC_RUN_ID_PREFIX}${now}_${Math.random().toString(36).slice(2, 7)}`;
+    const optimisticRun: RunRecord = {
+      id: optimisticId,
+      taskId: task.id,
+      nodeId: payload.nodeId ?? primaryNodeId ?? "",
+      parentRunId: null,
+      retriedFromRunId: null,
+      profileId: payload.profileId ?? null,
       alias: payload.profileId ?? (payload.role === "lead" ? "lead" : payload.role),
       role: payload.role,
+      triggerKind: "user",
+      routingSource: payload.profileId ? "user_preset" : "user_selected",
+      routingReason: null,
+      agentId: payload.agentId,
+      model: payload.model,
       cwdScope: payload.cwdScope,
-      nodeId: payload.nodeId,
+      prompt: payload.prompt,
+      attachments: payload.attachments,
       permissionMode: payload.permissionMode,
-      readOnly: payload.readOnly,
+      readOnly: Boolean(payload.readOnly),
       providerOptions: payload.providerOptions,
-      reuseSession: true,
-    });
-    await refreshTasks();
-    return true;
+      providerSessionId: null,
+      providerCursorBefore: null,
+      supersededByRewindId: null,
+      currentDispatchId: null,
+      status: "queued",
+      waitingForRunIds: [],
+      summary: null,
+      transcript: null,
+      errorMessage: null,
+      interruptedReason: null,
+      tokenUsage: null,
+      createdAt: now,
+      startedAt: null,
+      endedAt: null,
+    };
+
+    addOptimisticRun(task.id, optimisticRun);
+    scrollToBottomRef.current({ twoPass: true });
+
+    try {
+      const { run } = await vaelApi.startRun(task.id, {
+        prompt: payload.prompt,
+        attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        profileId: payload.profileId,
+        agentId: payload.agentId,
+        model: payload.model,
+        alias: optimisticRun.alias,
+        role: payload.role,
+        cwdScope: payload.cwdScope,
+        nodeId: payload.nodeId,
+        permissionMode: payload.permissionMode,
+        readOnly: payload.readOnly,
+        providerOptions: payload.providerOptions,
+        reuseSession: true,
+      });
+      confirmOptimisticRun(task.id, optimisticId, run);
+      void refreshTasks();
+      return true;
+    } catch (err) {
+      removeOptimisticRun(task.id, optimisticId);
+      throw err;
+    }
   }
 
   async function handleCancelRun(runId: string) {
