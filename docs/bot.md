@@ -18,6 +18,8 @@ Codes and pending requests expire after five minutes. A code identifies a pairin
 
 The test checks message delivery without running an agent. Unless the bot has an agent preset, new tasks use the Hub's **Default Lead Provider**. The provider you last used in the browser can differ from this setting.
 
+On a fresh Hub with one machine, the first enabled provider becomes the Hub default once its probe reports it is ready and it is the only candidate. This also sets the lead model for new tasks. **Undo** in **Settings → Providers** clears the automatic choice and prevents another automatic selection. Older Hubs, concurrent installations, multiple machines and explicit choices (including clearing the default) require manual selection. Bot tasks using an automatic default require that provider to remain enabled and ready on the original machine.
+
 Open **Settings → Providers → Defaults**, choose a provider available on the bot's execution machine, select a model and click **Save Defaults**. This changes the Hub default for other new tasks too. To limit the choice to a bot with editable access, select an **Agent preset** under **Bots → Execution access → Edit** instead. Reused grants keep their original policy.
 
 Check **Settings → Bots** or `vael bot status`. After correcting the configuration, mention the robot in the group and send `Reply with OK`. The new task uses the saved settings immediately, without a restart or another pairing.

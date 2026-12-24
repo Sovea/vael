@@ -365,6 +365,16 @@ describe("Standalone gateway", () => {
     expect(hub.commands).toMatchObject([{ prompt: "Hello again" }]);
   });
 
+  it("guides recovery when the automatic provider is no longer available", async () => {
+    hub.execute.mockRejectedValueOnce(new HubError(400, "lead_unavailable"));
+    send("First");
+    await gateway.tick();
+    expect(channel.deliveries[0]?.text).toContain("machine and sign-in");
+    send("Second");
+    await gateway.tick();
+    expect(hub.commands).toMatchObject([{ prompt: "Second" }]);
+  });
+
   it("does not repeat arbitrary Hub error details in a chat", async () => {
     hub.execute.mockRejectedValueOnce(new HubError(409, "private-data"));
     send("First");

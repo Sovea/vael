@@ -328,6 +328,8 @@ export const vaelApi = {
     return (await res.json()) as HubAuthStatus;
   },
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
+  undoAutomaticLead: () =>
+    apiFetch<{ settings: GlobalSettings }>("POST", "/api/settings/undo-auto-lead", {}),
   updateSettings: (patch: Partial<GlobalSettings>) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
   getPushStatus: (endpoint?: string) =>

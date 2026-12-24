@@ -4,12 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import {
+  BRAND,
   INTEGRATION_API,
   IntegrationEventPageSchema,
   IntegrationReceiptSchema,
   type NodeExecuteRunRequest,
   UpsertAgentProfileInputSchema,
 } from "@vael/shared";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -97,6 +99,94 @@ describe("Scoped integration HTTP API", () => {
     expect((await request(`${admin}/pilot`, hub, undefined, "DELETE")).status).toBe(200);
     expect((await command(submit)).status).toBe(401);
     expect((await request(`${INTEGRATION_API}/events`)).status).toBe(401);
+  });
+
+  it("selects a ready provider once and preserves it through unrelated preference updates", async () => {
+    cp.stop();
+    await start(false);
+    const patch = (value: unknown) => request("/api/settings", hub, value, "PUT");
+    expect((await patch({ counselEnabled: true })).status).toBe(200);
+    cp.configureAgent("mock", { enabled: false, defaultModel: "chosen" });
+    await cp.probeAgent("mock");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
+    cp.configureAgent("mock", { enabled: true });
+    await cp.probeAgent("mock");
+    expect(cp.getSettings()).toMatchObject({
+      defaultLeadAgentId: "mock",
+      defaultLeadModel: "chosen",
+      leadOnboarding: { state: "automatic" },
+      counselEnabled: true,
+    });
+    await patch({ autoReview: false });
+    const first = await accepted(submit);
+    expect(await cp.waitForRun(String(first.runId))).toMatchObject({
+      agentId: "mock",
+      model: "chosen",
+    });
+    expect(cp.getSettings()).toMatchObject({ autoReview: false, counselEnabled: true });
+    const url = "/api/settings/undo-auto-lead";
+    expect((await request(url, bearer, {})).status).not.toBe(200);
+    expect((await request(url, hub, {})).status).toBe(200);
+    expect(cp.getSettings()).toMatchObject({
+      defaultLeadAgentId: "",
+      defaultLeadModel: "default",
+      autoReview: false,
+    });
+    cp.stop();
+    await start(false);
+    await patch({ leadOnboarding: { state: "pending" } });
+    await cp.probeAgent("mock");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
+    expect((await request(url, hub, {})).status).toBe(409);
+  });
+
+  it("does not reset an explicit choice made during a probe or accept a stale undo", async () => {
+    cp.configureAgent("mock", { enabled: true });
+    const probing = cp.probeAgent("mock");
+    cp.updateSettings({ defaultLeadAgentId: "manual", defaultLeadModel: "v1" });
+    await probing;
+    expect(cp.getSettings().defaultLeadAgentId).toBe("manual");
+    expect((await request("/api/settings/undo-auto-lead", hub, {})).status).toBe(409);
+    expect(cp.getSettings().defaultLeadModel).toBe("v1");
+    cp.updateSettings({ defaultLeadAgentId: "" });
+    await cp.probeAgent("mock");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
+  });
+
+  it("leaves legacy Hubs without saved defaults alone even after a successful probe", async () => {
+    cp.stop();
+    const db = new Database(path.join(dataDir, `${BRAND.cli}.db`));
+    db.exec("DELETE FROM vael_settings WHERE key='global'");
+    db.close();
+    await start(false);
+    cp.configureAgent("mock", { enabled: true });
+    await cp.probeAgent("mock");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
+    expect(cp.getSettings().leadOnboarding).toBeUndefined();
+  });
+
+  it("never routes new bot tasks to a disabled automatic lead or its replacement", async () => {
+    cp.configureAgent("mock", { enabled: true });
+    await cp.probeAgent("mock");
+    cp.configureAgent("mock", { enabled: false });
+    cp.configureAgent("mock:replacement", { enabled: true });
+    await cp.probeAgent("mock:replacement");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("mock");
+    const rejected = await command(submit);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      error: { details: { reason: "lead_unavailable" } },
+    });
+    expect(cp.listTasks()).toHaveLength(0);
+  });
+
+  it("requires a manual choice when several providers are configured before probing", async () => {
+    cp.configureAgent("mock", { enabled: true });
+    cp.configureAgent("mock:other", { enabled: true });
+    await cp.probeAgent("mock");
+    cp.unconfigureAgent("mock:other");
+    await cp.probeAgent("mock");
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
   });
 
   it("rejects a missing default lead before allocating a task and picks up a saved default without reconnecting", async () => {

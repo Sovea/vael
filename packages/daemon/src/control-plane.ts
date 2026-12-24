@@ -435,6 +435,10 @@ export class VaelControlPlane {
     return this.services.agents.getSettings();
   }
 
+  undoAutomaticLead(): GlobalSettings {
+    return this.services.agents.undoAutomaticLead();
+  }
+
   updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
     return this.services.agents.updateSettings(patch);
   }

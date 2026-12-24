@@ -385,10 +385,20 @@ export class VaelServer {
     app.get("/api/settings", (c) => c.json({ settings: this.controlPlane.getSettings() }));
 
     app.put("/api/settings", async (c) => {
-      const body = GlobalSettingsSchema.partial().parse(await c.req.json());
-      const settings = this.controlPlane.updateSettings(body);
+      const raw = await c.req.json();
+      const body = GlobalSettingsSchema.omit({ leadOnboarding: true }).partial().parse(raw);
+      // Zod applies schema defaults to missing optional keys. Only persist the
+      // fields the client sent, so saving a preference cannot reset the lead.
+      const patch = Object.fromEntries(
+        Object.entries(body).filter(([key]) => Object.hasOwn(raw, key)),
+      );
+      const settings = this.controlPlane.updateSettings(patch);
       return c.json({ settings });
     });
+
+    app.post("/api/settings/undo-auto-lead", (c) =>
+      c.json({ settings: this.controlPlane.undoAutomaticLead() }),
+    );
 
     // --- Web Push (PWA Background Notifications) ---
     app.get("/api/push/status", (c) => {

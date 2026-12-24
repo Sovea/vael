@@ -335,6 +335,7 @@ rl.on("line", (line) => {
     try {
       // Initial setup discovers auth_required + persists authMethods + supportsLogout
       const setup = await cp.setupAgent("fake-auth-acp");
+      expect(cp.getSettings().defaultLeadAgentId).toBe("");
       expect(setup.probe.status).toBe("auth_required");
       expect(setup.probe.authMethods.map((m) => m.id)).toEqual(["oauth-web", "api-token"]);
       expect(setup.probe.supportsLogout).toBe(true);
@@ -382,6 +383,7 @@ rl.on("line", (line) => {
       expect(listedAfter?.lastProbeStatus).toBe("ready");
       expect(listedAfter?.models).toContain("fake-pro");
       expect(listedAfter?.models).toContain("fake-flash");
+      expect(cp.getSettings().defaultLeadAgentId).toBe("fake-auth-acp");
       expect(authEvents.some((e) => e.status === "completed")).toBe(true);
 
       // Logout flips status back to auth_required

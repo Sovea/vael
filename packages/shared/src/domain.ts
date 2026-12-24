@@ -886,6 +886,13 @@ export const AgentInstallResultSchema = z.object({
 export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
 
 export const GlobalSettingsSchema = z.object({
+  /** Hub-managed. Absent after a manual choice, undo or upgrade from an older Hub. */
+  leadOnboarding: z
+    .discriminatedUnion("state", [
+      z.object({ state: z.literal("pending") }),
+      z.object({ state: z.literal("automatic"), nodeId: z.string() }),
+    ])
+    .optional(),
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
   autoResumeInterruptedRuns: z.boolean().default(false),

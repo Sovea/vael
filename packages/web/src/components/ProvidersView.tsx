@@ -2158,6 +2158,43 @@ export function ProvidersView() {
     }
   }
 
+  const [undoError, setUndoError] = useState<string | null>(null);
+  async function undoAutomaticLead() {
+    setSavingDefaults(true);
+    setUndoError(null);
+    try {
+      const { settings } = await vaelApi.undoAutomaticLead();
+      useVaelStore.setState({ settings });
+      setDefaultsNotice(
+        "Cleared the Hub default. Choose a provider before starting new bot tasks.",
+      );
+    } catch (error) {
+      setUndoError(error instanceof Error ? error.message : "Could not undo the default.");
+    } finally {
+      setSavingDefaults(false);
+    }
+  }
+
+  const automaticLeadName =
+    allEnabledConfiguredAgents.find((agent) => agent.id === settings.defaultLeadAgentId)?.name ??
+    settings.defaultLeadAgentId;
+  const leadNotice = settings.leadOnboarding?.state === "automatic" && (
+    <div className={styles.leadNotice} role="status">
+      <Check size={15} aria-hidden="true" />
+      <span>
+        <strong>{automaticLeadName}</strong> was set as the Hub default.
+        {undoError && <span role="alert">{undoError}</span>}
+      </span>
+      <button
+        type="button"
+        className={ui.btn}
+        disabled={savingDefaults}
+        onClick={() => void undoAutomaticLead()}
+      >
+        Undo
+      </button>
+    </div>
+  );
   const selectedLeadEntry = allEnabledConfiguredAgents.find((a) => a.id === leadAgent);
 
   const normalizedQuery = railQuery.trim().toLowerCase();
@@ -2506,6 +2543,7 @@ export function ProvidersView() {
         </div>
 
         <div className={styles.listFooter}>
+          {leadNotice}
           <button
             type="button"
             className={styles.providerRow}
@@ -2539,6 +2577,7 @@ export function ProvidersView() {
             <span className={styles.mobileBackMachine}>{activeNode.name}</span>
           )}
         </div>
+        {leadNotice}
         {!catalogOpen && backgroundProgressEntries.length > 0 && (
           <div className={styles.detailInner} style={{ marginBottom: 18, gap: 10 }}>
             {backgroundProgressEntries.map((prog) => (

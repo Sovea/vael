@@ -293,10 +293,14 @@ export class IntegrationService extends ControlPlaneService {
 
       // A browser's last provider selection is not a Hub default. Reject before
       // reserving a new task, port lease or workspace. Follow-ups can use the task's lead.
-      if (!input.taskId && !client.profileId && !this.services.agents.defaultLeadAgentId())
-        throw new VaelError("VALIDATION_ERROR", "No default lead provider configured.", {
-          reason: "lead_unconfigured",
-        });
+      if (!input.taskId && !client.profileId) {
+        const settings = this.services.agents.getSettings();
+        if (!this.services.agents.defaultLeadAgentId(settings))
+          throw new VaelError("VALIDATION_ERROR", "No default lead provider configured.", {
+            reason: "lead_unconfigured",
+          });
+        this.services.agents.assertAutomaticLeadAvailable(client.nodeId, settings);
+      }
 
       // Persist the reservation with task.created, before any workspace I/O. A retry can
       // finish missing mounts and admission without allocating a second workspace.
@@ -332,6 +336,7 @@ export class IntegrationService extends ControlPlaneService {
       }
       const settings = this.services.agents.getSettings();
       const profile = client.profileId ? this.services.agents.getProfile(client.profileId) : null;
+      if (!profile) this.services.agents.assertAutomaticLeadAvailable(nodeId, settings);
       const run = await this.services.runs.startRun(
         taskId,
         {

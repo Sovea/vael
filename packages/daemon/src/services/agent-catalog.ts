@@ -249,36 +249,100 @@ export class AgentCatalogService extends ControlPlaneService {
   }
 
   updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
-    const merged = GlobalSettingsSchema.parse({
-      ...this.getSettings(),
-      ...patch,
-    });
-    const now = Date.now();
-    this.ctx.uow.run(() => {
-      const existing = this.ctx.db
-        .select()
-        .from(vaelSettings)
-        .where(eq(vaelSettings.key, "global"))
-        .get();
-      if (existing) {
-        this.ctx.db
-          .update(vaelSettings)
-          .set({ valueJson: JSON.stringify(merged), updatedAt: now })
-          .where(eq(vaelSettings.key, "global"))
-          .run();
-      } else {
-        this.ctx.db
-          .insert(vaelSettings)
-          .values({ key: "global", valueJson: JSON.stringify(merged), updatedAt: now })
-          .run();
-      }
-      this.ctx.insertEventInTx({
-        type: "settings.updated",
-        payload: merged,
-        now,
+    return this.ctx.uow.run(() => {
+      const current = this.getSettings();
+      const manual = patch.defaultLeadAgentId !== undefined || patch.defaultLeadModel !== undefined;
+      return this.saveSettingsInTx({
+        ...current,
+        ...patch,
+        leadOnboarding: manual ? undefined : current.leadOnboarding,
       });
     });
-    return merged;
+  }
+
+  assertAutomaticLeadAvailable(nodeId: string | undefined, settings = this.getSettings()) {
+    const selection = settings.leadOnboarding;
+    if (selection?.state !== "automatic") return;
+    const target = this.services.nodes.resolveTargetNodeId(nodeId);
+    const provider = this.getAgentConfigRow(target, settings.defaultLeadAgentId);
+    if (selection.nodeId !== target || !provider?.enabled || provider.lastProbeStatus !== "ready")
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "The default provider is unavailable on this machine.",
+        {
+          reason: "lead_unavailable",
+        },
+      );
+  }
+
+  undoAutomaticLead(): GlobalSettings {
+    return this.ctx.uow.run(() => {
+      const current = this.getSettings();
+      if (current.leadOnboarding?.state !== "automatic")
+        throw new VaelError("CONFLICT", "The Hub default has already changed.");
+      return this.saveSettingsInTx({
+        ...current,
+        defaultLeadAgentId: "",
+        defaultLeadModel: "default",
+        leadOnboarding: undefined,
+      });
+    });
+  }
+
+  private saveSettingsInTx(input: GlobalSettings): GlobalSettings {
+    const settings = GlobalSettingsSchema.parse(input);
+    const now = Date.now();
+    const values = { valueJson: JSON.stringify(settings), updatedAt: now };
+    this.ctx.db
+      .insert(vaelSettings)
+      .values({ key: "global", ...values })
+      .onConflictDoUpdate({ target: vaelSettings.key, set: values })
+      .run();
+    this.ctx.insertEventInTx({ type: "settings.updated", payload: settings, now });
+    return settings;
+  }
+
+  private selectFirstLeadInTx(cfg: typeof nodeAgentConfigs.$inferSelect, probe: AgentProbeResult) {
+    if (!cfg.enabled || probe.status !== "ready" || probe.agentId !== cfg.agentId) return;
+    const current = this.getSettings();
+    if (current.leadOnboarding?.state !== "pending" || current.defaultLeadAgentId) return;
+    const nodes = this.services.nodes.listNodes();
+    const providers = this.ctx.db
+      .select()
+      .from(nodeAgentConfigs)
+      .where(eq(nodeAgentConfigs.enabled, 1))
+      .limit(2)
+      .all();
+    // Parallel installs and multiple machines require an explicit choice. A later
+    // reprobe must not pick whichever provider happened to finish last.
+    if (nodes.length !== 1 || providers.length > 1 || this.activeSetupControllers.size > 1) {
+      this.saveSettingsInTx({ ...current, leadOnboarding: undefined });
+      return;
+    }
+    const first = providers[0];
+    if (
+      nodes[0]?.id !== cfg.nodeId ||
+      nodes[0].status !== "online" ||
+      !this.ctx.executors.has(cfg.nodeId) ||
+      !first ||
+      first.nodeId !== cfg.nodeId ||
+      first.agentId !== cfg.agentId ||
+      first.updatedAt !== cfg.updatedAt ||
+      first.envJson !== cfg.envJson ||
+      first.commandOverride !== cfg.commandOverride ||
+      first.argsOverrideJson !== cfg.argsOverrideJson ||
+      first.defaultModel !== cfg.defaultModel
+    )
+      return;
+
+    const model = probe.configOptions.find((o) => o.category === "model" || o.id === "model");
+    this.saveSettingsInTx({
+      ...current,
+      defaultLeadAgentId: cfg.agentId,
+      defaultLeadModel:
+        cfg.defaultModel?.trim() || model?.currentValue || probe.models[0] || "default",
+      leadOnboarding: { state: "automatic", nodeId: cfg.nodeId },
+    });
   }
 
   getAgentConfigRow(nodeId: string, agentId: string) {
@@ -627,6 +691,7 @@ export class AgentCatalogService extends ControlPlaneService {
     if (cfg) {
       const now = Date.now();
       this.ctx.uow.run(() => {
+        if (!signal?.aborted) this.selectFirstLeadInTx(cfg, result);
         this.ctx.db
           .update(nodeAgentConfigs)
           .set({

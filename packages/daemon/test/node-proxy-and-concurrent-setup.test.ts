@@ -298,5 +298,6 @@ describe("per-node proxy config & concurrent multi-provider setup", () => {
     expect(r3.probe.status).toBe("ready");
     expect(r4.probe.status).toBe("ready");
     expect(peakConcurrent).toBe(3);
+    expect(cp.getSettings().defaultLeadAgentId).toBe("");
   });
 });

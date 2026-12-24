@@ -27,6 +27,8 @@ function startFailure(error: unknown) {
   if (error instanceof HubError) {
     if (error.reason === "lead_unconfigured")
       return `No lead provider configured. ${BOT_LEAD_SETUP} Then send your message again.`;
+    if (error.reason === "lead_unavailable")
+      return "The default provider is unavailable. Check the machine and sign-in under Settings → Providers, then send your message again.";
     if (error.status === 413 || error.status === 415)
       return "Attachment rejected. Check its size and type, then send it again.";
     return `Could not start (HTTP ${error.status}). Check the bot's execution access and send your message again.`;

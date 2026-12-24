@@ -23,9 +23,22 @@ export function openVaelDatabase(dbPath: string): VaelDatabaseHandle {
   sqlite.pragma("foreign_keys = ON");
   sqlite.pragma("busy_timeout = 5000");
 
+  // An older Hub can have no settings row even after deliberate configuration.
+  // Only a genuinely new database is eligible for the one-time lead selection.
+  const fresh = !sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get();
   runMigrations(sqlite, { dbPath });
 
   const db = drizzle(sqlite, { schema });
+  if (fresh) {
+    db.insert(schema.vaelSettings)
+      .values({
+        key: "global",
+        valueJson: JSON.stringify({ leadOnboarding: { state: "pending" } }),
+        updatedAt: Date.now(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
   return {
     sqlite,
     db,
