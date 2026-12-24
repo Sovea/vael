@@ -59,7 +59,7 @@ import {
   tasks,
 } from "../db/index.js";
 import type { ProviderHandoffMetadata } from "../handoff.js";
-import type { RunJournalOp } from "../integration-reply.js";
+import { integrationActivity, type RunJournalOp } from "../integration-reply.js";
 import { deriveRunRouting } from "../routing.js";
 import type { CancelRunCommandPayload, StartRunCommandPayload } from "../run-dispatcher.js";
 import {
@@ -1456,9 +1456,13 @@ export class RunService extends ControlPlaneService {
     });
   }
 
-  integrationProgress(runId: string, dispatchId: string | null) {
+  integrationProgress(runId: string, dispatchId: string | null, activity = false) {
     const ctx = this.runContexts.get(runId);
-    return ctx?.dispatchId === dispatchId ? ctx.reply?.snapshot(ctx.transcript) : undefined;
+    if (ctx?.dispatchId !== dispatchId || !ctx.reply) return;
+    const preview = ctx.reply.snapshot(ctx.transcript);
+    return activity
+      ? { ...preview, ...integrationActivity(ctx.transcript.recentBlocks(128)) }
+      : preview;
   }
 
   async handleNodeRunEvent(

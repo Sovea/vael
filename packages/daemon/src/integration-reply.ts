@@ -12,6 +12,27 @@ import {
 export type RunJournalOp = RunStreamOp | { kind: "reply_mode"; mode: ReplyMode };
 type Preview = Pick<IntegrationLive, "state" | "text">;
 
+/** Publish only coarse action types. A successful call says nothing about the task outcome. */
+export function integrationActivity(blocks: readonly RunTranscriptBlock[], terminal = false) {
+  const activity: NonNullable<IntegrationLive["activity"]> = [];
+  for (let i = blocks.length - 1; i >= 0 && i >= blocks.length - 128 && activity.length < 6; i--) {
+    const block = blocks[i];
+    if (block?.kind !== "tool") continue;
+    const { kind, status } = block.tool;
+    if (kind === "think" || (terminal && status === "running")) continue;
+    const safeKind =
+      kind === "read" ||
+      kind === "edit" ||
+      kind === "search" ||
+      kind === "execute" ||
+      kind === "fetch"
+        ? kind
+        : "tool";
+    activity.unshift({ kind: safeKind, status });
+  }
+  return activity.length ? { activity } : {};
+}
+
 /** Use the same selection and paragraph boundaries for previews, delivery and history. */
 function selectText(blocks: readonly RunTranscriptBlock[], finalOnly = false, limit = Infinity) {
   const tagged =

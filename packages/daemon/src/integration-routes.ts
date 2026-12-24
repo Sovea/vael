@@ -48,10 +48,11 @@ export function registerIntegrationRoutes(
     if (live) c.header("Cache-Control", "no-store");
     const cursor = Math.max(after, client.startSeq);
     const watch = c.req.query("watch");
+    const activity = c.req.query("activity") === "1";
     const page =
       live && watch !== undefined
-        ? await service.watchReplies(client.id, cursor, watch, c.req.raw.signal)
-        : service.events(client.id, cursor, live);
+        ? await service.watchReplies(client.id, cursor, watch, c.req.raw.signal, activity)
+        : service.events(client.id, cursor, live, activity);
     // Earlier gateways validate the page with a strict schema.
     if (c.req.query("deleted") !== "1") delete page.deletedTaskIds;
     return c.json(page);

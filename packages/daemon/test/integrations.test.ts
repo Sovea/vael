@@ -486,6 +486,45 @@ describe("Scoped integration HTTP API", () => {
     return { base, emit, finish };
   }
 
+  it("limits opt-in activity to recent public categories and states on live and completed replies", async () => {
+    const { emit, finish } = await startLiveRun("antigravity-acp");
+    const read = async () =>
+      IntegrationEventPageSchema.parse(
+        await (
+          await request(`${INTEGRATION_API}/events?after=0&live=1&activity=1&watch=`, bearer)
+        ).json(),
+      );
+    try {
+      await emit({
+        kind: "tool_use",
+        toolCallId: "opaque",
+        name: "private command",
+        toolKind: "execute",
+        input: { value: "private input" },
+      });
+      expect((await livePage()).live?.[0]).not.toHaveProperty("activity");
+      expect((await read()).live?.[0]?.activity).toEqual([{ kind: "execute", status: "running" }]);
+      await emit({
+        kind: "tool_result",
+        toolCallId: "opaque",
+        status: "completed",
+        output: "private output",
+      });
+      await emit({ kind: "delta", channel: "assistant", text: "Finished" });
+      const snapshot = await read();
+      expect(snapshot.live?.[0]?.activity).toEqual([{ kind: "execute", status: "completed" }]);
+      expect(JSON.stringify(snapshot)).not.toContain("private");
+    } finally {
+      await finish();
+    }
+    expect((await poll()).events.at(-1)).not.toHaveProperty("activity");
+    expect((await read()).events.at(-1)).toMatchObject({
+      kind: "turn.completed",
+      text: "Finished",
+      activity: [{ kind: "execute", status: "completed" }],
+    });
+  });
+
   it("streams assistant chunks without phase labels and replaces the draft after tools", async () => {
     const { base, emit, finish } = await startLiveRun("antigravity-acp");
     const delta = { kind: "delta", channel: "assistant" } as const;

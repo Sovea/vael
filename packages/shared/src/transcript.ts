@@ -89,6 +89,11 @@ export class TranscriptAccumulator {
     return this.blocks.slice(this.lastToolBoundary);
   }
 
+  /** A bounded window for progress projections without materializing the transcript. */
+  recentBlocks(limit: number): readonly RunTranscriptBlock[] {
+    return this.blocks.slice(-limit);
+  }
+
   pushDelta(
     channel: "assistant" | "thought",
     text: string,

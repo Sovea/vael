@@ -28,7 +28,7 @@ import {
   taskRepos,
   tasks,
 } from "../db/index.js";
-import { integrationReply } from "../integration-reply.js";
+import { integrationActivity, integrationReply } from "../integration-reply.js";
 import {
   isLiveRunStatus,
   LIVE_RUN_STATUSES,
@@ -104,9 +104,15 @@ export class IntegrationService extends ControlPlaneService {
     });
   }
 
-  async watchReplies(clientId: string, after: number, revision: string, signal: AbortSignal) {
+  async watchReplies(
+    clientId: string,
+    after: number,
+    revision: string,
+    signal: AbortSignal,
+    activity = false,
+  ) {
     const read = () => {
-      const page = this.events(clientId, after, true);
+      const page = this.events(clientId, after, true, activity);
       page.liveRevision = createHash("sha256")
         .update(JSON.stringify([page.live, page.permissions]))
         .digest("hex");
@@ -702,7 +708,11 @@ export class IntegrationService extends ControlPlaneService {
     };
   }
 
-  private live(clientId: string, permissions: IntegrationPermission[]): IntegrationLive[] {
+  private live(
+    clientId: string,
+    permissions: IntegrationPermission[],
+    activity: boolean,
+  ): IntegrationLive[] {
     // Start with the indexed live statuses. No event replay, transcript loads or journal reads.
     const leads = this.ctx.db
       .select({
@@ -745,14 +755,14 @@ export class IntegrationService extends ControlPlaneService {
       } else if (status === "waiting_children") {
         live.push({ ...origin, state: "tools" });
       } else {
-        const progress = this.services.runs.integrationProgress(origin.runId, dispatchId);
+        const progress = this.services.runs.integrationProgress(origin.runId, dispatchId, activity);
         live.push({ ...origin, state: "working", ...progress });
       }
     }
     return live;
   }
 
-  events(clientId: string, after: number, live = false): IntegrationEventPage {
+  events(clientId: string, after: number, live = false, activity = false): IntegrationEventPage {
     const scanned = this.ctx.listEvents({ sinceSeq: after, limit: 200 });
     const page: IntegrationEventPage = {
       cursor: scanned.at(-1)?.seq ?? after,
@@ -811,11 +821,15 @@ export class IntegrationService extends ControlPlaneService {
               : type === "run.failed"
                 ? "turn.failed"
                 : "turn.completed";
-          const text =
-            kind === "turn.completed"
-              ? integrationReply(this.services.runs.getRun(runId).transcript ?? null)
-              : "";
-          page.events.push({ ...base, kind, text });
+          const transcript =
+            kind === "turn.completed" ? this.services.runs.getRun(runId).transcript : null;
+          const text = transcript ? integrationReply(transcript) : "";
+          page.events.push({
+            ...base,
+            kind,
+            text,
+            ...(activity && transcript?.blocks && integrationActivity(transcript.blocks, true)),
+          });
         }
       }
     }
@@ -823,7 +837,7 @@ export class IntegrationService extends ControlPlaneService {
       const permission = this.permission(clientId, pending);
       if (permission) page.permissions.push(permission);
     }
-    if (live) page.live = this.live(clientId, page.permissions);
+    if (live) page.live = this.live(clientId, page.permissions, activity);
     return page;
   }
 }

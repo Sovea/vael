@@ -5,9 +5,34 @@ import {
   TranscriptAccumulator,
 } from "@vael/shared";
 import { describe, expect, it } from "vitest";
-import { integrationReply, ReplyProjector } from "../src/integration-reply.js";
+import { integrationActivity, integrationReply, ReplyProjector } from "../src/integration-reply.js";
 
 const delta = { kind: "delta", channel: "assistant" } as const;
+
+it("bounds recent activity, hides thinking and unknown tool labels, and drops unfinished calls on completion", () => {
+  const transcript = new TranscriptAccumulator();
+  for (let i = 0; i < 8; i++) {
+    transcript.pushToolUse(
+      String(i),
+      "private name",
+      {},
+      { toolKind: i === 7 ? "private kind" : "search" },
+    );
+    transcript.pushToolResult(String(i), i === 7 ? "failed" : "completed", "private result");
+  }
+  transcript.pushToolUse("secret", "reasoning", {}, { toolKind: "think" });
+  transcript.pushToolUse("pending", "file", {}, { toolKind: "read" });
+  const recent = transcript.recentBlocks(128);
+  const live = integrationActivity(recent);
+  expect(live.activity).toHaveLength(6);
+  expect(live.activity?.at(-1)).toEqual({ kind: "read", status: "running" });
+  expect(live.activity?.at(-2)).toEqual({ kind: "tool", status: "failed" });
+  expect(JSON.stringify(live)).not.toContain("private");
+  expect(integrationActivity(recent, true).activity?.at(-1)).toEqual({
+    kind: "tool",
+    status: "failed",
+  });
+});
 
 function dispatch() {
   const transcript = new TranscriptAccumulator();

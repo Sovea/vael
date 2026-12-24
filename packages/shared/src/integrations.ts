@@ -72,12 +72,23 @@ export type IntegrationReceipt = z.infer<typeof IntegrationReceiptSchema>;
 const origin = { actorId: key, taskId: key, turnId: key, runId: key };
 const event = { ...origin, seq: z.number().int().positive() };
 const option = { id: key, label: z.string() };
+// Never pass through a provider's description, path, parameters or result.
+const activity = z
+  .array(
+    z.strictObject({
+      kind: z.enum(["read", "search", "edit", "execute", "fetch", "tool"]),
+      status: z.enum(["running", "completed", "failed"]),
+    }),
+  )
+  .max(6)
+  .optional();
 export const IntegrationEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...event, kind: z.literal("turn.started"), requestId: key }),
   z.strictObject({
     ...event,
     kind: z.enum(["turn.completed", "turn.failed", "turn.cancelled"]),
     text: z.string(),
+    activity,
   }),
   z.strictObject({
     ...event,
@@ -103,6 +114,7 @@ export const IntegrationLiveSchema = z.strictObject({
   startedAt: z.number().int().nonnegative(),
   state: z.enum(["working", "tools", "writing", "waiting"]),
   text: z.string().max(64000).optional(),
+  activity,
 });
 export type IntegrationLive = z.infer<typeof IntegrationLiveSchema>;
 export const IntegrationEventPageSchema = z.strictObject({
