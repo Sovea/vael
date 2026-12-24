@@ -14,7 +14,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { vaelApi } from "../api/client.js";
+import { invalidateTaskImageCache, vaelApi } from "../api/client.js";
+import { getParentDirectory, resolveRelativeFileReference } from "../lib/markdown-file-links.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
 import ui from "../styles/ui.module.css";
@@ -108,6 +109,19 @@ export function FilePreviewPane({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [expanded]);
+
+  const markdownBaseDir = useMemo(
+    () => (fileData?.displayPath ? getParentDirectory(fileData.displayPath) : undefined),
+    [fileData?.displayPath],
+  );
+  const handleMarkdownOpenFile = useMemo(
+    () =>
+      onOpenFile
+        ? (ref: { path: string; startLine?: number; endLine?: number }) =>
+            onOpenFile(resolveRelativeFileReference(ref, markdownBaseDir))
+        : undefined,
+    [onOpenFile, markdownBaseDir],
+  );
 
   const matchingDiff = useMemo(() => {
     if (!fileData?.repoRelativePath) return null;
@@ -353,7 +367,12 @@ export function FilePreviewPane({
             style={{ padding: "4px 6px" }}
             title="Reload file"
             disabled={loading}
-            onClick={() => void loadFile()}
+            onClick={() => {
+              if (filePayload) {
+                invalidateTaskImageCache(filePayload.taskId);
+              }
+              void loadFile();
+            }}
           >
             <RefreshCw size={12} />
           </button>
@@ -397,7 +416,12 @@ export function FilePreviewPane({
           </div>
         ) : richPreviewKind === "markdown" && viewMode === "preview" ? (
           <div className={styles.markdownFrame}>
-            <MarkdownView content={fileData.content ?? ""} onOpenFile={onOpenFile} />
+            <MarkdownView
+              content={fileData.content ?? ""}
+              taskId={task.id}
+              baseDir={markdownBaseDir}
+              onOpenFile={handleMarkdownOpenFile}
+            />
           </div>
         ) : richPreviewKind === "html" && viewMode === "preview" ? (
           <div className={styles.htmlFrame}>

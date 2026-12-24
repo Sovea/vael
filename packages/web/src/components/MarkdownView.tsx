@@ -1,15 +1,18 @@
 import "@pierre/words/styles.css";
 import { everforestDark, githubLight } from "@pierre/highlights/themes";
 import { createHighlightsPlugin } from "@pierre/words/highlights";
-import { Markdown } from "@pierre/words/react";
+import { type Components, Markdown } from "@pierre/words/react";
 import { useEffect, useMemo, useRef } from "react";
+import { fetchTaskImage, getCachedTaskImage } from "../api/client.js";
 import {
   isExternalHref,
   isVaelTaskId,
   type ParsedFileReference,
   parseFileReference,
   parseVaelTaskLink,
+  resolveMarkdownImageCandidates,
   safeMarkdownUrlTransform,
+  transformMarkdownImageTag,
   VAEL_FILE_HASH_PREFIX,
   VAEL_TASK_HASH_PREFIX,
 } from "../lib/markdown-file-links.js";
@@ -23,11 +26,54 @@ export interface MarkdownViewProps {
   content: string;
   mode?: "static" | "streaming";
   className?: string;
+  /** Task ID used to authenticate and resolve inline workspace images */
+  taskId?: string | null;
+  /** Optional relative base directory (e.g. run cwdScope or previewed Markdown parent dir) */
+  baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   /** Exact known workspace/diff/instruction/skill file paths that inline code spans may link to */
   knownFileRefs?: ReadonlySet<string>;
   /** Active mount slugs for explicit `repos/<slug>/...` inline code references */
   mountedSlugs?: readonly string[];
+}
+
+function createImageFallbackNode(
+  filePath: string,
+  alt: string,
+  reason: string | null,
+  clickable: boolean,
+): HTMLSpanElement {
+  const el = document.createElement("span");
+  el.setAttribute("data-vael-image-fallback", "true");
+  el.setAttribute("data-vael-image-path", filePath);
+  if (clickable) {
+    el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("title", `Open in side panel: ${filePath}`);
+  } else if (reason) {
+    el.setAttribute("title", reason);
+  }
+
+  const labelEl = document.createElement("span");
+  labelEl.setAttribute("data-vael-image-fallback-title", "true");
+  labelEl.textContent = alt || filePath;
+  el.appendChild(labelEl);
+
+  if (alt && alt !== filePath) {
+    const pathEl = document.createElement("span");
+    pathEl.setAttribute("data-vael-image-fallback-path", "true");
+    pathEl.textContent = filePath;
+    el.appendChild(pathEl);
+  }
+
+  if (reason) {
+    const metaEl = document.createElement("span");
+    metaEl.setAttribute("data-vael-image-fallback-meta", "true");
+    metaEl.textContent = reason;
+    el.appendChild(metaEl);
+  }
+
+  return el;
 }
 
 function isVerifiedInlineFileRef(
@@ -55,21 +101,28 @@ function isVerifiedInlineFileRef(
 /**
  * Isolated Markdown renderer wrapping @pierre/words (WASM incremental parser)
  * with native CJK support, shared @pierre/highlights syntax highlighting,
- * and optional Side Panel linkage for file links and verified inline file refs.
+ * authenticated inline workspace image loading, and Side Panel linkage for
+ * file links and verified inline file refs.
  */
 export function MarkdownView({
   content,
   mode = "static",
   className,
+  taskId,
+  baseDir,
   onOpenFile,
   knownFileRefs,
   mountedSlugs,
 }: MarkdownViewProps) {
   const theme = useVaelStore((s) => s.theme);
+  const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
   const canOpenFile = Boolean(onOpenFile);
+  const effectiveTaskId = taskId !== undefined ? taskId : canOpenFile ? selectedTaskId : null;
+  const canResolveLocalImages = Boolean(effectiveTaskId);
+  const hasMarkdownImage = canResolveLocalImages && content.includes("![");
 
   const plugins = useMemo(
     () => ({
@@ -81,15 +134,31 @@ export function MarkdownView({
   );
 
   const urlTransform = useMemo(
-    () => (url: string, key: "href" | "src") => safeMarkdownUrlTransform(url, key, canOpenFile),
-    [canOpenFile],
+    () => (url: string, key: "href" | "src") =>
+      safeMarkdownUrlTransform(url, key, key === "src" ? canResolveLocalImages : canOpenFile),
+    [canOpenFile, canResolveLocalImages],
   );
 
-  // Enhance rendered DOM: mark file links and verified inline file refs
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-enhance rendered DOM whenever markdown content or known refs change
+  const components = useMemo<Components | undefined>(() => {
+    if (!hasMarkdownImage || !effectiveTaskId) return undefined;
+    return {
+      img: (imgHtml: string) =>
+        transformMarkdownImageTag(imgHtml, {
+          baseDir,
+          lookupCached: (candidates) => {
+            const hit = getCachedTaskImage(effectiveTaskId, candidates);
+            return hit ? { src: hit.blobUrl, resolvedPath: hit.resolvedPath } : null;
+          },
+        }),
+    };
+  }, [hasMarkdownImage, effectiveTaskId, baseDir]);
+
+  // Enhance rendered DOM: file links, verified inline file refs, and workspace images
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-enhance rendered DOM whenever markdown content or refs change
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
+    let cancelled = false;
 
     // 1. Tag in-app task deep links, file links, and external links
     const links = root.querySelectorAll<HTMLAnchorElement>('a[data-markdown="a"], a[href]');
@@ -161,9 +230,97 @@ export function MarkdownView({
         el.removeAttribute("tabindex");
       }
     }
-  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile]);
 
-  // Delegated click & keyboard handler for file links and verified inline file refs
+    // 3. Enhance already-hydrated workspace images (from sync cache hits)
+    const wireLoadedImage = (img: HTMLImageElement, resolvedPath: string, alt: string) => {
+      const clickable = canOpenFile && !img.closest("a");
+      if (clickable) {
+        img.setAttribute("data-vael-image-clickable", "true");
+        img.setAttribute("role", "button");
+        img.setAttribute("tabindex", "0");
+        if (!img.getAttribute("title")) {
+          img.setAttribute("title", `Inspect in side panel: ${resolvedPath}`);
+        }
+      } else {
+        img.removeAttribute("data-vael-image-clickable");
+        img.removeAttribute("role");
+        img.removeAttribute("tabindex");
+      }
+      img.onerror = () => {
+        if (!img.isConnected) return;
+        img.replaceWith(
+          createImageFallbackNode(resolvedPath, alt, "Preview unavailable", clickable),
+        );
+      };
+    };
+
+    const hydratedImgs = root.querySelectorAll<HTMLImageElement>("img[data-vael-image-path]");
+    for (const img of hydratedImgs) {
+      const resolvedPath = img.getAttribute("data-vael-image-path") ?? "";
+      if (resolvedPath) {
+        wireLoadedImage(img, resolvedPath, img.getAttribute("alt") ?? "");
+      }
+    }
+
+    // 4. Hydrate pending workspace image slots via authenticated task file API
+    if (effectiveTaskId) {
+      const slots = root.querySelectorAll<HTMLElement>('[data-vael-image-slot="loading"]');
+      for (const slot of slots) {
+        const rawPath = slot.getAttribute("data-vael-image-raw") ?? "";
+        const alt = slot.getAttribute("data-vael-image-alt") ?? "";
+        const customTitle = slot.getAttribute("data-vael-image-title");
+        const candidates = resolveMarkdownImageCandidates(rawPath, baseDir);
+        if (candidates.length === 0) continue;
+
+        void fetchTaskImage(effectiveTaskId, candidates)
+          .then((entry) => {
+            if (cancelled || !slot.isConnected) return;
+            const img = document.createElement("img");
+            img.setAttribute("data-markdown", "img");
+            img.setAttribute("src", entry.blobUrl);
+            img.setAttribute("alt", alt);
+            if (customTitle) {
+              img.setAttribute("title", customTitle);
+            }
+            img.setAttribute("data-vael-image-path", entry.resolvedPath);
+            img.setAttribute("data-vael-image-state", "loaded");
+            img.setAttribute("loading", "lazy");
+            const parentLink = slot.closest("a");
+            slot.replaceWith(img);
+            if (!parentLink) {
+              wireLoadedImage(img, entry.resolvedPath, alt);
+            } else {
+              img.onerror = () => {
+                if (!img.isConnected) return;
+                img.replaceWith(
+                  createImageFallbackNode(entry.resolvedPath, alt, "Preview unavailable", false),
+                );
+              };
+            }
+          })
+          .catch((err: unknown) => {
+            if (cancelled || !slot.isConnected) return;
+            // While streaming, the file may still be written; retry automatically once static
+            if (mode === "streaming") return;
+            const fallbackPath = candidates[0] ?? rawPath;
+            const message = err instanceof Error ? err.message : "Image unavailable";
+            const shortReason = /not found/i.test(message)
+              ? "File not found"
+              : /limit/i.test(message)
+                ? "Too large for inline preview"
+                : "Unavailable";
+            const clickable = canOpenFile && !slot.closest("a");
+            slot.replaceWith(createImageFallbackNode(fallbackPath, alt, shortReason, clickable));
+          });
+      }
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile, effectiveTaskId, baseDir]);
+
+  // Delegated click & keyboard handler for file links, inline refs, and workspace images
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
@@ -199,6 +356,19 @@ export function MarkdownView({
         return;
       }
 
+      const imageEl = target.closest<HTMLElement>(
+        'img[data-vael-image-clickable="true"], [data-vael-image-fallback="true"][role="button"]',
+      );
+      if (imageEl && onOpenFileRef.current) {
+        const imagePath = imageEl.getAttribute("data-vael-image-path") ?? "";
+        if (imagePath) {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenFileRef.current({ path: imagePath });
+        }
+        return;
+      }
+
       const taskRefEl = target.closest<HTMLElement>("[data-vael-task-ref]");
       if (taskRefEl) {
         const refTaskId = taskRefEl.getAttribute("data-vael-task-ref") ?? "";
@@ -225,6 +395,17 @@ export function MarkdownView({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Enter" && e.key !== " ") return;
       const target = e.target as HTMLElement | null;
+      const imageEl = target?.closest<HTMLElement>(
+        'img[data-vael-image-clickable="true"], [data-vael-image-fallback="true"][role="button"]',
+      );
+      if (imageEl && onOpenFileRef.current) {
+        const imagePath = imageEl.getAttribute("data-vael-image-path") ?? "";
+        if (imagePath) {
+          e.preventDefault();
+          onOpenFileRef.current({ path: imagePath });
+        }
+        return;
+      }
       const taskRefEl = target?.closest<HTMLElement>("[data-vael-task-ref]");
       if (taskRefEl) {
         const refTaskId = taskRefEl.getAttribute("data-vael-task-ref") ?? "";
@@ -261,6 +442,7 @@ export function MarkdownView({
         mode={mode}
         cjk={true}
         plugins={plugins}
+        components={components}
         controls={{ code: { copy: true, download: false } }}
         urlTransform={urlTransform}
       >

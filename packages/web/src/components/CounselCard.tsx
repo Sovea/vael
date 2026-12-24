@@ -349,7 +349,7 @@ export function CounselCard({
     );
   }
 
-  const markdown = { onOpenFile, knownFileRefs, mountedSlugs };
+  const markdown = { taskId: counsel.taskId, onOpenFile, knownFileRefs, mountedSlugs };
   const structured = answers.filter((a) => a.sections !== null);
   const activityRuns = answers.flatMap((a) => {
     const run = runsById.get(a.record.runId);

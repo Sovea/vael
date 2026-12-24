@@ -210,7 +210,7 @@ function DecisionCard({
         </span>
       </div>
 
-      {decision.contextMd && <MarkdownView content={decision.contextMd} />}
+      {decision.contextMd && <MarkdownView content={decision.contextMd} taskId={decision.taskId} />}
 
       {decision.options.length > 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -957,6 +957,8 @@ function ReviewTurn({
     <MarkdownView
       content={review.findings}
       className={styles.traceMarkdown}
+      taskId={run.taskId}
+      baseDir={run.cwdScope}
       onOpenFile={onOpenFile}
       knownFileRefs={knownFileRefs}
       mountedSlugs={mountedSlugs}
@@ -1237,6 +1239,8 @@ function groupBlocksIntoSegments(blocks: RunTranscriptBlock[]): TimelineDisplayS
 function ActivityCluster({
   items,
   nested = false,
+  taskId,
+  baseDir,
   onOpenFile,
   onOpenToolOutput,
   knownFileRefs,
@@ -1244,6 +1248,8 @@ function ActivityCluster({
 }: {
   items: Extract<TimelineDisplaySegment, { kind: "activity" }>["items"];
   nested?: boolean;
+  taskId?: string;
+  baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
     toolName: string;
@@ -1300,6 +1306,8 @@ function ActivityCluster({
               <MarkdownView
                 content={item.text}
                 className={styles.traceMarkdown}
+                taskId={taskId}
+                baseDir={baseDir}
                 onOpenFile={onOpenFile}
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
@@ -1325,6 +1333,8 @@ function RunTranscriptTimeline({
   delegatedChildren,
   isStreaming,
   idlePlaceholder,
+  taskId,
+  baseDir,
   onOpenFile,
   onOpenToolOutput,
   onOpenInspectorTool,
@@ -1337,6 +1347,8 @@ function RunTranscriptTimeline({
   delegatedChildren?: React.ReactNode;
   isStreaming: boolean;
   idlePlaceholder: string;
+  taskId?: string;
+  baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
     toolName: string;
@@ -1467,6 +1479,8 @@ function RunTranscriptTimeline({
                       <MarkdownView
                         content={seg.text}
                         className={styles.traceMarkdown}
+                        taskId={taskId}
+                        baseDir={baseDir}
                         onOpenFile={onOpenFile}
                         knownFileRefs={knownFileRefs}
                         mountedSlugs={mountedSlugs}
@@ -1477,6 +1491,8 @@ function RunTranscriptTimeline({
                       key={seg.key}
                       items={seg.items}
                       nested
+                      taskId={taskId}
+                      baseDir={baseDir}
                       onOpenFile={onOpenFile}
                       onOpenToolOutput={onOpenToolOutput}
                       knownFileRefs={knownFileRefs}
@@ -1495,6 +1511,8 @@ function RunTranscriptTimeline({
         <MarkdownView
           content={finalTextSegment.text}
           mode={isStreaming ? "streaming" : "static"}
+          taskId={taskId}
+          baseDir={baseDir}
           onOpenFile={onOpenFile}
           knownFileRefs={knownFileRefs}
           mountedSlugs={mountedSlugs}
@@ -1813,6 +1831,8 @@ const RunTurn = memo(function RunTurn({
           runMountEvents={runMountEvents}
           isStreaming={isStreaming}
           idlePlaceholder="Reading the changes..."
+          taskId={run.taskId}
+          baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
           onOpenToolOutput={onOpenToolOutput}
           onOpenInspectorTool={onOpenInspectorTool}
@@ -1918,6 +1938,8 @@ const RunTurn = memo(function RunTurn({
               delegatedChildren={renderedDelegatedChildren}
               isStreaming={isStreaming}
               idlePlaceholder="Working..."
+              taskId={run.taskId}
+              baseDir={run.cwdScope}
               onOpenFile={handleOpenRunFile}
               onOpenToolOutput={onOpenToolOutput}
               onOpenInspectorTool={onOpenInspectorTool}
@@ -2247,6 +2269,8 @@ const RunTurn = memo(function RunTurn({
           delegatedChildren={renderedDelegatedChildren}
           isStreaming={isStreaming}
           idlePlaceholder="Thinking..."
+          taskId={run.taskId}
+          baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
           onOpenToolOutput={onOpenToolOutput}
           onOpenInspectorTool={onOpenInspectorTool}
@@ -3849,6 +3873,8 @@ export function TaskDetailView({
         runMountEvents={EMPTY_EVENTS}
         isStreaming={false}
         idlePlaceholder=""
+        taskId={run.taskId}
+        baseDir={run.cwdScope}
         onOpenFile={handleOpenFilePreview}
         onOpenToolOutput={handleOpenToolOutputPreview}
         onOpenInspectorTool={onOpenInspectorTool}
@@ -4898,6 +4924,7 @@ export function TaskDetailView({
                 {task.specMd ? (
                   <MarkdownView
                     content={task.specMd}
+                    taskId={task.id}
                     onOpenFile={handleOpenFilePreview}
                     knownFileRefs={knownFileRefs}
                     mountedSlugs={activeMountSlugs}

@@ -223,6 +223,163 @@ export async function fetchAuthenticatedAttachmentUrl(attachmentId: string): Pro
   }
 }
 
+export interface CachedTaskImageEntry {
+  blobUrl: string;
+  resolvedPath: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
+const MAX_CACHED_TASK_IMAGES = 80;
+const taskImageCache = new Map<string, CachedTaskImageEntry>();
+const taskImageInflight = new Map<string, Promise<CachedTaskImageEntry>>();
+
+function taskImageKey(taskId: string, keyPath: string): string {
+  return `${taskId}::${keyPath}`;
+}
+
+function revokeBlobUrlIfUnused(blobUrl: string): void {
+  for (const entry of taskImageCache.values()) {
+    if (entry.blobUrl === blobUrl) return;
+  }
+  URL.revokeObjectURL(blobUrl);
+}
+
+function storeTaskImageEntry(
+  taskId: string,
+  keys: readonly string[],
+  entry: CachedTaskImageEntry,
+): CachedTaskImageEntry {
+  for (const k of keys) {
+    const fullKey = taskImageKey(taskId, k);
+    const prev = taskImageCache.get(fullKey);
+    if (prev && prev.blobUrl !== entry.blobUrl) {
+      taskImageCache.delete(fullKey);
+      revokeBlobUrlIfUnused(prev.blobUrl);
+    }
+    taskImageCache.delete(fullKey);
+    taskImageCache.set(fullKey, entry);
+  }
+
+  while (taskImageCache.size > MAX_CACHED_TASK_IMAGES) {
+    const oldestKey = taskImageCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = taskImageCache.get(oldestKey);
+    taskImageCache.delete(oldestKey);
+    if (oldest) revokeBlobUrlIfUnused(oldest.blobUrl);
+  }
+
+  return entry;
+}
+
+function dataUrlToBlobUrl(dataUrl: string, fallbackMime: string): string {
+  const commaIdx = dataUrl.indexOf(",");
+  if (commaIdx === -1) {
+    throw new Error("Invalid image data payload");
+  }
+  const header = dataUrl.slice(0, commaIdx);
+  const body = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = /^data:([^;,]+)/i.exec(header);
+  const mimeType = mimeMatch?.[1] || fallbackMime || "application/octet-stream";
+  const isBase64 = /;base64$/i.test(header);
+  if (isBase64) {
+    const binary = atob(body);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+  }
+  return URL.createObjectURL(new Blob([decodeURIComponent(body)], { type: mimeType }));
+}
+
+export function getCachedTaskImage(
+  taskId: string,
+  candidates: readonly string[],
+): CachedTaskImageEntry | null {
+  if (candidates.length === 0) return null;
+  const candidateKey = candidates.join("|");
+  const exact = taskImageCache.get(taskImageKey(taskId, candidateKey));
+  if (exact) return exact;
+  for (const candidate of candidates) {
+    const hit = taskImageCache.get(taskImageKey(taskId, candidate));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function invalidateTaskImageCache(taskId?: string, filePath?: string): void {
+  const removedUrls = new Set<string>();
+  for (const [key, entry] of [...taskImageCache.entries()]) {
+    const matchesTask = !taskId || key.startsWith(`${taskId}::`);
+    const matchesPath =
+      !filePath ||
+      entry.resolvedPath === filePath ||
+      key === (taskId ? taskImageKey(taskId, filePath) : "");
+    if (matchesTask && matchesPath) {
+      taskImageCache.delete(key);
+      removedUrls.add(entry.blobUrl);
+    }
+  }
+  for (const url of removedUrls) {
+    revokeBlobUrlIfUnused(url);
+  }
+}
+
+export async function fetchTaskImage(
+  taskId: string,
+  candidates: readonly string[],
+): Promise<CachedTaskImageEntry> {
+  if (candidates.length === 0) {
+    throw new Error("No image path provided");
+  }
+  const existing = getCachedTaskImage(taskId, candidates);
+  if (existing) return existing;
+
+  const candidateKey = candidates.join("|");
+  const inflightKey = taskImageKey(taskId, candidateKey);
+  const inflight = taskImageInflight.get(inflightKey);
+  if (inflight) return inflight;
+
+  const job = (async () => {
+    let lastError: Error | null = null;
+    for (const filePath of candidates) {
+      try {
+        const { file } = await vaelApi.readTaskFile(taskId, { filePath });
+        if (file.kind === "image" && file.content) {
+          const blobUrl = dataUrlToBlobUrl(file.content, file.mimeType);
+          const resolvedPath = file.displayPath || filePath;
+          return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
+            blobUrl,
+            resolvedPath,
+            mimeType: file.mimeType,
+            sizeBytes: file.sizeBytes,
+          });
+        }
+        throw new Error(
+          file.kind === "binary"
+            ? `Image exceeds inline preview limit or is not previewable (${file.mimeType})`
+            : `File is not an image (${file.mimeType})`,
+        );
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const isNotFound = err instanceof ApiError && err.code === "NOT_FOUND";
+        if (!isNotFound) {
+          throw lastError;
+        }
+      }
+    }
+    throw lastError ?? new Error(`Image not found: ${candidates[0]}`);
+  })();
+
+  taskImageInflight.set(inflightKey, job);
+  try {
+    return await job;
+  } finally {
+    taskImageInflight.delete(inflightKey);
+  }
+}
+
 export async function fetchAttachmentTextPreview(
   attachmentId: string,
   maxBytes = 512_000,
