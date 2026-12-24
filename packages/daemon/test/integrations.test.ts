@@ -6,6 +6,7 @@ import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import {
   BRAND,
   CreateTaskInputSchema,
+  EnqueueMessageInputSchema,
   INTEGRATION_API,
   IntegrationEventPageSchema,
   IntegrationReceiptSchema,
@@ -784,10 +785,20 @@ describe("Scoped integration HTTP API", () => {
       { runId: resumed.runId, turnId, state: "working" },
     ]);
     const cancel = { kind: "cancel", actorId, taskId, turnId, requestId: "cancel" };
+    const queued = await cp.enqueueMessage(
+      taskId,
+      EnqueueMessageInputSchema.parse({ prompt: "Hub follow-up", agentId: "mock" }),
+    );
+    expect(queued.queuedMessage).not.toBeNull();
     expect((await command({ ...cancel, turnId: "stale" })).status).toBe(409);
+    expect(cp.getTask(taskId).queuePausedReason).toBeNull();
     expect((await accepted(cancel)).runId).toBe(resumed.runId);
     gate.resolve();
     await cp.waitForRun(String(resumed.runId));
+    expect(cp.getTask(taskId)).toMatchObject({
+      queuePausedReason: "run_cancelled",
+      queuedMessages: [{ prompt: "Hub follow-up" }],
+    });
     expect((await poll()).events.map((e) => e.kind)).toEqual([
       "turn.started",
       "decision.answered",

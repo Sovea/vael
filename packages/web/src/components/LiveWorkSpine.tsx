@@ -1,17 +1,26 @@
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from "@vael/shared";
-import { ArrowDown, ChevronRight, FileCode2, PanelRightOpen } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ACTIVE_COMPRESS_THRESHOLD,
+  ACTIVE_RECENT_STEPS_WINDOW,
+  ACTIVE_VISIBLE_SEGMENTS_LIMIT,
+  computeLedgerWindow,
   deriveRunLiveState,
   describeToolActivity,
   formatElapsedClock,
   formatStepDuration,
+  LEDGER_PAGE_SIZE,
+  type LedgerStepEntry,
+  segmentTurnBlocks,
+  shouldAutoExpandSettledReceipt,
+  type TurnTimelineSegment,
+  type WorkGroupSegment,
 } from "../lib/live-activity.js";
 import styles from "../styles/live-spine.module.css";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 
 const LONG_TOOL_THRESHOLD_MS = 12_000;
-const COLLAPSE_EARLIER_THRESHOLD = 3;
 
 function formatToolPayload(val: unknown): string {
   if (val === undefined || val === null) return "";
@@ -264,14 +273,117 @@ function SettledToolRow({
   );
 }
 
-type LedgerEntry =
-  | { kind: "tool"; key: string; tool: RunToolCallRecord }
-  | { kind: "prose"; key: string; text: string }
-  | { kind: "thought"; key: string; text: string };
+function summarizeHiddenSegments(segments: readonly TurnTimelineSegment[]): string {
+  let stepCount = 0;
+  let proseCount = 0;
+  let thoughtCount = 0;
+  for (const seg of segments) {
+    if (seg.kind === "work_group") {
+      stepCount += seg.stepCount;
+      thoughtCount += seg.thoughtCount;
+    } else {
+      proseCount += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (stepCount > 0) {
+    parts.push(`${stepCount} earlier step${stepCount === 1 ? "" : "s"}`);
+  }
+  if (proseCount > 0) {
+    parts.push(`${proseCount} earlier update${proseCount === 1 ? "" : "s"}`);
+  }
+  if (parts.length === 0 && thoughtCount > 0) {
+    parts.push(`${thoughtCount} earlier reasoning note${thoughtCount === 1 ? "" : "s"}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Earlier activity";
+}
+
+function ProgressiveLedgerList({
+  entries,
+  renderEntry,
+  showSpineNode = true,
+}: {
+  entries: readonly LedgerStepEntry[];
+  renderEntry: (entry: LedgerStepEntry) => ReactNode;
+  showSpineNode?: boolean;
+}) {
+  const [visibleLimit, setVisibleLimit] = useState(LEDGER_PAGE_SIZE);
+  const slice = useMemo(
+    () => computeLedgerWindow(entries, visibleLimit, LEDGER_PAGE_SIZE),
+    [entries, visibleLimit],
+  );
+
+  return (
+    <div className={styles.ledgerList}>
+      {slice.hiddenCount > 0 && (
+        <div className={styles.ledgerPagerRow}>
+          {showSpineNode && (
+            <span className={styles.spineNode} data-kind="done" style={{ top: 7 }} />
+          )}
+          <button
+            type="button"
+            className={styles.earlierBtn}
+            onClick={() => setVisibleLimit((prev) => prev + LEDGER_PAGE_SIZE)}
+          >
+            <ChevronRight size={11} className={styles.earlierChevron} />
+            <span>
+              Show earlier {slice.nextPageCount} of {slice.hiddenCount}
+            </span>
+          </button>
+          {slice.hiddenCount > slice.nextPageCount && (
+            <button
+              type="button"
+              className={styles.ledgerPagerAllBtn}
+              onClick={() => setVisibleLimit(entries.length)}
+            >
+              Show all
+            </button>
+          )}
+        </div>
+      )}
+      {slice.visible.map(renderEntry)}
+    </div>
+  );
+}
+
+function CompletedWorkGroup({
+  group,
+  expanded,
+  onToggle,
+  renderEntry,
+}: {
+  group: WorkGroupSegment;
+  expanded: boolean;
+  onToggle: () => void;
+  renderEntry: (entry: LedgerStepEntry) => ReactNode;
+}) {
+  if (group.entries.length === 0) return null;
+
+  return (
+    <div className={styles.liveGroupWrap}>
+      <button
+        type="button"
+        className={styles.receiptToggle}
+        aria-expanded={expanded}
+        onClick={onToggle}
+      >
+        <ChevronRight size={12} className={styles.receiptChevron} />
+        <span className={styles.receiptLabel}>{group.summaryLabel}</span>
+      </button>
+
+      {expanded && (
+        <div className={styles.workSpine} data-state="settled">
+          <ProgressiveLedgerList entries={group.entries} renderEntry={renderEntry} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 export interface LiveWorkSpineProps {
   run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
     id?: string;
+    interruptedReason?: string | null;
   };
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
@@ -317,10 +429,24 @@ export function LiveWorkSpine({
   knownFileRefs,
   mountedSlugs,
 }: LiveWorkSpineProps) {
-  // User expand preference for the settled Work Receipt; null follows lifecycle.
+  // User expand preference for the settled Work Receipt; null follows lifecycle & live intent.
   const [userReceiptPref, setUserReceiptPref] = useState<boolean | null>(null);
-  const [earlierExpanded, setEarlierExpanded] = useState(false);
+  // Bidirectional per-work-group expand keys preserved across tools -> streaming -> settled.
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [earlierPhasesExpanded, setEarlierPhasesExpanded] = useState(false);
   const [whisperExpanded, setWhisperExpanded] = useState(false);
+
+  const toggleWorkGroup = useCallback((groupKey: string) => {
+    setExpandedGroupKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  }, []);
 
   const live = useMemo(
     () =>
@@ -346,43 +472,11 @@ export function LiveWorkSpine({
     ],
   );
 
-  // Split trailing final assistant text from preceding process ledger entries.
-  const { settledEntries, allProcessEntries, finalText } = useMemo(() => {
-    const lastBlock = blocks[blocks.length - 1] ?? null;
-    const hasTrailingFinalText =
-      lastBlock?.kind === "text" &&
-      lastBlock.text.trim().length > 0 &&
-      live.activeTools.length === 0;
-    const processSlice = hasTrailingFinalText ? blocks.slice(0, -1) : blocks;
-
-    const settled: LedgerEntry[] = [];
-    const all: LedgerEntry[] = [];
-
-    for (let i = 0; i < processSlice.length; i += 1) {
-      const b = processSlice[i];
-      if (!b) continue;
-      if (b.kind === "tool") {
-        const entry: LedgerEntry = { kind: "tool", key: `tool-${b.tool.id}`, tool: b.tool };
-        all.push(entry);
-        if (b.tool.status !== "running") {
-          settled.push(entry);
-        }
-      } else if (b.kind === "text" && b.text.trim().length > 0) {
-        const entry: LedgerEntry = { kind: "prose", key: `txt-${i}`, text: b.text };
-        all.push(entry);
-        settled.push(entry);
-      } else if (b.kind === "thought" && b.text.trim().length > 0) {
-        const entry: LedgerEntry = { kind: "thought", key: `th-${i}`, text: b.text };
-        all.push(entry);
-      }
-    }
-
-    return {
-      settledEntries: settled,
-      allProcessEntries: all,
-      finalText: hasTrailingFinalText && lastBlock?.kind === "text" ? lastBlock.text : null,
-    };
-  }, [blocks, live.activeTools.length]);
+  const timeline = useMemo(
+    () => segmentTurnBlocks(blocks, live.activeTools.length),
+    [blocks, live.activeTools.length],
+  );
+  const { segments, allProcessEntries, finalText } = timeline;
 
   const hasProcessHistory = allProcessEntries.length > 0 || runMountEvents.length > 0;
   const isTurnActive = live.phase !== "settled";
@@ -393,19 +487,75 @@ export function LiveWorkSpine({
     live.phase === "subagents" ||
     live.phase === "blocked";
 
-  // During active runs, compress older settled entries when > threshold so the frontier stays prominent.
-  const shouldCompressEarlier =
-    isTurnActive &&
-    !earlierExpanded &&
-    live.phase !== "streaming" &&
-    settledEntries.length > COLLAPSE_EARLIER_THRESHOLD;
+  // During active runs, separate the live trailing work group (if any) and trailing streaming prose
+  // from completed preceding milestones so each completed batch folds cleanly into a 1-line receipt.
+  const { historicalSegments, activeTailGroup, trailingStreamingProse } = useMemo(() => {
+    if (!isTurnActive) {
+      return {
+        historicalSegments: [] as TurnTimelineSegment[],
+        activeTailGroup: null as WorkGroupSegment | null,
+        trailingStreamingProse: null as string | null,
+      };
+    }
 
-  const hiddenEarlierCount = shouldCompressEarlier ? settledEntries.length - 2 : 0;
-  const visibleActiveEntries = shouldCompressEarlier ? settledEntries.slice(-2) : settledEntries;
+    const lastSeg = segments[segments.length - 1] ?? null;
+    if (showFrontier && lastSeg?.kind === "work_group") {
+      return {
+        historicalSegments: segments.slice(0, -1),
+        activeTailGroup: lastSeg,
+        trailingStreamingProse: null,
+      };
+    }
 
-  const receiptExpanded = userReceiptPref ?? (finalText === null && hasProcessHistory);
+    if (live.phase === "streaming" && lastSeg?.kind === "prose" && lastSeg.isTrailing) {
+      return {
+        historicalSegments: segments.slice(0, -1),
+        activeTailGroup: null,
+        trailingStreamingProse: lastSeg.text,
+      };
+    }
 
-  const renderEntry = (entry: LedgerEntry) => {
+    return {
+      historicalSegments: segments,
+      activeTailGroup: null,
+      trailingStreamingProse: null,
+    };
+  }, [isTurnActive, segments, showFrontier, live.phase]);
+
+  // Keep active historical milestones strictly O(1) height unless explicitly expanded.
+  const hasCollapsibleEarlierPhases = historicalSegments.length > ACTIVE_VISIBLE_SEGMENTS_LIMIT;
+  const hiddenHistoricalSegments =
+    hasCollapsibleEarlierPhases && !earlierPhasesExpanded
+      ? historicalSegments.slice(0, -ACTIVE_VISIBLE_SEGMENTS_LIMIT)
+      : [];
+  const visibleHistoricalSegments =
+    hasCollapsibleEarlierPhases && !earlierPhasesExpanded
+      ? historicalSegments.slice(-ACTIVE_VISIBLE_SEGMENTS_LIMIT)
+      : historicalSegments;
+
+  const activeTailSettledTools = activeTailGroup?.settledTools ?? [];
+  const activeTailKey = activeTailGroup?.key ?? "wg-active";
+  const activeTailExpanded = expandedGroupKeys.has(activeTailKey);
+  const activeTailCanCompress = activeTailSettledTools.length > ACTIVE_COMPRESS_THRESHOLD;
+  const activeTailHiddenCount =
+    activeTailCanCompress && !activeTailExpanded
+      ? activeTailSettledTools.length - ACTIVE_RECENT_STEPS_WINDOW
+      : 0;
+  const activeTailVisibleTools =
+    activeTailCanCompress && !activeTailExpanded
+      ? activeTailSettledTools.slice(-ACTIVE_RECENT_STEPS_WINDOW)
+      : activeTailSettledTools;
+
+  const receiptExpanded =
+    userReceiptPref ??
+    shouldAutoExpandSettledReceipt({
+      finalText,
+      processEntryCount: allProcessEntries.length,
+      mountEventCount: runMountEvents.length,
+      inheritedExpandIntent: expandedGroupKeys.size > 0,
+    });
+
+  const renderEntry = (entry: LedgerStepEntry) => {
     if (entry.kind === "tool") {
       return (
         <SettledToolRow
@@ -446,213 +596,303 @@ export function LiveWorkSpine({
     );
   };
 
-  if (!isTurnActive && !hasProcessHistory && !delegatedChildren && !finalText) {
+  if (
+    !isTurnActive &&
+    !hasProcessHistory &&
+    !delegatedChildren &&
+    !finalText &&
+    !live.isRedirected
+  ) {
     return null;
   }
 
   return (
     <>
-      {isTurnActive
-        ? (hasProcessHistory || showFrontier) && (
+      {isTurnActive ? (
+        <div className={styles.liveFlowStack}>
+          {runMountEvents.map((ev) => (
+            <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
+          ))}
+
+          {hasCollapsibleEarlierPhases && (
+            <button
+              type="button"
+              className={styles.receiptToggle}
+              aria-expanded={earlierPhasesExpanded}
+              onClick={() => setEarlierPhasesExpanded((v) => !v)}
+            >
+              <ChevronRight size={12} className={styles.receiptChevron} />
+              <span className={styles.receiptLabel}>
+                {earlierPhasesExpanded
+                  ? "Hide earlier phases"
+                  : summarizeHiddenSegments(hiddenHistoricalSegments)}
+              </span>
+            </button>
+          )}
+
+          {visibleHistoricalSegments.map((seg) =>
+            seg.kind === "work_group" ? (
+              <CompletedWorkGroup
+                key={seg.key}
+                group={seg}
+                expanded={expandedGroupKeys.has(seg.key)}
+                onToggle={() => toggleWorkGroup(seg.key)}
+                renderEntry={renderEntry}
+              />
+            ) : (
+              <div key={seg.key} className={styles.liveMilestoneProse}>
+                <MarkdownView
+                  content={seg.text}
+                  mode="static"
+                  taskId={taskId}
+                  baseDir={baseDir}
+                  onOpenFile={onOpenFile}
+                  knownFileRefs={knownFileRefs}
+                  mountedSlugs={mountedSlugs}
+                />
+              </div>
+            ),
+          )}
+
+          {showFrontier && (
             <div
               className={styles.workSpine}
-              data-state={
-                live.phase === "blocked"
-                  ? "blocked"
-                  : live.phase === "streaming"
-                    ? "streaming"
-                    : "active"
-              }
+              data-state={live.phase === "blocked" ? "blocked" : "active"}
             >
-              {runMountEvents.map((ev) => (
-                <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
-              ))}
-
-              {(hiddenEarlierCount > 0 || visibleActiveEntries.length > 0) && (
+              {activeTailSettledTools.length > 0 && (
                 <div className={styles.ledgerList}>
-                  {hiddenEarlierCount > 0 && (
+                  {activeTailCanCompress && (
                     <button
                       type="button"
                       className={styles.earlierBtn}
-                      onClick={() => setEarlierExpanded(true)}
+                      aria-expanded={activeTailExpanded}
+                      onClick={() => toggleWorkGroup(activeTailKey)}
                     >
                       <span className={styles.spineNode} data-kind="done" style={{ top: 7 }} />
-                      <ChevronRight size={11} />
+                      <ChevronRight size={11} className={styles.earlierChevron} />
                       <span>
-                        {hiddenEarlierCount} earlier step{hiddenEarlierCount === 1 ? "" : "s"}
+                        {activeTailExpanded
+                          ? "Hide earlier steps"
+                          : `${activeTailHiddenCount} earlier step${activeTailHiddenCount === 1 ? "" : "s"}`}
                       </span>
                     </button>
                   )}
-                  {visibleActiveEntries.map(renderEntry)}
+                  {activeTailExpanded && activeTailCanCompress ? (
+                    <ProgressiveLedgerList
+                      entries={activeTailSettledTools}
+                      renderEntry={renderEntry}
+                    />
+                  ) : (
+                    activeTailVisibleTools.map(renderEntry)
+                  )}
                 </div>
               )}
 
-              {showFrontier && (
-                <div
-                  className={styles.frontier}
-                  data-tone={live.tone === "blocked" ? "blocked" : "live"}
-                  aria-live="polite"
-                >
-                  <span className={styles.frontierBeacon} aria-hidden="true">
-                    <span className={styles.frontierDiamond} />
-                  </span>
+              <div
+                className={styles.frontier}
+                data-tone={live.tone === "blocked" ? "blocked" : "live"}
+                aria-live="polite"
+              >
+                <span className={styles.frontierBeacon} aria-hidden="true">
+                  <span className={styles.frontierDiamond} />
+                </span>
 
-                  {live.phase === "waking" && (
+                {live.phase === "waking" && (
+                  <div className={styles.frontierHead}>
+                    <div className={styles.frontierPrimary}>
+                      <span className={styles.frontierVerb}>{live.wakingLabel}</span>
+                      {cwdScope && cwdScope !== "." && (
+                        <span className={styles.frontierContext}>{cwdScope}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {live.phase === "thinking" && (
+                  <>
                     <div className={styles.frontierHead}>
                       <div className={styles.frontierPrimary}>
-                        <span className={styles.frontierVerb}>{live.wakingLabel}</span>
-                        {cwdScope && cwdScope !== "." && (
-                          <span className={styles.frontierContext}>{cwdScope}</span>
+                        <span className={styles.frontierVerb}>Thinking</span>
+                        {live.thoughtFocus && (
+                          <span className={styles.frontierContext}>{live.thoughtFocus}</span>
                         )}
                       </div>
                     </div>
-                  )}
+                    {live.latestThought && (
+                      <button
+                        type="button"
+                        className={styles.thoughtWhisperBtn}
+                        aria-expanded={whisperExpanded}
+                        onClick={() => setWhisperExpanded((v) => !v)}
+                      >
+                        {whisperExpanded ? (
+                          <div className={styles.thoughtWhisperExpanded}>
+                            <MarkdownView
+                              content={
+                                blocks.findLast((b) => b.kind === "thought")?.text ??
+                                live.latestThought
+                              }
+                              className={styles.ledgerProseMarkdown}
+                              taskId={taskId}
+                              baseDir={baseDir}
+                              onOpenFile={onOpenFile}
+                              knownFileRefs={knownFileRefs}
+                              mountedSlugs={mountedSlugs}
+                            />
+                          </div>
+                        ) : (
+                          <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
+                        )}
+                        <span className={styles.thoughtWhisperHint}>
+                          {whisperExpanded ? "Collapse reasoning" : "Inspect reasoning"}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
 
-                  {live.phase === "thinking" && (
-                    <>
-                      <div className={styles.frontierHead}>
-                        <div className={styles.frontierPrimary}>
-                          <span className={styles.frontierVerb}>Thinking</span>
-                          {live.thoughtFocus && (
-                            <span className={styles.frontierContext}>{live.thoughtFocus}</span>
+                {live.phase === "tools" && live.activeTools.length > 0 && (
+                  <div className={styles.parallelTools}>
+                    {live.activeTools.map((tool) => {
+                      const desc = describeToolActivity(tool);
+                      const toolFilePath = desc.filePath;
+                      return (
+                        <div key={tool.id} className={styles.parallelToolBlock}>
+                          <div className={styles.parallelToolRow}>
+                            <div className={styles.frontierPrimary}>
+                              <span className={styles.frontierVerb}>{desc.activeVerb}</span>
+                              {toolFilePath && onOpenFile ? (
+                                <button
+                                  type="button"
+                                  className={styles.frontierTarget}
+                                  title={`Open ${toolFilePath} in side panel`}
+                                  onClick={() => onOpenFile({ path: toolFilePath })}
+                                >
+                                  <FileCode2 size={11} style={{ flexShrink: 0 }} />
+                                  <span>{desc.target}</span>
+                                </button>
+                              ) : desc.target ? (
+                                <span className={styles.frontierTarget} title={desc.target}>
+                                  {desc.target}
+                                </span>
+                              ) : null}
+                            </div>
+                            <ToolStepDuration tool={tool} />
+                          </div>
+                          {desc.outputPreview && (
+                            <div className={styles.toolLivePeek}>{desc.outputPreview}</div>
                           )}
                         </div>
-                      </div>
-                      {live.latestThought && (
-                        <button
-                          type="button"
-                          className={styles.thoughtWhisperBtn}
-                          aria-expanded={whisperExpanded}
-                          onClick={() => setWhisperExpanded((v) => !v)}
-                        >
-                          {whisperExpanded ? (
-                            <div className={styles.thoughtWhisperExpanded}>
-                              <MarkdownView
-                                content={
-                                  blocks.findLast((b) => b.kind === "thought")?.text ??
-                                  live.latestThought
-                                }
-                                className={styles.ledgerProseMarkdown}
-                                taskId={taskId}
-                                baseDir={baseDir}
-                                onOpenFile={onOpenFile}
-                                knownFileRefs={knownFileRefs}
-                                mountedSlugs={mountedSlugs}
-                              />
-                            </div>
-                          ) : (
-                            <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
-                          )}
-                          <span className={styles.thoughtWhisperHint}>
-                            {whisperExpanded ? "Collapse reasoning" : "Inspect reasoning"}
-                          </span>
-                        </button>
-                      )}
-                    </>
-                  )}
+                      );
+                    })}
+                  </div>
+                )}
 
-                  {live.phase === "tools" && live.activeTools.length > 0 && (
-                    <div className={styles.parallelTools}>
-                      {live.activeTools.map((tool) => {
-                        const desc = describeToolActivity(tool);
-                        const toolFilePath = desc.filePath;
-                        return (
-                          <div key={tool.id} className={styles.parallelToolBlock}>
-                            <div className={styles.parallelToolRow}>
-                              <div className={styles.frontierPrimary}>
-                                <span className={styles.frontierVerb}>{desc.activeVerb}</span>
-                                {toolFilePath && onOpenFile ? (
-                                  <button
-                                    type="button"
-                                    className={styles.frontierTarget}
-                                    title={`Open ${toolFilePath} in side panel`}
-                                    onClick={() => onOpenFile({ path: toolFilePath })}
-                                  >
-                                    <FileCode2 size={11} style={{ flexShrink: 0 }} />
-                                    <span>{desc.target}</span>
-                                  </button>
-                                ) : desc.target ? (
-                                  <span className={styles.frontierTarget} title={desc.target}>
-                                    {desc.target}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <ToolStepDuration tool={tool} />
-                            </div>
-                            {desc.outputPreview && (
-                              <div className={styles.toolLivePeek}>{desc.outputPreview}</div>
-                            )}
-                          </div>
-                        );
-                      })}
+                {live.phase === "subagents" && (
+                  <div className={styles.frontierHead}>
+                    <div className={styles.frontierPrimary}>
+                      <span className={styles.frontierVerb}>{live.frontierLabel}</span>
                     </div>
-                  )}
+                  </div>
+                )}
 
-                  {live.phase === "subagents" && (
-                    <div className={styles.frontierHead}>
-                      <div className={styles.frontierPrimary}>
-                        <span className={styles.frontierVerb}>{live.frontierLabel}</span>
-                      </div>
+                {live.phase === "blocked" && (
+                  <div className={styles.frontierHead}>
+                    <div className={styles.frontierPrimary}>
+                      <span className={styles.frontierVerb}>
+                        {live.blockedReason === "permission"
+                          ? "Waiting for your approval"
+                          : "Waiting for your decision"}
+                      </span>
                     </div>
-                  )}
-
-                  {live.phase === "blocked" && (
-                    <div className={styles.frontierHead}>
-                      <div className={styles.frontierPrimary}>
-                        <span className={styles.frontierVerb}>
-                          {live.blockedReason === "permission"
-                            ? "Waiting for your approval"
-                            : "Waiting for your decision"}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )
-        : hasProcessHistory && (
-            <div className={styles.receiptWrap}>
-              <button
-                type="button"
-                className={styles.receiptToggle}
-                aria-expanded={receiptExpanded}
-                onClick={() => setUserReceiptPref(!receiptExpanded)}
-              >
-                <ChevronRight size={12} className={styles.receiptChevron} />
-                <span className={styles.receiptLabel}>{live.receiptLabel}</span>
-              </button>
-
-              {receiptExpanded && (
-                <div className={styles.workSpine} data-state="settled">
-                  {runMountEvents.map((ev) => (
-                    <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
-                  ))}
-                  <div className={styles.ledgerList}>{allProcessEntries.map(renderEntry)}</div>
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-      {delegatedChildren}
+          {delegatedChildren}
 
-      {finalText && (
-        <div className={styles.streamingReplyWrap}>
-          <MarkdownView
-            content={finalText}
-            mode={isStreaming ? "streaming" : "static"}
-            taskId={taskId}
-            baseDir={baseDir}
-            onOpenFile={onOpenFile}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-          />
-          {isStreaming && live.phase === "streaming" && (
-            <div className={styles.streamingCaretRow} aria-hidden="true">
-              <span className={styles.inkCaret} />
+          {trailingStreamingProse && (
+            <div className={styles.streamingReplyWrap}>
+              <MarkdownView
+                content={trailingStreamingProse}
+                mode="streaming"
+                taskId={taskId}
+                baseDir={baseDir}
+                onOpenFile={onOpenFile}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={mountedSlugs}
+              />
+              {isStreaming && live.phase === "streaming" && (
+                <div className={styles.streamingCaretRow} aria-hidden="true">
+                  <span className={styles.inkCaret} />
+                </div>
+              )}
             </div>
           )}
         </div>
+      ) : (
+        <>
+          {(hasProcessHistory || live.isRedirected) && (
+            <div className={styles.receiptWrap}>
+              {hasProcessHistory ? (
+                <>
+                  <button
+                    type="button"
+                    className={styles.receiptToggle}
+                    data-tone={live.isRedirected ? "redirected" : undefined}
+                    aria-expanded={receiptExpanded}
+                    onClick={() => setUserReceiptPref(!receiptExpanded)}
+                  >
+                    {live.isRedirected ? (
+                      <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
+                    ) : (
+                      <ChevronRight size={12} className={styles.receiptChevron} />
+                    )}
+                    <span className={styles.receiptLabel}>{live.receiptLabel}</span>
+                    {live.isRedirected && (
+                      <ChevronRight size={11} className={styles.receiptChevron} />
+                    )}
+                  </button>
+
+                  {receiptExpanded && (
+                    <div className={styles.workSpine} data-state="settled">
+                      {runMountEvents.map((ev) => (
+                        <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
+                      ))}
+                      <ProgressiveLedgerList
+                        entries={allProcessEntries}
+                        renderEntry={renderEntry}
+                      />
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className={styles.redirectedNote}>
+                  <CornerDownRight size={12} className={styles.receiptRedirectIcon} />
+                  <span>{live.receiptLabel}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {delegatedChildren}
+
+          {finalText && (
+            <div className={styles.streamingReplyWrap}>
+              <MarkdownView
+                content={finalText}
+                mode="static"
+                taskId={taskId}
+                baseDir={baseDir}
+                onOpenFile={onOpenFile}
+                knownFileRefs={knownFileRefs}
+                mountedSlugs={mountedSlugs}
+              />
+            </div>
+          )}
+        </>
       )}
     </>
   );

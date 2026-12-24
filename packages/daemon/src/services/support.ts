@@ -108,6 +108,8 @@ export interface StartRunInternalOptions {
   routing?: RunRouting;
   /** Sends no task history: the prompt is self-contained (e.g. an independent review). */
   suppressHandoff?: boolean;
+  /** Preceding active run redirected by an explicit mid-turn Steer. */
+  steeredFromRunId?: string | null;
   /** Runs inside the admission transaction right after the run row is inserted. */
   afterRunInsertInTx?: (runId: string, now: number) => void;
 }

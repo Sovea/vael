@@ -1,23 +1,31 @@
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock } from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import {
+  compactCommand,
+  computeLedgerWindow,
   deriveRunLiveState,
   describeToolActivity,
   extractThoughtWhisper,
   formatElapsedClock,
   formatStepDuration,
   formatToolFrontierLine,
+  segmentTurnBlocks,
+  shouldAutoExpandSettledReceipt,
 } from "./live-activity.js";
 
 function makeRun(
   overrides: Partial<RunRecord> = {},
-): Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> {
+): Pick<
+  RunRecord,
+  "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "interruptedReason"
+> {
   return {
     status: "running",
     createdAt: 1_000,
     startedAt: 1_000,
     endedAt: null,
     waitingForRunIds: [],
+    interruptedReason: null,
     ...overrides,
   };
 }
@@ -181,7 +189,40 @@ describe("deriveRunLiveState", () => {
     ).toMatchObject({
       phase: "settled",
       tone: "settled",
+      isRedirected: false,
       receiptLabel: "Worked 23s — 2 steps, 1 file edited",
+    });
+
+    expect(
+      deriveRunLiveState({
+        run: makeRun({
+          status: "cancelled",
+          interruptedReason: "steered",
+          startedAt: 1_000,
+          endedAt: 15_000,
+        }),
+        blocks: settledBlocks,
+      }),
+    ).toMatchObject({
+      phase: "settled",
+      isRedirected: true,
+      receiptLabel: "Redirected after 14s — 2 steps, 1 file edited",
+    });
+
+    expect(
+      deriveRunLiveState({
+        run: makeRun({
+          status: "cancelled",
+          interruptedReason: "steered",
+          startedAt: null,
+          endedAt: null,
+        }),
+        blocks: [],
+      }),
+    ).toMatchObject({
+      phase: "settled",
+      isRedirected: true,
+      receiptLabel: "Redirected",
     });
   });
 });
@@ -194,5 +235,166 @@ describe("time formatters", () => {
     expect(formatStepDuration(420)).toBe("0.4s");
     expect(formatStepDuration(14_200)).toBe("14s");
     expect(formatStepDuration(75_000)).toBe("1m 15s");
+  });
+});
+
+describe("compactCommand", () => {
+  it("unwraps shell wrappers and leading cd/set prefixes across ACP providers", () => {
+    expect(compactCommand("/bin/bash -lc \"sed -n '1,82p' src/App.tsx\"")).toBe(
+      "sed -n '1,82p' src/App.tsx",
+    );
+    expect(compactCommand("/bin/bash -lc 'mktemp -d /tmp/vael-feedback-XXXXXX'")).toBe(
+      "mktemp -d /tmp/vael-feedback-XXXXXX",
+    );
+    expect(compactCommand('/usr/bin/env zsh -lc "set -e && cd repos/vael && pnpm test"')).toBe(
+      "pnpm test",
+    );
+    expect(compactCommand('/bin/bash -lc "ls -la /tmp/truncated-without-closing')).toBe(
+      "ls -la /tmp/truncated-without-closing",
+    );
+  });
+});
+
+describe("segmentTurnBlocks", () => {
+  it("separates alternating work groups and assistant prose milestones with stable keys", () => {
+    const blocks: RunTranscriptBlock[] = [
+      {
+        kind: "tool",
+        tool: { id: "t1", name: "read_file", status: "completed", input: { path: "src/a.ts" } },
+      },
+      {
+        kind: "tool",
+        tool: { id: "t2", name: "edit_file", status: "completed", input: { path: "src/a.ts" } },
+      },
+      { kind: "text", text: "First progress milestone." },
+      {
+        kind: "tool",
+        tool: { id: "t3", name: "run_command", status: "completed", input: { cmd: "pnpm test" } },
+      },
+      { kind: "text", text: "Streaming second update..." },
+    ];
+
+    const segmented = segmentTurnBlocks(blocks, 0);
+    expect(segmented.segments.map((s) => `${s.kind}:${s.key}`)).toEqual([
+      "work_group:wg-0",
+      "prose:prose-0",
+      "work_group:wg-1",
+      "prose:prose-1",
+    ]);
+    expect(segmented.segments[0]).toMatchObject({
+      kind: "work_group",
+      stepCount: 2,
+      editedFileCount: 1,
+      summaryLabel: "2 steps · 1 file edited",
+    });
+    expect(segmented.segments[1]).toMatchObject({
+      kind: "prose",
+      text: "First progress milestone.",
+      isTrailing: false,
+    });
+    expect(segmented.segments[3]).toMatchObject({
+      kind: "prose",
+      text: "Streaming second update...",
+      isTrailing: true,
+    });
+    expect(segmented.finalText).toBe("Streaming second update...");
+    expect(segmented.allProcessEntries).toHaveLength(4);
+  });
+
+  it("keeps intermediate prose anchored when a subsequent tool batch starts", () => {
+    const blocks: RunTranscriptBlock[] = [
+      {
+        kind: "tool",
+        tool: { id: "t1", name: "read_file", status: "completed", input: { path: "src/a.ts" } },
+      },
+      { kind: "text", text: "Intermediate update." },
+      {
+        kind: "tool",
+        tool: { id: "t2", name: "run_command", status: "running", input: { cmd: "pnpm build" } },
+      },
+    ];
+
+    const segmented = segmentTurnBlocks(blocks, 1);
+    expect(segmented.finalText).toBeNull();
+    expect(segmented.segments.map((s) => `${s.kind}:${s.key}`)).toEqual([
+      "work_group:wg-0",
+      "prose:prose-0",
+      "work_group:wg-1",
+    ]);
+    expect(segmented.segments[1]).toMatchObject({
+      kind: "prose",
+      isTrailing: false,
+    });
+    expect(segmented.segments[2]).toMatchObject({
+      kind: "work_group",
+      stepCount: 0,
+      settledTools: [],
+    });
+  });
+
+  it("summarizes thought-only groups cleanly", () => {
+    const blocks: RunTranscriptBlock[] = [
+      { kind: "thought", text: "Analyzing architecture tradeoffs." },
+      { kind: "text", text: "Here is the summary." },
+    ];
+    const segmented = segmentTurnBlocks(blocks, 0);
+    expect(segmented.segments[0]).toMatchObject({
+      kind: "work_group",
+      thoughtCount: 1,
+      stepCount: 0,
+      summaryLabel: "Reasoning note",
+    });
+  });
+});
+
+describe("computeLedgerWindow & shouldAutoExpandSettledReceipt", () => {
+  it("slices the tail of large ledgers progressively", () => {
+    const items = Array.from({ length: 55 }, (_, i) => i + 1);
+    const firstPage = computeLedgerWindow(items, 20, 20);
+    expect(firstPage.visible).toHaveLength(20);
+    expect(firstPage.visible[0]).toBe(36);
+    expect(firstPage.visible[19]).toBe(55);
+    expect(firstPage.hiddenCount).toBe(35);
+    expect(firstPage.nextPageCount).toBe(20);
+
+    const secondPage = computeLedgerWindow(items, 40, 20);
+    expect(secondPage.hiddenCount).toBe(15);
+    expect(secondPage.nextPageCount).toBe(15);
+
+    const full = computeLedgerWindow(items, 60, 20);
+    expect(full.hiddenCount).toBe(0);
+    expect(full.visible).toHaveLength(55);
+  });
+
+  it("keeps large abnormal settled turns collapsed while preserving manual expand intent", () => {
+    expect(
+      shouldAutoExpandSettledReceipt({
+        finalText: "Done",
+        processEntryCount: 12,
+        mountEventCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoExpandSettledReceipt({
+        finalText: "Done",
+        processEntryCount: 12,
+        mountEventCount: 0,
+        inheritedExpandIntent: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoExpandSettledReceipt({
+        finalText: null,
+        processEntryCount: 2,
+        mountEventCount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoExpandSettledReceipt({
+        finalText: null,
+        processEntryCount: 45,
+        mountEventCount: 0,
+      }),
+    ).toBe(false);
   });
 });

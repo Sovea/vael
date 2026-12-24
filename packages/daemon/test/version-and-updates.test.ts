@@ -2,7 +2,12 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, VaelNodeServer } from "@vael/node";
-import type { NodeRecord, NodeSelfUpdateResult, SystemUpdateStatus } from "@vael/shared";
+import {
+  CreateTaskInputSchema,
+  type NodeRecord,
+  type NodeSelfUpdateResult,
+  type SystemUpdateStatus,
+} from "@vael/shared";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
@@ -60,10 +65,6 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           name TEXT NOT NULL,
           applied_at INTEGER NOT NULL
         );
-        CREATE TABLE tasks (id TEXT PRIMARY KEY);
-        INSERT INTO tasks (id) VALUES ('legacy-task');
-        CREATE TABLE runs (id TEXT PRIMARY KEY);
-        INSERT INTO runs (id) VALUES ('legacy-run');
         CREATE TABLE nodes (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -95,6 +96,21 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           status TEXT NOT NULL,
           mounted_at INTEGER NOT NULL
         );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE runs (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        INSERT INTO tasks VALUES ('legacy-task', 'Legacy', 'active', 1, 1);
+        INSERT INTO runs VALUES ('legacy-run', 'legacy-task', 'completed', 1);
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite
@@ -241,11 +257,13 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
     expect(remoteNode.updateStrategy).toBe("npm");
 
     // 4. Capability gating blocks interactive terminal cleanly with CAPABILITY_UNSUPPORTED (501)
-    const task = await cp.createTask({
-      title: "Capability check task",
-      preferredNodeId: "node_remote_v2",
-      autoStart: false,
-    });
+    const task = await cp.createTask(
+      CreateTaskInputSchema.parse({
+        title: "Capability check task",
+        preferredNodeId: "node_remote_v2",
+        autoStart: false,
+      }),
+    );
     const termRes = await fetch(`${boundHub.url}/api/tasks/${task.id}/terminals`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

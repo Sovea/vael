@@ -13,6 +13,7 @@ import {
   modelFamilyLabel,
   type PendingPermissionRequest,
   parseCounselWeighing,
+  type QueuedMessageRecord,
   type ReopenTaskSkippedMount,
   type ReviewRecord,
   type ReviewVerdict,
@@ -40,6 +41,7 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  CornerDownRight,
   FileDiff,
   FolderGit2,
   FolderOpen,
@@ -1432,7 +1434,8 @@ const RunTurn = memo(function RunTurn({
               skillPathByNamespacedName={skillPathByNamespacedName}
             />
 
-            {(run.errorMessage || run.status === "cancelled") && (
+            {(run.errorMessage ||
+              (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
               <RunErrorCard
                 run={run}
                 canRetry={canRetry && isLatestAttempt}
@@ -1608,6 +1611,12 @@ const RunTurn = memo(function RunTurn({
 
           <div className={styles.userTurnFooter}>
             <div className={styles.userTurnMeta}>
+              {run.steeredFromRunId && (
+                <span className={styles.userTurnSteeredMeta}>
+                  <CornerDownRight size={11} />
+                  <span>Steered</span>
+                </span>
+              )}
               {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
               {rewindRecord && !rewindRecord.codeRestored && rewindRecord.supersededCount <= 1 && (
                 <span className={styles.userTurnEditedMeta}>
@@ -1685,22 +1694,24 @@ const RunTurn = memo(function RunTurn({
             {crossMachineName && (
               <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
             )}
-            {run.status !== "completed" && !isStreaming && (
-              <span
-                className={ui.badge}
-                data-tone={
-                  run.status === "waiting_decision" || run.status === "waiting_children"
-                    ? "decision"
-                    : run.status === "failed"
-                      ? "failed"
-                      : "closed"
-                }
-              >
-                {run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                  ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                  : run.status.replace(/_/g, " ")}
-              </span>
-            )}
+            {run.status !== "completed" &&
+              !(run.status === "cancelled" && run.interruptedReason === "steered") &&
+              !isStreaming && (
+                <span
+                  className={ui.badge}
+                  data-tone={
+                    run.status === "waiting_decision" || run.status === "waiting_children"
+                      ? "decision"
+                      : run.status === "failed"
+                        ? "failed"
+                        : "closed"
+                  }
+                >
+                  {run.status === "waiting_children" && run.waitingForRunIds.length > 0
+                    ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
+                    : run.status.replace(/_/g, " ")}
+                </span>
+              )}
           </div>
           <div className={ui.row} style={{ gap: 8 }}>
             {attempts.length > 1 && (
@@ -1777,7 +1788,8 @@ const RunTurn = memo(function RunTurn({
           skillPathByNamespacedName={skillPathByNamespacedName}
         />
 
-        {(run.errorMessage || run.status === "cancelled") && (
+        {(run.errorMessage ||
+          (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
           <RunErrorCard
             run={run}
             canRetry={canRetry && isLatestAttempt}
@@ -1881,6 +1893,7 @@ export function TaskDetailView({
   const addOptimisticRun = useVaelStore((s) => s.addOptimisticRun);
   const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
   const removeOptimisticRun = useVaelStore((s) => s.removeOptimisticRun);
+  const applyTaskSnapshot = useVaelStore((s) => s.applyTaskSnapshot);
   const timelineFocusTarget = useVaelStore((s) => s.timelineFocusTarget);
   const clearTimelineFocusTarget = useVaelStore((s) => s.clearTimelineFocusTarget);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
@@ -2696,6 +2709,7 @@ export function TaskDetailView({
       nodeId: payload.nodeId ?? primaryNodeId ?? "",
       parentRunId: null,
       retriedFromRunId: null,
+      steeredFromRunId: null,
       profileId: payload.profileId ?? null,
       alias: payload.profileId ?? (payload.role === "lead" ? "lead" : payload.role),
       role: payload.role,
@@ -2757,6 +2771,127 @@ export function TaskDetailView({
   async function handleCancelRun(runId: string) {
     await vaelApi.cancelRun(runId);
     await refreshTasks();
+  }
+
+  async function handleQueueMessage(payload: ChatComposerSubmitPayload): Promise<boolean> {
+    const res = await vaelApi.enqueueMessage(task.id, {
+      prompt: payload.prompt,
+      attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+      profileId: payload.profileId,
+      agentId: payload.agentId,
+      model: payload.model,
+      cwdScope: payload.cwdScope,
+      nodeId: payload.nodeId,
+      permissionMode: payload.permissionMode,
+      readOnly: payload.readOnly,
+      providerOptions: payload.providerOptions,
+    });
+    applyTaskSnapshot(res.task);
+    if (res.run) {
+      void refreshTasks();
+    }
+    return true;
+  }
+
+  async function handleSteerMessage(payload: ChatComposerSubmitPayload): Promise<boolean> {
+    const now = Date.now();
+    const optimisticId = `${OPTIMISTIC_RUN_ID_PREFIX}${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const redirectedId = activeRun && !isOptimisticRunId(activeRun.id) ? activeRun.id : null;
+    const optimisticRun: RunRecord = {
+      id: optimisticId,
+      taskId: task.id,
+      nodeId: payload.nodeId ?? primaryNodeId ?? "",
+      parentRunId: null,
+      retriedFromRunId: null,
+      steeredFromRunId: redirectedId,
+      profileId: payload.profileId ?? null,
+      alias: payload.profileId ?? "lead",
+      role: "lead",
+      triggerKind: "user",
+      routingSource: payload.profileId ? "user_preset" : "user_selected",
+      routingReason: null,
+      agentId: payload.agentId,
+      model: payload.model,
+      cwdScope: payload.cwdScope,
+      prompt: payload.prompt,
+      attachments: payload.attachments,
+      permissionMode: payload.permissionMode,
+      readOnly: Boolean(payload.readOnly),
+      providerOptions: payload.providerOptions,
+      providerSessionId: null,
+      providerCursorBefore: null,
+      supersededByRewindId: null,
+      currentDispatchId: null,
+      status: "queued",
+      waitingForRunIds: [],
+      summary: null,
+      transcript: null,
+      errorMessage: null,
+      interruptedReason: null,
+      tokenUsage: null,
+      createdAt: now,
+      startedAt: null,
+      endedAt: null,
+    };
+
+    addOptimisticRun(task.id, optimisticRun);
+    scrollToBottomRef.current({ twoPass: true });
+
+    try {
+      const { run } = await vaelApi.steerTask(task.id, {
+        prompt: payload.prompt,
+        attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        profileId: payload.profileId,
+        agentId: payload.agentId,
+        model: payload.model,
+        cwdScope: payload.cwdScope,
+        nodeId: payload.nodeId,
+        permissionMode: payload.permissionMode,
+        readOnly: payload.readOnly,
+        providerOptions: payload.providerOptions,
+      });
+      confirmOptimisticRun(task.id, optimisticId, run);
+      void refreshTasks();
+      return true;
+    } catch (err) {
+      removeOptimisticRun(task.id, optimisticId);
+      throw err;
+    }
+  }
+
+  async function handlePromoteQueuedToSteer(itemId: string) {
+    const res = await vaelApi.steerFromQueuedMessage(task.id, itemId);
+    applyTaskSnapshot(res.task);
+    void refreshTasks();
+    scrollToBottomRef.current({ twoPass: true });
+  }
+
+  async function handleEditQueuedMessage(item: QueuedMessageRecord) {
+    const { task: updated } = await vaelApi.deleteQueuedMessage(task.id, item.id);
+    applyTaskSnapshot(updated);
+    setPrefillPrompt(item.prompt);
+    if (item.attachments.length > 0) {
+      setPrefillAttachments(item.attachments);
+    }
+  }
+
+  async function handleDeleteQueuedMessage(itemId: string) {
+    const { task: updated } = await vaelApi.deleteQueuedMessage(task.id, itemId);
+    applyTaskSnapshot(updated);
+  }
+
+  async function handleClearQueuedMessages() {
+    const { task: updated } = await vaelApi.clearQueuedMessages(task.id);
+    applyTaskSnapshot(updated);
+  }
+
+  async function handleResumeQueue() {
+    const res = await vaelApi.resumeQueuedMessages(task.id);
+    applyTaskSnapshot(res.task);
+    if (res.run) {
+      void refreshTasks();
+      scrollToBottomRef.current({ twoPass: true });
+    }
   }
 
   async function handleMount(e: React.FormEvent) {
@@ -4783,6 +4918,9 @@ export function TaskDetailView({
                 targetNodeId={primaryNodeId}
                 taskMachineMissing={taskMachineMissing}
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
+                queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
+                queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}
                 prefillAttachments={prefillAttachments}
@@ -4792,6 +4930,13 @@ export function TaskDetailView({
                 onOpenMountPicker={() => setQuickMountOpen(true)}
                 onToggleInspector={onToggleInspector}
                 onSubmit={handleSendMessage}
+                onQueueMessage={editingTurn ? undefined : handleQueueMessage}
+                onSteerMessage={editingTurn ? undefined : handleSteerMessage}
+                onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
+                onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
+                onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
+                onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
+                onResumeQueue={editingTurn ? undefined : handleResumeQueue}
                 onCancelRun={handleCancelRun}
               />
             </>

@@ -112,6 +112,48 @@ describe("applyEventSnapshot", () => {
     const replayed = applyEventSnapshot(tasks, { tsk_1: true }, event("run.completed"));
     expect(replayed).toEqual({ tasks, complete: false });
   });
+
+  it("applies task.queue.updated snapshots cleanly without dropping loaded runs", () => {
+    const detailed = task({
+      runs: [run("run_a", { status: "running" })],
+      queuedMessages: [],
+      queuePausedReason: null,
+      totalRuns: 1,
+    });
+    const queuedItem = {
+      id: "qmsg_1",
+      taskId: "tsk_1",
+      position: 1,
+      prompt: "Follow-up task",
+      attachments: [],
+      profileId: null,
+      agentId: "codex",
+      model: "gpt-5.4",
+      cwdScope: ".",
+      permissionMode: "auto_edits" as const,
+      readOnly: false,
+      providerOptions: {},
+      nodeId: null,
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const summary = task({
+      runs: [run("run_a", { status: "running" })],
+      queuedMessages: [queuedItem],
+      queuePausedReason: "run_failed",
+      totalRuns: 1,
+    });
+
+    const res = applyEventSnapshot(
+      [detailed],
+      { tsk_1: true },
+      event("task.queue.updated", { task: summary }),
+    );
+    expect(res.complete).toBe(true);
+    expect(res.tasks[0]?.queuedMessages).toEqual([queuedItem]);
+    expect(res.tasks[0]?.queuePausedReason).toBe("run_failed");
+    expect(res.tasks[0]?.runs.map((r) => r.id)).toEqual(["run_a"]);
+  });
 });
 
 describe("replaceRun / appendEventBounded", () => {

@@ -13,6 +13,7 @@ export function isOptimisticRunId(runId: string): boolean {
 const SNAPSHOT_COVERED_EVENT_TYPES = new Set([
   "task.created",
   "task.updated",
+  "task.queue.updated",
   "run.started",
   "run.completed",
   "run.failed",
@@ -63,7 +64,7 @@ export function applyEventSnapshot(
   return { tasks: next, complete };
 }
 
-function mergeTaskSnapshot(
+export function mergeTaskSnapshot(
   tasks: TaskDetail[],
   summary: TaskDetail,
   detailLoaded: boolean,
@@ -190,6 +191,7 @@ export function reconcileOptimisticRun(
             id: realRun.id,
             parentRunId: realRun.parentRunId,
             retriedFromRunId: realRun.retriedFromRunId,
+            steeredFromRunId: realRun.steeredFromRunId,
             profileId: realRun.profileId,
             alias: realRun.alias,
             role: realRun.role,

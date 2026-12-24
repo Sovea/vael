@@ -805,6 +805,33 @@ CREATE TABLE bot_connections (
     // Existing topics keep their original (empty) instructions, even after pairing.
     sql: "ALTER TABLE tasks ADD COLUMN bot_instructions TEXT NOT NULL DEFAULT '';",
   },
+  {
+    version: 38,
+    name: "038_task_queue_and_steer",
+    sql: `
+ALTER TABLE tasks ADD COLUMN queue_paused_reason TEXT;
+ALTER TABLE runs ADD COLUMN steered_from_run_id TEXT;
+CREATE TABLE IF NOT EXISTS task_queued_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+  profile_id TEXT,
+  agent_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  cwd_scope TEXT NOT NULL DEFAULT '.',
+  permission_mode TEXT NOT NULL DEFAULT 'auto_edits',
+  read_only INTEGER NOT NULL DEFAULT 0,
+  provider_options_json TEXT NOT NULL DEFAULT '{}',
+  node_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_queued_messages_task_pos
+  ON task_queued_messages(task_id, position);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;
@@ -850,19 +877,29 @@ export function runMigrations(
     );
   `);
 
-  const appliedVersions = (
-    sqlite.prepare("SELECT version FROM _vael_migrations").all() as Array<{ version: number }>
-  ).map((r) => r.version);
-  const applied = new Set<number>(appliedVersions);
-
-  const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+  const history = sqlite
+    .prepare<[], { version: number; name: string }>("SELECT version, name FROM _vael_migrations")
+    .all();
+  const applied = new Map(history.map(({ version, name }) => [version, name]));
+  // Main and the bot preview shipped different migration 034s. Keep the original
+  // record and install the missing feature as 038. Integrations must still run
+  // before 035, which references integration_clients.
+  const queueAt34 = applied.get(34) === "034_task_queue_and_steer";
+  const pending = MIGRATIONS.flatMap((migration) => {
+    if (queueAt34 && migration.version === 38) return [];
+    const step =
+      queueAt34 && migration.version === 34
+        ? { ...migration, version: 38, name: "038_integration_clients" }
+        : migration;
+    return applied.has(step.version) ? [] : [step];
+  });
   if (pending.length === 0) {
     return { appliedCount: 0, backupPath: null };
   }
 
   let backupPath: string | null = null;
-  if (options?.dbPath && appliedVersions.length > 0) {
-    const currentVersion = Math.max(...appliedVersions);
+  if (options?.dbPath && applied.size > 0) {
+    const currentVersion = Math.max(...applied.keys());
     backupPath = createPreMigrationBackup(sqlite, options.dbPath, currentVersion);
   }
 

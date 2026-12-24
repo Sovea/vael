@@ -34,6 +34,8 @@ function task(id: string, time: number, patch: Partial<TaskDetail> = {}): TaskDe
     createdAt: time,
     updatedAt: time,
     botOrigin: origin,
+    queuePausedReason: null,
+    queuedMessages: [],
     decisions: [],
     runs: [],
     mounts: [],

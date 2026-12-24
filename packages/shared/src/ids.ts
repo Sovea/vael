@@ -41,7 +41,8 @@ export function createPrefixedId(
     | "rev"
     | "cns"
     | "cna"
-    | "pair",
+    | "pair"
+    | "qmsg",
 ): string {
   return `${prefix}_${longNano()}`;
 }

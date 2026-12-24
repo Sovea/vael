@@ -37,6 +37,48 @@ export type RunLivePhase =
   | "streaming"
   | "settled";
 
+export const ACTIVE_RECENT_STEPS_WINDOW = 2;
+export const ACTIVE_COMPRESS_THRESHOLD = 3;
+export const ACTIVE_VISIBLE_SEGMENTS_LIMIT = 4;
+export const SETTLED_AUTO_EXPAND_MAX_ENTRIES = 3;
+export const LEDGER_PAGE_SIZE = 20;
+
+export type LedgerStepEntry =
+  | { kind: "tool"; key: string; tool: RunToolCallRecord }
+  | { kind: "prose"; key: string; text: string }
+  | { kind: "thought"; key: string; text: string };
+
+export interface WorkGroupSegment {
+  kind: "work_group";
+  key: string;
+  settledTools: Extract<LedgerStepEntry, { kind: "tool" }>[];
+  entries: LedgerStepEntry[];
+  stepCount: number;
+  editedFileCount: number;
+  thoughtCount: number;
+  summaryLabel: string;
+}
+
+export interface ProseSegment {
+  kind: "prose";
+  key: string;
+  text: string;
+  isTrailing: boolean;
+}
+
+export type TurnTimelineSegment = WorkGroupSegment | ProseSegment;
+
+export interface SegmentedTurnTimeline {
+  segments: TurnTimelineSegment[];
+  allProcessEntries: LedgerStepEntry[];
+  finalText: string | null;
+}
+
+export interface LedgerWindowSlice<T> {
+  visible: T[];
+  hiddenCount: number;
+  nextPageCount: number;
+}
 export interface RunLiveSummary {
   phase: RunLivePhase;
   tone: "live" | "blocked" | "settled";
@@ -47,6 +89,7 @@ export interface RunLiveSummary {
   blockedReason: "permission" | "decision" | null;
   frontierLabel: string;
   receiptLabel: string;
+  isRedirected: boolean;
   stepCount: number;
   editedFileCount: number;
 }
@@ -140,14 +183,42 @@ export function extractToolFilePath(input: unknown): string | null {
   return pickString(input, FILE_PATH_KEYS);
 }
 
-function compactCommand(raw: string): string {
+function unwrapShellWrapper(raw: string): string {
+  const trimmed = raw.trim();
+  const match =
+    /^(?:\/usr\/bin\/env\s+)?(?:(?:\/[\w.-]+)*\/)?(?:ba|z|da|a)?sh\s+-[a-z]*c[a-z]*\s+([\s\S]+)$/i.exec(
+      trimmed,
+    );
+  if (!match?.[1]) return trimmed;
+  const inner = match[1].trim();
+  if (
+    inner.length >= 2 &&
+    ((inner.startsWith('"') && inner.endsWith('"')) ||
+      (inner.startsWith("'") && inner.endsWith("'")))
+  ) {
+    return inner
+      .slice(1, -1)
+      .replace(/\\(["'\\])/g, "$1")
+      .trim();
+  }
+  // Handle truncated wrapper payloads clipped before their closing quote.
+  if (inner.length >= 2 && (inner.startsWith('"') || inner.startsWith("'"))) {
+    return inner.slice(1).trim();
+  }
+  return inner;
+}
+
+export function compactCommand(raw: string): string {
+  const unwrapped = unwrapShellWrapper(raw);
   const firstLine =
-    raw
+    unwrapped
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .find((l) => l.length > 0) ?? raw.trim();
-  // Strip noisy leading `cd <dir> && ` prefixes so the real command is immediately readable.
-  const stripped = firstLine.replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/, "");
+      .find((l) => l.length > 0) ?? unwrapped.trim();
+  // Strip noisy leading `set -... &&` or `cd <dir> &&` prefixes so the real command stands out.
+  const stripped = firstLine
+    .replace(/^(?:set\s+-[a-z]+\s*(?:&&|;)\s*)+/i, "")
+    .replace(/^(?:cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*)+/, "");
   return stripped.length > 56 ? `${stripped.slice(0, 55)}…` : stripped;
 }
 
@@ -411,6 +482,7 @@ export function formatToolFrontierLine(tool: RunToolCallRecord): string {
 export function deriveRunLiveState(params: {
   run: Pick<RunRecord, "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds"> & {
     id?: string;
+    interruptedReason?: string | null;
   };
   blocks: readonly RunTranscriptBlock[];
   mountEventCount?: number;
@@ -552,8 +624,20 @@ export function deriveRunLiveState(params: {
     detailParts.push(`${thoughtCount} reasoning note${thoughtCount === 1 ? "" : "s"}`);
   }
 
+  const isRedirected = run.status === "cancelled" && run.interruptedReason === "steered";
+
   let receiptLabel: string;
-  if (durationText && detailParts.length > 0) {
+  if (isRedirected) {
+    if (durationText && detailParts.length > 0) {
+      receiptLabel = `Redirected after ${durationText} — ${detailParts.join(", ")}`;
+    } else if (detailParts.length > 0) {
+      receiptLabel = `Redirected — ${detailParts.join(", ")}`;
+    } else if (durationText) {
+      receiptLabel = `Redirected after ${durationText}`;
+    } else {
+      receiptLabel = "Redirected";
+    }
+  } else if (durationText && detailParts.length > 0) {
     receiptLabel =
       stepCount === 0 && thoughtCount > 0
         ? `Thought for ${durationText}`
@@ -576,7 +660,173 @@ export function deriveRunLiveState(params: {
     blockedReason,
     frontierLabel,
     receiptLabel,
+    isRedirected,
     stepCount,
     editedFileCount,
   };
+}
+
+function buildWorkGroupSummary(
+  stepCount: number,
+  editedFileCount: number,
+  thoughtCount: number,
+): string {
+  const parts: string[] = [];
+  if (stepCount > 0) {
+    parts.push(`${stepCount} step${stepCount === 1 ? "" : "s"}`);
+  }
+  if (editedFileCount > 0) {
+    parts.push(`${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`);
+  }
+  if (stepCount === 0 && thoughtCount > 0) {
+    parts.push(thoughtCount === 1 ? "Reasoning note" : `${thoughtCount} reasoning notes`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Activity";
+}
+
+/**
+ * Splits a turn's transcript blocks into chronological alternating work groups (tools + thoughts)
+ * and assistant prose milestones. Keeps intermediate narration decoupled from tool queues so
+ * prose never bounces between active/settled lanes or gets evicted by high-volume tool calls.
+ */
+export function segmentTurnBlocks(
+  blocks: readonly RunTranscriptBlock[],
+  activeToolCount: number,
+): SegmentedTurnTimeline {
+  const lastBlock = blocks[blocks.length - 1] ?? null;
+  const hasTrailingFinalText =
+    lastBlock?.kind === "text" && lastBlock.text.trim().length > 0 && activeToolCount === 0;
+
+  const segments: TurnTimelineSegment[] = [];
+  const allProcessEntries: LedgerStepEntry[] = [];
+
+  let workGroupIdx = 0;
+  let proseIdx = 0;
+  let pendingEntries: LedgerStepEntry[] = [];
+  let pendingSettledTools: Extract<LedgerStepEntry, { kind: "tool" }>[] = [];
+  let pendingStepCount = 0;
+  let pendingThoughtCount = 0;
+  let pendingEditedPaths = new Set<string>();
+  let pendingUntitledEdits = 0;
+
+  const flushWorkGroup = () => {
+    if (pendingEntries.length === 0) return;
+    const editedFileCount = pendingEditedPaths.size + pendingUntitledEdits;
+    segments.push({
+      kind: "work_group",
+      key: `wg-${workGroupIdx}`,
+      settledTools: pendingSettledTools,
+      entries: pendingEntries,
+      stepCount: pendingStepCount,
+      editedFileCount,
+      thoughtCount: pendingThoughtCount,
+      summaryLabel: buildWorkGroupSummary(pendingStepCount, editedFileCount, pendingThoughtCount),
+    });
+    workGroupIdx += 1;
+    pendingEntries = [];
+    pendingSettledTools = [];
+    pendingStepCount = 0;
+    pendingThoughtCount = 0;
+    pendingEditedPaths = new Set<string>();
+    pendingUntitledEdits = 0;
+  };
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i];
+    if (!b) continue;
+    const isFinalTrailing = hasTrailingFinalText && i === blocks.length - 1;
+
+    if (b.kind === "text") {
+      if (b.text.trim().length === 0) continue;
+      flushWorkGroup();
+      segments.push({
+        kind: "prose",
+        key: `prose-${proseIdx}`,
+        text: b.text,
+        isTrailing: isFinalTrailing,
+      });
+      proseIdx += 1;
+      if (!isFinalTrailing) {
+        allProcessEntries.push({ kind: "prose", key: `txt-${i}`, text: b.text });
+      }
+      continue;
+    }
+
+    if (b.kind === "tool") {
+      const entry: Extract<LedgerStepEntry, { kind: "tool" }> = {
+        kind: "tool",
+        key: `tool-${b.tool.id}`,
+        tool: b.tool,
+      };
+      pendingEntries.push(entry);
+      allProcessEntries.push(entry);
+      if (b.tool.status !== "running") {
+        pendingSettledTools.push(entry);
+        pendingStepCount += 1;
+        const desc = describeToolActivity(b.tool);
+        if (desc.isMutating && b.tool.status !== "failed") {
+          if (desc.filePath) pendingEditedPaths.add(desc.filePath);
+          else pendingUntitledEdits += 1;
+        }
+      }
+      continue;
+    }
+
+    if (b.kind === "thought" && b.text.trim().length > 0) {
+      const entry: LedgerStepEntry = { kind: "thought", key: `th-${i}`, text: b.text };
+      pendingEntries.push(entry);
+      allProcessEntries.push(entry);
+      pendingThoughtCount += 1;
+    }
+  }
+
+  flushWorkGroup();
+
+  return {
+    segments,
+    allProcessEntries,
+    finalText: hasTrailingFinalText && lastBlock?.kind === "text" ? lastBlock.text : null,
+  };
+}
+
+/**
+ * Slices the tail of a potentially large ledger list so expanding a 150-step turn stays bounded
+ * and progressive (showing the most recent `visibleLimit` entries first).
+ */
+export function computeLedgerWindow<T>(
+  items: readonly T[],
+  visibleLimit: number,
+  pageSize = LEDGER_PAGE_SIZE,
+): LedgerWindowSlice<T> {
+  if (items.length <= visibleLimit) {
+    return {
+      visible: [...items],
+      hiddenCount: 0,
+      nextPageCount: 0,
+    };
+  }
+  const safeLimit = Math.max(1, visibleLimit);
+  const hiddenCount = items.length - safeLimit;
+  return {
+    visible: items.slice(hiddenCount),
+    hiddenCount,
+    nextPageCount: Math.min(pageSize, hiddenCount),
+  };
+}
+
+/**
+ * Decides whether a settled turn's Work Receipt should default to expanded when the user has not
+ * explicitly toggled it. Keeps large abnormal/no-reply turns collapsed so they never flood the view.
+ */
+export function shouldAutoExpandSettledReceipt(params: {
+  finalText: string | null;
+  processEntryCount: number;
+  mountEventCount: number;
+  inheritedExpandIntent?: boolean;
+}): boolean {
+  if (params.inheritedExpandIntent) return true;
+  const totalCount = params.processEntryCount + params.mountEventCount;
+  if (totalCount === 0) return false;
+  if (params.finalText !== null) return false;
+  return totalCount <= SETTLED_AUTO_EXPAND_MAX_ENTRIES;
 }

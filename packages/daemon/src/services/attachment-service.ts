@@ -49,6 +49,22 @@ export class AttachmentService extends ControlPlaneService {
     };
   }
 
+  getAttachmentsByIds(ids: readonly string[]): AttachmentRecord[] {
+    if (ids.length === 0) return [];
+    const rows = this.ctx.db
+      .select()
+      .from(attachments)
+      .where(inArray(attachments.id, [...ids]))
+      .all();
+    const byId = new Map(rows.map((r) => [r.id, this.mapAttachmentRow(r)]));
+    const ordered: AttachmentRecord[] = [];
+    for (const id of ids) {
+      const record = byId.get(id);
+      if (record) ordered.push(record);
+    }
+    return ordered;
+  }
+
   getAttachmentsByRunIds(runIds: readonly string[]): Map<string, AttachmentRecord[]> {
     const map = new Map<string, AttachmentRecord[]>();
     if (runIds.length === 0) return map;

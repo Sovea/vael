@@ -21,6 +21,7 @@ import {
   CreateTaskInputSchema,
   CreateTerminalInputSchema,
   DeleteTaskInputSchema,
+  EnqueueMessageInputSchema,
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   HUB_CAPABILITIES,
@@ -63,8 +64,10 @@ import {
   StartAgentAuthInputSchema,
   StartReviewInputSchema,
   StartRunInputSchema,
+  SteerTaskInputSchema,
   TaskStatusSchema,
   UpdateNodeInputSchema,
+  UpdateQueuedMessageInputSchema,
   UpdateRepoInputSchema,
   type UpdateStrategy,
   UpdateTaskInputSchema,
@@ -906,6 +909,54 @@ export class VaelServer {
       const body = StartRunInputSchema.parse(await c.req.json());
       const run = await this.controlPlane.startRun(c.req.param("id"), body);
       return c.json({ run }, 201);
+    });
+
+    app.post("/api/tasks/:id/queue", async (c) => {
+      const body = EnqueueMessageInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.enqueueMessage(c.req.param("id"), body);
+      return c.json(result, 201);
+    });
+
+    app.patch("/api/tasks/:id/queue/:itemId", async (c) => {
+      const body = UpdateQueuedMessageInputSchema.parse(await c.req.json());
+      const task = await this.controlPlane.updateQueuedMessage(
+        c.req.param("id"),
+        c.req.param("itemId"),
+        body,
+      );
+      return c.json({ task });
+    });
+
+    app.delete("/api/tasks/:id/queue/:itemId", async (c) => {
+      const task = await this.controlPlane.deleteQueuedMessage(
+        c.req.param("id"),
+        c.req.param("itemId"),
+      );
+      return c.json({ task });
+    });
+
+    app.delete("/api/tasks/:id/queue", async (c) => {
+      const task = await this.controlPlane.clearQueuedMessages(c.req.param("id"));
+      return c.json({ task });
+    });
+
+    app.post("/api/tasks/:id/queue/:itemId/steer", async (c) => {
+      const result = await this.controlPlane.steerFromQueuedMessage(
+        c.req.param("id"),
+        c.req.param("itemId"),
+      );
+      return c.json(result, 201);
+    });
+
+    app.post("/api/tasks/:id/queue/resume", async (c) => {
+      const result = await this.controlPlane.resumeQueuedMessages(c.req.param("id"));
+      return c.json(result);
+    });
+
+    app.post("/api/tasks/:id/steer", async (c) => {
+      const body = SteerTaskInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.steerTask(c.req.param("id"), body);
+      return c.json(result, 201);
     });
 
     app.post("/api/tasks/:id/reviews", async (c) => {

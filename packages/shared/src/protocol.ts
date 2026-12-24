@@ -297,6 +297,49 @@ export const StartRunInputSchema = z
   );
 export type StartRunInput = z.infer<typeof StartRunInputSchema>;
 
+export const EnqueueMessageInputSchema = z
+  .object({
+    prompt: z.string().default(""),
+    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    profileId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    cwdScope: z.string().min(1).default("."),
+    nodeId: z.string().optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    readOnly: z.boolean().optional(),
+    providerOptions: z.record(z.string(), z.string()).default({}),
+  })
+  .refine(
+    (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
+    "Prompt or at least one attachment is required",
+  );
+export type EnqueueMessageInput = z.infer<typeof EnqueueMessageInputSchema>;
+
+export const UpdateQueuedMessageInputSchema = z
+  .object({
+    prompt: z.string().optional(),
+    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    profileId: z.string().min(1).nullable().optional(),
+    agentId: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    cwdScope: z.string().min(1).optional(),
+    permissionMode: PermissionModeSchema.optional(),
+    readOnly: z.boolean().optional(),
+    providerOptions: z.record(z.string(), z.string()).optional(),
+  })
+  .refine(
+    (v) =>
+      v.prompt === undefined ||
+      v.prompt.trim().length > 0 ||
+      (v.attachmentIds !== undefined && v.attachmentIds.length > 0),
+    "Prompt or at least one attachment is required",
+  );
+export type UpdateQueuedMessageInput = z.infer<typeof UpdateQueuedMessageInputSchema>;
+
+export const SteerTaskInputSchema = EnqueueMessageInputSchema;
+export type SteerTaskInput = z.infer<typeof SteerTaskInputSchema>;
+
 export const StartReviewInputSchema = z.object({
   mountSlug: z.string().min(1),
 });

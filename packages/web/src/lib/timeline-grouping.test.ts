@@ -7,6 +7,7 @@ function makeRun(patch: Partial<RunRecord> & { id: string; createdAt: number }):
     taskId: "tsk_1",
     parentRunId: null,
     retriedFromRunId: null,
+    steeredFromRunId: null,
     supersededByRewindId: null,
     profileId: null,
     nodeId: "node_local",

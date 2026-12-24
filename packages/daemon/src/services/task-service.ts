@@ -21,6 +21,7 @@ import type {
   PortLease,
   ProcessGroupRecord,
   PublishArtifactInput,
+  QueuePausedReason,
   ReadTaskFileInput,
   ReopenTaskRestoredMount,
   ReopenTaskSkippedMount,
@@ -57,6 +58,7 @@ import {
   reviews,
   runCheckpoints,
   runs,
+  taskQueuedMessages,
   taskRepos,
   taskRewinds,
   tasks,
@@ -388,6 +390,7 @@ export class TaskService extends ControlPlaneService {
         this.services.runs.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
       );
 
+      const queuedMessages = this.services.runs.listQueuedMessages(taskId);
       return {
         ...this.mapTaskRow(row),
         mounts,
@@ -398,6 +401,7 @@ export class TaskService extends ControlPlaneService {
         rewinds: [],
         reviews: [],
         counsels: [],
+        queuedMessages,
         totalRuns,
         hasMoreRuns: totalRuns > summaryRuns.length,
       };
@@ -431,6 +435,7 @@ export class TaskService extends ControlPlaneService {
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
       counsels: this.services.counsel.listCounsels(taskId),
+      queuedMessages: this.services.runs.listQueuedMessages(taskId),
       totalRuns,
       hasMoreRuns,
       ...(runIndex ? { runIndex } : {}),
@@ -1595,7 +1600,12 @@ export class TaskService extends ControlPlaneService {
             this.services.runs.releaseRunResources(liveRun);
           }
         });
-        this.ctx.transitionTaskInTx(taskId, input.mode, { closedAt: now, updatedAt: now });
+        this.ctx.transitionTaskInTx(taskId, input.mode, {
+          closedAt: now,
+          updatedAt: now,
+          queuePausedReason: null,
+        });
+        this.ctx.db.delete(taskQueuedMessages).where(eq(taskQueuedMessages.taskId, taskId)).run();
 
         // Re-read inside the transaction: runs may have settled during the awaits above.
         for (const liveRun of liveRuns) {
@@ -2213,6 +2223,7 @@ export class TaskService extends ControlPlaneService {
       preferredNodeId: row.preferredNodeId,
       defaultAgentId: row.defaultAgentId,
       defaultModel: row.defaultModel,
+      queuePausedReason: (row.queuePausedReason as QueuePausedReason | null) ?? null,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       closedAt: row.closedAt,

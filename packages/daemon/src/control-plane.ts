@@ -25,6 +25,7 @@ import type {
   DecisionRecord,
   DelegationPolicy,
   DeleteTaskInput,
+  EnqueueMessageInput,
   ExchangeHubPairingCodeInput,
   ExchangeHubPairingCodeResult,
   GlobalSettings,
@@ -63,6 +64,7 @@ import type {
   PushSubscribeInput,
   PushSubscriptionSummary,
   PushTestResult,
+  QueuedMessageRecord,
   ReadTaskFileInput,
   RegisterRepoInput,
   RelayAuthCallbackInput,
@@ -88,6 +90,7 @@ import type {
   StartAgentAuthInput,
   StartReviewInput,
   StartRunInput,
+  SteerTaskInput,
   TaskDetail,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -96,6 +99,7 @@ import type {
   TerminalSessionRecord,
   UndoRewindPreview,
   UpdateNodeInput,
+  UpdateQueuedMessageInput,
   UpdateRepoInput,
   UpdateTaskInput,
   UpsertAgentProfileInput,
@@ -1007,6 +1011,55 @@ export class VaelControlPlane {
 
   retryRun(runId: string): Promise<RunRecord> {
     return this.services.runs.retryRun(runId);
+  }
+
+  listQueuedMessages(taskId: string): QueuedMessageRecord[] {
+    return this.services.runs.listQueuedMessages(taskId);
+  }
+
+  enqueueMessage(
+    taskId: string,
+    input: EnqueueMessageInput,
+  ): Promise<{
+    queuedMessage: QueuedMessageRecord | null;
+    run: RunRecord | null;
+    task: TaskDetail;
+  }> {
+    return this.services.runs.enqueueMessage(taskId, input);
+  }
+
+  updateQueuedMessage(
+    taskId: string,
+    itemId: string,
+    input: UpdateQueuedMessageInput,
+  ): Promise<TaskDetail> {
+    return this.services.runs.updateQueuedMessage(taskId, itemId, input);
+  }
+
+  deleteQueuedMessage(taskId: string, itemId: string): Promise<TaskDetail> {
+    return this.services.runs.deleteQueuedMessage(taskId, itemId);
+  }
+
+  clearQueuedMessages(taskId: string): Promise<TaskDetail> {
+    return this.services.runs.clearQueuedMessages(taskId);
+  }
+
+  resumeQueuedMessages(taskId: string): Promise<{ run: RunRecord | null; task: TaskDetail }> {
+    return this.services.runs.resumeQueuedMessages(taskId);
+  }
+
+  steerFromQueuedMessage(
+    taskId: string,
+    itemId: string,
+  ): Promise<{ run: RunRecord; redirectedRunId: string | null; task: TaskDetail }> {
+    return this.services.runs.steerFromQueuedMessage(taskId, itemId);
+  }
+
+  steerTask(
+    taskId: string,
+    input: SteerTaskInput,
+  ): Promise<{ run: RunRecord; redirectedRunId: string | null }> {
+    return this.services.runs.steerTask(taskId, input);
   }
 
   getRunRewindPreview(runId: string): Promise<RunRewindPreview> {

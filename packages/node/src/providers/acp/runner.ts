@@ -277,6 +277,10 @@ interface RunPermissionState {
 
 interface ActiveAcpProcess extends RunPermissionState {
   dispose: () => Promise<void>;
+  /** Sends a cooperative ACP `session/cancel` notification once a session is open. */
+  requestCancel?: () => Promise<void>;
+  /** Resolves once the in-flight `session/prompt` completes or exits. */
+  promptDone?: Promise<void>;
 }
 
 interface ActiveAuthFlow {
@@ -391,37 +395,51 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
       const opened = await this.openOrResumeSession(acp.connection, ctx, sessionParams, updates);
       const { sessionId, sessionRes } = opened;
-
-      // A display default inferred from the first choice is not a session acknowledgement.
-      const initialCaps = extractSessionCapabilities(sessionRes, { inferDefaults: false });
-      const configOptions = await this.applySessionConfigOptions(
-        acp.connection,
-        sessionId,
-        ctx,
-        initialCaps.configOptions,
-      );
-
-      await emit({
-        kind: "started",
-        providerSessionId: sessionId,
-        ...(ctx.request.botReplyPhases && {
-          replyMode: acp.clientCapabilities._meta ? ("phased" as const) : ("unphased" as const),
-        }),
-        acpProtocolVersion: acp.capabilities.effectiveProtocolVersion,
-        pgid: acp.pgid,
-        configOptions: configOptions.length > 0 ? configOptions : undefined,
-        sessionContinuity: opened.continuity,
-        ...(opened.fallbackReason ? { sessionFallbackReason: opened.fallbackReason } : {}),
+      let resolvePromptDone = () => {};
+      const promptDone = new Promise<void>((resolve) => {
+        resolvePromptDone = resolve;
       });
+      const activeEntry = this.activeRuns.get(ctx.request.runId);
+      if (activeEntry) {
+        activeEntry.requestCancel = () =>
+          acp.connection.agent.notify("session/cancel", { sessionId });
+        activeEntry.promptDone = promptDone;
+      }
 
-      await this.submitPrompt(
-        acp.connection,
-        sessionId,
-        ctx,
-        opened.continuity,
-        sessionParams.systemPrompt ? undefined : instructions,
-        emit,
-      );
+      try {
+        // A display default inferred from the first choice is not a session acknowledgement.
+        const initialCaps = extractSessionCapabilities(sessionRes, { inferDefaults: false });
+        const configOptions = await this.applySessionConfigOptions(
+          acp.connection,
+          sessionId,
+          ctx,
+          initialCaps.configOptions,
+        );
+
+        await emit({
+          kind: "started",
+          providerSessionId: sessionId,
+          ...(ctx.request.botReplyPhases && {
+            replyMode: acp.clientCapabilities._meta ? ("phased" as const) : ("unphased" as const),
+          }),
+          acpProtocolVersion: acp.capabilities.effectiveProtocolVersion,
+          pgid: acp.pgid,
+          configOptions: configOptions.length > 0 ? configOptions : undefined,
+          sessionContinuity: opened.continuity,
+          ...(opened.fallbackReason ? { sessionFallbackReason: opened.fallbackReason } : {}),
+        });
+
+        await this.submitPrompt(
+          acp.connection,
+          sessionId,
+          ctx,
+          opened.continuity,
+          sessionParams.systemPrompt ? undefined : instructions,
+          emit,
+        );
+      } finally {
+        resolvePromptDone();
+      }
     } catch (err) {
       if (!runtime.proc) {
         throw err;
@@ -1452,6 +1470,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
     active.pendingPermissions.clear();
     this.activeRuns.delete(runId);
+
+    // Give cooperative ACP agents a short grace window to checkpoint their session via
+    // `session/cancel` before tearing down the process.
+    if (active.requestCancel) {
+      await active.requestCancel().catch(() => {});
+      if (active.promptDone) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          active.promptDone.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_200);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+    }
+
     await active.dispose();
   }
 }
