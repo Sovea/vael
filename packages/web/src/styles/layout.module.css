@@ -1040,6 +1040,15 @@
   box-shadow: var(--shadow-card);
   color: var(--text-primary);
 }
+.reviewLink {
+  color: var(--accent-interactive);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.reviewLink > span {
+  color: var(--accent-interactive);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-variant-numeric: tabular-nums;
+}
 .backToBot {
   padding: 6px 16px;
   border-bottom: 1px solid var(--border-hairline);

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   FolderGit2,
   FolderPlus,
+  Link2,
   ListFilter,
   MessagesSquare,
   PanelLeft,
@@ -184,6 +185,7 @@ export function App() {
   const botInbox = useVaelStore((s) => s.botInbox);
   const openBotInbox = useVaelStore((s) => s.openBotInbox);
   const hasBotConnections = useVaelStore((s) => s.hasBotConnections);
+  const requests = useVaelStore((s) => s.botConnectionRequests);
   const inInbox = useVaelStore(
     (s) => s.nav === "settings" && s.settingsTab === "bots" && !!s.botInbox,
   );
@@ -416,7 +418,7 @@ export function App() {
     [tasks],
   );
 
-  const hasSidebarAlert = allNeedsDecisionTasks.length > 0 || botPending > 0;
+  const hasSidebarAlert = allNeedsDecisionTasks.length > 0 || botPending > 0 || requests.length > 0;
 
   // Scope counts across open (non-archived) tasks for the filter popover
   const openTasksAll = useMemo(
@@ -1719,6 +1721,23 @@ export function App() {
                 {botPending > 0 && (
                   <span title={`${botPending} pending requests`}>{botPending}</span>
                 )}
+              </button>
+            )}
+
+            {requests.length > 0 && (
+              <button
+                type="button"
+                className={`${layout.botLink} ${layout.reviewLink}`}
+                onClick={() => {
+                  openSettings("bots", {
+                    botReviewTarget: requests.length === 1 ? requests[0] : "all",
+                  });
+                  setMobileDrawerOpen(false);
+                }}
+              >
+                <Link2 size={16} />
+                Connection requests
+                <span>{requests.length}</span>
               </button>
             )}
 

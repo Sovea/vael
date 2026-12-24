@@ -2,6 +2,7 @@ import type { BotConnection } from "@vael/shared";
 import {
   ChevronDown,
   ChevronRight,
+  Clock3,
   Ellipsis,
   MessagesSquare,
   Plus,
@@ -10,31 +11,37 @@ import {
   UserRound,
   Users,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { type BotConversation, channelName, chatKey } from "../../lib/bot-conversations.js";
 import { groupGuidance } from "../../lib/bots.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bot-workspace.module.css";
 import common from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
-import { BotModal, ChatStatus, type PairedChat, statusLabel } from "./BotElements.js";
+import { BotModal, ChatStatus, type PairedChat, statusLabel, useTimeLeft } from "./BotElements.js";
 import type { Overlay } from "./BotManagement.js";
 import { BotSignal } from "./BotSignal.js";
 
 export type ManageConnection = (
   id: string,
-  options?: { pair?: boolean; overlay?: Overlay },
+  options?: { pair?: boolean; requestId?: string; overlay?: Overlay },
 ) => void;
 
 function ConnectionBadge({ bot }: { bot: BotConnection }) {
+  const remaining = useTimeLeft(bot.pending?.expiresAt);
   const needsLead =
     bot.status === "online" && bot.owner && !bot.policy.profileId && bot.defaultLeadAgentId === "";
+  if (bot.pending)
+    return (
+      <small className={common.status} data-status="pending">
+        <Clock3 size={13} />
+        {remaining ? `${remaining} left` : "Expired"}
+      </small>
+    );
+  const missed = bot.status === "online" && bot.pairingDelivery?.status === "failed";
   return (
-    <small
-      data-status={bot.pending || needsLead ? "pending" : bot.status}
-      className={common.status}
-    >
-      {bot.pending ? "Review request" : needsLead ? "Needs provider" : statusLabel[bot.status]}
+    <small data-status={missed || needsLead ? "pending" : bot.status} className={common.status}>
+      {needsLead ? "Needs provider" : missed ? "Notice failed" : statusLabel[bot.status]}
     </small>
   );
 }
@@ -61,25 +68,31 @@ function ChannelBot({
   };
   const options = (chat: PairedChat) =>
     manage(bot.id, { overlay: { menu: "chat", chatId: chat.id } });
+  const canExpand = bot.chats.length > 0 || !bot.pending;
+  const open = () => manage(bot.id, { pair: !!bot.pending, requestId: bot.pending?.requestId });
   return (
     <div className={styles.connection}>
       <div className={styles.botHead}>
         <button
           type="button"
           className={styles.expand}
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+          aria-expanded={canExpand ? expanded : undefined}
+          onClick={canExpand ? () => setExpanded(!expanded) : open}
         >
-          {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          {canExpand && (expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />)}
           <span className={styles.mark}>
             <MessagesSquare size={19} />
           </span>
           <span>
             <strong>{bot.label}</strong>
             <small>
-              {bot.owner
-                ? `${bot.chats.length} paired ${bot.chats.length === 1 ? "chat" : "chats"}`
-                : "Waiting for pairing"}
+              {bot.pending
+                ? bot.pending.chat.kind === "group"
+                  ? `${bot.pending.owner.name} · ${bot.pending.chat.name}`
+                  : `${bot.pending.owner.name} · Direct chat`
+                : bot.owner
+                  ? `${bot.chats.length} paired ${bot.chats.length === 1 ? "chat" : "chats"}`
+                  : "Waiting for pairing"}
             </small>
           </span>
         </button>
@@ -96,15 +109,23 @@ function ChannelBot({
           )}
           <button
             type="button"
-            className={ui.btn}
-            onClick={() => manage(bot.id, { pair: !!bot.pending })}
+            className={bot.pending ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+            onClick={open}
           >
-            <Settings2 size={14} />
-            {bot.owner ? "Manage" : "Continue setup"}
+            {bot.pending ? (
+              <>
+                Review request <ChevronRight size={14} />
+              </>
+            ) : (
+              <>
+                <Settings2 size={14} />
+                {bot.owner ? "Manage" : "Continue setup"}
+              </>
+            )}
           </button>
         </div>
       </div>
-      {expanded && (
+      {canExpand && expanded && (
         <div className={styles.tree}>
           {bot.chats.map((chat) => (
             <div key={chat.id} className={styles.branch}>
@@ -126,7 +147,7 @@ function ChannelBot({
               </button>
             </div>
           ))}
-          {bot.owner && bot.status !== "paused" && (
+          {bot.owner && !bot.pending && bot.status !== "paused" && (
             <div className={styles.branch}>
               <button
                 type="button"
@@ -134,11 +155,11 @@ function ChannelBot({
                 onClick={() => manage(bot.id, { pair: true })}
               >
                 <Plus size={15} />
-                {bot.pending ? "Review pairing request" : "Pair chat"}
+                Pair chat
               </button>
             </div>
           )}
-          {!bot.owner && (
+          {!bot.owner && !bot.pending && (
             <div className={styles.branch}>
               <button type="button" className={common.link} onClick={() => manage(bot.id)}>
                 Finish pairing
@@ -182,6 +203,10 @@ export function BotChannels({
   manage: ManageConnection;
 }) {
   const [folded, setFolded] = useState<string[]>([]);
+  const reviewAll = useVaelStore((s) => s.botReviewTarget === "all");
+  useEffect(() => {
+    if (reviewAll) setFolded([]);
+  }, [reviewAll]);
   const topics = new Map<string, string>();
   for (const chat of chats) {
     const latest = chat.topics[0];
@@ -190,7 +215,9 @@ export function BotChannels({
   return (
     <>
       {supportedChannels.map((channel) => {
-        const items = bots.filter((b) => b.channel === channel);
+        const items = bots
+          .filter((b) => b.channel === channel)
+          .sort((a, b) => (a.pending?.expiresAt ?? Infinity) - (b.pending?.expiresAt ?? Infinity));
         const count = items.reduce((n, b) => n + b.chats.length, 0);
         const closed = !!items.length && folded.includes(channel);
         return (

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   type BotChatHealth,
   type BotConnection,
+  type BotPairingDelivery,
+  type BotPairingNotice,
   type BotWorkerConfig,
   type BotWorkerEvent,
   VaelError,
@@ -16,6 +18,9 @@ export class BotRuntime {
   status: BotConnection["status"] = "connecting";
   issue?: string;
   cardStatus?: BotConnection["cardStatus"];
+  pairingDelivery?: BotPairingDelivery;
+  private onReady?: BotPairingNotice;
+  private deliveryDeadline?: NodeJS.Timeout;
   private process?: BotProcess;
   private failures = 0;
   private restart?: NodeJS.Timeout;
@@ -31,9 +36,17 @@ export class BotRuntime {
     private readonly chatHealth: (chatId: string, health: BotChatHealth) => void,
   ) {}
 
-  sync() {
+  sync(activating = false) {
     try {
       const config = this.configure();
+      // Pairing-only Stream readiness is not gateway readiness. Additional chats on
+      // a running gateway are instead authorized synchronously by configure.
+      if (activating) this.status = "connecting";
+      if (
+        this.pairingDelivery?.stage === "approved" &&
+        !config.active?.chats.some((chat) => chat.id === this.pairingDelivery?.chatId)
+      )
+        this.clearDelivery();
       const pending = this.pending;
       if (pending && !config.active?.chats.some((chat) => chat.id === pending.chatId))
         pending.finish(false);
@@ -48,6 +61,14 @@ export class BotRuntime {
               if (this.status === "online") this.bind(message);
             } else if (message.type === "cardStatus") {
               this.cardStatus = message.status;
+            } else if (message.type === "pairingNotice") {
+              const current = this.pairingDelivery;
+              if (
+                current?.status === "sending" &&
+                current.requestId === message.requestId &&
+                current.stage === message.stage
+              )
+                this.settleDelivery(message.ok);
             } else if (message.type === "chatHealth") {
               // The worker can replay persisted health before its stream is online.
               this.chatHealth(message.chatId, message.health);
@@ -58,7 +79,10 @@ export class BotRuntime {
             } else if (message.type === "status") {
               this.status = message.status;
               this.issue = message.issue;
-              if (message.status === "online") this.failures = 0;
+              if (message.status === "online") {
+                this.failures = 0;
+                if (this.onReady) this.notify(this.onReady);
+              }
               if (message.status === "error") this.stop();
             }
           },
@@ -94,10 +118,46 @@ export class BotRuntime {
   stop() {
     clearTimeout(this.restart);
     this.pending?.finish(false);
+    this.settleDelivery(false);
     const child = this.process;
     this.process = undefined;
     this.cardStatus = undefined;
     child?.stop();
+  }
+
+  clearDelivery() {
+    clearTimeout(this.deliveryDeadline);
+    this.onReady = undefined;
+    this.pairingDelivery = undefined;
+  }
+
+  private settleDelivery(ok: boolean) {
+    const current = this.pairingDelivery;
+    if (current?.status !== "sending" && current?.status !== "waiting") return;
+    this.clearDelivery();
+    this.pairingDelivery = { ...current, status: ok ? "sent" : "failed" };
+  }
+
+  /** Feedback never occupies the admin test slot, delays a decision, or retries a post. */
+  notify(notice: BotPairingNotice) {
+    this.clearDelivery();
+    const { requestId, stage, chatId } = notice;
+    const waiting = stage === "approved" && this.status !== "online";
+    this.pairingDelivery = { requestId, stage, chatId, status: waiting ? "waiting" : "sending" };
+    if (!this.process) return this.settleDelivery(false);
+    if (waiting) {
+      this.onReady = notice;
+      return;
+    }
+    this.deliveryDeadline = setTimeout(
+      () => this.settleDelivery(false),
+      stage === "approved" ? 60_000 : 30_000,
+    ).unref();
+    try {
+      this.process.send(notice);
+    } catch {
+      this.settleDelivery(false);
+    }
   }
 
   request(type: ChatRequest, chatId: string) {

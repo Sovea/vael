@@ -2,6 +2,7 @@ import type { BotAction, BotConnect, BotConnection, BotList } from "@vael/shared
 import { useEffect, useRef, useState } from "react";
 import { ApiError, vaelApi } from "../../api/client.js";
 import { replaceConnection } from "../../lib/bots.js";
+import { useVaelStore } from "../../store/vael-store.js";
 
 function requestError(error: unknown) {
   if (error instanceof ApiError) return error.message;
@@ -30,7 +31,15 @@ export function useBots() {
       try {
         const data = await vaelApi.listBots(controller.signal);
         if (controller.signal.aborted) return;
-        if (data.connections.some((bot) => !bot.owner || bot.status === "connecting")) delay = 1800;
+        if (
+          data.connections.some(
+            (bot) =>
+              !bot.owner ||
+              bot.status === "connecting" ||
+              bot.pairingDelivery?.status === "sending",
+          )
+        )
+          delay = 1800;
         setList(data);
         setLoadError(undefined);
       } catch (error) {
@@ -53,8 +62,12 @@ export function useBots() {
     }
     refresh.current = restart;
     void read();
+    const unsubscribe = useVaelStore.subscribe((state, previous) => {
+      if (state.botConnectionRequests !== previous.botConnectionRequests) restart();
+    });
     document.addEventListener("visibilitychange", restart);
     return () => {
+      unsubscribe();
       stop();
       document.removeEventListener("visibilitychange", restart);
     };

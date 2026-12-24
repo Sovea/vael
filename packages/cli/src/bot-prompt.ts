@@ -120,6 +120,7 @@ function pendingRequest(bot: BotConnection) {
   if (!bot.pending) return;
   const { chat, owner, requestId } = bot.pending;
   console.log(`\nRequest  ${field(requestId)}`);
+  console.log(`Expires  ${new Date(bot.pending.expiresAt).toLocaleString()}`);
   console.log(
     `Owner    ${field(owner.name)}  (employee ${field(owner.sender)}, organization ${field(owner.tenant)})`,
   );
@@ -134,6 +135,18 @@ function pendingRequest(bot: BotConnection) {
 export function showConnection(bot: BotConnection) {
   heading(bot);
   if (bot.issue) console.log(field(bot.issue));
+  const delivery = bot.pairingDelivery;
+  if (delivery?.status === "failed") {
+    const message =
+      delivery.stage === "approved"
+        ? "ready message"
+        : delivery.stage === "pending" || delivery.stage === "reminder"
+          ? "request receipt"
+          : "decision notice";
+    console.log(`DingTalk did not confirm the ${message} for ${field(delivery.chatId)}.`);
+  } else if (delivery?.status === "waiting") {
+    console.log("Access approved. Waiting for the gateway before notifying the chat.");
+  }
   if (bot.status === "error")
     console.log(
       `Retry with '${cli} retry ${bot.id}' or replace the app secret with '${cli} credentials ${bot.id}'.`,

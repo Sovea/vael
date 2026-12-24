@@ -193,6 +193,12 @@ it("shows stable tenant, employee and chat IDs even for untrusted screen names",
   showConnection({
     ...draft,
     pairing: undefined,
+    pairingDelivery: {
+      requestId: "request-1",
+      stage: "pending",
+      status: "failed",
+      chatId: "group:abc=",
+    },
     pending: {
       owner: { name: "Staff\n\u001b[2K", tenant: "org-id", sender: "employee-id" },
       chat: { name: "Group", kind: "group", id: "group:abc=" },
@@ -201,6 +207,8 @@ it("shows stable tenant, employee and chat IDs even for untrusted screen names",
     },
   });
   const output = log.mock.calls.flat().join("\n");
+  expect(output).toContain("Expires");
+  expect(output).toContain("DingTalk did not confirm the request receipt");
   expect(output).toContain("org-id");
   expect(output).toContain("employee-id");
   expect(output).toContain("group:abc=");

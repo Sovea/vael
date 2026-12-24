@@ -2066,6 +2066,7 @@ export class VaelServer {
         });
         return {
           ...hello,
+          botConnectionRequests: this.controlPlane.bots.connectionRequests(),
           serverVersion: this.updateService.appVersion,
           webBuildHash: this.updateService.currentWebBuildHash,
           hubCapabilities: [...HUB_CAPABILITIES],

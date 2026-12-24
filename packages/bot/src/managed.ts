@@ -1,10 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  type BotPairingNotice,
   type BotWorkerConfig,
   type BotWorkerEvent,
   type BotWorkerInput,
   BRAND,
 } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 import { HubError, type Integration, type ManagedChannel } from "./channel.js";
 import { DingTalkChannel } from "./dingtalk/channel.js";
 import { Gateway } from "./gateway.js";
@@ -12,6 +14,8 @@ import { connectHub } from "./integration.js";
 
 type Active = NonNullable<BotWorkerConfig["active"]>;
 type Status = Extract<BotWorkerEvent, { type: "status" }>;
+const provisional = (stage: BotPairingNotice["stage"]) =>
+  stage === "pending" || stage === "reminder";
 
 /** One worker owns one Stream, one grant and one gateway checkpoint. */
 export class ManagedBot {
@@ -22,11 +26,17 @@ export class ManagedBot {
   private gateway?: Gateway;
   private running = false;
   private streamOnline = false;
+  private readonly noticeLock = new KeyedAsyncLock();
+  private readonly stages = new Map<string, BotPairingNotice["stage"]>();
 
   constructor(private readonly emit: (event: BotWorkerEvent) => void) {}
 
   receive(input: Exclude<BotWorkerInput, { type: "register" }>) {
     if (this.controller.signal.aborted) return;
+    if (input.type === "pairingNotice") {
+      void this.notify(input);
+      return;
+    }
     if (input.type === "test" || input.type === "checkChat") {
       void this.check(input.type, input.requestId, input.chatId);
       return;
@@ -36,6 +46,44 @@ export class ManagedBot {
     } catch {
       this.fail("Invalid bot configuration. Check the connection and retry.");
     }
+  }
+
+  private async notify(notice: BotPairingNotice) {
+    const { requestId, stage, chatId, owner } = notice;
+    const previous = this.stages.get(requestId);
+    if (previous && (previous === stage || stage === "pending" || !provisional(previous))) return;
+    this.stages.set(requestId, stage);
+    if (this.stages.size > 64) this.stages.delete(this.stages.keys().next().value ?? "");
+
+    // Receipt traffic must not hold up Stream ACKs, gateway activation or other requests.
+    // A terminal notice waits for an in-flight receipt but supersedes any queued reminder.
+    let ok = false;
+    try {
+      ok = await this.noticeLock.withLock(requestId, async () => {
+        const latest = this.stages.get(requestId);
+        if (!latest || (provisional(stage) && !provisional(latest))) return false;
+        if (this.controller.signal.aborted || !this.channel) return false;
+        const chat = this.config?.active?.chats.find((item) => item.id === chatId);
+        if (stage === "approved") {
+          const address = { tenant: owner.tenant, sender: owner.sender, conversation: chatId };
+          if (!chat || !this.gateway || !this.streamOnline || !this.channel.allows(address))
+            return false;
+          const text =
+            chat.kind === "group"
+              ? `Connected to ${BRAND.name}. Only the requester can ask questions here by @mentioning me.`
+              : `Connected to ${BRAND.name}. You can ask me a question now.`;
+          await this.gateway.groups.send(address, { id: requestId, text });
+        } else {
+          // A configure message may have granted the chat before activation finished.
+          if (chat) return false;
+          await this.channel.replyToBind(notice);
+        }
+        return true;
+      });
+    } catch {
+      // A receipt can fail independently of the grant. Never forward transport details.
+    }
+    if (!this.controller.signal.aborted) this.emit({ type: "pairingNotice", requestId, stage, ok });
   }
 
   private configure(config: BotWorkerConfig) {

@@ -5,7 +5,7 @@ import type { Address, Incoming } from "../channel.js";
 export const ROBOT_TOPIC = "/v1.0/im/bot/messages/get";
 export const CARD_TOPIC = "/v1.0/card/instances/callback";
 export type BindEvent = Extract<BotWorkerEvent, { type: "bind" }>;
-type BindHandler = (event: BindEvent, session?: GroupSession) => void;
+type BindHandler = (event: BindEvent, session?: ReplySession) => void;
 export interface DingTalkApp {
   clientId: string;
   clientSecret: string;
@@ -73,7 +73,7 @@ const Session = z.object({
   sessionWebhook: z.string().max(4096),
   sessionWebhookExpiredTime: z.number().int().positive(),
 });
-export type GroupSession = z.infer<typeof Session>;
+export type ReplySession = z.infer<typeof Session>;
 const Callback = z.object({
   corpId: key,
   userId: key,
@@ -172,7 +172,7 @@ function incoming(options: StreamOptions, topic: string, data: unknown): Incomin
     const match = enrolled ? /^\/bind$/.exec(text) : /^\/bind[ \t]+(\d{6})$/.exec(text);
     if (!match || quoted) return;
     const name = displayName(m.senderNick, m.senderStaffId);
-    const session = groupId ? Session.safeParse(data) : undefined;
+    const session = Session.safeParse(data);
     options.onBind(
       {
         type: "bind",
@@ -187,7 +187,7 @@ function incoming(options: StreamOptions, topic: string, data: unknown): Incomin
             }
           : { kind: "direct", id: "direct", name },
       },
-      session?.success ? session.data : undefined,
+      session.success ? session.data : undefined,
     );
     return;
   }
@@ -227,7 +227,7 @@ export function handleFrame(
   options: StreamOptions,
   raw: string,
   accept: (message: Incoming) => unknown,
-  remember?: (groupId: string, session: GroupSession) => void,
+  remember?: (groupId: string, session: ReplySession) => void,
 ) {
   const result = Frame.safeParse(decode(raw));
   if (!result.success) return;

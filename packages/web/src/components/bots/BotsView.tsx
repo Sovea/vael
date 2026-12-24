@@ -2,6 +2,7 @@ import { assessTransportSecurity, type BotAction, type BotConnection, BRAND } fr
 import {
   ArrowLeft,
   Check,
+  Clock3,
   Laptop,
   MessagesSquare,
   Network,
@@ -13,13 +14,14 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type BotConversation, botConversations } from "../../lib/bot-conversations.js";
+import { pairingFeedback } from "../../lib/bots.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import workspace from "../../styles/bot-workspace.module.css";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 import { BotChannels, type ManageConnection } from "./BotChannels.js";
 import { BotConversations } from "./BotConversations.js";
-import { BotModal, Command, statusLabel } from "./BotElements.js";
+import { BotModal, Command, statusLabel, useTimeLeft } from "./BotElements.js";
 import { ManageBot, ManagementDialog, type Overlay } from "./BotManagement.js";
 import { ConnectForm, PairChat, ReviewRequest } from "./BotSetup.js";
 import { BotSignal, type Stage } from "./BotSignal.js";
@@ -34,7 +36,7 @@ const headings = {
 const introduction = {
   connect: "Start tasks, answer requests and get results in direct messages or selected groups.",
   pair: "Send a command from DingTalk to identify your account and the chat.",
-  review: "Check the sender, the chat and what the bot will be allowed to access.",
+  review: "Check who will have access before connecting this chat.",
 };
 
 function BotFrame({
@@ -48,6 +50,7 @@ function BotFrame({
 }) {
   const active = ["connect", "pair", "review"].indexOf(stage);
   const manage = stage === "manage";
+  const remaining = useTimeLeft(stage === "review" ? bot?.pending?.expiresAt : undefined);
   const online = bot?.status === "online";
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -78,6 +81,12 @@ function BotFrame({
             />
           </div>
           <div className={styles.about}>
+            {stage === "review" && (
+              <div className={styles.reviewClock}>
+                <Clock3 size={15} aria-hidden="true" />
+                {remaining ? `Expires in ${remaining}` : "Request expired"}
+              </div>
+            )}
             <div className={styles.botTitle}>
               <h2 ref={heading} data-stage={stage}>
                 {manage ? bot?.label : headings[stage]}
@@ -123,16 +132,18 @@ function Connection({
   bot,
   chats,
   manager,
-  onDisconnect,
+  onBack,
   initial,
 }: {
   initial?: Parameters<ManageConnection>[1];
   bot: BotConnection;
   manager: Bots;
   chats: BotConversation[];
-  onDisconnect: () => void;
+  onBack: () => void;
 }) {
   const [pair, setPair] = useState(!!initial?.pair);
+  const [reviewId, setReviewId] = useState(initial?.requestId);
+  const [decisionId, setDecisionId] = useState<string>();
   const [overlay, setOverlay] = useState<Overlay | undefined>(initial?.overlay);
   const [notice, setNotice] = useState("");
   const { busy, problem, clearProblem, submit } = manager;
@@ -140,6 +151,17 @@ function Connection({
     bot.owner && (!pair || bot.status === "paused") ? "manage" : bot.pending ? "review" : "pair";
   const manage = stage === "manage";
   const online = bot.status === "online";
+  const feedback = pairingFeedback(bot);
+  const showFeedback =
+    feedback &&
+    (feedback.failed ||
+      bot.pairingDelivery?.requestId === decisionId ||
+      bot.pairingDelivery?.requestId === reviewId);
+  // Pin an open review even if a poll observes a different applicant on the same bot.
+  const requestId = stage === "review" ? bot.pending?.requestId : undefined;
+  useEffect(() => {
+    if (requestId && !reviewId) setReviewId(requestId);
+  }, [requestId, reviewId]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(""), 4000);
@@ -157,22 +179,38 @@ function Connection({
     const result = await submit({ id: bot.id, action });
     if (result === undefined) return;
     if (!result) {
-      onDisconnect();
+      onBack();
       return;
     }
     if (action.action === "checkChat") return;
     setOverlay(undefined);
-    if (action.action === "approve" || action.action === "reject") setPair(false);
+    if (action.action === "approve" || action.action === "reject") {
+      setPair(false);
+      setDecisionId(action.requestId);
+      setReviewId(undefined);
+    }
     if (action.action === "test") setNotice("DingTalk accepted the test message.");
     if (action.action === "preferences")
       setNotice("Reply settings saved. New topics will use the updated behavior.");
     if (action.action === "chatInstructions") setNotice("Group instructions saved for new topics.");
     if (action.action === "credentials") setNotice("Secret updated. Reconnecting to DingTalk.");
-    if (action.action === "approve") setNotice("Chat paired.");
-    if (action.action === "reject")
-      setNotice(bot.owner ? "Request rejected." : "Request rejected. A new code is ready.");
-    if (action.action === "refresh")
+    if (action.action === "approve" && !result.pairingDelivery) setNotice("Chat paired.");
+    if (action.action === "reject" && !result.pairingDelivery) setNotice("Request rejected.");
+    if (action.action === "refresh") {
+      setReviewId(undefined);
       setNotice("Pairing code refreshed. The previous code has expired.");
+    }
+  }
+
+  if (reviewId && requestId && reviewId !== requestId) {
+    return (
+      <div className={styles.problem} role="status">
+        The original request is closed. Open the new request separately.
+        <button type="button" className={ui.btn} onClick={onBack}>
+          All channels
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -221,12 +259,31 @@ function Connection({
             {notice}
           </p>
         )}
+        {!notice && showFeedback && (
+          <div className={styles.feedback}>
+            <p className={feedback.failed ? styles.warning : styles.notice} role="status">
+              {feedback.message}
+            </p>
+            {feedback.testChatId && (
+              <button
+                type="button"
+                className={styles.link}
+                disabled={busy}
+                onClick={() => open({ menu: "test", chatId: feedback.testChatId })}
+              >
+                Test delivery
+              </button>
+            )}
+          </div>
+        )}
         {manage ? (
           <ManageBot
             bot={bot}
             busy={busy}
             pair={() => {
               setNotice("");
+              setReviewId(bot.pending?.requestId);
+              setDecisionId(undefined);
               setPair(true);
             }}
             onAction={act}
@@ -238,12 +295,13 @@ function Connection({
             bot={bot}
             request={bot.pending}
             busy={busy}
+            onLater={onBack}
             onAction={act}
           />
         ) : (
           <PairChat bot={bot} busy={busy} onRefresh={() => act({ action: "refresh" })} />
         )}
-        {!manage && (
+        {stage === "pair" && (
           <div className={styles.setupActions}>
             {bot.owner ? (
               <button
@@ -256,7 +314,7 @@ function Connection({
                 }}
               >
                 <ArrowLeft size={14} />
-                {bot.pending ? "Review later" : "Cancel pairing"}
+                Cancel pairing
               </button>
             ) : (
               <button
@@ -298,6 +356,7 @@ function Connection({
 }
 
 export function BotsView() {
+  const pane = useRef<HTMLElement>(null);
   const manager = useBots();
   const { list, loadError, problem, busy, refresh, submit, clearProblem } = manager;
   const [selected, setSelected] = useState<string | null>();
@@ -309,12 +368,22 @@ export function BotsView() {
     [tasks, permissions],
   );
   const inbox = useVaelStore((s) => s.botInbox);
+  const reviewTarget = useVaelStore((s) => s.botReviewTarget);
   const openInbox = useVaelStore((s) => s.openBotInbox);
   const openSettings = useVaelStore((s) => s.openSettings);
   // A sidebar shortcut may target a different conversation during setup.
   useEffect(() => {
     if (inbox) setSelected(undefined);
   }, [inbox]);
+  useEffect(() => {
+    if (!reviewTarget) return;
+    pane.current?.scrollTo(0, 0);
+    const single = reviewTarget === "all" ? undefined : reviewTarget;
+    setSelected(single?.connectionId);
+    setInitial(single && { pair: true, requestId: single.requestId });
+    setTerminal(false);
+    useVaelStore.setState({ botReviewTarget: undefined });
+  }, [reviewTarget]);
   const connected = list && !!list.connections.length;
   useEffect(() => {
     if (connected !== undefined) useVaelStore.setState({ hasBotConnections: connected });
@@ -322,6 +391,7 @@ export function BotsView() {
   const [terminal, setTerminal] = useState(false);
   const bot = list?.connections.find((connection) => connection.id === selected);
   const home = !bot && selected !== null;
+  const reviewCount = list?.connections.filter((connection) => connection.pending).length ?? 0;
   const manage: ManageConnection = (id, options) => {
     select(id);
     setInitial(options);
@@ -334,7 +404,7 @@ export function BotsView() {
   }
 
   return (
-    <section className={styles.scroll} aria-label="Bots">
+    <section ref={pane} className={styles.scroll} aria-label="Bots">
       <div className={home ? workspace.workspace : styles.container} data-inbox={home && !!inbox}>
         {home && (
           <div className={workspace.heading}>
@@ -343,6 +413,11 @@ export function BotsView() {
               <button type="button" aria-pressed={!inbox} onClick={() => openSettings("bots")}>
                 <Network size={16} />
                 Channels
+                {reviewCount > 0 && (
+                  <span className={workspace.count} title="Connection requests">
+                    {reviewCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -399,12 +474,12 @@ export function BotsView() {
               }
               {bot ? (
                 <Connection
-                  key={bot.id}
+                  key={`${bot.id}/${initial?.requestId ?? ""}`}
                   initial={initial}
                   bot={bot}
                   manager={manager}
                   chats={chats}
-                  onDisconnect={() => select()}
+                  onBack={() => select()}
                 />
               ) : (
                 <BotFrame stage="connect">

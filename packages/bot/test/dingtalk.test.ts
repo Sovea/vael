@@ -1,8 +1,9 @@
 import { once } from "node:events";
-import type { IntegrationCommand, IntegrationPermission } from "@vael/shared";
+import { BRAND, type IntegrationCommand, type IntegrationPermission } from "@vael/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
 import { DingTalkApi } from "../src/dingtalk/api.js";
+import { cardRequest } from "../src/dingtalk/cards.js";
 import { CARD_TOPIC, handleFrame, mailbox, ROBOT_TOPIC } from "../src/dingtalk/protocol.js";
 import { messageBytes, renderCard, renderReply } from "../src/dingtalk/replies.js";
 import { DingTalkChannel, Gateway, type Incoming, MediaUnavailable } from "../src/index.js";
@@ -738,6 +739,27 @@ describe("DingTalk replies", () => {
     }
   });
   it.each([undefined, group.conversationId])(
+    "keeps conversation and fallback summaries independent of the first frame in %s",
+    (groupId) => {
+      const expected = groupId ? `${BRAND.name} · AI reply` : "AI reply";
+      for (const [phase, text] of [
+        ["working", "Working…"],
+        ["tools", "Using tools…"],
+        ["writing", "**Partial private answer**"],
+        ["completed", "Final private answer"],
+      ] as const) {
+        const created = cardRequest({ ...card, phase, text }, "first", "app", staffId, groupId);
+        expect(created).toMatchObject({
+          summary: expected,
+          [groupId ? "imGroupOpenSpaceModel" : "imRobotOpenSpaceModel"]: {
+            supportForward: false,
+            lastMessageI18n: { EN_US: expected, ZH_CN: expected },
+          },
+        });
+      }
+    },
+  );
+  it.each([undefined, group.conversationId])(
     "delivers a static surface and updates only bound data in %s",
     async (groupId) => {
       const fetch = mockFetch(oauth, ok, {
@@ -776,6 +798,9 @@ describe("DingTalk replies", () => {
       expect(updated.a2uiMessages).toHaveLength(1);
       expect(JSON.parse(updated.a2uiMessages[0]).updateDataModel.value.body).toBe(reply.text);
       expect(updated.openSpaceId).toBeUndefined();
+      expect(updated.summary).toBeUndefined();
+      expect(updated.imGroupOpenSpaceModel).toBeUndefined();
+      expect(updated.imRobotOpenSpaceModel).toBeUndefined();
     },
   );
   it("distinguishes explicit rejection from ambiguous acceptance and fences a paused chat after OAuth", async () => {

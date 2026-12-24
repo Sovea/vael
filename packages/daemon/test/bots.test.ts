@@ -56,6 +56,7 @@ describe("Managed bot connections", () => {
   let config: BotWorkerConfig;
   let stop: ReturnType<typeof vi.fn<() => void>>;
   let delivery = true;
+  let autoOnline = true;
   const sent: BotWorkerInput[] = [];
   const checkGroup = { action: "checkChat", chatId: chat.id } as const;
   const launch = vi.spyOn(processApi, "launchBot");
@@ -70,6 +71,7 @@ describe("Managed bot connections", () => {
     root = mkdtempSync(path.join(os.tmpdir(), "managed-bots-"));
     dataDir = path.join(root, "hub");
     delivery = true;
+    autoOnline = true;
     sent.length = 0;
     launch.mockClear().mockImplementation((onMessage, onExit) => {
       callback = onMessage;
@@ -81,7 +83,7 @@ describe("Managed bot connections", () => {
           sent.push(input);
           if (input.type === "configure") {
             config = input.config;
-            onMessage({ type: "status", status: "online" });
+            if (autoOnline) onMessage({ type: "status", status: "online" });
           } else if (input.type === "test") {
             onMessage({ type: "test", requestId: input.requestId, ok: delivery });
           }
@@ -678,6 +680,140 @@ describe("Managed bot connections", () => {
     expect((await list()).connections).toEqual([]);
   });
 
+  const notices = () => sent.filter((item) => item.type === "pairingNotice");
+
+  it("acknowledges valid requests only and publishes a minimal, deduplicated review list", async () => {
+    const code = await setup();
+    const updates: unknown[] = [];
+    cp.subscribeTransient(({ method, params }) => {
+      if (method === "vael.botConnectionRequests") updates.push(params);
+    });
+    const event = { type: "bind", messageId: "arrival", owner, chat, code } as const;
+    callback({ ...event, messageId: "wrong", code: "000000" });
+    expect(notices()).toEqual([]);
+    callback(event);
+    const { pending, pairingDelivery } = await view();
+    if (!pending) throw new Error("Missing pairing");
+    const { requestId, expiresAt } = pending;
+    expect(Object.keys(pending).sort()).toEqual(["chat", "expiresAt", "owner", "requestId"]);
+    expect(pairingDelivery).toEqual({
+      requestId,
+      stage: "pending",
+      chatId: chat.id,
+      status: "sending",
+    });
+    expect(updates).toEqual([[{ connectionId: id, requestId, expiresAt }]]);
+    expect(cp.bots.connectionRequests()).toEqual(updates[0]);
+    callback(event);
+    callback({ ...event, messageId: "b", chat: dm });
+    callback({ ...event, messageId: "c", code: "000000" });
+    callback({ ...event, messageId: "d", owner: { ...owner, tenant: "other" } });
+    callback({ ...event, messageId: "e", owner: { ...owner, sender: "other" } });
+    expect(notices()).toEqual([
+      {
+        type: "pairingNotice",
+        stage: "pending",
+        owner,
+        chatId: chat.id,
+        requestId,
+        messageId: event.messageId,
+        expiresAt,
+        additional: false,
+      },
+    ]);
+    callback({ ...event, messageId: "repeat" });
+    callback({ ...event, messageId: "again" });
+    expect(notices().map((n) => n.stage)).toEqual(["pending", "reminder"]);
+    expect((await view()).pending).toEqual(pending);
+    expect(config.active).toBeUndefined();
+    expect(cp.listTasks()).toHaveLength(0);
+    await act({ action: "reject", requestId });
+    expect(notices().at(-1)).toMatchObject({ stage: "rejected", requestId });
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toEqual([]);
+    expect(cp.bots.connectionRequests()).toEqual([]);
+    expect(cp.integrations.list()).toEqual([]);
+  });
+
+  it("waits for the activated gateway and fences stale receipt results without changing access", async () => {
+    const code = await setup();
+    callback({ type: "bind", messageId: "first", owner, chat, code });
+    const requestId = (await view()).pending?.requestId;
+    if (!requestId) throw new Error("Missing request ID");
+    callback({ type: "pairingNotice", requestId, stage: "pending", ok: false });
+    expect((await view()).pairingDelivery?.status).toBe("failed");
+    autoOnline = false;
+    expect((await act({ action: "approve", requestId })).status).toBe(200);
+    expect(await view()).toMatchObject({
+      status: "connecting",
+      pairingDelivery: { stage: "approved", status: "waiting" },
+    });
+    expect(notices()).toHaveLength(1);
+    callback({ type: "status", status: "online" });
+    callback({ type: "status", status: "online" });
+    expect(notices().map((n) => n.stage)).toEqual(["pending", "approved"]);
+    callback({ type: "pairingNotice", requestId, stage: "pending", ok: false });
+    callback({ type: "pairingNotice", requestId: "other", stage: "approved", ok: false });
+    expect((await view()).pairingDelivery?.status).toBe("sending");
+    callback({ type: "pairingNotice", requestId, stage: "approved", ok: true });
+    expect((await view()).pairingDelivery?.status).toBe("sent");
+    callback({ type: "bind", messageId: "next", owner, chat: dm });
+    const next = (await view()).pending?.requestId;
+    if (!next) throw new Error("Missing additional chat request");
+    await act({ action: "approve", requestId: next });
+    expect(sent.slice(-2).map((item) => item.type)).toEqual(["configure", "pairingNotice"]);
+    expect(notices().at(-1)).toMatchObject({ stage: "approved", additional: true, chatId: dm.id });
+    callback({ type: "pairingNotice", requestId: next, stage: "approved", ok: false });
+    expect((await view()).pairingDelivery?.status).toBe("failed");
+    expect((await view()).chats).toHaveLength(2);
+    expect((await act({ action: "test", chatId: chat.id })).status).toBe(200);
+    expect((await view()).pairingDelivery?.status).toBe("failed");
+    expect((await act({ action: "test", chatId: dm.id })).status).toBe(200);
+    expect((await view()).pairingDelivery).toBeUndefined();
+    expect(cp.listTasks()).toHaveLength(0);
+  });
+
+  it("retiring a code ends its review and late worker replies cannot reopen it", async () => {
+    const code = await setup();
+    callback({ type: "bind", messageId: "first", owner, chat, code });
+    const requestId = (await view()).pending?.requestId;
+    if (!requestId) throw new Error("Missing request");
+    await act({ action: "refresh" });
+    expect(notices().at(-1)).toMatchObject({ stage: "expired", requestId });
+    const next = (await view()).pairing?.code;
+    expect(next).not.toEqual(code);
+    callback({ type: "bind", messageId: "second", owner, chat, code: next });
+    callback({ type: "pairingNotice", requestId, stage: "expired", ok: false });
+    expect((await view()).pairingDelivery?.stage).toBe("pending");
+    expect((await act({ action: "approve", requestId })).status).toBe(409);
+    expect(cp.bots.connectionRequests()).toHaveLength(1);
+  });
+
+  it("expires pending requests without a client polling and cancels timers on pause", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const code = await setup();
+    callback({ type: "bind", messageId: "first", owner, chat, code });
+    vi.setSystemTime(Date.now() - 1_000);
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(notices().map((n) => n.stage)).toEqual(["pending", "expired"]);
+    expect(cp.bots.connectionRequests()).toEqual([]);
+    expect((await view()).pending).toBeUndefined();
+    await act({ action: "refresh" });
+    callback({
+      type: "bind",
+      messageId: "second",
+      owner,
+      chat,
+      code: (await view()).pairing?.code,
+    });
+    expect(cp.bots.connectionRequests()).toHaveLength(1);
+    await act({ action: "pause" });
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(cp.bots.connectionRequests()).toEqual([]);
+    expect(notices().map((n) => n.stage)).toEqual(["pending", "expired", "pending"]);
+    expect((await view()).pairingDelivery).toBeUndefined();
+  });
+
   it("expires both setup codes and pending requests, and invalidates the code after repeated failures", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     let code = await setup();
@@ -806,6 +942,7 @@ describe("Managed bot connections", () => {
       expect((await act({ action: "approve", requestId })).status).toBe(200);
     }
     const report = { type: "chatHealth", chatId: chat.id, health: { state: "absent" } } as const;
+    sent.length = 0;
     expect((await request(`${BOT_API}/${id}`, checkGroup, config.active?.token)).status).toBe(401);
     for (const chatId of [dm.id, "unknown"]) {
       expect((await act({ ...checkGroup, chatId })).status).toBe(409);

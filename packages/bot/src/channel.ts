@@ -3,6 +3,7 @@ import type {
   BotChat,
   BotChatHealth,
   BotOwner,
+  BotPairingNotice,
   BotResponse,
   IntegrationCommand,
   IntegrationEventPage,
@@ -89,6 +90,8 @@ export interface Channel {
 export interface ManagedChannel extends Channel {
   authorize(owner: BotOwner, chats: BotChat[]): void;
   allows(address: Address): boolean;
+  /** Only the fixed pairing notifications may use the original request's reply capability. */
+  replyToBind(notice: BotPairingNotice): Promise<void>;
 }
 
 export interface Integration {

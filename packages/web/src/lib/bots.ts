@@ -57,6 +57,47 @@ export function canTestChat(chat: PairedChat) {
   return state !== "paused" && state !== "absent" && state !== "awaiting_mention";
 }
 
+/** Delivery is independent of access: a missing receipt must not undo a valid grant. */
+export function pairingFeedback(bot: BotConnection) {
+  const delivery = bot.pairingDelivery;
+  if (!delivery) return;
+  const { stage, status, requestId, chatId } = delivery;
+  const failed = status === "failed";
+  if (stage === "pending" || stage === "reminder") {
+    if (bot.pending?.requestId !== requestId || !failed) return;
+    return {
+      failed,
+      message: "DingTalk did not confirm the receipt. You can still review this request.",
+    };
+  }
+  if (bot.pending || bot.status === "paused") return;
+  if (stage !== "approved") {
+    const result = stage === "expired" ? "The request expired." : "Request rejected.";
+    return {
+      failed,
+      message: failed ? `${result} DingTalk did not confirm the notification.` : result,
+    };
+  }
+  const chat = bot.chats.find((item) => item.id === chatId);
+  if (!chat || chat.paused) return;
+  if (failed) {
+    return {
+      failed,
+      message: "Chat paired, but DingTalk did not confirm the ready message.",
+      testChatId: bot.status === "online" && canTestChat(chat) ? chatId : undefined,
+    };
+  }
+  return {
+    failed,
+    message:
+      status === "waiting"
+        ? "Access approved. Waiting for the gateway before notifying the chat."
+        : status === "sending"
+          ? "Chat paired. Sending the ready message…"
+          : "Chat paired. DingTalk accepted the ready message.",
+  };
+}
+
 export function groupGuidance(health?: BotChatHealth) {
   switch (health?.state) {
     case "absent":

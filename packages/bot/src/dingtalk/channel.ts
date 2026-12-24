@@ -1,4 +1,4 @@
-import type { BotChat, BotOwner } from "@vael/shared";
+import type { BotChat, BotOwner, BotPairingNotice } from "@vael/shared";
 import { botInstallation } from "@vael/shared/bot-identity";
 import WebSocket from "ws";
 import {
@@ -12,21 +12,27 @@ import { ApiError, DingTalkApi } from "./api.js";
 import {
   destination,
   GroupId,
-  type GroupSession,
   handleFrame,
   mailbox,
+  type ReplySession,
   type StreamOptions,
 } from "./protocol.js";
 import { messageBytes, renderCard, renderReply } from "./replies.js";
 
 export type { DingTalkOptions } from "./protocol.js";
 
+type BindSession = { recipient: string; session?: ReplySession; requestId?: string };
+
+function recipient({ tenant, sender }: Pick<BotOwner, "tenant" | "sender">, chatId: string) {
+  return JSON.stringify([tenant, sender, chatId]);
+}
+
 export class DingTalkChannel implements ManagedChannel {
   readonly capabilities: { buttons: boolean; replies: false; maxTextBytes: number };
   readonly renderCard = renderCard;
   readonly renderReply = renderReply;
   private readonly api: DingTalkApi;
-  private readonly pendingSessions = new Map<string, GroupSession>();
+  private readonly pendingSessions = new Map<string, BindSession>();
   private accept?: Accept;
   private socket?: WebSocket;
   private retry?: NodeJS.Timeout;
@@ -44,17 +50,23 @@ export class DingTalkChannel implements ManagedChannel {
     if ("corpId" in options && options.groupIds?.some((id) => !GroupId.safeParse(id).success))
       throw new Error("Use exact DingTalk conversation IDs from @bot /group-id.");
     if (onBind) {
-      // Keep the session capability in this adapter. A candidate cannot replace the
-      // session of another account, even if they saw the code in the same group.
+      // Keep capabilities inside this adapter, keyed by the original Stream business
+      // message. A second command or redelivery must not replace the first reply URL.
       this.options = {
         ...options,
         onBind: (event, session) => {
-          if (session) {
-            const key = JSON.stringify([event.owner.tenant, event.owner.sender, event.chat.id]);
-            this.pendingSessions.set(key, session);
+          if (
+            !this.pendingSessions.has(event.messageId) &&
+            !this.allows({ ...event.owner, conversation: event.chat.id })
+          ) {
+            this.pendingSessions.set(event.messageId, {
+              recipient: recipient(event.owner, event.chat.id),
+              session,
+            });
             if (this.pendingSessions.size > 32) {
-              const oldest = this.pendingSessions.keys().next().value;
-              if (oldest) this.pendingSessions.delete(oldest);
+              // Prefer evicting unverified candidates over the request under review.
+              const oldest = [...this.pendingSessions].find(([, value]) => !value.requestId);
+              if (oldest) this.pendingSessions.delete(oldest[0]);
             }
           }
           onBind(event);
@@ -77,6 +89,30 @@ export class DingTalkChannel implements ManagedChannel {
     const options = this.options;
     if (!("corpId" in options)) throw new Error("Pair the bot before opening a gateway.");
     return botInstallation("dingtalk", options.clientId, options.corpId, options.staffId);
+  }
+
+  async replyToBind(notice: BotPairingNotice) {
+    const { messageId, owner, chatId, requestId, stage } = notice;
+    const entry = this.pendingSessions.get(messageId);
+    if (this.stopped || !entry || entry.recipient !== recipient(owner, chatId))
+      throw new Error("Unknown pairing request.");
+    // A fast decision can supersede the first receipt before it starts sending.
+    const closed = stage === "expired" || stage === "rejected";
+    if (stage === "pending" || closed) entry.requestId ??= requestId;
+    if (entry.requestId !== requestId) throw new Error("Pairing request has changed.");
+    if (closed) this.pendingSessions.delete(messageId);
+    if (!entry.session) throw new Error("Missing pairing session.");
+    await this.api.replyToBind(entry.session, notice);
+  }
+
+  private takeSession(key: string) {
+    let selected: BindSession | undefined;
+    for (const [id, entry] of this.pendingSessions) {
+      if (entry.recipient !== key) continue;
+      this.pendingSessions.delete(id);
+      if (!selected?.requestId || entry.requestId) selected = entry;
+    }
+    return selected?.session;
   }
 
   /** Apply an authenticated management update without dropping the Stream connection. */
@@ -104,11 +140,10 @@ export class DingTalkChannel implements ManagedChannel {
       }
     }
     this.options = { ...options, corpId: tenant, staffId: sender, groupIds, direct };
+    if (direct) this.takeSession(recipient(owner, "direct"));
     for (const id of groupIds) {
-      const key = JSON.stringify([tenant, sender, `group:${id}`]);
-      const session = this.pendingSessions.get(key);
+      const session = this.takeSession(recipient(owner, `group:${id}`));
       if (session) this.api.rememberSession(id, session);
-      this.pendingSessions.delete(key);
     }
   }
 
@@ -189,6 +224,7 @@ export class DingTalkChannel implements ManagedChannel {
 
   stop() {
     this.stopped = true;
+    this.pendingSessions.clear();
     clearTimeout(this.retry);
     this.socket?.terminate();
   }
@@ -212,7 +248,7 @@ export class DingTalkChannel implements ManagedChannel {
     const target = destination(this.options, to);
     if (target?.kind === "group") {
       this.api.forgetSession(target.id);
-      this.pendingSessions.delete(JSON.stringify([to.tenant, to.sender, to.conversation]));
+      this.takeSession(recipient(to, to.conversation));
     }
   }
 

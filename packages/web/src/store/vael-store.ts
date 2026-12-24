@@ -4,6 +4,8 @@ import {
   type AgentProfile,
   type AgentSetupProgress,
   type AuthSessionState,
+  type BotConnectionRequest,
+  BotConnectionRequestsSchema,
   BRAND,
   type GlobalSettings,
   type GlobalSkillRecord,
@@ -556,6 +558,8 @@ export type HubAuthStatusState = "checking" | "authenticated" | "required" | "mi
 interface VaelStoreState {
   botInbox?: BotInbox;
   hasBotConnections: boolean;
+  botConnectionRequests: BotConnectionRequest[];
+  botReviewTarget?: BotConnectionRequest | "all";
   openBotInbox: (inbox: BotInbox, replace?: boolean) => void;
   connection: ConnectionState;
   hubAuthStatus: HubAuthStatusState;
@@ -629,7 +633,11 @@ interface VaelStoreState {
   setNav: (nav: NavSection) => void;
   openSettings: (
     tab?: SettingsTab,
-    options?: { providerNodeId?: string | null; machineNodeId?: string | null },
+    options?: {
+      providerNodeId?: string | null;
+      machineNodeId?: string | null;
+      botReviewTarget?: BotConnectionRequest | "all";
+    },
   ) => void;
   consumePendingMachineEditNodeId: () => void;
   selectTask: (
@@ -772,6 +780,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   settingsTab: initialRoute.settingsTab,
   botInbox: initialRoute.botInbox,
   hasBotConnections: false,
+  botConnectionRequests: [],
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
@@ -1041,7 +1050,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
       return;
     }
-    set({ nav: "settings", settingsTab: tab, botInbox: undefined });
+    set({
+      nav: "settings",
+      settingsTab: tab,
+      botInbox: undefined,
+      botReviewTarget: tab === "bots" ? options?.botReviewTarget : undefined,
+    });
   },
 
   consumePendingMachineEditNodeId() {
@@ -2300,6 +2314,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             resyncTasks(pending);
             return;
           }
+          if (parsed.method === "vael.botConnectionRequests") {
+            const snapshot = BotConnectionRequestsSchema.safeParse(parsed.params);
+            if (snapshot.success) set({ botConnectionRequests: snapshot.data });
+            return;
+          }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
             // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
             // the hub applies this connection's scope.
@@ -2308,11 +2327,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             const hello = parsed.result as
               | {
                   latestSeq?: number;
+                  botConnectionRequests?: unknown;
                   resyncRequired?: boolean;
                   serverVersion?: string;
                   webBuildHash?: string;
                 }
               | undefined;
+            const requests = BotConnectionRequestsSchema.safeParse(hello?.botConnectionRequests);
+            set({ botConnectionRequests: requests.data ?? [] });
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
               set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
@@ -2532,6 +2554,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       socket.addEventListener("close", (ev) => {
         if (closedByCleanup) return;
+        if (ev.target === socket) set({ botConnectionRequests: [] });
         if (isAuthBlocked()) {
           set({ connection: "offline" });
           return;
@@ -2549,6 +2572,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       if (state.hubAuthStatus === "authenticated") {
         void connect();
       } else if (state.hubAuthStatus === "required" || state.hubAuthStatus === "mismatch") {
+        set({ botConnectionRequests: [], botReviewTarget: undefined });
         if (retryTimer) {
           clearTimeout(retryTimer);
           retryTimer = null;

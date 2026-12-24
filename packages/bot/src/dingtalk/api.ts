@@ -1,4 +1,4 @@
-import { BRAND } from "@vael/shared";
+import { type BotPairingNotice, BRAND } from "@vael/shared";
 import { z } from "zod";
 import {
   CardRejected,
@@ -8,7 +8,7 @@ import {
   type ReplyCard,
 } from "../channel.js";
 import { cardRequest, checkCard } from "./cards.js";
-import { CARD_TOPIC, type DingTalkApp, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
+import { CARD_TOPIC, type DingTalkApp, type ReplySession, ROBOT_TOPIC } from "./protocol.js";
 import { title } from "./replies.js";
 
 const base = "https://api.dingtalk.com/v1.0";
@@ -74,6 +74,69 @@ function replyPayload(robotCode: string, content: string, format?: Delivery["for
       msgParam: JSON.stringify({ title: title(content), text: content }),
     };
   return { robotCode, msgKey: "sampleText", msgParam: JSON.stringify({ content }) };
+}
+
+function sessionUrl(session: ReplySession) {
+  if (session.sessionWebhookExpiredTime <= Date.now()) return;
+  const url = URL.parse(session.sessionWebhook);
+  if (
+    url?.origin !== "https://oapi.dingtalk.com" ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    url.pathname !== "/robot/sendBySession" ||
+    url.searchParams.size !== 1 ||
+    !url.searchParams.get("session")
+  )
+    return;
+  return url;
+}
+
+// The session URL is itself a credential. Never attach the app token or follow redirects.
+async function postSession(url: URL, text: string, format?: Delivery["format"], timeout = 15_000) {
+  const response = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(timeout),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(
+      format === "markdown"
+        ? { msgtype: "markdown", markdown: { title: title(text), text } }
+        : { msgtype: "text", text: { content: text } },
+    ),
+  });
+  if (response.ok) {
+    const { errcode } = z.object({ errcode: z.number() }).parse(await response.json());
+    if (errcode === 0) return true;
+    // An invalid session can expire before the advertised deadline.
+    if (errcode !== 300001) throw new Error("DingTalk rejected the session reply.");
+  } else {
+    await response.body?.cancel();
+    if (![401, 403, 404, 410].includes(response.status)) throw new ApiError(response.status);
+  }
+  return false;
+}
+
+function bindText({ stage, expiresAt, additional, chatId }: BotPairingNotice) {
+  if (stage === "pending" || stage === "reminder") {
+    const left = Math.ceil((expiresAt - Date.now()) / 1000);
+    if (left <= 0) throw new Error("Pairing request expired.");
+    const time = [left >= 60 && `${Math.floor(left / 60)} min`, left % 60 && `${left % 60} sec`]
+      .filter(Boolean)
+      .join(" ");
+    const status =
+      stage === "pending" ? "Connection request received." : "Your request is still pending.";
+    return `${status} An admin has ${time} to approve it.`;
+  }
+  if (stage === "rejected" || stage === "expired") {
+    const status = stage === "expired" ? "expired" : "was declined";
+    const retry = additional
+      ? `To try again, ${chatId === "direct" ? "send" : "@mention me with"} /bind.`
+      : "Ask your admin for a new pairing code to try again.";
+    return `Your connection request ${status}. ${retry}`;
+  }
+  // The connected message always goes through the authorized gateway.
+  throw new Error("Invalid pairing notice.");
 }
 
 export class DingTalkApi {
@@ -163,21 +226,18 @@ export class DingTalkApi {
     this.sessions.delete(groupId);
   }
 
-  rememberSession(groupId: string, session: GroupSession) {
+  rememberSession(groupId: string, session: ReplySession) {
     const expires = session.sessionWebhookExpiredTime;
-    if (expires <= Date.now() || expires < (this.sessions.get(groupId)?.expires ?? 0)) return;
-    const url = URL.parse(session.sessionWebhook);
-    if (
-      url?.origin !== "https://oapi.dingtalk.com" ||
-      url.username ||
-      url.password ||
-      url.hash ||
-      url.pathname !== "/robot/sendBySession" ||
-      url.searchParams.size !== 1 ||
-      !url.searchParams.get("session")
-    )
-      return;
-    this.sessions.set(groupId, { url, expires });
+    const url = sessionUrl(session);
+    if (url && expires >= (this.sessions.get(groupId)?.expires ?? 0))
+      this.sessions.set(groupId, { url, expires });
+  }
+
+  async replyToBind(session: ReplySession, notice: BotPairingNotice) {
+    const url = sessionUrl(session);
+    // A failed receipt can never fall back to a proactive send or another chat.
+    if (!url || !(await postSession(url, bindText(notice), undefined, 5_000)))
+      throw new Error("Pairing reply unavailable.");
   }
 
   async sendCard(
@@ -222,30 +282,8 @@ export class DingTalkApi {
     format?: Delivery["format"],
   ) {
     const session = this.sessions.get(groupId);
-    if (session && session.expires > Date.now()) {
-      // The session URL is itself a credential. Never attach the app token or follow redirects.
-      const response = await fetch(session.url, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(15000),
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(
-          format === "markdown"
-            ? { msgtype: "markdown", markdown: { title: title(text), text } }
-            : { msgtype: "text", text: { content: text } },
-        ),
-      });
-      if (response.ok) {
-        const { errcode } = z.object({ errcode: z.number() }).parse(await response.json());
-        if (errcode === 0) return;
-        // An invalid session can expire before the advertised deadline. Other errors
-        // (including throttling) stay on the normal outbox retry path.
-        if (errcode !== 300001) throw new Error("DingTalk rejected the session reply.");
-      } else {
-        await response.body?.cancel();
-        if (![401, 403, 404, 410].includes(response.status)) throw new ApiError(response.status);
-      }
-    }
+    if (session && session.expires > Date.now() && (await postSession(session.url, text, format)))
+      return;
     // A newer mention may have arrived while the previous session was in flight.
     if (this.sessions.get(groupId) === session) this.sessions.delete(groupId);
     try {

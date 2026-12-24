@@ -1,6 +1,6 @@
+import { BRAND } from "@vael/shared";
 import { z } from "zod";
 import { CardRejected, type ReplyCard } from "../channel.js";
-import { title } from "./replies.js";
 
 const flow = {
   working: "PROCESSING",
@@ -31,6 +31,10 @@ export function cardRequest(
   if (!card.create) {
     return { ...common, outUpdateId: id, a2uiMessages: [data] };
   }
+  // DingTalk caches the conversation preview separately from the fallback text.
+  // Neither can depend on the first frame, which may be progress or partial output.
+  const summary = group ? `${BRAND.name} · AI reply` : "AI reply";
+  const space = { supportForward: false, lastMessageI18n: { EN_US: summary, ZH_CN: summary } };
   const binding = { path: "/body" };
   const root =
     card.format === "markdown"
@@ -40,16 +44,16 @@ export function cardRequest(
     ...common,
     protocolVersion: "1.0",
     userIdType: 1,
-    summary: title(card.text),
+    summary,
     ...(group
       ? {
           openSpaceId: `dtv1.card//im_group.${group}`,
-          imGroupOpenSpaceModel: { supportForward: false },
+          imGroupOpenSpaceModel: space,
           imGroupOpenDeliverModel: { robotCode },
         }
       : {
           openSpaceId: `dtv1.card//im_robot.${staffId}`,
-          imRobotOpenSpaceModel: { supportForward: false },
+          imRobotOpenSpaceModel: space,
           imRobotOpenDeliverModel: { robotCode },
         }),
     a2uiMessages: [

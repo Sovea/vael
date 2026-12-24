@@ -6,6 +6,7 @@ import {
   canTestChat,
   chatState,
   groupGuidance,
+  pairingFeedback,
   remainingTime,
   replaceConnection,
 } from "./bots.js";
@@ -30,6 +31,47 @@ const draft: BotConnection = {
 };
 
 describe("bot settings", () => {
+  it("only reports missing receipts for the visible request", () => {
+    const pairingDelivery = {
+      requestId: pending.requestId,
+      chatId: pending.chat.id,
+      stage: "pending",
+      status: "failed",
+    } as const;
+    expect(pairingFeedback({ ...draft, pairingDelivery })?.failed).toBe(true);
+    expect(
+      pairingFeedback({ ...draft, pairingDelivery: { ...pairingDelivery, status: "sent" } }),
+    ).toBeUndefined();
+    expect(
+      pairingFeedback({ ...draft, pairingDelivery, pending: { ...pending, requestId: "new" } }),
+    ).toBeUndefined();
+  });
+  it("distinguishes readiness from delivery and only offers a test for the active chat", () => {
+    const chat = { ...pending.chat, paused: false };
+    const bot = { ...draft, pending: undefined, owner: pending.owner, chats: [chat] };
+    const pairingDelivery = {
+      requestId: pending.requestId,
+      chatId: chat.id,
+      stage: "approved",
+      status: "failed",
+    } as const;
+    expect(
+      pairingFeedback({ ...bot, pairingDelivery: { ...pairingDelivery, status: "waiting" } })
+        ?.message,
+    ).toContain("Waiting for the gateway");
+    expect(pairingFeedback({ ...bot, pairingDelivery })?.testChatId).toBe(chat.id);
+    expect(pairingFeedback({ ...bot, pairingDelivery, chats: [] })).toBeUndefined();
+    expect(
+      pairingFeedback({ ...bot, pairingDelivery, status: "reconnecting" })?.testChatId,
+    ).toBeUndefined();
+    expect(
+      pairingFeedback({
+        ...bot,
+        pairingDelivery,
+        chats: [{ ...chat, health: { state: "absent" } }],
+      })?.testChatId,
+    ).toBeUndefined();
+  });
   it("separates app status, group evidence, manual pause and test eligibility", () => {
     const chat = { ...pending.chat, paused: false };
     expect(chatState(chat, false)).toBe("unverified");

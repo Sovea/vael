@@ -5,9 +5,11 @@ import {
   BotChatHealthSchema,
   type BotConnect,
   type BotConnection,
+  type BotConnectionRequest,
   type BotConversationTurn,
   type BotList,
   type BotPairing,
+  type BotPairingNotice,
   type BotPolicy,
   BotPolicySchema,
   type BotPreferences,
@@ -37,10 +39,17 @@ type BotState = Pick<BotConnection, "label" | "clientId" | "channel" | "owner" |
   preferences: BotPreferences;
 };
 type RecordState = BotState & { id: string; grantId?: string };
+type Review = {
+  request: BotPairing;
+  messageId: string;
+  additional: boolean;
+  reminded: boolean;
+  timer: NodeJS.Timeout;
+};
 type Session = {
   runtime: BotRuntime;
   pairing?: BotConnection["pairing"];
-  pending?: BotPairing;
+  pending?: Review;
   seen: Set<string>;
   attempts: number;
 };
@@ -110,7 +119,20 @@ function rotate(session: Session) {
   } while (code === previous);
   session.pairing = { code, expiresAt: Date.now() + lifetime };
   session.attempts = 0;
-  session.pending = undefined;
+}
+
+function notice(review: Review, stage: BotPairingNotice["stage"]): BotPairingNotice {
+  const { requestId, owner, chat, expiresAt } = review.request;
+  return {
+    type: "pairingNotice",
+    requestId,
+    messageId: review.messageId,
+    owner,
+    chatId: chat.id,
+    expiresAt,
+    additional: review.additional,
+    stage,
+  };
 }
 
 /** Only this administrator service may promote a verified channel callback into a grant. */
@@ -134,13 +156,20 @@ export class BotService extends ControlPlaneService {
   stop() {
     this.registration.stop();
     this.endpoint = undefined;
-    for (const session of this.sessions.values()) session.runtime.stop();
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.pending?.timer);
+      session.runtime.stop();
+    }
     this.sessions.clear();
   }
 
   private open(record: RecordState) {
     const { id } = record;
-    this.sessions.get(id)?.runtime.stop();
+    const previous = this.sessions.get(id);
+    if (previous) {
+      this.clearReview(previous);
+      previous.runtime.stop();
+    }
     const runtime = new BotRuntime(
       () => this.configuration(id),
       (ev) => this.receive(id, ev),
@@ -212,12 +241,62 @@ export class BotService extends ControlPlaneService {
     }
   }
 
+  connectionRequests(): BotConnectionRequest[] {
+    const requests: BotConnectionRequest[] = [];
+    for (const [connectionId, session] of this.sessions) {
+      const request = session.pending?.request;
+      if (request && request.expiresAt > Date.now()) {
+        requests.push({ connectionId, requestId: request.requestId, expiresAt: request.expiresAt });
+      }
+    }
+    return requests;
+  }
+
+  private publishRequests() {
+    this.ctx.emitTransient("vael.botConnectionRequests", this.connectionRequests());
+  }
+
+  private clearReview(session: Session) {
+    if (!session.pending) return;
+    clearTimeout(session.pending.timer);
+    session.pending = undefined;
+    session.runtime.clearDelivery();
+    this.publishRequests();
+  }
+
+  private expire(session: Session, now = Date.now()) {
+    const review = session.pending;
+    if (!review || review.request.expiresAt > now) return;
+    this.clearReview(session);
+    session.runtime.notify(notice(review, "expired"));
+  }
+
   private receive(id: string, event: BindEvent) {
     const session = this.sessions.get(id);
     if (!session || session.seen.has(event.messageId)) return;
+    this.expire(session);
     const { owner, paused, chats } = this.get(id);
     if (paused || chats.some((c) => c.id === event.chat.id)) return;
-    if (session.pending && session.pending.expiresAt > Date.now()) return;
+    const review = session.pending;
+    if (review) {
+      const { request } = review;
+      if (
+        event.owner.tenant !== request.owner.tenant ||
+        event.owner.sender !== request.owner.sender ||
+        event.chat.id !== request.chat.id ||
+        event.chat.kind !== request.chat.kind ||
+        event.code !== (review.additional ? undefined : session.pairing?.code)
+      )
+        return;
+      // A deliberate resend may get one reminder. Transport redelivery is silent,
+      // and no resend can extend the review or create a second one.
+      this.remember(session, event.messageId);
+      if (!review.reminded && event.messageId !== review.messageId) {
+        review.reminded = true;
+        session.runtime.notify(notice(review, "reminder"));
+      }
+      return;
+    }
     if (owner) {
       if (event.code || event.owner.sender !== owner.sender || event.owner.tenant !== owner.tenant)
         return;
@@ -230,14 +309,28 @@ export class BotService extends ControlPlaneService {
       // A code can create one request. Neither the code nor its sender can authorize execution.
       session.pairing.expiresAt = 0;
     }
-    if (session.seen.size >= 128) session.seen.delete(session.seen.values().next().value ?? "");
-    session.seen.add(event.messageId);
+    this.remember(session, event.messageId);
+    const expiresAt = Date.now() + lifetime;
     session.pending = {
-      requestId: randomUUID(),
-      owner: event.owner,
-      chat: event.chat,
-      expiresAt: Date.now() + lifetime,
+      request: {
+        requestId: randomUUID(),
+        owner: event.owner,
+        chat: event.chat,
+        expiresAt,
+      },
+      additional: !!owner,
+      messageId: event.messageId,
+      reminded: false,
+      // The elapsed timeout also bounds the review if the wall clock moves back.
+      timer: setTimeout(() => this.expire(session, expiresAt), lifetime).unref(),
     };
+    session.runtime.notify(notice(session.pending, "pending"));
+    this.publishRequests();
+  }
+
+  private remember(session: Session, messageId: string) {
+    if (session.seen.size >= 128) session.seen.delete(session.seen.values().next().value ?? "");
+    session.seen.add(messageId);
   }
 
   private view(
@@ -248,7 +341,7 @@ export class BotService extends ControlPlaneService {
     const { paused, identityOrigin: _, ...data } = record;
     const session = this.sessions.get(data.id);
     const client = clients.find((c) => c.id === record.grantId);
-    if (session?.pending && session.pending.expiresAt <= Date.now()) session.pending = undefined;
+    if (session) this.expire(session);
     return {
       ...data,
       chats: record.chats.map((chat) => ({
@@ -261,7 +354,8 @@ export class BotService extends ControlPlaneService {
       status: paused ? "paused" : (session?.runtime.status ?? "error"),
       issue: paused ? undefined : session?.runtime.issue,
       cardStatus: session?.runtime.cardStatus,
-      pending: session?.pending,
+      pending: session?.pending?.request,
+      pairingDelivery: session?.runtime.pairingDelivery,
       pairing: !paused && !record.owner && !session?.pending ? session?.pairing : undefined,
     };
   }
@@ -423,10 +517,11 @@ export class BotService extends ControlPlaneService {
       .from(botConnections)
       .where(eq(botConnections.grantId, grantId))
       .get();
-    if (row)
-      this.sessions
-        .get(row.id)
-        ?.runtime.fail("The integration grant was revoked. Disconnect and pair again.");
+    const session = row && this.sessions.get(row.id);
+    if (session) {
+      this.clearReview(session);
+      session.runtime.fail("The integration grant was revoked. Disconnect and pair again.");
+    }
   }
 
   // A draft cannot change the rights of a pre-existing foreground client.
@@ -517,13 +612,23 @@ export class BotService extends ControlPlaneService {
           "Make sure the bot is in the group and mention it again before testing delivery.",
         );
       }
+      const delivery = session.runtime.pairingDelivery;
       await session.runtime.request(input.action, chat.id);
+      if (
+        input.action === "test" &&
+        delivery?.stage === "approved" &&
+        delivery.status === "failed" &&
+        delivery.chatId === chat.id &&
+        session.runtime.pairingDelivery === delivery
+      )
+        session.runtime.clearDelivery();
       return this.view(this.get(id));
     }
     return this.lock.withLock(id, async () => {
       const record = this.get(id);
       const session = this.sessions.get(id);
       check(session && this.endpoint, "The bot service is not available.");
+      this.expire(session);
       const { runtime } = session;
       switch (input.action) {
         case "disconnect": {
@@ -531,29 +636,43 @@ export class BotService extends ControlPlaneService {
             this.ctx.db.delete(botConnections).where(eq(botConnections.id, id)).run();
             if (record.owner && record.grantId) this.services.integrations.revoke(record.grantId);
           });
+          this.clearReview(session);
           runtime.stop();
           this.sessions.delete(id);
           this.removeSecrets(id);
           return null;
         }
-        case "refresh":
+        case "refresh": {
           check(!record.owner && !record.paused, "Only a new connection needs a code.");
+          const review = session.pending;
+          if (review) {
+            this.clearReview(session);
+            runtime.notify(notice(review, "expired"));
+          } else runtime.clearDelivery();
           rotate(session);
           break;
+        }
         case "approve":
         case "reject": {
-          const pending = session.pending;
+          const review = session.pending;
           check(
-            pending && pending.requestId === input.requestId && pending.expiresAt > Date.now(),
+            review &&
+              review.request.requestId === input.requestId &&
+              review.request.expiresAt > Date.now(),
             "The pairing request expired or was already handled.",
           );
           if (input.action === "approve") {
             check(runtime.status === "online", "Wait for the bot to come online.");
-            this.ctx.uow.run(() => this.approve(record, pending, input.policy));
+            this.ctx.uow.run(() => this.approve(record, review.request, input.policy));
             session.pairing = undefined;
-            runtime.sync();
-          } else if (!record.owner) rotate(session);
-          session.pending = undefined;
+            this.clearReview(session);
+            runtime.sync(!review.additional);
+            runtime.notify(notice(review, "approved"));
+          } else {
+            this.clearReview(session);
+            if (!record.owner) rotate(session);
+            runtime.notify(notice(review, "rejected"));
+          }
           break;
         }
         case "preferences":
@@ -579,7 +698,8 @@ export class BotService extends ControlPlaneService {
         case "credentials":
           await this.vault.save(id, { ...this.vault.read(id), clientSecret: input.clientSecret });
           check(this.sessions.get(id) === session, "The bot service stopped.");
-          session.pending = undefined;
+          this.clearReview(session);
+          runtime.clearDelivery();
           if (!record.owner) rotate(session);
           runtime.stop();
           if (!record.paused) runtime.sync();
@@ -594,11 +714,12 @@ export class BotService extends ControlPlaneService {
           record.paused = input.action === "pause";
           this.ctx.uow.run(() => this.save(record));
           if (record.paused) {
-            session.pending = undefined;
+            this.clearReview(session);
+            runtime.clearDelivery();
             session.pairing = undefined;
             runtime.stop();
           } else {
-            if (!record.owner) rotate(session);
+            if (!record.owner && !session.pending) rotate(session);
             runtime.sync();
           }
           break;

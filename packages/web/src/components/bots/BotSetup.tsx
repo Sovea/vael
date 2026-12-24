@@ -261,14 +261,17 @@ export function ReviewRequest({
   request,
   busy,
   onAction,
+  onLater,
 }: {
   bot: BotConnection;
   request: BotPairing;
   busy: boolean;
   onAction: (action: BotAction) => void;
+  onLater: () => void;
 }) {
   const [policy, setPolicy] = useState(bot.policy);
   const [editing, setEditing] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
   const remaining = useTimeLeft(request.expiresAt);
   const { chat, owner } = request;
   const group = chat.kind === "group";
@@ -279,26 +282,44 @@ export function ReviewRequest({
         <ChatIcon chat={chat} />
         <div>
           <h3>{chat.name}</h3>
-          <p>{pairedChatLabel(chat)}</p>
+          <p>
+            {group ? (
+              <>
+                Requested by <bdi>{owner.name}</bdi>
+              </>
+            ) : (
+              pairedChatLabel(chat)
+            )}{" "}
+            (<bdi>{owner.sender}</bdi>)
+          </p>
         </div>
       </div>
       <div>
         <dl className={styles.facts}>
-          <dt>Requested by</dt>
-          <dd>{owner.name}</dd>
-          <dt>Employee ID</dt>
-          <dd>{owner.sender}</dd>
-          <dt>Enterprise ID</dt>
-          <dd>{owner.tenant}</dd>
           <dt>Trigger</dt>
           <dd>{group ? "Owner mentions only" : "Owner messages only"}</dd>
         </dl>
-        {group && (
-          <details className={styles.identity}>
-            <summary>Group ID</summary>
-            <code>{chat.id}</code>
-          </details>
-        )}
+        <details className={styles.identity}>
+          <summary>Verify identity</summary>
+          <dl className={styles.facts}>
+            <dt>Employee ID</dt>
+            <dd>
+              <bdi>{owner.sender}</bdi>
+            </dd>
+            <dt>Enterprise ID</dt>
+            <dd>
+              <bdi>{owner.tenant}</bdi>
+            </dd>
+            {group && (
+              <>
+                <dt>Group ID</dt>
+                <dd>
+                  <code>{chat.id}</code>
+                </dd>
+              </>
+            )}
+          </dl>
+        </details>
       </div>
       <div>
         <AccessSummary
@@ -331,12 +352,15 @@ export function ReviewRequest({
           Only this direct chat will be paired. Groups require separate approval.
         </p>
       )}
-      <div className={styles.actions}>
+      <div className={styles.reviewActions}>
+        <button type="button" className={styles.link} disabled={busy} onClick={onLater}>
+          Review later
+        </button>
         <button
           type="button"
           className={ui.btn}
-          disabled={busy}
-          onClick={() => onAction({ action: "reject", requestId: request.requestId })}
+          disabled={busy || !remaining}
+          onClick={() => setRejecting(true)}
         >
           Reject
         </button>
@@ -353,6 +377,41 @@ export function ReviewRequest({
           {bot.owner ? "Approve chat" : "Approve and start"}
         </button>
       </div>
+      {rejecting && (
+        <BotModal title="Reject this request?" busy={busy} onClose={() => setRejecting(false)}>
+          <p>
+            This will decline access to{" "}
+            <strong>
+              <bdi>{chat.name}</bdi>
+            </strong>
+            .
+            {bot.owner
+              ? " The owner can send /bind again."
+              : " A new pairing code will be required."}
+          </p>
+          <div className={styles.actions}>
+            <button
+              className={ui.btn}
+              disabled={busy}
+              type="button"
+              onClick={() => setRejecting(false)}
+            >
+              Cancel
+            </button>
+            <button
+              className={`${ui.btn} ${ui.btnDanger}`}
+              disabled={busy || !remaining}
+              type="button"
+              onClick={() => {
+                setRejecting(false);
+                onAction({ action: "reject", requestId: request.requestId });
+              }}
+            >
+              Confirm rejection
+            </button>
+          </div>
+        </BotModal>
+      )}
       {editing && (
         <BotModal title="Execution access" onClose={() => setEditing(false)}>
           <AccessEditor

@@ -1,8 +1,10 @@
 import { once } from "node:events";
 import {
+  type BotPairingNotice,
   type BotWorkerConfig,
   type BotWorkerEvent,
   BotWorkerEventSchema,
+  BRAND,
   INTEGRATION_API,
 } from "@vael/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -54,12 +56,256 @@ function frame(body: unknown, topic = ROBOT_TOPIC) {
   });
 }
 
+function notice(chatId: string, stage: BotPairingNotice["stage"] = "pending"): BotPairingNotice {
+  return {
+    type: "pairingNotice",
+    requestId: "review",
+    messageId: "message",
+    owner,
+    chatId,
+    stage,
+    expiresAt: Date.now() + 300_000,
+    additional: false,
+  };
+}
+
+async function pairingStream(
+  run: (stream: {
+    bot: ManagedBot;
+    events: BotWorkerEvent[];
+    socket: WebSocket;
+    deliver: (body: unknown) => Promise<void>;
+    receipt: (message: BotPairingNotice, ok: boolean) => Promise<void>;
+  }) => Promise<void>,
+) {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing listener");
+  vi.spyOn(DingTalkApi.prototype, "streamUrl").mockResolvedValue(
+    new URL(`ws://127.0.0.1:${address.port}`),
+  );
+  const events: BotWorkerEvent[] = [];
+  const bot = new ManagedBot((event) => events.push(BotWorkerEventSchema.parse(event)));
+  try {
+    const connected = once(server, "connection");
+    bot.receive({ type: "configure", config: app });
+    expect(events).toEqual([{ type: "status", status: "connecting" }]);
+    const [socket] = (await connected) as [WebSocket];
+    await vi.waitFor(() => expect(events.at(-1)).toEqual(online));
+    await run({
+      bot,
+      events,
+      socket,
+      deliver: async (body) => {
+        const ack = once(socket, "message");
+        socket.send(frame(body));
+        expect(JSON.parse(String((await ack)[0])).code).toBe(200);
+      },
+      receipt: async ({ requestId, stage }, ok) => {
+        await vi.waitFor(
+          () => expect(events).toContainEqual({ type: "pairingNotice", requestId, stage, ok }),
+          { interval: 5 },
+        );
+      },
+    });
+    expect(JSON.stringify(events)).not.toContain("secret");
+  } finally {
+    bot.stop();
+    for (const socket of server.clients) socket.terminate();
+    server.close();
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("Managed DingTalk gateway", () => {
+  it("sends fixed direct notices only to the original verified request without dispatching tasks", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ errcode: 0 }));
+    vi.stubGlobal("fetch", fetch);
+    const accepted = vi.spyOn(Gateway.prototype, "accept");
+    await pairingStream(async ({ bot, deliver, receipt }) => {
+      const body = {
+        ...direct,
+        sessionWebhook: group.sessionWebhook,
+        sessionWebhookExpiredTime: Date.now() + 60_000,
+      };
+      await deliver(body);
+      await deliver({
+        ...body,
+        sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=changed",
+      });
+      await deliver({ ...body, msgId: "unsolicited", text: { content: "please run" } });
+      const pending = notice(dm.id);
+      for (const [n, patch] of [
+        { owner: { ...owner, tenant: "different" } },
+        { owner: { ...owner, sender: "different" } },
+        { chatId: groupChat.id },
+        { messageId: "other" },
+        { stage: "approved" as const },
+      ].entries()) {
+        const invalid = { ...pending, ...patch, requestId: `other-${n}` };
+        bot.receive(invalid);
+        await receipt(invalid, false);
+      }
+      expect(fetch).not.toHaveBeenCalled();
+      bot.receive(pending);
+      bot.receive(pending);
+      await receipt(pending, true);
+      const reminder = notice(dm.id, "reminder");
+      bot.receive(reminder);
+      await receipt(reminder, true);
+      const rejection = notice(dm.id, "rejected");
+      bot.receive(rejection);
+      await receipt(rejection, true);
+      bot.receive(reminder);
+      bot.receive(rejection);
+      await deliver(direct);
+      expect(accepted).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(3);
+      const messages = fetch.mock.calls.map(([url, init]) => {
+        expect(String(url)).toBe(group.sessionWebhook);
+        expect(init?.headers).toEqual({ "Content-Type": "application/json" });
+        expect(init?.redirect).toBe("error");
+        const body = String(init?.body);
+        expect(body).not.toMatch(/secret|employee|Owner|041278|review|https?:/);
+        const payload = JSON.parse(body);
+        expect(payload.msgtype).toBe("text");
+        return payload.text.content;
+      });
+      expect(messages).toEqual([
+        expect.stringMatching(/request received.*admin has .*min/),
+        expect.stringMatching(/still pending/),
+        expect.stringMatching(/declined.*new pairing code/),
+      ]);
+    });
+  });
+
+  it("lets a fast decision replace an unsent receipt with one final reply", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ errcode: 0 }));
+    vi.stubGlobal("fetch", fetch);
+    await pairingStream(async ({ bot, deliver, receipt }) => {
+      await deliver({ ...group, sessionWebhookExpiredTime: Date.now() + 60_000 });
+      bot.receive(notice(groupChat.id));
+      const declined = notice(groupChat.id, "rejected");
+      bot.receive(declined);
+      await receipt(declined, true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(String(fetch.mock.calls[0]?.[1]?.body)).toContain("declined");
+    });
+  });
+
+  it("keeps the Stream responsive and delivers readiness after an in-flight receipt, skipping a stale reminder", async () => {
+    const sent: string[] = [];
+    const pendingReply = Promise.withResolvers<Response>();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      if (String(url) === group.sessionWebhook) {
+        sent.push(JSON.parse(String(init?.body)).text.content);
+        return sent.length === 1 ? pendingReply.promise : Response.json({ errcode: 0 });
+      }
+      if (String(url).startsWith(active.hubUrl + INTEGRATION_API)) {
+        if (String(url).endsWith("/me")) return Response.json(grant);
+        return Response.json({ cursor: 0, hasMore: false, events: [], permissions: [] });
+      }
+      throw new Error("Unexpected request.");
+    });
+    vi.stubGlobal("fetch", fetch);
+    await pairingStream(async ({ bot, deliver, receipt, events }) => {
+      const body = { ...group, sessionWebhookExpiredTime: Date.now() + 60_000 };
+      await deliver(body);
+      const pending = notice(groupChat.id);
+      bot.receive(pending);
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      await deliver({ ...body, msgId: "second", sessionWebhook: `${group.sessionWebhook}-other` });
+      const reminder = notice(groupChat.id, "reminder");
+      bot.receive(reminder);
+      bot.receive({ type: "configure", config: { ...app, active: { ...active } } });
+      await vi.waitFor(() => expect(events.at(-1)).toEqual(online));
+      const approved = notice(groupChat.id, "approved");
+      bot.receive(approved);
+      expect(sent).toHaveLength(1);
+      pendingReply.resolve(Response.json({ errcode: 0 }));
+      await receipt(pending, true);
+      await receipt(reminder, false);
+      await receipt(approved, true);
+      expect(sent).toEqual([
+        expect.stringMatching(/request received/),
+        expect.stringContaining(`Connected to ${BRAND.name}`),
+      ]);
+      expect(sent[1]).toContain("@mention");
+      bot.receive({ type: "configure", config: { ...app, active: { ...active, chats: [] } } });
+      const paused = { ...approved, requestId: "paused" };
+      bot.receive(paused);
+      await receipt(paused, false);
+      expect(sent).toHaveLength(2);
+    });
+  });
+
+  it("drops a queued reminder while the authorized gateway is still activating", async () => {
+    const pendingReply = Promise.withResolvers<Response>();
+    const identity = Promise.withResolvers<Response>();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+      if (String(url) === group.sessionWebhook) return pendingReply.promise;
+      if (String(url) === `${active.hubUrl}${INTEGRATION_API}/me`) return identity.promise;
+      if (String(url).startsWith(`${active.hubUrl}${INTEGRATION_API}/events?`))
+        return Response.json({ cursor: 0, hasMore: false, events: [], permissions: [] });
+      throw new Error("Unexpected request.");
+    });
+    vi.stubGlobal("fetch", fetch);
+    await pairingStream(async ({ bot, events, deliver, receipt }) => {
+      await deliver({ ...group, sessionWebhookExpiredTime: Date.now() + 60_000 });
+      const pending = notice(groupChat.id);
+      bot.receive(pending);
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+      const reminder = notice(groupChat.id, "reminder");
+      bot.receive(reminder);
+      bot.receive({ type: "configure", config: { ...app, active: { ...active } } });
+      pendingReply.resolve(new Response("private", { status: 403 }));
+      await receipt(pending, false);
+      await receipt(reminder, false);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      identity.resolve(Response.json(grant));
+      await vi.waitFor(() => expect(events.at(-1)).toEqual(online));
+    });
+  });
+
+  it("never retries a provisional notice via OAuth, a different session, or a proactive send", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ errcode: 300001 }))
+      .mockResolvedValueOnce(new Response("private", { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ errcode: 0 }));
+    vi.stubGlobal("fetch", fetch);
+    const api = new DingTalkApi(app);
+    const session = {
+      sessionWebhook: group.sessionWebhook,
+      sessionWebhookExpiredTime: Date.now() + 60_000,
+    };
+    const pending = notice(groupChat.id);
+    await expect(
+      api.replyToBind({ ...session, sessionWebhookExpiredTime: Date.now() }, pending),
+    ).rejects.toThrow();
+    await expect(
+      api.replyToBind(
+        { ...session, sessionWebhook: "https://example.com/robot/sendBySession?session=x" },
+        pending,
+      ),
+    ).rejects.toThrow();
+    await expect(api.replyToBind(session, { ...pending, expiresAt: Date.now() })).rejects.toThrow();
+    await expect(api.replyToBind(session, { ...pending, stage: "approved" })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(api.replyToBind(session, pending)).rejects.toThrow();
+    await expect(api.replyToBind(session, pending)).rejects.toThrow();
+    await api.replyToBind(session, { ...pending, stage: "expired", additional: true });
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual(
+      Array(3).fill(group.sessionWebhook),
+    );
+    expect(String(fetch.mock.calls[2]?.[1]?.body)).toContain("@mention me with /bind");
+  });
+
   it("accepts only unquoted, identity-bearing pairing commands before approval", () => {
     const onBind = vi.fn();
     const accept = vi.fn();
@@ -167,13 +413,6 @@ describe("Managed DingTalk gateway", () => {
   });
 
   it("keeps one Stream through approval, scopes cached sessions to the approved owner, and updates live access", async () => {
-    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-    await once(server, "listening");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("Missing listener");
-    const stream = vi
-      .spyOn(DingTalkApi.prototype, "streamUrl")
-      .mockResolvedValue(new URL(`ws://127.0.0.1:${address.port}`));
     // Keep the delivery test independent of the gateway's periodic outbox flush.
     const accepted = vi.spyOn(Gateway.prototype, "accept").mockReturnValue(true);
     const fetch = vi.fn<typeof globalThis.fetch>(async (target, init) => {
@@ -188,19 +427,7 @@ describe("Managed DingTalk gateway", () => {
       throw new Error("Unexpected request");
     });
     vi.stubGlobal("fetch", fetch);
-    const events: BotWorkerEvent[] = [];
-    const bot = new ManagedBot((event) => events.push(BotWorkerEventSchema.parse(event)));
-    try {
-      const connected = once(server, "connection");
-      bot.receive({ type: "configure", config: app });
-      expect(events).toEqual([{ type: "status", status: "connecting" }]);
-      const [socket] = (await connected) as [WebSocket];
-      await vi.waitFor(() => expect(events.at(-1)).toEqual(online));
-      const deliver = async (body: unknown) => {
-        const ack = once(socket, "message");
-        socket.send(frame(body));
-        expect(JSON.parse(String((await ack)[0])).code).toBe(200);
-      };
+    await pairingStream(async ({ bot, events, socket, deliver }) => {
       const first = { ...group, sessionWebhookExpiredTime: Date.now() + 60000 };
       await deliver(first);
       expect(events.at(-1)).toMatchObject({ type: "bind", owner, chat: groupChat, code: "041278" });
@@ -248,8 +475,7 @@ describe("Managed DingTalk gateway", () => {
         groupChat.id,
         "direct",
       ]);
-      expect(stream).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(events)).not.toContain("secret");
+      expect(DingTalkApi.prototype.streamUrl).toHaveBeenCalledTimes(1);
       const outside = fetch.mock.calls.filter(([url]) => !String(url).startsWith(active.hubUrl));
       expect(outside.map(([url]) => String(url))).toEqual([group.sessionWebhook]);
       expect(new Headers(outside[0]?.[1]?.headers).has("authorization")).toBe(false);
@@ -264,11 +490,7 @@ describe("Managed DingTalk gateway", () => {
         config: { ...app, active: { ...active, owner: { ...owner, sender: "other" } } },
       });
       expect(events.at(-1)).toMatchObject({ type: "status", status: "error" });
-    } finally {
-      bot.stop();
-      for (const socket of server.clients) socket.terminate();
-      server.close();
-    }
+    });
   });
 
   it("checks access again before a proactive send after OAuth", async () => {

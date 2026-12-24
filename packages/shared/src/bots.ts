@@ -102,6 +102,27 @@ export interface BotPairing {
   requestId: string;
   expiresAt: number;
 }
+/** Minimal, transient navigation snapshot. Full identities stay in the admin API. */
+export const BotConnectionRequestsSchema = z.array(
+  z.strictObject({ connectionId: key, requestId: key, expiresAt: z.number().int() }),
+);
+export type BotConnectionRequest = z.infer<typeof BotConnectionRequestsSchema>[number];
+
+const noticeStage = z.enum(["pending", "reminder", "approved", "rejected", "expired"]);
+export interface BotPairingNotice {
+  type: "pairingNotice";
+  requestId: string;
+  messageId: string;
+  owner: BotOwner;
+  chatId: string;
+  stage: z.infer<typeof noticeStage>;
+  expiresAt: number;
+  additional: boolean;
+}
+export interface BotPairingDelivery
+  extends Pick<BotPairingNotice, "requestId" | "chatId" | "stage"> {
+  status: "waiting" | "sending" | "sent" | "failed";
+}
 export interface BotConnection {
   id: string;
   channel: "dingtalk";
@@ -119,6 +140,8 @@ export interface BotConnection {
   owner?: BotOwner;
   chats: (BotChat & { paused: boolean; instructions?: string; health?: BotChatHealth })[];
   pending?: BotPairing;
+  /** Latest pairing feedback in this session, independent of access and task delivery. */
+  pairingDelivery?: BotPairingDelivery;
   pairing?: { code: string; expiresAt: number };
 }
 export interface BotList {
@@ -149,6 +172,7 @@ export interface BotWorkerConfig {
 export type BotWorkerInput =
   | { type: "register"; channel: "dingtalk"; source: string }
   | { type: "configure"; config: BotWorkerConfig }
+  | BotPairingNotice
   | { type: "test"; requestId: string; chatId: string }
   | { type: "checkChat"; requestId: string; chatId: string };
 export const BotWorkerEventSchema = z.discriminatedUnion("type", [
@@ -184,6 +208,12 @@ export const BotWorkerEventSchema = z.discriminatedUnion("type", [
     health: BotChatHealthSchema,
   }),
   z.strictObject({ type: z.literal("checkChat"), requestId: key, ok: z.boolean() }),
+  z.strictObject({
+    type: z.literal("pairingNotice"),
+    requestId: key,
+    stage: noticeStage,
+    ok: z.boolean(),
+  }),
   z.strictObject({
     type: z.literal("cardStatus"),
     status: z.enum(["available", "permission", "unavailable"]),
