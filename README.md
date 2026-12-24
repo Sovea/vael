@@ -40,7 +40,7 @@ It starts `vael-node` in the background and prints a machine URL, a one-time pai
 
 ## Core Capabilities
 
-- **[Bot connections](docs/bot.md)** pair a DingTalk group or direct chat from **Settings → Bots → Channels** or `vael bot connect dingtalk`. Set instructions, Markdown and streaming in [Behavior & replies](docs/bot.md#behavior-and-replies). Find topics and pending requests in **Bot conversations**. The Hub runs the gateway in the background. Only the approved owner can start tasks and respond to approvals.
+- **[Bot connections](docs/bot.md)** pair a DingTalk group or direct chat from **Settings → Bots → Channels** or `vael bot connect dingtalk`. Set instructions, Markdown and streaming in [Behavior & replies](docs/bot.md#behavior-and-replies). Find topics and pending requests in **Bot conversations**. The Hub runs the gateway in the background. Only the approved owner can start tasks and respond to approvals. [Feishu direct messages](docs/bot.md#run-feishu-in-the-foreground) are available through the foreground gateway.
 - **Task-First & Repo-Less Launch**: Start a task from plain intent and mount repositories on demand into isolated Git worktrees with per-repo locks and port slots.
 - **Multi-Repo Context & Skills**: Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and skills across mounted repos, projecting collision-free `<repo>--<skill>` symlinks.
 - **46+ ACP Agents**: Integrates coding agents (`claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, etc.) via `@agentclientprotocol/sdk` and the Official ACP Registry.
@@ -58,7 +58,7 @@ packages/
 ├── node/     # Worktree engine, workspace projection, ACP runner, node server/client
 ├── mcp/      # vael-mcp stdio bridge for agent orchestration tools
 ├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP + WS)
-├── bot/      # Standalone gateway, durable message queues, mock and DingTalk adapters
+├── bot/      # Standalone gateway, durable message queues, mock, DingTalk and Feishu adapters
 ├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent, bot)
 └── web/      # React 19 + Vite Mission Control UI
 ```

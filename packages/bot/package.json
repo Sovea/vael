@@ -10,6 +10,7 @@
     }
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.78.0",
     "@vael/shared": "workspace:*",
     "better-sqlite3": "^13.2.0",
     "marked": "^18.4.4",

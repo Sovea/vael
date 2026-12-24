@@ -678,6 +678,8 @@ describe("process-groups, cwdScope, and repo-fs pure helpers", () => {
     expect(shouldStripTerminalEnvKey("FORGE_DB_PATH", custom)).toBe(true);
     expect(shouldStripTerminalEnvKey("VAEL_AUTH_TOKEN", custom)).toBe(true);
     expect(shouldStripTerminalEnvKey("VAEL_RUN_TOKEN", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("VAEL_DINGTALK_CLIENT_SECRET", custom)).toBe(true);
+    expect(shouldStripTerminalEnvKey("FORGE_FEISHU_APP_SECRET", custom)).toBe(true);
     expect(shouldStripTerminalEnvKey("FORGE_PORT_BASE", custom)).toBe(false);
 
     const env = buildSanitizedTerminalEnv(

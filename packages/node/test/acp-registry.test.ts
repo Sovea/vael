@@ -835,6 +835,8 @@ describe("ACP runner pure helpers", () => {
     "T3CODE_THREAD_ID",
     "GEMINI_HOME",
     "VAEL_USER_CUSTOM_VAR",
+    "VAEL_DINGTALK_CLIENT_SECRET",
+    "VAEL_FEISHU_APP_SECRET",
   ];
 
   beforeEach(() => {
@@ -862,6 +864,8 @@ describe("ACP runner pure helpers", () => {
     process.env.ANTIGRAVITY_APP_DATA_DIR = "/tmp/fake-gemini/antigravity";
     process.env.GEMINI_HOME = "/tmp/fake-gemini";
     process.env.VAEL_USER_CUSTOM_VAR = "keep-me";
+    process.env.VAEL_DINGTALK_CLIENT_SECRET = "gateway-only";
+    process.env.VAEL_FEISHU_APP_SECRET = "gateway-only";
 
     const env = buildAcpChildEnv(
       { LAYER_ONE: "a", VAEL_USER_CUSTOM_VAR: "overridden" },
@@ -873,6 +877,8 @@ describe("ACP runner pure helpers", () => {
     expect(env.T3CODE_THREAD_ID).toBeUndefined();
     expect(env.GEMINI_HOME).toBeUndefined();
     expect(env.VAEL_USER_CUSTOM_VAR).toBe("overridden");
+    expect(env.VAEL_DINGTALK_CLIENT_SECRET).toBeUndefined();
+    expect(env.VAEL_FEISHU_APP_SECRET).toBeUndefined();
     expect(env.LAYER_ONE).toBe("a");
     expect(env.LAYER_TWO).toBe("b");
 

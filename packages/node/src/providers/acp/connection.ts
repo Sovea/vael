@@ -9,6 +9,7 @@ import {
   type AgentConfigOption,
   type AgentConfigOptionChoice,
   type AgentSlashCommand,
+  BOT_SECRET_ENV_SUFFIXES,
   BRAND,
   mergeNoProxyList,
   PROXY_ENV_KEYS,
@@ -72,7 +73,12 @@ function isHarnessRedirectedGeminiHome(env: NodeJS.ProcessEnv): boolean {
  * Antigravity, or T3 Code host session bindings) without stripping genuine user-configured
  * provider settings (e.g. CLAUDE_CODE_USE_BEDROCK or a user's own GEMINI_HOME).
  */
-const STRIPPED_HOST_CREDENTIAL_SUFFIXES = ["AUTH_TOKEN", "HUB_TOKEN", "NODE_TOKEN"] as const;
+const STRIPPED_HOST_CREDENTIAL_SUFFIXES = [
+  "AUTH_TOKEN",
+  "HUB_TOKEN",
+  "NODE_TOKEN",
+  ...BOT_SECRET_ENV_SUFFIXES,
+] as const;
 
 export function isHostCredentialEnvKey(key: string): boolean {
   const prefixes = BRAND.envPrefix === "VAEL_" ? ["VAEL_"] : [BRAND.envPrefix, "VAEL_"];

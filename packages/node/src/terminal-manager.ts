@@ -1,6 +1,7 @@
 import { access, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
+  BOT_SECRET_ENV_SUFFIXES,
   BRAND,
   type BrandConfig,
   type NodeOpenTerminalRequest,
@@ -53,6 +54,7 @@ interface ManagedTerminalSession {
 }
 
 const STRIPPED_BRAND_ENV_SUFFIXES = [
+  ...BOT_SECRET_ENV_SUFFIXES,
   "AUTH_TOKEN",
   "HUB_TOKEN",
   "NODE_TOKEN",

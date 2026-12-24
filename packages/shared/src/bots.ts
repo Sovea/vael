@@ -2,6 +2,8 @@ import { z } from "zod";
 import { IntegrationGrantInputSchema, IntegrationIdSchema } from "./integrations.js";
 
 export const BOT_API = "/api/bots";
+/** A foreground adapter's application credentials must stay out of agent and terminal environments. */
+export const BOT_SECRET_ENV_SUFFIXES = ["DINGTALK_CLIENT_SECRET", "FEISHU_APP_SECRET"] as const;
 export const BOT_LEAD_SETUP = "Set the Default Lead Provider in Settings → Providers → Defaults.";
 const key = z.string().trim().min(1).max(512);
 export const BotPolicySchema = IntegrationGrantInputSchema.pick({

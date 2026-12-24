@@ -31,6 +31,8 @@ type ServeOptions = ReplyOptions & {
   staffId?: string;
   groupId?: string[];
   cardTemplate?: string;
+  tenantKey?: string;
+  openId?: string;
 };
 export type PrintOutput = (data: unknown, human: () => void) => void;
 
@@ -118,9 +120,14 @@ export function registerBotCommands(program: Command, print: PrintOutput) {
       .command("serve")
       .description("Run one gateway in the foreground with an integration credential")
       .requiredOption("--token-file <path>", "Private credential created by bot grant")
-      .requiredOption("--channel <name>", "mock (local stdin) or dingtalk (enterprise Stream)")
+      .requiredOption(
+        "--channel <name>",
+        "mock (local stdin), dingtalk (Stream) or feishu (direct messages)",
+      )
       .option("--database <path>", "Gateway state file, defaults to <token-file>.sqlite")
-      .option("--client-id <id>", "DingTalk application client ID")
+      .option("--client-id <id>", "DingTalk client ID or Feishu app ID")
+      .option("--tenant-key <key>", "Feishu tenant key")
+      .option("--open-id <id>", "Only this Feishu user may use the bot")
       .option("--corp-id <id>", "DingTalk enterprise ID")
       .option("--staff-id <id>", "Only this employee may use the bot")
       .option(
@@ -129,27 +136,55 @@ export function registerBotCommands(program: Command, print: PrintOutput) {
       )
       .option("--card-template <id>", "Optional two-choice interactive card template"),
   ).action(async (opts: ServeOptions) => {
-    const { Gateway, connectHub, MockChannel, DingTalkChannel } = await import("@vael/bot");
+    const { Gateway, connectHub, MockChannel, DingTalkChannel, FeishuChannel } = await import(
+      "@vael/bot"
+    );
     const warn = (message: string) => console.error(message);
-    const channel = () => {
-      if (opts.channel === "mock") return new MockChannel();
-      if (opts.channel !== "dingtalk") throw new Error("Choose --channel mock or dingtalk.");
-      const clientSecret = readBrandEnv("DINGTALK_CLIENT_SECRET");
-      if (!opts.corpId || !opts.staffId || !opts.clientId || !clientSecret) {
-        throw new Error(
-          `DingTalk requires --client-id, --corp-id, --staff-id and ${BRAND.envPrefix}DINGTALK_CLIENT_SECRET.`,
-        );
-      }
-      return new DingTalkChannel({
-        clientId: opts.clientId,
-        clientSecret,
-        corpId: opts.corpId,
-        staffId: opts.staffId,
-        groupIds: opts.groupId,
-        cardTemplate: opts.cardTemplate,
-        warn,
-      });
-    };
+    const channels = new Map<string, () => import("@vael/bot").Channel>([
+      ["mock", () => new MockChannel()],
+      [
+        "feishu",
+        () => {
+          const appSecret = readBrandEnv("FEISHU_APP_SECRET");
+          if (!opts.clientId || !opts.tenantKey || !opts.openId || !appSecret)
+            throw new Error(
+              `Feishu requires --client-id, --tenant-key, --open-id and ${BRAND.envPrefix}FEISHU_APP_SECRET.`,
+            );
+          if (opts.groupId || opts.cardTemplate || opts.staffId || opts.corpId)
+            throw new Error("Feishu supports direct messages only. Remove DingTalk options.");
+          return new FeishuChannel({
+            appId: opts.clientId,
+            appSecret,
+            tenantKey: opts.tenantKey,
+            openId: opts.openId,
+            warn,
+          });
+        },
+      ],
+      [
+        "dingtalk",
+        () => {
+          const clientSecret = readBrandEnv("DINGTALK_CLIENT_SECRET");
+          if (!opts.corpId || !opts.staffId || !opts.clientId || !clientSecret) {
+            throw new Error(
+              `DingTalk requires --client-id, --corp-id, --staff-id and ${BRAND.envPrefix}DINGTALK_CLIENT_SECRET.`,
+            );
+          }
+          return new DingTalkChannel({
+            clientId: opts.clientId,
+            clientSecret,
+            corpId: opts.corpId,
+            staffId: opts.staffId,
+            groupIds: opts.groupId,
+            cardTemplate: opts.cardTemplate,
+            warn,
+          });
+        },
+      ],
+    ]);
+    const channel = channels.get(opts.channel);
+    if (!channel)
+      throw new Error(`Choose --channel from ${Array.from(channels.keys()).join(", ")}.`);
     const response = replyOptions(opts);
     const adapter = channel();
     const database = path.resolve(opts.database ?? `${opts.tokenFile}.sqlite`);
@@ -165,7 +200,7 @@ export function registerBotCommands(program: Command, print: PrintOutput) {
       onCardStatus: (status) => {
         if (status === "permission")
           warn("DingTalk denied live cards. Check AICard.Instance.Write. Sending final replies.");
-        if (status === "unavailable") warn("Live cards unavailable. Sending final replies.");
+        if (status === "unavailable") warn("Cards unavailable. Sending ordinary replies.");
       },
     });
     await hardenSecretPath(database);
