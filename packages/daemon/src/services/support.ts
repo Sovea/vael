@@ -4,6 +4,7 @@ import type {
   AgentConfigOption,
   AgentSlashCommand,
   DiscoveredSkill,
+  IntegrationLive,
   NodeExecutor,
   PermissionMode,
   RunRole,
@@ -55,6 +56,8 @@ export interface RunIngestionContext {
   agentId: string;
   model: string;
   transcript: TranscriptAccumulator;
+  /** Dispatch-local only. Never reconstruct answer provenance from the transcript or journal. */
+  integrationLive?: Pick<IntegrationLive, "state" | "text">;
   /** Highest node event seq folded into `transcript` (durable or still buffered). */
   lastSeenNodeSeq: number;
   /** Ops not yet written to `run_journal`, and the highest node seq they cover. */

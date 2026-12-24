@@ -81,6 +81,28 @@ const JOURNAL_FLUSH_MS = 1_000;
 /** ...or as soon as this many characters are buffered. */
 const JOURNAL_FLUSH_CHARS = 8_000;
 
+function isIntegrationLead(run: typeof runs.$inferSelect) {
+  return run.integrationTurnId && run.role === "lead" && run.parentRunId === null;
+}
+
+function updateIntegrationLive(ctx: RunIngestionContext, ev: NormalizedRunEvent) {
+  if (ev.kind === "usage" || ev.kind === "cursor") return;
+  if (ev.kind === "tool_use" || ev.kind === "tool_result") {
+    ctx.integrationLive = { state: "tools" };
+  } else if (
+    ev.kind === "delta" &&
+    ev.channel === "assistant" &&
+    ev.phase === "final_answer" &&
+    typeof ev.text === "string"
+  ) {
+    const previous = ctx.integrationLive?.text ?? "";
+    const text = previous + ev.text.slice(0, 64_000 - previous.length);
+    ctx.integrationLive = { state: "writing", ...(text && { text }) };
+  } else {
+    ctx.integrationLive = undefined;
+  }
+}
+
 export class RunService extends ControlPlaneService {
   private runTokenKey: Buffer | null = null;
   /**
@@ -270,8 +292,8 @@ export class RunService extends ControlPlaneService {
   private recordRunOp(ctx: RunIngestionContext, op: RunStreamOp, nodeEventSeq?: number): void {
     ctx.transcript.applyStreamOp(op);
     if (op.kind === "delta") {
-      appendDeltaOp(ctx.streamPending, op.channel, op.text);
-      appendDeltaOp(ctx.journalPending, op.channel, op.text);
+      appendDeltaOp(ctx.streamPending, op.channel, op.text, op.phase);
+      appendDeltaOp(ctx.journalPending, op.channel, op.text, op.phase);
       ctx.journalPendingChars += op.text.length;
     } else {
       ctx.streamPending.push(op);
@@ -1273,6 +1295,12 @@ export class RunService extends ControlPlaneService {
       model: effectiveModel,
       cwdScope: input.cwdScope,
       prompt: effectivePrompt,
+      ...(isIntegrationLead(run)
+        ? {
+            botReplyPhases: true as const,
+            ...(task.botInstructions && { botInstructions: task.botInstructions }),
+          }
+        : {}),
       ...(nodeAttachments.length > 0 ? { attachments: nodeAttachments } : {}),
       permissionMode: effectivePermissionMode,
       readOnly: effectiveReadOnly,
@@ -1458,6 +1486,11 @@ export class RunService extends ControlPlaneService {
     });
   }
 
+  integrationProgress(runId: string, dispatchId: string | null) {
+    const ctx = this.runContexts.get(runId);
+    return ctx?.dispatchId === dispatchId ? ctx.integrationLive : undefined;
+  }
+
   async handleNodeRunEvent(
     nodeId: string,
     runId: string,
@@ -1506,6 +1539,8 @@ export class RunService extends ControlPlaneService {
       }
       const now = Date.now();
 
+      const integrationLead = isIntegrationLead(current) && current.nodeId === nodeId;
+      if (integrationLead) updateIntegrationLive(ctx, ev);
       if (ev.kind === "delta") {
         this.recordRunOp(
           ctx,
@@ -1513,6 +1548,9 @@ export class RunService extends ControlPlaneService {
             kind: "delta",
             channel: ev.channel === "thought" ? "thought" : "assistant",
             text: ev.text,
+            ...(integrationLead && ev.channel === "assistant" && ev.phase
+              ? { phase: ev.phase }
+              : {}),
           },
           nodeEventSeq,
         );
@@ -1699,7 +1737,8 @@ export class RunService extends ControlPlaneService {
         }
       } else if (ev.kind === "finished") {
         const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
-        const transcriptJson = this.buildTranscriptJson(ctx, summary);
+        // A provider summary is not a user-facing answer.
+        const transcriptJson = this.buildTranscriptJson(ctx, integrationLead ? undefined : summary);
         this.ctx.uow.run((tx) => {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
           if (
@@ -1905,6 +1944,8 @@ export class RunService extends ControlPlaneService {
       (current.integrationTurnId && !dispatchId)
     )
       return;
+    const ctx = this.runContexts.get(runId);
+    if (ctx && ctx.dispatchId === dispatchId) ctx.integrationLive = undefined;
     this.pendingPermissions.set(req.requestId, req);
     this.ctx.emitTransient("vael.permissionRequest", req);
     this.ctx.dispatchPushAsync({

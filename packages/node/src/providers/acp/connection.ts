@@ -501,6 +501,7 @@ export interface AcpNegotiatedCapabilities {
   agentVersion: string | null;
   authMethods: AgentAuthMethod[];
   supportsLogout: boolean;
+  supportsSystemPromptAppend: boolean;
   models: string[];
   configOptions: AgentConfigOption[];
   commands: AgentSlashCommand[];
@@ -611,6 +612,12 @@ async function initializeAcpWithFallback(
 
 function extractNegotiatedCapabilities(initRes: AcpInitializeResponse): AcpNegotiatedCapabilities {
   const initCaps = extractSessionCapabilities(initRes);
+  const caps = initRes.agentCapabilities;
+  // Both v1 and v2 guarantee append for any advertised systemPrompt object, including {}.
+  const supportsSystemPromptAppend = [caps?.sessionCapabilities, caps?.session].some(
+    (session) =>
+      isRecord(session) && isRecord(session.systemPrompt) && !Array.isArray(session.systemPrompt),
+  );
   const protocolVersion =
     initRes.protocolVersion !== undefined ? String(initRes.protocolVersion) : null;
   const effectiveProtocolVersion = String(initRes.protocolVersion ?? acpV1.PROTOCOL_VERSION);
@@ -622,6 +629,7 @@ function extractNegotiatedCapabilities(initRes: AcpInitializeResponse): AcpNegot
     agentVersion: initRes.agentInfo?.version ?? null,
     authMethods: normalizeAuthMethods(initRes.authMethods),
     supportsLogout: Boolean(initRes.agentCapabilities?.auth?.logout),
+    supportsSystemPromptAppend,
     models: initCaps.models,
     configOptions: initCaps.configOptions,
     commands: extractAvailableCommands(initRes),

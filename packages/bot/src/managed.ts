@@ -60,6 +60,7 @@ export class ManagedBot {
         throw new Error("Restart the worker to change the installation.");
       // Apply access changes immediately, even during a test or a gateway cycle.
       previous.active.chats = active.chats;
+      previous.active.response = active.response;
       if (this.running) {
         this.channel?.authorize(active.owner, active.chats);
         this.gateway?.groups.sync();
@@ -112,6 +113,10 @@ export class ManagedBot {
       channel.authorize(active.owner, active.chats);
       const gateway = new Gateway({
         database: active.database,
+        response: () => active.response,
+        onCardStatus: (status) => {
+          if (!signal.aborted) this.emit({ type: "cardStatus", status });
+        },
         channel,
         hub,
         onChatHealth: (chatId, health) => {

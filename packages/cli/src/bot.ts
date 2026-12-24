@@ -12,6 +12,7 @@ import {
 import type { Command } from "commander";
 import { registerBotManagement } from "./bot-connect.js";
 import { botAdmin, botOrigin } from "./bot-hub.js";
+import { type ReplyOptions, replyOptions, withReplyOptions } from "./bot-preferences.js";
 
 type GrantOptions = {
   label?: string;
@@ -21,7 +22,7 @@ type GrantOptions = {
   allowWrites?: boolean;
   tokenFile: string;
 };
-type ServeOptions = {
+type ServeOptions = ReplyOptions & {
   channel: string;
   tokenFile: string;
   database?: string;
@@ -112,59 +113,72 @@ export function registerBotCommands(program: Command, print: PrintOutput) {
       const result = await client.request("DELETE", `${admin}/${IntegrationIdSchema.parse(id)}`);
       print(result, () => console.log(`Revoked ${id}`));
     });
-  bot
-    .command("serve")
-    .description("Run one gateway in the foreground with an integration credential")
-    .requiredOption("--token-file <path>", "Private credential created by bot grant")
-    .requiredOption("--channel <name>", "mock (local stdin) or dingtalk (enterprise Stream)")
-    .option("--database <path>", "Gateway state file, defaults to <token-file>.sqlite")
-    .option("--client-id <id>", "DingTalk application client ID")
-    .option("--corp-id <id>", "DingTalk enterprise ID")
-    .option("--staff-id <id>", "Only this employee may use the bot")
-    .option(
-      "--group-id <ids...>",
-      "Allow owner @mentions in these DingTalk groups (use @bot /group-id to identify one)",
-    )
-    .option("--card-template <id>", "Optional two-choice interactive card template")
-    .action(async (opts: ServeOptions) => {
-      const { Gateway, connectHub, MockChannel, DingTalkChannel } = await import("@vael/bot");
-      const warn = (message: string) => console.error(message);
-      const channel = () => {
-        if (opts.channel === "mock") return new MockChannel();
-        if (opts.channel !== "dingtalk") throw new Error("Choose --channel mock or dingtalk.");
-        const clientSecret = readBrandEnv("DINGTALK_CLIENT_SECRET");
-        if (!opts.corpId || !opts.staffId || !opts.clientId || !clientSecret) {
-          throw new Error(
-            `DingTalk requires --client-id, --corp-id, --staff-id and ${BRAND.envPrefix}DINGTALK_CLIENT_SECRET.`,
-          );
-        }
-        return new DingTalkChannel({
-          clientId: opts.clientId,
-          clientSecret,
-          corpId: opts.corpId,
-          staffId: opts.staffId,
-          groupIds: opts.groupId,
-          cardTemplate: opts.cardTemplate,
-          warn,
-        });
-      };
-      const adapter = channel();
-      const database = path.resolve(opts.database ?? `${opts.tokenFile}.sqlite`);
-      const { origin } = await botOrigin(program);
-      const hub = await connectHub(origin, await readCredential(opts.tokenFile));
-      await mkdir(path.dirname(database), { recursive: true, mode: 0o700 });
-      const gateway = new Gateway({ hub, channel: adapter, database, warn });
-      await hardenSecretPath(database);
-      const controller = new AbortController();
-      const stop = () => controller.abort();
-      process.once("SIGINT", stop);
-      process.once("SIGTERM", stop);
-      try {
-        console.error(`Starting ${opts.channel} gateway. Press Ctrl+C to stop.`);
-        await gateway.run(controller.signal);
-      } finally {
-        process.off("SIGINT", stop);
-        process.off("SIGTERM", stop);
+  withReplyOptions(
+    bot
+      .command("serve")
+      .description("Run one gateway in the foreground with an integration credential")
+      .requiredOption("--token-file <path>", "Private credential created by bot grant")
+      .requiredOption("--channel <name>", "mock (local stdin) or dingtalk (enterprise Stream)")
+      .option("--database <path>", "Gateway state file, defaults to <token-file>.sqlite")
+      .option("--client-id <id>", "DingTalk application client ID")
+      .option("--corp-id <id>", "DingTalk enterprise ID")
+      .option("--staff-id <id>", "Only this employee may use the bot")
+      .option(
+        "--group-id <ids...>",
+        "Allow owner @mentions in these DingTalk groups (use @bot /group-id to identify one)",
+      )
+      .option("--card-template <id>", "Optional two-choice interactive card template"),
+  ).action(async (opts: ServeOptions) => {
+    const { Gateway, connectHub, MockChannel, DingTalkChannel } = await import("@vael/bot");
+    const warn = (message: string) => console.error(message);
+    const channel = () => {
+      if (opts.channel === "mock") return new MockChannel();
+      if (opts.channel !== "dingtalk") throw new Error("Choose --channel mock or dingtalk.");
+      const clientSecret = readBrandEnv("DINGTALK_CLIENT_SECRET");
+      if (!opts.corpId || !opts.staffId || !opts.clientId || !clientSecret) {
+        throw new Error(
+          `DingTalk requires --client-id, --corp-id, --staff-id and ${BRAND.envPrefix}DINGTALK_CLIENT_SECRET.`,
+        );
       }
+      return new DingTalkChannel({
+        clientId: opts.clientId,
+        clientSecret,
+        corpId: opts.corpId,
+        staffId: opts.staffId,
+        groupIds: opts.groupId,
+        cardTemplate: opts.cardTemplate,
+        warn,
+      });
+    };
+    const response = replyOptions(opts);
+    const adapter = channel();
+    const database = path.resolve(opts.database ?? `${opts.tokenFile}.sqlite`);
+    const { origin } = await botOrigin(program);
+    const hub = await connectHub(origin, await readCredential(opts.tokenFile));
+    await mkdir(path.dirname(database), { recursive: true, mode: 0o700 });
+    const gateway = new Gateway({
+      hub,
+      channel: adapter,
+      database,
+      warn,
+      response: () => response,
+      onCardStatus: (status) => {
+        if (status === "permission")
+          warn("DingTalk denied live cards. Check AICard.Instance.Write. Sending final replies.");
+        if (status === "unavailable") warn("Live cards unavailable. Sending final replies.");
+      },
     });
+    await hardenSecretPath(database);
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try {
+      console.error(`Starting ${opts.channel} gateway. Press Ctrl+C to stop.`);
+      await gateway.run(controller.signal);
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
+  });
 }

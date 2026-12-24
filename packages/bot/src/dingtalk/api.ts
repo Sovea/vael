@@ -1,13 +1,25 @@
 import { BRAND } from "@vael/shared";
 import { z } from "zod";
-import { type Delivery, MediaUnavailable, type Membership } from "../channel.js";
+import {
+  CardRejected,
+  type Delivery,
+  MediaUnavailable,
+  type Membership,
+  type ReplyCard,
+} from "../channel.js";
+import { cardRequest, checkCard } from "./cards.js";
 import { CARD_TOPIC, type DingTalkApp, type GroupSession, ROBOT_TOPIC } from "./protocol.js";
+import { title } from "./replies.js";
 
 const base = "https://api.dingtalk.com/v1.0";
 const maxFileBytes = 25 * 1024 * 1024;
 
 // Never attach a vendor response, unrecognized code or message to an error.
 const errorCode = z.enum([
+  "param.cardNotExist",
+  "param.idempotencyConflict",
+  "system.featureDisabled",
+  "Forbidden.AccessDenied.AccessTokenPermissionDenied",
   "unauthorized",
   "auth.error",
   "invalidParameter.robotCode.auth",
@@ -34,9 +46,9 @@ export class ApiError extends Error {
   }
 }
 
-async function post(path: string, body: unknown, token?: string) {
+async function post(path: string, body: unknown, token?: string, method = "POST") {
   const response = await fetch(base + path, {
-    method: "POST",
+    method,
     redirect: "error",
     signal: AbortSignal.timeout(15000),
     headers: {
@@ -54,7 +66,13 @@ async function post(path: string, body: unknown, token?: string) {
   return response.json();
 }
 
-function textPayload(robotCode: string, content: string) {
+function replyPayload(robotCode: string, content: string, format?: Delivery["format"]) {
+  if (format === "markdown")
+    return {
+      robotCode,
+      msgKey: "sampleMarkdown",
+      msgParam: JSON.stringify({ title: title(content), text: content }),
+    };
   return { robotCode, msgKey: "sampleText", msgParam: JSON.stringify({ content }) };
 }
 
@@ -88,7 +106,7 @@ export class DingTalkApi {
     return url;
   }
 
-  private async authorized(path: string, body: unknown, allowed?: () => boolean) {
+  private async authorized(path: string, body: unknown, allowed?: () => boolean, method = "POST") {
     if (!this.token || this.token.expires <= Date.now()) {
       const { accessToken, expireIn } = z
         .object({ accessToken: z.string().min(1), expireIn: z.number().positive() })
@@ -103,7 +121,7 @@ export class DingTalkApi {
     // A chat can be paused while credentials or an earlier delivery are in flight.
     if (allowed && !allowed()) throw new Error("Chat access changed.");
     try {
-      return await post(path, body, this.token.value);
+      return await post(path, body, this.token.value, method);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) this.token = undefined;
       throw error;
@@ -162,7 +180,47 @@ export class DingTalkApi {
     this.sessions.set(groupId, { url, expires });
   }
 
-  async sendGroup(groupId: string, text: string, allowed?: () => boolean) {
+  async sendCard(
+    card: ReplyCard,
+    id: string,
+    staffId: string,
+    group: string | undefined,
+    allowed: () => boolean,
+  ) {
+    const body = cardRequest(card, id, this.options.clientId, staffId, group);
+    try {
+      const result = await this.authorized(
+        card.create ? "/card/ai/instances/createAndDeliver" : "/card/ai/instances/update",
+        body,
+        allowed,
+        card.create ? "POST" : "PUT",
+      );
+      checkCard(result, card, id);
+    } catch (error) {
+      if (error instanceof ApiError) {
+        if (error.code === "param.cardNotExist") throw new CardRejected("missing");
+        if (
+          error.status === 403 ||
+          error.code === "Forbidden.AccessDenied.AccessTokenPermissionDenied"
+        )
+          throw new CardRejected("permission");
+        if (
+          error.code === "system.featureDisabled" ||
+          error.status === 404 ||
+          (error.status === 400 && error.code !== "param.idempotencyConflict")
+        )
+          throw new CardRejected("unavailable");
+      }
+      throw error;
+    }
+  }
+
+  async sendGroup(
+    groupId: string,
+    text: string,
+    allowed?: () => boolean,
+    format?: Delivery["format"],
+  ) {
     const session = this.sessions.get(groupId);
     if (session && session.expires > Date.now()) {
       // The session URL is itself a credential. Never attach the app token or follow redirects.
@@ -171,7 +229,11 @@ export class DingTalkApi {
         redirect: "error",
         signal: AbortSignal.timeout(15000),
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ msgtype: "text", text: { content: text } }),
+        body: JSON.stringify(
+          format === "markdown"
+            ? { msgtype: "markdown", markdown: { title: title(text), text } }
+            : { msgtype: "text", text: { content: text } },
+        ),
       });
       if (response.ok) {
         const { errcode } = z.object({ errcode: z.number() }).parse(await response.json());
@@ -191,7 +253,7 @@ export class DingTalkApi {
         "/robot/groupMessages/send",
         {
           openConversationId: groupId,
-          ...textPayload(this.options.clientId, text),
+          ...replyPayload(this.options.clientId, text, format),
         },
         allowed,
       );
@@ -250,7 +312,7 @@ export class DingTalkApi {
           "/robot/oToMessages/batchSend",
           {
             userIds: [staffId],
-            ...textPayload(robotCode, text),
+            ...replyPayload(robotCode, text, message.format),
           },
           allowed,
         ),

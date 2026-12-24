@@ -1,7 +1,15 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { BOT_LEAD_SETUP, type BotChatHealth, type IntegrationCommand } from "@vael/shared";
+import {
+  BOT_LEAD_SETUP,
+  type BotChatHealth,
+  type BotConnection,
+  type BotResponse,
+  type IntegrationCommand,
+  type IntegrationLive,
+} from "@vael/shared";
 import {
   type Address,
+  CardRejected,
   type Channel,
   type Delivery,
   digest,
@@ -12,6 +20,7 @@ import {
   MediaUnavailable,
 } from "./channel.js";
 import { GroupHealth } from "./group-health.js";
+import { LiveReplies } from "./live-replies.js";
 import { accept } from "./router.js";
 import { type Pending, Store } from "./store.js";
 
@@ -20,6 +29,8 @@ export interface GatewayOptions {
   channel: Channel;
   hub: Integration;
   warn?: (message: string) => void;
+  response?: () => BotResponse | undefined;
+  onCardStatus?: (status: NonNullable<BotConnection["cardStatus"]>) => void;
   onChatHealth?: (chatId: string, health: BotChatHealth) => void;
 }
 
@@ -42,6 +53,7 @@ function startFailure(error: unknown) {
 export class Gateway {
   private readonly store: Store;
   private ticking = false;
+  private readonly live: LiveReplies;
   readonly groups: GroupHealth;
   constructor(private readonly options: GatewayOptions) {
     this.store = new Store(
@@ -49,8 +61,10 @@ export class Gateway {
       digest(options.hub.identity, options.channel.installation),
       options.channel.capabilities.maxTextBytes,
       options.channel,
+      options.response,
     );
     this.groups = new GroupHealth(options.channel, this.store, options.onChatHealth);
+    this.live = new LiveReplies(this.store, options.channel, this.groups, options.onCardStatus);
   }
 
   // This synchronous commit is the channel's ACK boundary.
@@ -209,11 +223,22 @@ export class Gateway {
       const address = JSON.parse(delivery.address) as Address;
       try {
         const receipt = await this.groups.send(address, message);
+        if (message.card && !message.card.multipart) {
+          this.store.discardDelivery(delivery.id, batch);
+          continue;
+        }
         db.prepare("UPDATE outbox SET payload=NULL,receipt=? WHERE id=?").run(
           channel.capabilities.replies ? (receipt.messageId ?? null) : null,
           delivery.id,
         );
       } catch (error) {
+        if (message.card && error instanceof CardRejected) {
+          this.live.rejected(error);
+          db.prepare(
+            "UPDATE outbox SET payload=json_remove(payload,'$.card'),attempts=0,nextTry=0 WHERE id=?",
+          ).run(delivery.id);
+          continue;
+        }
         if (
           error instanceof GroupDeliveryError &&
           (error.issue !== "transient" || delivery.attempts >= 7)
@@ -238,12 +263,17 @@ export class Gateway {
     try {
       for (const item of this.store.ready(Date.now())) await this.dispatch(item);
       // Poll also validates revocation before releasing any stored replies.
+      let live: IntegrationLive[] | undefined;
       for (let n = 0; n < 8; n++) {
-        const page = await this.options.hub.poll(this.store.cursor);
+        const page = await this.options.hub.poll(this.store.cursor, this.live.enabled);
         this.store.apply(page);
-        if (!page.hasMore) break;
+        if (!page.hasMore) {
+          live = page.live;
+          break;
+        }
       }
       await this.deliver();
+      if (live?.length) await this.live.update(live);
     } finally {
       this.ticking = false;
     }

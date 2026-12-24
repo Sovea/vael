@@ -164,6 +164,9 @@ function Connection({
     setOverlay(undefined);
     if (action.action === "approve" || action.action === "reject") setPair(false);
     if (action.action === "test") setNotice("DingTalk accepted the test message.");
+    if (action.action === "preferences")
+      setNotice("Reply settings saved. New topics will use the updated behavior.");
+    if (action.action === "chatInstructions") setNotice("Group instructions saved for new topics.");
     if (action.action === "credentials") setNotice("Secret updated. Reconnecting to DingTalk.");
     if (action.action === "approve") setNotice("Chat paired.");
     if (action.action === "reject")

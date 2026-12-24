@@ -2,13 +2,22 @@ import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import type {
   BotChatHealth,
+  BotResponse,
   IntegrationCommand,
   IntegrationEvent,
   IntegrationEventPage,
   IntegrationPermission,
 } from "@vael/shared";
 import Database from "better-sqlite3";
-import { type Address, type Channel, type Delivery, digest, type Incoming } from "./channel.js";
+import {
+  type Address,
+  type Channel,
+  type Delivery,
+  digest,
+  type Incoming,
+  type ReplyCard,
+  type ReplyPart,
+} from "./channel.js";
 
 export interface Task {
   number: number;
@@ -44,7 +53,8 @@ export class Store {
     path: string,
     identity: string,
     private readonly maxTextBytes?: number,
-    channel?: Pick<Channel, "allows">,
+    private readonly channel?: Pick<Channel, "allows" | "renderReply" | "renderCard">,
+    readonly response?: () => BotResponse | undefined,
   ) {
     if (path !== ":memory:") {
       const fd = openSync(
@@ -103,6 +113,11 @@ export class Store {
           kind TEXT NOT NULL, ref TEXT NOT NULL, details TEXT NOT NULL,
           UNIQUE(actor, kind, ref)
         );
+        CREATE TABLE IF NOT EXISTS reply_cards (
+          turnId TEXT PRIMARY KEY, actor TEXT NOT NULL, trackId TEXT NOT NULL,
+          format TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, signature TEXT,
+          nextTry INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS outbox (
           id TEXT PRIMARY KEY, actor TEXT NOT NULL, number INTEGER, payload TEXT, code TEXT,
           attempts INTEGER NOT NULL DEFAULT 0, nextTry INTEGER NOT NULL DEFAULT 0, receipt TEXT
@@ -142,6 +157,7 @@ export class Store {
         .prepare("UPDATE outbox SET payload=NULL WHERE actor=? AND payload IS NOT NULL")
         .run(actor);
       this.db.prepare("DELETE FROM questions WHERE actor=?").run(actor);
+      this.db.prepare("DELETE FROM reply_cards WHERE actor=?").run(actor);
       this.db
         .prepare("UPDATE tasks SET state='rejected' WHERE actor=? AND taskId IS NULL")
         .run(actor);
@@ -166,7 +182,23 @@ export class Store {
   }
 
   out(actor: string, key: string, text: string, number?: number, action?: Delivery["action"]) {
-    const parts = splitText(text, this.maxTextBytes);
+    this.enqueue(
+      actor,
+      key,
+      splitText(text, this.maxTextBytes).map((text) => ({ text })),
+      number,
+      action,
+    );
+  }
+
+  private enqueue(
+    actor: string,
+    key: string,
+    parts: ReplyPart[],
+    number?: number,
+    action?: Delivery["action"],
+    card?: ReplyCard,
+  ) {
     const batch = parts.length > 1 ? digest(actor, key) : undefined;
     for (const [index, part] of parts.entries()) {
       const id = digest(actor, key, String(index));
@@ -179,7 +211,8 @@ export class Store {
           JSON.stringify({
             id,
             batch,
-            text: part,
+            ...part,
+            card: index === 0 ? card : undefined,
             action: parts.length === 1 ? action : undefined,
           }),
           action?.code ?? null,
@@ -224,7 +257,8 @@ export class Store {
       SELECT o.*, c.address FROM outbox o JOIN contacts c USING(actor)
       WHERE payload IS NOT NULL AND nextTry <= ? AND contact_allowed(c.address) AND NOT EXISTS (
         SELECT 1 FROM outbox old WHERE old.actor = o.actor AND old.rowid < o.rowid
-          AND old.payload IS NOT NULL AND old.attempts < 8
+          AND old.payload IS NOT NULL AND (old.attempts < 8 OR
+            json_extract(old.payload,'$.batch') = json_extract(o.payload,'$.batch'))
       )
       ORDER BY o.rowid LIMIT 1
     `)
@@ -330,6 +364,39 @@ export class Store {
     this.clear(id);
   }
 
+  private finish(
+    task: Task,
+    turnId: string,
+    text: string,
+    phase: "completed" | "failed" | "cancelled",
+  ) {
+    const { actor, number } = task;
+    const row = this.db
+      .prepare(
+        "DELETE FROM reply_cards WHERE turnId=? AND actor=? RETURNING trackId,format,disabled",
+      )
+      .get(turnId, actor) as
+      | { trackId: string; format: BotResponse["format"]; disabled: number }
+      | undefined;
+    const format = row?.format ?? this.response?.()?.format ?? "auto";
+    const body = this.withTopic(actor, number, text);
+    const parts: ReplyPart[] =
+      this.channel?.renderReply?.(body, format) ??
+      splitText(body, this.maxTextBytes).map((text) => ({ text }));
+    let card: ReplyCard | undefined;
+    if (row && !row.disabled && parts[0]) {
+      const full = this.channel?.renderCard?.(body, format);
+      // An oversized answer keeps its first segment on the card. Avoid
+      // interpreting a verbatim code block as markup on a Markdown surface.
+      const [first] = parts;
+      const segment =
+        full ?? (first.format ? first : this.channel?.renderCard?.(first.text, format, true));
+      if (segment) card = { trackId: row.trackId, phase, ...segment, multipart: !full };
+    }
+    // Store the final update and a normal multipart fallback in one transaction.
+    this.enqueue(actor, `final:${turnId}`, parts, number, undefined, card);
+  }
+
   private event(event: IntegrationEvent) {
     if (event.kind === "turn.started") {
       this.admitted(event.actorId, event.requestId, event.taskId, event.turnId);
@@ -365,11 +432,15 @@ export class Store {
               : event.text.trim()
                 ? event.text
                 : "Finished without a text reply.";
-        this.out(
-          actor,
-          `final:${event.turnId}`,
-          this.withTopic(actor, task.number, answer),
-          task.number,
+        this.finish(
+          task,
+          event.turnId,
+          answer,
+          event.kind === "turn.failed"
+            ? "failed"
+            : event.kind === "turn.cancelled"
+              ? "cancelled"
+              : "completed",
         );
       }
     }

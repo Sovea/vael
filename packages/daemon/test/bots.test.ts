@@ -15,12 +15,14 @@ import {
   BOT_API,
   type BotConnection,
   type BotList,
+  BotPreferencesSchema,
   type BotScan,
   type BotWorkerConfig,
   type BotWorkerEvent,
   type BotWorkerInput,
   BRAND,
   INTEGRATION_API,
+  IntegrationEventPageSchema,
   IntegrationReceiptSchema,
   type TaskDetail,
   TaskDetailSchema,
@@ -52,7 +54,7 @@ describe("Managed bot connections", () => {
   let callback: (value: BotWorkerEvent) => void;
   let exit: () => void;
   let config: BotWorkerConfig;
-  let stop: ReturnType<typeof vi.fn>;
+  let stop: ReturnType<typeof vi.fn<() => void>>;
   let delivery = true;
   const sent: BotWorkerInput[] = [];
   const checkGroup = { action: "checkChat", chatId: chat.id } as const;
@@ -72,7 +74,7 @@ describe("Managed bot connections", () => {
     launch.mockClear().mockImplementation((onMessage, onExit) => {
       callback = onMessage;
       exit = onExit;
-      stop = vi.fn();
+      stop = vi.fn<() => void>();
       return {
         stop,
         send: (input: BotWorkerInput) => {
@@ -165,6 +167,180 @@ describe("Managed bot connections", () => {
   }
 
   const turnsUrl = (taskId: string) => `${BOT_API}/tasks/${taskId}/turns`;
+
+  it("defaults legacy settings and topics, and sends only response settings to the worker", async () => {
+    registerMock();
+    const defaults = BotPreferencesSchema.parse({});
+    expect((await paired()).preferences).toEqual(defaults);
+    const old = await submit("Before migration");
+    cp.sqlite.exec(`
+      UPDATE bot_connections SET state_json = json_remove(state_json, '$.preferences');
+      ALTER TABLE tasks DROP COLUMN bot_instructions;
+      DELETE FROM _vael_migrations WHERE version = 37;
+    `);
+    cp.stop();
+    start();
+    const execute = vi.spyOn(registerMock().node, "executeRun");
+    expect((await view()).preferences).toEqual(defaults);
+    expect(config.active?.response).toEqual(defaults.response);
+    const blank = await submit("After migration");
+    const preferences = {
+      instructions: "Private default",
+      language: "fr",
+      style: "friendly",
+      detail: "concise",
+      response: { format: "markdown", streaming: "off", progress: false },
+    };
+    expect((await act({ action: "preferences", preferences })).status).toBe(200);
+    expect(config.active?.response).toEqual(preferences.response);
+    const override = { action: "chatInstructions", chatId: chat.id, instructions: "Private group" };
+    expect((await act(override)).status).toBe(200);
+    callback({ type: "bind", messageId: "dm", owner, chat: dm });
+    await act({ action: "approve", requestId: (await view()).pending?.requestId });
+    for (const chatId of [dm.id, "unknown"])
+      expect((await act({ ...override, chatId })).status).toBe(409);
+    expect((await act({ ...override, instructions: "a".repeat(4001) })).status).toBe(400);
+    callback({ type: "chatHealth", chatId: chat.id, health: { state: "available" } });
+    callback({ type: "cardStatus", status: "permission" });
+    expect((await view()).cardStatus).toBe("permission");
+    callback({ type: "cardStatus", status: "available" });
+    expect((await view()).cardStatus).toBe("available");
+    await submit("Continue legacy", old.taskId);
+    await submit("Continue blank", blank.taskId);
+    expect(execute).toHaveBeenCalledTimes(3);
+    for (const [input] of execute.mock.calls) expect(input).not.toHaveProperty("botInstructions");
+
+    cp.stop();
+    start();
+    const bot = await view();
+    expect(bot.cardStatus).toBeUndefined();
+    expect(bot.preferences).toEqual(preferences);
+    expect(bot.chats[0]).toMatchObject({
+      instructions: override.instructions,
+      health: { state: "available" },
+    });
+    expect(config.active?.chats).toEqual([chat, dm]);
+    expect(config.active?.response).toEqual(preferences.response);
+    for (const value of [
+      "preferences",
+      "instructions",
+      preferences.instructions,
+      override.instructions,
+    ])
+      expect(JSON.stringify(sent)).not.toContain(value);
+  });
+
+  it("freezes instructions at reservation, isolates group overrides and keeps them out of history", async () => {
+    const { node } = registerMock();
+    const execute = vi.spyOn(node, "executeRun");
+    await paired();
+    const preferences = {
+      instructions: "General rule",
+      language: "ja",
+      style: "professional",
+      detail: "detailed",
+    };
+    await act({ action: "preferences", preferences });
+    const override = { action: "chatInstructions", chatId: chat.id, instructions: "Group rule" };
+    await act(override);
+    const form = new FormData();
+    form.set("file", new File(["attachment"], "topic.txt", { type: "text/plain" }));
+    const token = String(config.active?.token);
+    const upload = await server.app.request(`${INTEGRATION_API}/attachments?actorId=${actorId}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: form,
+    });
+    const file = (await upload.json()) as { id: string };
+    const command = {
+      kind: "submit",
+      actorId,
+      requestId: "retry",
+      prompt: "Topic",
+      attachmentIds: [file.id],
+    };
+    const post = (body: unknown) =>
+      request(`${INTEGRATION_API}/commands`, body, config.active?.token);
+    expect((await post({ ...command, botInstructions: "Untrusted" })).status).toBe(400);
+    vi.spyOn(node, "ensureTaskWorkspace").mockRejectedValueOnce(new Error("offline"));
+    expect((await post(command)).status).toBe(500);
+    await act({ ...override, instructions: "  " });
+    const { taskId, runId } = IntegrationReceiptSchema.parse(await (await post(command)).json());
+    await cp.waitForRun(String(runId));
+    const initial = execute.mock.calls[0]?.[0];
+    expect(initial?.botReplyPhases).toBe(true);
+    expect(initial?.botInstructions).toContain("Japanese");
+    expect(initial?.botInstructions).toContain("professional");
+    expect(initial?.botInstructions).toContain("detailed");
+    expect(initial?.botInstructions).toContain(override.instructions);
+    expect(initial?.botInstructions).not.toContain(preferences.instructions);
+    expect(initial).toMatchObject({ readOnly: true, permissionMode: "ask" });
+    expect(initial?.attachments).toMatchObject([{ id: file.id, name: "topic.txt" }]);
+    expect(JSON.stringify({ ...initial, botInstructions: undefined })).not.toContain(
+      override.instructions,
+    );
+    expect(cp.getTask(taskId)).toMatchObject({ title: "Topic", specMd: "Topic" });
+    expect(
+      JSON.stringify([cp.getTask(taskId), cp.listRuns(taskId), cp.listEvents({ taskId })]),
+    ).not.toContain(override.instructions);
+    expect(await (await request(turnsUrl(taskId))).text()).not.toContain(override.instructions);
+    await submit("Inherit");
+    expect(execute.mock.calls[1]?.[0].botInstructions).toContain(preferences.instructions);
+    await act({ action: "preferences", preferences: {} });
+    cp.stop();
+    start();
+    const resumed = vi.spyOn(registerMock().node, "executeRun");
+    await submit("Follow up", taskId);
+    expect(resumed.mock.calls[0]?.[0].botInstructions).toBe(initial?.botInstructions);
+    await submit("Fresh");
+    expect(resumed.mock.calls[1]?.[0]).not.toHaveProperty("botInstructions");
+  });
+
+  it("checks current chat authorization for live updates and hides drafts during decisions", async () => {
+    const { mock } = registerMock();
+    await paired();
+    const token = config.active?.token;
+    const ready = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    mock.setHandler(async ({ onEvent }) => {
+      await onEvent({ kind: "delta", channel: "assistant", phase: "final_answer", text: "Draft" });
+      ready.resolve();
+      await done.promise;
+      await onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const command = { kind: "submit", actorId, requestId: "live", prompt: "Question" };
+    const res = await request(`${INTEGRATION_API}/commands`, command, token);
+    const { taskId, turnId, runId } = IntegrationReceiptSchema.parse(await res.json());
+    const poll = async () => {
+      const url = `${INTEGRATION_API}/events?after=${cp.getLatestEventSeq()}&live=1`;
+      return IntegrationEventPageSchema.parse(await (await request(url, undefined, token)).json())
+        .live;
+    };
+    try {
+      await ready.promise;
+      const base = {
+        taskId,
+        turnId,
+        runId,
+        actorId,
+        startedAt: cp.getRun(String(runId)).startedAt,
+      };
+      expect(await poll()).toEqual([{ ...base, state: "writing", text: "Draft" }]);
+      await act({ action: "pauseChat", chatId: chat.id });
+      expect(await poll()).toEqual([]);
+      await act({ action: "resumeChat", chatId: chat.id });
+      cp.requestDecision(taskId, String(runId), {
+        title: "Choose",
+        contextMd: "private",
+        options: [],
+        allowFreeform: true,
+      });
+      expect(await poll()).toEqual([{ ...base, state: "waiting" }]);
+    } finally {
+      done.resolve();
+      await cp.waitForRun(String(runId));
+    }
+  });
 
   it("commits the verified origin with task.created and retains it after unbind, disconnect and restart", async () => {
     const { node } = registerMock();
@@ -303,8 +479,11 @@ describe("Managed bot connections", () => {
   });
 
   it("projects only original prompts and final lead replies for this task across decision resumes", async () => {
-    const { mock } = registerMock();
+    const { mock, node } = registerMock();
+    const execute = vi.spyOn(node, "executeRun");
     await paired();
+    const instructions = "Keep this rule";
+    await act({ action: "preferences", preferences: { instructions } });
     mock.setHandler(async ({ request: run, onEvent }) => {
       cp.requestDecision(run.taskId, run.runId, {
         title: "Private question",
@@ -316,6 +495,7 @@ describe("Managed bot connections", () => {
       await onEvent({ kind: "finished", stopReason: "end_turn" });
     });
     const first = await submit("First");
+    await act({ action: "preferences", preferences: { instructions: "Changed" } });
     const { taskId } = first;
     const url = turnsUrl(taskId);
     const initial = { id: first.turnId, prompt: "First", createdAt: first.run.createdAt };
@@ -369,6 +549,14 @@ describe("Managed bot connections", () => {
     }
     await submit("Different task");
     const next = await submit("Second", taskId);
+    expect(execute.mock.calls.map(([r]) => r.botInstructions)).toEqual([
+      instructions,
+      instructions,
+      undefined,
+      undefined,
+      "Changed",
+      instructions,
+    ]);
     const response = await request(url);
     expect(response.headers.get("cache-control")).toContain("no-store");
     expect(await response.json()).toEqual({

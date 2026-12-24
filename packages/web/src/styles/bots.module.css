@@ -344,6 +344,24 @@ p.notice {
   gap: 17px;
   padding: 22px;
 }
+.modal.modal[data-wide="true"] {
+  width: min(858px, calc(100vw - 32px));
+  padding: 18px 0;
+  overflow: hidden;
+}
+.modal[data-wide="true"] > :is(.row, .error) {
+  margin-inline: 24px;
+}
+@media (max-width: 760px) {
+  .modal[data-wide="true"] > :is(.row, .error) {
+    margin-inline: 18px;
+  }
+  .modal.modal[data-wide="true"] {
+    padding: 14px 0;
+    width: calc(100vw - 16px);
+    gap: 12px;
+  }
+}
 .modal > .row > :where(button) {
   flex-shrink: 0;
   margin-right: -6px;

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { writeDaemonPidFile, writePersistedDaemonAuthToken } from "@vael/daemon";
@@ -273,4 +273,48 @@ it("waits for an online channel before asking the user to send a pairing code", 
   const value = await waitForPairing({ ...draft, status: "connecting" }, poll);
   expect(shown()).toContain("/bind 123456");
   expect(value.connection?.status).toBe("error");
+});
+
+it("edits behavior and group instructions with the admin API without touching grants", async () => {
+  const file = path.join(dir, "instructions.txt");
+  await writeFile(file, "Summarize first.");
+  await run(
+    "bot",
+    "preferences",
+    draft.id,
+    "--format",
+    "plain",
+    "--progress",
+    "off",
+    "--tone",
+    "professional",
+    "--language",
+    "zh",
+    "--instructions-file",
+    file,
+  );
+  await run("bot", "preferences", draft.id, "--chat-id", "group:abc=", "--clear-instructions");
+  await expect(
+    run("bot", "preferences", draft.id, "--chat-id", "group:abc=", "--detail", "concise"),
+  ).rejects.toThrow("instructions only");
+  await expect(run("bot", "preferences", draft.id, "--progress", "yes")).rejects.toThrow(
+    "on or off",
+  );
+  expect(
+    api.mock.calls
+      .filter(([, i]) => i.method === "POST")
+      .map(([, i]) => JSON.parse(String(i.body))),
+  ).toEqual([
+    {
+      action: "preferences",
+      preferences: {
+        instructions: "Summarize first.",
+        language: "zh",
+        style: "professional",
+        detail: "balanced",
+        response: { format: "plain", streaming: "auto", progress: false },
+      },
+    },
+    { action: "chatInstructions", chatId: "group:abc=", instructions: "" },
+  ]);
 });

@@ -2,14 +2,17 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
+  BotResponse,
   IntegrationCommand,
   IntegrationEvent,
+  IntegrationLive,
   IntegrationPermission,
   IntegrationReceipt,
 } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type Address,
+  CardRejected,
   type Channel,
   type Delivery,
   Gateway,
@@ -27,9 +30,11 @@ class StubHub implements Integration {
   identity = "hub/pilot";
   events: IntegrationEvent[] = [];
   permissions: IntegrationPermission[] = [];
+  live: IntegrationLive[] = [];
   commands: IntegrationCommand[] = [];
   upload = vi.fn(async () => "upload");
-  poll = vi.fn(async (after: number) => ({
+  poll = vi.fn(async (after: number, live?: boolean) => ({
+    live: live ? this.live : undefined,
     events: this.events.slice(after),
     cursor: this.events.length,
     hasMore: false,
@@ -72,6 +77,8 @@ class StubHub implements Integration {
 class StubChannel implements Channel {
   installation = "test";
   capabilities = { buttons: true, replies: true };
+  renderCard?: Channel["renderCard"];
+  renderReply?: Channel["renderReply"];
   allows?: (address: Address) => boolean;
   groups?: () => Address[];
   checkMembership = vi.fn(async (_to: Address): Promise<Membership> => "present");
@@ -125,6 +132,172 @@ describe("Standalone gateway", () => {
     report.mockClear();
     gateway = new Gateway({ hub, channel, database, onChatHealth: report });
   }
+
+  describe("Editable replies", () => {
+    let response: BotResponse;
+    const status = vi.fn();
+    beforeEach(async () => {
+      response = { format: "auto", streaming: "auto", progress: true };
+      vi.useFakeTimers();
+      status.mockClear();
+      channel.groups = () => [group];
+      channel.renderCard = (text) => ({ text, format: "markdown" });
+      channel.renderReply = (text) => [{ text: text.slice(0, 4) }, { text: text.slice(4) }];
+      gateway.close();
+      gateway = new Gateway({
+        hub,
+        channel,
+        database,
+        onCardStatus: status,
+        response: () => response,
+      });
+      send("Please review", { address: group });
+      await gateway.tick();
+      hub.live = [{ ...hub.origin(), startedAt: Date.now(), state: "working" }];
+    });
+    function advance() {
+      vi.advanceTimersByTime(1100);
+      return gateway.tick();
+    }
+    it("updates one card through a resume and restart, then discards multipart backups atomically", async () => {
+      await gateway.tick();
+      expect(channel.deliveries).toEqual([]);
+      await advance();
+      const trackId = channel.deliveries[0]?.card?.trackId;
+      expect(trackId).toBeTruthy();
+      expect(status).toHaveBeenCalledWith("available");
+      await advance();
+      expect(channel.deliveries).toHaveLength(1);
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "waiting", text: "hidden" }];
+      await advance();
+      reopen();
+      hub.live = [
+        { ...hub.origin(), startedAt: 1, state: "writing", text: "The res", runId: "resume" },
+      ];
+      await advance();
+      hub.finish();
+      await gateway.tick();
+      reopen();
+      await advance();
+      expect(channel.deliveries.map((row) => row.card?.trackId)).toEqual(Array(4).fill(trackId));
+      expect(channel.deliveries.map((row) => row.card?.phase)).toEqual([
+        "working",
+        "waiting",
+        "writing",
+        "completed",
+      ]);
+      expect(channel.deliveries.map((row) => row.card?.create === true)).toEqual([
+        true,
+        false,
+        false,
+        false,
+      ]);
+      expect(channel.deliveries.at(-1)?.card?.text).toBe("The result");
+      expect(JSON.stringify(channel.deliveries)).not.toContain("hidden");
+    });
+    it("does not stream mismatched, paused, removed or disabled turns", async () => {
+      const valid = { ...hub.origin(), startedAt: 1, state: "writing", text: "partial" } as const;
+      hub.live = [
+        { ...valid, actorId: "wrong" },
+        { ...valid, taskId: "wrong" },
+        { ...valid, turnId: "wrong" },
+      ];
+      await advance();
+      hub.live = [valid];
+      response.streaming = "off";
+      await advance();
+      expect(hub.poll).toHaveBeenLastCalledWith(1, false);
+      response.streaming = "auto";
+      channel.allows = () => false;
+      await advance();
+      channel.allows = () => true;
+      channel.checkMembership.mockResolvedValueOnce("absent");
+      await gateway.groups.check(group);
+      await advance();
+      hub.finish();
+      await advance();
+      expect(channel.send).not.toHaveBeenCalled();
+    });
+    it("can suppress progress while allowing verified text and still closes a started card", async () => {
+      response.progress = false;
+      await advance();
+      expect(channel.send).not.toHaveBeenCalled();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "writing", text: "partial" }];
+      await advance();
+      response.streaming = "off";
+      hub.events.push({ ...hub.origin(), kind: "turn.cancelled", seq: 2, text: "private" });
+      await advance();
+      expect(channel.deliveries.map((m) => m.card?.text)).toEqual(["partial", "Stopped."]);
+      expect(channel.deliveries.at(-1)?.card?.phase).toBe("cancelled");
+    });
+    it("backs off after card scope denial without marking the group unavailable", async () => {
+      channel.send.mockRejectedValueOnce(new CardRejected("permission"));
+      await advance();
+      await advance();
+      expect(status).toHaveBeenCalledWith("permission");
+      expect(hub.poll).toHaveBeenLastCalledWith(1, false);
+      expect(channel.checkMembership).not.toHaveBeenCalled();
+      hub.finish();
+      await advance();
+      expect(channel.deliveries.map((row) => row.text)).toEqual(["The ", "result"]);
+      expect(channel.deliveries.every((row) => !row.card)).toBe(true);
+    });
+    it("reuses the update ID on an unconfirmed live retry but advances it for later transitions", async () => {
+      await advance();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "tools" }];
+      channel.send.mockRejectedValueOnce(new Error("timeout"));
+      await advance();
+      reopen();
+      vi.advanceTimersByTime(5000);
+      await gateway.tick();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "working" }];
+      await advance();
+      hub.live = [{ ...hub.origin(), startedAt: 1, state: "tools" }];
+      await advance();
+      const calls = channel.send.mock.calls.map(([, message]) => message);
+      expect(calls).toHaveLength(5);
+      expect(calls[2]).toEqual(calls[1]);
+      expect(calls[4]?.id).not.toBe(calls[1]?.id);
+    });
+    it("settles an oversized answer with a first segment on the card and delivers every suffix once", async () => {
+      await advance();
+      channel.renderCard = (text) => (text.length > 5 ? undefined : { text, format: "markdown" });
+      hub.finish();
+      await advance();
+      reopen();
+      await advance();
+      const [, first, last] = channel.deliveries;
+      expect(channel.deliveries).toHaveLength(3);
+      expect(first?.card).toMatchObject({ phase: "completed", text: "The " });
+      expect(last).not.toHaveProperty("card");
+      expect(last?.text).toBe("result");
+    });
+    it("only retries an uncertain terminal update with the same ID across restarts", async () => {
+      channel.send.mockRejectedValueOnce(new Error("unknown create"));
+      await advance();
+      reopen();
+      hub.finish();
+      channel.send.mockRejectedValueOnce(new Error("unknown update"));
+      await advance();
+      reopen();
+      await advance();
+      const calls = channel.send.mock.calls.map(([, message]) => message);
+      expect(calls).toHaveLength(3);
+      expect(calls[0]?.card?.create).toBe(true);
+      expect(calls[1]?.card?.trackId).toBe(calls[0]?.card?.trackId);
+      expect(calls[1]?.card?.create).toBeFalsy();
+      expect(calls[2]).toEqual(calls[1]);
+    });
+    it("sends all fallback parts exactly once when a reserved card is absent", async () => {
+      await advance();
+      channel.send.mockRejectedValueOnce(new CardRejected("missing"));
+      hub.finish();
+      await advance();
+      reopen();
+      await advance();
+      expect(channel.deliveries.slice(1).map((row) => row.text)).toEqual(["The ", "result"]);
+    });
+  });
 
   it("retires old messages and controls even after restart and a fresh owner mention", async () => {
     trackGroups();

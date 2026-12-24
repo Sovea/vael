@@ -65,8 +65,10 @@ export async function connectHub(
         await request("/commands", JSON.stringify(IntegrationCommandSchema.parse(command))),
       );
     },
-    async poll(after) {
-      return IntegrationEventPageSchema.parse(await request(`/events?after=${after}`));
+    async poll(after, live) {
+      return IntegrationEventPageSchema.parse(
+        await request(`/events?after=${after}${live ? "&live=1" : ""}`),
+      );
     },
     async upload(actorId, file, name) {
       const body = new FormData();

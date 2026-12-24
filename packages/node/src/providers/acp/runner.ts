@@ -308,7 +308,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       argsOverride: ctx.request.argsOverride,
     });
 
-    const mcpServers = buildMcpServers(ctx);
+    const sessionParams: acpV1.NewSessionRequest = {
+      cwd: ctx.resolvedCwd,
+      mcpServers: buildMcpServers(ctx),
+    };
     const permissionState: RunPermissionState = {
       alwaysAllowedKeys: new Set<string>(),
       pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
@@ -335,6 +338,11 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         initializeResetOnStderr: true,
         initializeTimeoutMessage: "ACP agent initialization timed out after 60s of inactivity",
         clientCapabilities: {
+          // Codex ACP gates message phases on the AIR metadata dialect. Keep
+          // our own clientInfo and request none of its optional UI extensions.
+          ...(ctx.request.botReplyPhases && ctx.request.agentId === "codex-acp"
+            ? { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } }
+            : {}),
           session: {
             cursors: {},
           },
@@ -364,7 +372,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         },
       });
 
-      const opened = await this.openOrResumeSession(acp.connection, ctx, mcpServers, updates);
+      const instructions = ctx.request.botInstructions?.trim();
+      if (instructions && acp.capabilities.supportsSystemPromptAppend) {
+        sessionParams.systemPrompt = {
+          mode: "append",
+          content: [{ type: "text", text: instructions }],
+        };
+      }
+      const opened = await this.openOrResumeSession(acp.connection, ctx, sessionParams, updates);
       const { sessionId, sessionRes } = opened;
 
       // A display default inferred from the first choice is not a session acknowledgement.
@@ -386,7 +401,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         ...(opened.fallbackReason ? { sessionFallbackReason: opened.fallbackReason } : {}),
       });
 
-      await this.submitPrompt(acp.connection, sessionId, ctx, opened.continuity, emit);
+      await this.submitPrompt(
+        acp.connection,
+        sessionId,
+        ctx,
+        opened.continuity,
+        sessionParams.systemPrompt ? undefined : instructions,
+        emit,
+      );
     } catch (err) {
       if (!runtime.proc) {
         throw err;
@@ -542,17 +564,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   private async openOrResumeSession(
     conn: acpV1.ClientConnection,
     ctx: AgentRunExecutionContext,
-    mcpServers: acpV1.McpServer[],
+    sessionParams: acpV1.NewSessionRequest,
     updates: SessionUpdateState,
   ): Promise<OpenedSession> {
     const newSession = async (
       continuity: ProviderSessionContinuity,
       fallbackReason?: string,
     ): Promise<OpenedSession> => {
-      const created = await conn.agent.request("session/new", {
-        cwd: ctx.resolvedCwd,
-        mcpServers,
-      });
+      const created = await conn.agent.request("session/new", sessionParams);
       return {
         sessionId: String(created.sessionId),
         sessionRes: created,
@@ -572,8 +591,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         const forked = await conn.agent.request<unknown>("session/fork", {
           sessionId: forkFrom,
           cursor: forkCursor,
-          cwd: ctx.resolvedCwd,
-          mcpServers,
+          ...sessionParams,
         });
         if (!isRecord(forked) || typeof forked.sessionId !== "string" || !forked.sessionId) {
           return newSession("fresh_after_fork", "session/fork response omitted sessionId");
@@ -590,7 +608,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return newSession("new");
     }
 
-    const params = { sessionId: resumeId, cwd: ctx.resolvedCwd, mcpServers };
+    const params = { sessionId: resumeId, ...sessionParams };
     let rejection: string;
     try {
       const resumed: unknown = await conn.agent.request("session/resume", params);
@@ -700,6 +718,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     sessionId: string,
     ctx: AgentRunExecutionContext,
     continuity: ProviderSessionContinuity,
+    fallbackInstructions: string | undefined,
     emit: (...events: NormalizedRunEvent[]) => Promise<void>,
   ): Promise<void> {
     const fallbackContext = ctx.request.forkFallbackContextMd?.trim()
@@ -723,10 +742,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         : `${attachmentsBlock}\n\nInspect the attached files above.`
       : ctx.request.prompt;
 
-    const effectivePrompt = composeEffectivePrompt(
-      userPromptWithAttachments,
-      effectiveDeltaContext,
-    );
+    const composedPrompt = composeEffectivePrompt(userPromptWithAttachments, effectiveDeltaContext);
+    const effectivePrompt = fallbackInstructions
+      ? `<bot_instructions>\n${fallbackInstructions}\n</bot_instructions>\n\n${composedPrompt}`
+      : composedPrompt;
 
     const promptRes = await conn.agent.request("session/prompt", {
       sessionId,

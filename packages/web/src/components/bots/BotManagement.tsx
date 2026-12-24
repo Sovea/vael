@@ -5,6 +5,7 @@ import {
   Ellipsis,
   Eye,
   KeyRound,
+  MessageSquareText,
   MessagesSquare,
   Pause,
   Play,
@@ -22,6 +23,7 @@ import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 import { AccessEditor, AccessSummary } from "./BotAccess.js";
+import { BehaviorEditor, BehaviorLink, GroupInstructions } from "./BotBehavior.js";
 import {
   BotModal,
   ChatIcon,
@@ -31,7 +33,16 @@ import {
   statusLabel,
 } from "./BotElements.js";
 
-type Menu = "settings" | "credentials" | "disconnect" | "access" | "test" | "chat" | "unbind";
+type Menu =
+  | "behavior"
+  | "instructions"
+  | "settings"
+  | "credentials"
+  | "disconnect"
+  | "access"
+  | "test"
+  | "chat"
+  | "unbind";
 export type Overlay = { menu: Menu; chatId?: string };
 type Open = (view: Overlay) => void;
 type Operate = (action: BotAction) => void;
@@ -93,6 +104,7 @@ export function ManageBot({
           ))}
         </div>
       </div>
+      <BehaviorLink bot={bot} busy={busy} open={() => open({ menu: "behavior" })} />
       <div>
         <div className={styles.row}>
           <h3>Execution access</h3>
@@ -302,6 +314,8 @@ export function ManagementDialog({
   )?.topics[0]?.task.id;
   const titles: Record<Menu, string> = {
     settings: bot.label,
+    behavior: "Behavior & replies",
+    instructions: "Group instructions",
     access: "Execution access",
     credentials: "Replace client secret",
     test: "Test connection",
@@ -311,7 +325,17 @@ export function ManagementDialog({
   };
   const paused = bot.status === "paused";
   return (
-    <BotModal title={titles[menu]} busy={busy} error={problem} onClose={close}>
+    <BotModal
+      title={titles[menu]}
+      wide={menu === "behavior"}
+      busy={busy}
+      error={problem}
+      onClose={close}
+    >
+      {menu === "behavior" && <BehaviorEditor bot={bot} busy={busy} onAction={onAction} />}
+      {menu === "instructions" && chat?.kind === "group" && (
+        <GroupInstructions bot={bot} chat={chat} busy={busy} onAction={onAction} />
+      )}
       {menu === "settings" && (
         <>
           <dl className={styles.facts}>
@@ -412,7 +436,7 @@ export function ManagementDialog({
           onAction={onAction}
         />
       )}
-      {(menu === "chat" || menu === "unbind") && !chat && (
+      {(menu === "chat" || menu === "unbind" || menu === "instructions") && !chat && (
         <p>This chat has already been unpaired.</p>
       )}
       {menu === "chat" && chat && (
@@ -443,6 +467,23 @@ export function ManagementDialog({
                 onClick={() => openInbox({ topicId, detail: true })}
               >
                 <MessagesSquare size={16} /> View conversation
+              </button>
+            )}
+            {chat.kind === "group" && (
+              <button
+                type="button"
+                className={styles.item}
+                disabled={busy}
+                onClick={() => open({ menu: "instructions", chatId })}
+              >
+                <MessageSquareText size={16} />
+                <span>
+                  Group instructions
+                  <small>
+                    {chat.instructions ? "Custom for this group" : "Using bot instructions"}
+                  </small>
+                </span>
+                <ChevronRight size={15} />
               </button>
             )}
             {canTestChat(chat) && bot.status === "online" && (

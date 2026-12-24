@@ -1,4 +1,9 @@
-import type { RunToolCallRecord, RunTranscript, RunTranscriptBlock } from "./domain.js";
+import type {
+  AssistantPhase,
+  RunToolCallRecord,
+  RunTranscript,
+  RunTranscriptBlock,
+} from "./domain.js";
 
 /**
  * One transcript-affecting operation of a live run. The hub streams these to clients
@@ -6,7 +11,7 @@ import type { RunToolCallRecord, RunTranscript, RunTranscriptBlock } from "./dom
  * {@link TranscriptAccumulator.applyStreamOp}.
  */
 export type RunStreamOp =
-  | { kind: "delta"; channel: "assistant" | "thought"; text: string }
+  | { kind: "delta"; channel: "assistant" | "thought"; text: string; phase?: AssistantPhase }
   | { kind: "tool_use"; toolCallId: string; name: string; input?: unknown }
   | { kind: "tool_result"; toolCallId: string; status: "completed" | "failed"; output?: unknown };
 
@@ -32,13 +37,14 @@ export function appendDeltaOp(
   ops: RunStreamOp[],
   channel: "assistant" | "thought",
   text: string,
+  phase?: AssistantPhase,
 ): void {
   if (!text) return;
   const last = ops[ops.length - 1];
-  if (last?.kind === "delta" && last.channel === channel) {
+  if (last?.kind === "delta" && last.channel === channel && last.phase === phase) {
     last.text += text;
   } else {
-    ops.push({ kind: "delta", channel, text });
+    ops.push({ kind: "delta", channel, text, ...(phase && { phase }) });
   }
 }
 
@@ -59,12 +65,12 @@ export class TranscriptAccumulator {
   private readonly toolMap = new Map<string, RunToolCallRecord>();
   private lastDeltaChunks: string[] = [];
 
-  pushDelta(channel: "assistant" | "thought", text: string): void {
+  pushDelta(channel: "assistant" | "thought", text: string, phase?: AssistantPhase): void {
     if (!text) return;
     const last = this.blocks[this.blocks.length - 1];
 
     if (channel === "assistant") {
-      if (last?.kind === "text") {
+      if (last?.kind === "text" && last.phase === phase) {
         last.text += text;
       } else {
         if (this.lastDeltaChunks.length > 0) {
@@ -73,7 +79,7 @@ export class TranscriptAccumulator {
             this.lastDeltaChunks.push(prevChunk.endsWith("\n") ? "\n" : "\n\n");
           }
         }
-        this.blocks.push({ kind: "text", text });
+        this.blocks.push({ kind: "text", text, ...(phase && { phase }) });
       }
       this.lastDeltaChunks.push(text);
       if (this.lastDeltaChunks.length > 50) {
@@ -150,7 +156,7 @@ export class TranscriptAccumulator {
 
   applyStreamOp(op: RunStreamOp): void {
     if (op.kind === "delta") {
-      this.pushDelta(op.channel, op.text);
+      this.pushDelta(op.channel, op.text, op.phase);
     } else if (op.kind === "tool_use") {
       this.pushToolUse(op.toolCallId, op.name, op.input);
     } else {
@@ -168,7 +174,7 @@ export class TranscriptAccumulator {
         acc.toolMap.set(tool.id, tool);
         acc.blocks.push({ kind: "tool", tool });
       } else {
-        acc.blocks.push({ kind: block.kind, text: block.text });
+        acc.blocks.push({ ...block });
         if (block.kind === "text") acc.lastDeltaChunks.push(block.text);
       }
     }
@@ -192,7 +198,7 @@ export class TranscriptAccumulator {
       if (block.kind === "text") {
         if (block.text.trim().length === 0) continue;
         textSegments.push(block.text.trim());
-        normalizedBlocks.push({ kind: "text", text: block.text });
+        normalizedBlocks.push({ ...block });
       } else if (block.kind === "thought") {
         if (block.text.trim().length === 0) continue;
         thoughtSegments.push(block.text.trim());

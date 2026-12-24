@@ -54,7 +54,9 @@ export function BotModal({
   children,
   error,
   busy,
+  wide,
 }: {
+  wide?: boolean;
   title: string;
   onClose: () => void;
   children: ReactNode;
@@ -70,7 +72,7 @@ export function BotModal({
     >
       <Dialog.Portal>
         <Dialog.Backdrop className={ui.dialogBackdrop} />
-        <Dialog.Popup className={`${ui.dialogPopup} ${styles.modal}`}>
+        <Dialog.Popup data-wide={wide} className={`${ui.dialogPopup} ${styles.modal}`}>
           <div className={styles.row}>
             <Dialog.Title className={ui.dialogTitle}>{title}</Dialog.Title>
             <button

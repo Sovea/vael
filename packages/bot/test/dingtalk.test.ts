@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
 import { DingTalkApi } from "../src/dingtalk/api.js";
 import { CARD_TOPIC, handleFrame, mailbox, ROBOT_TOPIC } from "../src/dingtalk/protocol.js";
+import { messageBytes, renderCard, renderReply } from "../src/dingtalk/replies.js";
 import { DingTalkChannel, Gateway, type Incoming, MediaUnavailable } from "../src/index.js";
 
 const options = {
@@ -668,5 +669,137 @@ describe("DingTalk group session lifetime", () => {
       "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
       "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
     ]);
+  });
+});
+
+describe("DingTalk replies", () => {
+  const staffId = options.staffId;
+  const reply = { id: "answer", format: "markdown", text: "## Release\n\n**Passed**" } as const;
+  const card = {
+    trackId: "track",
+    phase: "working",
+    create: true,
+    text: "Checking",
+    format: "markdown",
+  } as const;
+  const ok = {
+    success: true,
+    result: { outTrackId: "track", deliverResults: [{ success: true }] },
+  };
+  const body = (init?: RequestInit) => JSON.parse(String(init?.body));
+
+  it("uses session Markdown, sampleMarkdown on expiry and direct messages, and literal commands", async () => {
+    const sent = { processQueryKey: "sent" };
+    const fetch = mockFetch({ errcode: 0 }, { errcode: 300001 }, oauth, sent, sent, sent);
+    const api = new DingTalkApi(options);
+    api.rememberSession("cidA", session());
+    await api.sendGroup("cidA", reply.text, undefined, reply.format);
+    await api.sendGroup("cidA", reply.text, undefined, reply.format);
+    await api.sendDirect(staffId, reply, () => true);
+    await api.sendDirect(staffId, { id: "control", text: "/status" }, () => true);
+    const calls = fetch.mock.calls.map(([, init]) => body(init));
+    const markdown = { title: "Release", text: reply.text };
+    expect(calls[0]).toEqual({ msgtype: "markdown", markdown });
+    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[3]).toMatchObject({
+      openConversationId: "cidA",
+      msgKey: "sampleMarkdown",
+      msgParam: JSON.stringify(markdown),
+    });
+    expect(calls[4]).toMatchObject({
+      userIds: [staffId],
+      msgKey: "sampleMarkdown",
+      msgParam: JSON.stringify(markdown),
+    });
+    expect(calls[5].msgKey).toBe("sampleText");
+  });
+  it("converts unsupported blocks, keeps code verbatim, and bounds UTF-8 chunks", () => {
+    expect(renderReply("No changes.", "auto")).toEqual([{ text: "No changes." }]);
+    expect(renderReply("## Result\n\n**Done**", "plain")).toEqual([{ text: "Result\n\nDone" }]);
+    expect(renderReply("## Build\n\n|Name|Result|\n|--|--|\n|Unit|Passed|", "auto")).toEqual([
+      { text: "## Build\n\n- Name: Unit · Result: Passed", format: "markdown" },
+    ]);
+    const code = `${"📦".repeat(910)}\n  console.log('ok');`;
+    const parts = renderReply(`\`\`\`js\n${code}\n\`\`\``, "auto");
+    expect(parts.length).toBeGreaterThan(1);
+    expect(
+      parts.every((part) => !part.format && Buffer.byteLength(part.text) <= messageBytes),
+    ).toBe(true);
+    expect(parts.map((p) => p.text).join("")).toBe(code);
+    expect(renderCard(`\`\`\`js\n${code}\n\`\`\``, "auto")?.text).toContain(code);
+    expect(renderCard("x".repeat(260_000), "plain")).toBeUndefined();
+  });
+  it("keeps raw mentions, remote images and unsafe links out of active Markdown", () => {
+    const input =
+      '<a atId="staff">Bob</a> ![hidden](https://tracker.invalid) [open](javascript:alert) [docs](https://example.org/docs)';
+    for (const part of [renderCard(input, "auto"), ...renderReply(input, "markdown")]) {
+      expect(part?.text).not.toMatch(/<a |tracker\.invalid|javascript:/);
+      expect(part?.text).toContain("[docs](https://example.org/docs)");
+    }
+  });
+  it.each([undefined, group.conversationId])(
+    "delivers a static surface and updates only bound data in %s",
+    async (groupId) => {
+      const fetch = mockFetch(oauth, ok, {
+        success: true,
+        result: { outTrackId: "track", outUpdateId: "answer", flowStatus: "FINISH" },
+      });
+      const channel = new DingTalkChannel(groups);
+      const to = mailbox(groups, groupId);
+      await channel.send(to, { ...reply, card });
+      await channel.send(to, {
+        ...reply,
+        card: { ...card, create: false, text: reply.text, phase: "completed" },
+      });
+      const [, post, put] = fetch.mock.calls;
+      expect(post?.[0]).toBe("https://api.dingtalk.com/v1.0/card/ai/instances/createAndDeliver");
+      const created = body(post?.[1]);
+      expect(created).toMatchObject({
+        flowStatus: "PROCESSING",
+        outTrackId: "track",
+        openSpaceId: groupId ? `dtv1.card//im_group.${groupId}` : "dtv1.card//im_robot.staff",
+      });
+      expect(created[groupId ? "imGroupOpenDeliverModel" : "imRobotOpenDeliverModel"]).toEqual({
+        robotCode: "app",
+      });
+      expect(
+        created.a2uiMessages.map((s: string) => JSON.parse(s))[2].updateComponents.components[0],
+      ).toEqual({ id: "root", component: "Markdown", content: { path: "/body" } });
+      expect(created.a2uiAnnotations[0].type).toBe("artifact");
+      expect(put?.[1]?.method).toBe("PUT");
+      const updated = body(put?.[1]);
+      expect(updated).toMatchObject({
+        flowStatus: "FINISH",
+        outTrackId: "track",
+        outUpdateId: "answer",
+      });
+      expect(updated.a2uiMessages).toHaveLength(1);
+      expect(JSON.parse(updated.a2uiMessages[0]).updateDataModel.value.body).toBe(reply.text);
+      expect(updated.openSpaceId).toBeUndefined();
+    },
+  );
+  it("distinguishes explicit rejection from ambiguous acceptance and fences a paused chat after OAuth", async () => {
+    const fail = {
+      success: true,
+      result: { outTrackId: "track", deliverResults: [{ success: false }] },
+    };
+    const fetch = mockFetch(
+      oauth,
+      fail,
+      Response.json(
+        { code: "Forbidden.AccessDenied.AccessTokenPermissionDenied" },
+        { status: 403 },
+      ),
+      Response.json({ code: "system.resultUnknown" }, { status: 500 }),
+      { success: true },
+    );
+    const api = new DingTalkApi(options);
+    const send = (allowed = true) => api.sendCard(card, "start", staffId, undefined, () => allowed);
+    await expect(send(false)).rejects.toThrow("Chat access changed.");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await expect(send()).rejects.toMatchObject({ reason: "unavailable" });
+    await expect(send()).rejects.toMatchObject({ reason: "permission" });
+    await expect(send()).rejects.toMatchObject({ status: 500 });
+    await expect(send()).rejects.toThrow("Missing card confirmation.");
   });
 });

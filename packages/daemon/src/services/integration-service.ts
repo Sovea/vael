@@ -8,6 +8,7 @@ import {
   type IntegrationCommand,
   type IntegrationEventPage,
   type IntegrationGrantInput,
+  type IntegrationLive,
   type IntegrationPermission,
   type IntegrationReceipt,
   type PendingPermissionRequest,
@@ -15,7 +16,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, desc, eq, isNotNull, isNull, notInArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
   decisions,
   events,
@@ -26,8 +27,13 @@ import {
   taskRepos,
   tasks,
 } from "../db/index.js";
-import { extractFinalAssistantText } from "../review-policy.js";
-import { isLiveRunStatus, TERMINAL_RUN_STATUSES } from "../run-lifecycle.js";
+import { integrationReply } from "../integration-reply.js";
+import {
+  isLiveRunStatus,
+  LIVE_RUN_STATUSES,
+  SUSPENDED_RUN_STATUSES,
+  TERMINAL_RUN_STATUSES,
+} from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import { hashRunToken, parseJsonArray, parseStringRecord, type RunTokenClaims } from "./support.js";
 
@@ -271,7 +277,7 @@ export class IntegrationService extends ControlPlaneService {
         .run();
     };
     return this.ctx.withTaskLock(taskId, async () => {
-      const botOrigin = assertCurrent();
+      const bot = assertCurrent();
       if (input.taskId) this.assertOwner(clientId, actorId, taskId);
       for (const id of input.attachmentIds ?? []) {
         const owned = db
@@ -311,7 +317,7 @@ export class IntegrationService extends ControlPlaneService {
             profileId: client.profileId,
             preferredNodeId: client.nodeId,
           }),
-          { taskId, botOrigin, afterTaskInsertInTx: reserve },
+          { taskId, ...bot, afterTaskInsertInTx: reserve },
         );
       }
       this.assertIdle(taskId);
@@ -606,7 +612,57 @@ export class IntegrationService extends ControlPlaneService {
     };
   }
 
-  events(clientId: string, after: number): IntegrationEventPage {
+  private live(clientId: string, permissions: IntegrationPermission[]): IntegrationLive[] {
+    // Start with the indexed live statuses. No event replay, transcript loads or journal reads.
+    const leads = this.ctx.db
+      .select({
+        actorId: integrationTurns.actorId,
+        turnId: integrationTurns.id,
+        taskId: runs.taskId,
+        runId: runs.id,
+        startedAt: sql<number>`coalesce(${runs.startedAt}, ${runs.createdAt})`,
+        status: runs.status,
+        dispatchId: runs.currentDispatchId,
+        waiting: sql<number>`exists (
+          select 1 from ${decisions} where ${decisions.runId} = ${runs.id}
+            and (${decisions.status} = 'pending' or ${decisions.resumePending} = 1)
+        )`,
+      })
+      .from(runs)
+      // SQLite keeps CROSS JOIN order. A regular join can walk every turn of this grant first.
+      .crossJoin(integrationTurns)
+      .where(
+        and(
+          eq(runs.integrationTurnId, integrationTurns.id),
+          eq(runs.taskId, integrationTurns.taskId),
+          inArray(runs.status, [...LIVE_RUN_STATUSES, ...SUSPENDED_RUN_STATUSES]),
+          eq(runs.role, "lead"),
+          isNull(runs.parentRunId),
+          isNull(runs.supersededByRewindId),
+          eq(integrationTurns.clientId, clientId),
+          isNotNull(integrationTurns.firstRunId),
+        ),
+      )
+      .all();
+    if (!leads.length) return [];
+    const actors = this.services.bots.activeActorIds(clientId);
+    const pending = new Set(permissions.map((p) => p.runId));
+    const live: IntegrationLive[] = [];
+    for (const { status, dispatchId, waiting, ...origin } of leads) {
+      if (actors && !actors.has(origin.actorId)) continue;
+      if (waiting || status === "waiting_decision" || pending.has(origin.runId)) {
+        live.push({ ...origin, state: "waiting" });
+      } else if (status === "waiting_children") {
+        live.push({ ...origin, state: "tools" });
+      } else {
+        const progress = this.services.runs.integrationProgress(origin.runId, dispatchId);
+        live.push({ ...origin, state: "working", ...progress });
+      }
+    }
+    return live;
+  }
+
+  events(clientId: string, after: number, live = false): IntegrationEventPage {
     const scanned = this.ctx.listEvents({ sinceSeq: after, limit: 200 });
     const page: IntegrationEventPage = {
       cursor: scanned.at(-1)?.seq ?? after,
@@ -660,7 +716,7 @@ export class IntegrationService extends ControlPlaneService {
                 : "turn.completed";
           const text =
             kind === "turn.completed"
-              ? extractFinalAssistantText(this.services.runs.getRun(runId).transcript ?? null)
+              ? integrationReply(this.services.runs.getRun(runId).transcript ?? null)
               : "";
           page.events.push({ ...base, kind, text });
         }
@@ -670,6 +726,7 @@ export class IntegrationService extends ControlPlaneService {
       const permission = this.permission(clientId, pending);
       if (permission) page.permissions.push(permission);
     }
+    if (live) page.live = this.live(clientId, page.permissions);
     return page;
   }
 }

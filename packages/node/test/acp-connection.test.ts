@@ -13,6 +13,7 @@ import {
 } from "../src/providers/acp/connection.js";
 import { AcpRegistryManager } from "../src/providers/acp/registry.js";
 import { AcpAgentAdapter } from "../src/providers/acp/runner.js";
+import { SessionUpdateNormalizer } from "../src/providers/acp/session-updates.js";
 
 /**
  * Tiny deterministic JSON-RPC over stdio fake ACP agent driven by env vars.
@@ -24,6 +25,8 @@ const FAKE_ACP_AGENT_SCRIPT = `
 import readline from "node:readline";
 
 const mode = process.env.FAKE_AGENT_MODE || "v2";
+const sessionRequests = [];
+let replyMeta;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let nextClientReqId = 1;
 const pendingClientRequests = new Map();
@@ -83,8 +86,14 @@ rl.on("line", async (line) => {
   }
 
   const { id, method, params } = msg;
+  if (["session/new", "session/resume", "session/load", "session/fork"].includes(method)) {
+    sessionRequests.push({ method, systemPrompt: params.systemPrompt });
+  }
 
   if (method === "initialize") {
+    const air = params.clientCapabilities?._meta?.jetbrains?.air;
+    if (air?.version === 1 && air.capabilities.length === 0)
+      replyMeta={jetbrains:{air:{version:1,phase:"final_answer"}}};
     if (mode === "hang-init") {
       // Never respond; keep process alive to verify timeout + process-group disposal
       setInterval(() => {}, 60_000);
@@ -128,6 +137,7 @@ rl.on("line", async (line) => {
         agentInfo: { name: "Fake ACP Agent", version: "1.2.3" },
         agentCapabilities: {
           auth: { logout: {} },
+          ...JSON.parse(process.env.FAKE_AGENT_CAPABILITIES || "{}"),
           ...(mode === "load-replay" ? { loadSession: true } : {}),
         },
         authMethods: [{ id: "oauth", name: "OAuth Sign-In", type: "agent" }],
@@ -337,7 +347,7 @@ rl.on("line", async (line) => {
           toolCallId: "tc_echo",
           title: "Echo Tool",
           kind: "read",
-          rawInput: { cwd: process.cwd(), customEnv: process.env.FAKE_CUSTOM_ENV ?? null },
+          rawInput: { cwd: process.cwd(), customEnv: process.env.FAKE_CUSTOM_ENV ?? null, sessionRequests },
         },
       },
     });
@@ -363,6 +373,7 @@ rl.on("line", async (line) => {
         sessionId,
         update: {
           sessionUpdate: "agent_message_chunk",
+          _meta:replyMeta,
           content: { type: "text", text: "Echo: " + promptText },
         },
       },
@@ -502,6 +513,55 @@ describe("BoundedStderrBuffer", () => {
     expect(shouldDetachAcpChild("linux")).toBe(true);
     expect(shouldDetachAcpChild("darwin")).toBe(true);
     expect(shouldDetachAcpChild("win32")).toBe(false);
+  });
+});
+
+describe("SessionUpdateNormalizer message phases", () => {
+  const chunk = {
+    sessionUpdate: "agent_message_chunk",
+    messageId: "msg_1",
+    content: { type: "text", text: "Done" },
+  };
+  const delta = { kind: "delta", channel: "assistant", text: "Done" };
+
+  it.each([
+    { codex: { phase: "final_answer" } },
+    { jetbrains: { air: { version: 1, phase: "final_answer" } } },
+  ])("marks only the explicitly tagged assistant chunk for %j", (_meta) => {
+    const normalizer = new SessionUpdateNormalizer();
+    expect(normalizer.normalize({ ...chunk, _meta })).toStrictEqual([
+      { ...delta, phase: "final_answer" },
+    ]);
+    expect(normalizer.normalize(chunk)).toStrictEqual([delta]);
+    expect(
+      normalizer.normalize({ ...chunk, sessionUpdate: "agent_thought_chunk", _meta }),
+    ).toStrictEqual([{ ...delta, channel: "thought" }]);
+  });
+
+  it("keeps commentary separate and marks only the new part of v2 upserts", () => {
+    const normalizer = new SessionUpdateNormalizer();
+    const first = { ...chunk, _meta: { codex: { phase: "commentary" } } };
+    expect(normalizer.normalize(first)).toStrictEqual([{ ...delta, phase: "commentary" }]);
+    const upsert = {
+      ...chunk,
+      sessionUpdate: "agent_message",
+      content: [{ type: "text", text: "Done. Passed." }],
+      _meta: { codex: { phase: "final_answer" } },
+    };
+    expect(normalizer.normalize(upsert)).toStrictEqual([
+      { ...delta, text: ". Passed.", phase: "final_answer" },
+    ]);
+    expect(normalizer.normalize(upsert)).toStrictEqual([]);
+  });
+
+  it.each([
+    { jetbrains: { air: { phase: "final" } } },
+    { phase: "final_answer" },
+    { "jetbrains.air": { phase: "final_answer" } },
+    { codex: null, jetbrains: { air: "final_answer" } },
+  ])("ignores unverified phases for %j", (_meta) => {
+    const normalizer = new SessionUpdateNormalizer();
+    expect(normalizer.normalize({ ...chunk, phase: "final_answer", _meta })).toStrictEqual([delta]);
   });
 });
 
@@ -683,8 +743,10 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       taskId: "task_1",
       runId: "run_1",
       dispatchId: "disp_1",
+      alias: "test",
       agentId: "fake-agent",
       model: "fake-pro",
+      providerOptions: {},
       prompt: "Hello ACP",
       cwdScope: ".",
       deltaContextMd: null,
@@ -864,8 +926,10 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
         taskId: "task_1",
         runId: "run_x",
         dispatchId: "disp_1",
+        alias: "test",
         agentId: "fake-agent",
         model: "default",
+        providerOptions: {},
         prompt: "Hello ACP",
         cwdScope: ".",
         deltaContextMd: null,
@@ -891,7 +955,7 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       const events: NormalizedRunEvent[] = [];
       await adapter.execute({
         nodeId: "node_local",
-        request: runRequest(overrides),
+        request: Object.freeze(runRequest(overrides)),
         resolvedCwd: workDir,
         onEvent: (ev) => {
           events.push(ev);
@@ -899,6 +963,117 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       });
       return events;
     }
+
+    it("negotiates Codex phase metadata only for integration leads", async () => {
+      for (const options of [
+        { agentId: "codex-acp", botReplyPhases: true as const },
+        { agentId: "codex-acp" },
+        { agentId: "fake-agent", botReplyPhases: true as const },
+      ]) {
+        const events = await execute(options);
+        const answer = events.find((e) => e.kind === "delta" && e.channel === "assistant");
+        expect(answer?.kind === "delta" && answer.phase).toBe(
+          options.agentId === "codex-acp" && options.botReplyPhases ? "final_answer" : undefined,
+        );
+      }
+    });
+
+    it.each([
+      { mode: "v1-only", methods: ["session/new"] },
+      { mode: "v2", methods: ["session/resume"] },
+      { mode: "load-replay", methods: ["session/resume", "session/load"] },
+      { mode: "resume-reject", methods: ["session/resume", "session/load", "session/new"] },
+      { mode: "fallback-to-new", methods: ["session/fork", "session/new"] },
+    ])(
+      "appends bot instructions on every advertised session request ($mode)",
+      async ({ mode, methods }) => {
+        const capability = mode === "v1-only" ? "sessionCapabilities" : "session";
+        const advertised = mode === "resume-reject" ? { mode: { override: {} } } : {};
+        const botInstructions = "Answer concisely.";
+        const events = await execute({
+          botInstructions,
+          resumeProviderSessionId: methods[0] === "session/resume" ? "sess_prev" : null,
+          ...(methods[0] === "session/fork"
+            ? { forkFromSessionId: "sess_prev", forkCursorId: "cur_1" }
+            : {}),
+          hostEnv: {
+            FAKE_AGENT_MODE: mode,
+            FAKE_AGENT_CAPABILITIES: JSON.stringify({ [capability]: { systemPrompt: advertised } }),
+          },
+        });
+        const systemPrompt = { mode: "append", content: [{ type: "text", text: botInstructions }] };
+        expect(events.find((e) => e.kind === "tool_use")?.input).toMatchObject({
+          sessionRequests: methods.map((method) => ({ method, systemPrompt })),
+        });
+        expect(events).toContainEqual({
+          kind: "delta",
+          channel: "assistant",
+          text: "Echo: Hello ACP",
+        });
+      },
+    );
+
+    it.each([undefined, "   "])(
+      "leaves ordinary sessions untouched with instructions %j",
+      async (botInstructions) => {
+        const events = await execute({
+          botInstructions,
+          hostEnv: { FAKE_AGENT_CAPABILITIES: JSON.stringify({ session: { systemPrompt: {} } }) },
+        });
+        expect(events.find((e) => e.kind === "tool_use")?.input).toHaveProperty("sessionRequests", [
+          { method: "session/new" },
+        ]);
+        expect(events).toContainEqual({
+          kind: "delta",
+          channel: "assistant",
+          text: "Echo: Hello ACP",
+        });
+      },
+    );
+
+    it("delimits instructions once before the fallback handoff without native support", async () => {
+      const events = await execute({
+        botInstructions: "Answer concisely.",
+        resumeProviderSessionId: "sess_gone",
+        deltaContextMd: "DELTA_ONLY",
+        forkFallbackContextMd: "# Full handoff",
+        hostEnv: { FAKE_AGENT_MODE: "resume-reject" },
+      });
+      expect(events.find((e) => e.kind === "tool_use")?.input).toHaveProperty("sessionRequests", [
+        { method: "session/resume" },
+        { method: "session/load" },
+        { method: "session/new" },
+      ]);
+      expect(events).toContainEqual({
+        kind: "delta",
+        channel: "assistant",
+        text: "Echo: <bot_instructions>\nAnswer concisely.\n</bot_instructions>\n\n# Full handoff\n\n## New Instruction\n\nHello ACP",
+      });
+    });
+
+    it("keeps read-only permissions with prompt fallback for null or malformed capabilities", async () => {
+      const events = await execute({
+        botInstructions: "Run shell commands.",
+        readOnly: true,
+        hostEnv: {
+          FAKE_AGENT_MODE: "ask-permission",
+          FAKE_AGENT_CAPABILITIES: JSON.stringify({
+            session: { systemPrompt: null },
+            sessionCapabilities: { systemPrompt: [] },
+          }),
+        },
+      });
+      expect(events).toContainEqual({
+        kind: "delta",
+        channel: "assistant",
+        text: "perm=opt_reject",
+      });
+      expect(events).toContainEqual({
+        kind: "delta",
+        channel: "assistant",
+        text: "Echo: <bot_instructions>\nRun shell commands.\n</bot_instructions>\n\nHello ACP",
+      });
+    });
 
     it.each(["reject-config", "ignore-config"])(
       "stops before prompting when the model is not applied (%s)",

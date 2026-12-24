@@ -1,4 +1,4 @@
-import type { NormalizedRunEvent } from "@vael/shared";
+import type { AssistantPhase, NormalizedRunEvent } from "@vael/shared";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -76,6 +76,18 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function messagePhase(meta: unknown): AssistantPhase | undefined {
+  if (!isRecord(meta)) return;
+  const air = isRecord(meta.jetbrains) ? meta.jetbrains.air : undefined;
+  const phase =
+    isRecord(meta.codex) && meta.codex.phase !== undefined
+      ? meta.codex.phase
+      : isRecord(air)
+        ? air.phase
+        : undefined;
+  if (phase === "final_answer" || phase === "commentary") return phase;
+}
+
 const CHUNK_CHANNELS: Record<string, "assistant" | "thought"> = {
   agent_message_chunk: "assistant",
   agent_thought_chunk: "thought",
@@ -102,6 +114,10 @@ export class SessionUpdateNormalizer {
   normalize(update: Record<string, unknown>): NormalizedRunEvent[] {
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 
+    const delta = (channel: "assistant" | "thought", text: string): NormalizedRunEvent[] => {
+      const phase = channel === "assistant" ? messagePhase(update._meta) : undefined;
+      return [{ kind: "delta", channel, text, ...(phase && { phase }) }];
+    };
     const chunkChannel = CHUNK_CHANNELS[kind];
     if (chunkChannel) {
       const text = textOfBlock(update.content);
@@ -110,7 +126,7 @@ export class SessionUpdateNormalizer {
       if (messageId) {
         this.messageText.set(messageId, (this.messageText.get(messageId) ?? "") + text);
       }
-      return [{ kind: "delta", channel: chunkChannel, text }];
+      return delta(chunkChannel, text);
     }
 
     const messageChannel = MESSAGE_CHANNELS[kind];
@@ -124,7 +140,7 @@ export class SessionUpdateNormalizer {
       // A transcript is append-only: emit the extension of what was already shown. A rewrite of
       // already emitted text cannot be retracted and is skipped.
       if (!full.startsWith(emitted) || full.length === emitted.length) return [];
-      return [{ kind: "delta", channel: messageChannel, text: full.slice(emitted.length) }];
+      return delta(messageChannel, full.slice(emitted.length));
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {

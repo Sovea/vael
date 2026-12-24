@@ -7,6 +7,7 @@ import {
   type AgentSetupProgress,
   ArtifactKindSchema,
   ArtifactStatusSchema,
+  AssistantPhaseSchema,
   AttachmentKindSchema,
   AttachmentSourceSchema,
   type AuthSessionState,
@@ -340,6 +341,7 @@ export const NormalizedRunEventSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("delta"),
+    phase: AssistantPhaseSchema.optional(),
     channel: z.enum(["assistant", "thought"]).default("assistant"),
     text: z.string(),
   }),
@@ -588,6 +590,9 @@ export const NodeExecuteRunRequestSchema = z.object({
   model: z.string(),
   cwdScope: z.string().default("."),
   prompt: z.string(),
+  botInstructions: z.string().max(5000).optional(),
+  /** Only integration leads need provider phase metadata for external delivery. */
+  botReplyPhases: z.literal(true).optional(),
   attachments: z.array(NodeRunAttachmentSchema).optional(),
   permissionMode: PermissionModeSchema.default("auto_edits"),
   readOnly: z.boolean().default(false),

@@ -17,11 +17,14 @@ import {
   mailbox,
   type StreamOptions,
 } from "./protocol.js";
+import { messageBytes, renderCard, renderReply } from "./replies.js";
 
 export type { DingTalkOptions } from "./protocol.js";
 
 export class DingTalkChannel implements ManagedChannel {
   readonly capabilities: { buttons: boolean; replies: false; maxTextBytes: number };
+  readonly renderCard = renderCard;
+  readonly renderReply = renderReply;
   private readonly api: DingTalkApi;
   private readonly pendingSessions = new Map<string, GroupSession>();
   private accept?: Accept;
@@ -58,7 +61,11 @@ export class DingTalkChannel implements ManagedChannel {
         },
       };
     }
-    this.capabilities = { buttons: Boolean(cardTemplate), replies: false, maxTextBytes: 3500 };
+    this.capabilities = {
+      buttons: Boolean(cardTemplate),
+      replies: false,
+      maxTextBytes: messageBytes,
+    };
     this.api = new DingTalkApi(options);
   }
 
@@ -213,9 +220,19 @@ export class DingTalkChannel implements ManagedChannel {
     const target = destination(this.options, to);
     if (this.stopped || !target) throw new Error("Recipient outside this installation.");
     const allowed = () => this.allows(to) && (!current || current());
+    if (message.card) {
+      await this.api.sendCard(
+        message.card,
+        message.id,
+        to.sender,
+        target.kind === "group" ? target.id : undefined,
+        allowed,
+      );
+      return {};
+    }
     if (target.kind === "group") {
       try {
-        await this.api.sendGroup(target.id, message.text, allowed);
+        await this.api.sendGroup(target.id, message.text, allowed, message.format);
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         if (

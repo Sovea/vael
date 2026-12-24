@@ -264,9 +264,13 @@ export const RunToolCallRecordSchema = z.object({
 });
 export type RunToolCallRecord = z.infer<typeof RunToolCallRecordSchema>;
 
+export const AssistantPhaseSchema = z.enum(["commentary", "final_answer"]);
+export type AssistantPhase = z.infer<typeof AssistantPhaseSchema>;
+
 export const RunTranscriptBlockSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("text"),
+    phase: AssistantPhaseSchema.optional(),
     text: z.string(),
   }),
   z.object({

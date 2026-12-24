@@ -3,8 +3,10 @@ import type {
   BotChat,
   BotChatHealth,
   BotOwner,
+  BotResponse,
   IntegrationCommand,
   IntegrationEventPage,
+  IntegrationLive,
   IntegrationReceipt,
 } from "@vael/shared";
 
@@ -27,9 +29,29 @@ export interface Incoming {
 /** Returning false acknowledges a callback without refreshing its session. */
 export type Accept = (message: Incoming) => boolean | undefined;
 
-export interface Delivery {
-  id: string;
+export interface ReplyPart {
   text: string;
+  format?: "markdown";
+}
+
+/** One evolving reply. The channel owns its layout and remote transport. */
+export interface ReplyCard extends ReplyPart {
+  trackId: string;
+  create?: boolean;
+  phase: IntegrationLive["state"] | "completed" | "failed" | "cancelled";
+  multipart?: boolean;
+}
+
+/** A definitive refusal. Timeouts and ambiguous responses must never trigger a second post. */
+export class CardRejected extends Error {
+  constructor(readonly reason: "permission" | "unavailable" | "missing") {
+    super(`Live reply rejected (${reason}).`);
+  }
+}
+
+export interface Delivery extends ReplyPart {
+  id: string;
+  card?: ReplyCard;
   action?: { code: string; labels: string[] };
 }
 export type Membership = "present" | "absent" | "permission" | "unavailable";
@@ -44,6 +66,13 @@ export class GroupDeliveryError extends Error {
 export interface Channel {
   readonly installation: string;
   readonly capabilities: { buttons: boolean; replies: boolean; maxTextBytes?: number };
+  renderReply?(text: string, format: BotResponse["format"]): ReplyPart[];
+  /** Omit on channels without editable replies. Return undefined if the full answer cannot fit. */
+  renderCard?(
+    text: string,
+    format: BotResponse["format"],
+    verbatim?: boolean,
+  ): ReplyPart | undefined;
   /** Check current access for both incoming messages and persisted work. */
   allows?(address: Address): boolean;
   /** Return only currently authorized groups. A membership check must never post. */
@@ -65,7 +94,7 @@ export interface ManagedChannel extends Channel {
 export interface Integration {
   readonly identity: string;
   execute(command: IntegrationCommand): Promise<IntegrationReceipt>;
-  poll(after: number): Promise<IntegrationEventPage>;
+  poll(after: number, live?: boolean): Promise<IntegrationEventPage>;
   upload(actorId: string, file: Blob, name: string): Promise<string>;
 }
 

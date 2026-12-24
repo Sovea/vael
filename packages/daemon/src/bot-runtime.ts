@@ -15,6 +15,7 @@ type ChatRequest = "test" | "checkChat";
 export class BotRuntime {
   status: BotConnection["status"] = "connecting";
   issue?: string;
+  cardStatus?: BotConnection["cardStatus"];
   private process?: BotProcess;
   private failures = 0;
   private restart?: NodeJS.Timeout;
@@ -45,6 +46,8 @@ export class BotRuntime {
             if (this.process !== child) return;
             if (message.type === "bind") {
               if (this.status === "online") this.bind(message);
+            } else if (message.type === "cardStatus") {
+              this.cardStatus = message.status;
             } else if (message.type === "chatHealth") {
               // The worker can replay persisted health before its stream is online.
               this.chatHealth(message.chatId, message.health);
@@ -93,6 +96,7 @@ export class BotRuntime {
     this.pending?.finish(false);
     const child = this.process;
     this.process = undefined;
+    this.cardStatus = undefined;
     child?.stop();
   }
 

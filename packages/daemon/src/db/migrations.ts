@@ -799,6 +799,12 @@ CREATE TABLE bot_connections (
     sql: "ALTER TABLE tasks ADD COLUMN bot_origin_json TEXT;",
     backfill: backfillBotOrigins,
   },
+  {
+    version: 37,
+    name: "037_task_bot_instructions",
+    // Existing topics keep their original (empty) instructions, even after pairing.
+    sql: "ALTER TABLE tasks ADD COLUMN bot_instructions TEXT NOT NULL DEFAULT '';",
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

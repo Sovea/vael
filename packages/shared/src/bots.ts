@@ -19,6 +19,21 @@ export const BotConnectSchema = z.strictObject({
   reuse: IntegrationIdSchema.optional(),
 });
 export type BotConnect = z.infer<typeof BotConnectSchema>;
+const instructions = z.string().trim().max(4000);
+export const BotResponseSchema = z.strictObject({
+  format: z.enum(["auto", "markdown", "plain"]).default("auto"),
+  streaming: z.enum(["auto", "off"]).default("auto"),
+  progress: z.boolean().default(true),
+});
+export type BotResponse = z.infer<typeof BotResponseSchema>;
+export const BotPreferencesSchema = z.strictObject({
+  instructions: instructions.default(""),
+  language: z.enum(["auto", "en", "zh", "ja", "ko", "fr", "es", "de"]).default("auto"),
+  style: z.enum(["natural", "professional", "friendly"]).default("natural"),
+  detail: z.enum(["balanced", "concise", "detailed"]).default("balanced"),
+  response: BotResponseSchema.prefault({}),
+});
+export type BotPreferences = z.infer<typeof BotPreferencesSchema>;
 export const BotActionSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("approve"),
@@ -26,6 +41,12 @@ export const BotActionSchema = z.discriminatedUnion("action", [
     policy: BotPolicySchema.optional(),
   }),
   z.strictObject({ action: z.literal("reject"), requestId: key }),
+  z.strictObject({ action: z.literal("preferences"), preferences: BotPreferencesSchema }),
+  z.strictObject({
+    action: z.literal("chatInstructions"),
+    chatId: z.string().min(1).max(520),
+    instructions,
+  }),
   z.strictObject({ action: z.literal("policy"), policy: BotPolicySchema }),
   z.strictObject({ action: z.enum(["pause", "resume", "refresh", "disconnect", "retry"]) }),
   z.strictObject({
@@ -91,10 +112,12 @@ export interface BotConnection {
   grantId?: string;
   reused: boolean;
   policy: BotPolicy;
+  preferences?: BotPreferences;
+  cardStatus?: "available" | "permission" | "unavailable";
   /** Empty when the Hub has no default. Older Hubs omit this field. */
   defaultLeadAgentId?: string;
   owner?: BotOwner;
-  chats: (BotChat & { paused: boolean; health?: BotChatHealth })[];
+  chats: (BotChat & { paused: boolean; instructions?: string; health?: BotChatHealth })[];
   pending?: BotPairing;
   pairing?: { code: string; expiresAt: number };
 }
@@ -119,6 +142,7 @@ export interface BotWorkerConfig {
     database: string;
     owner: BotOwner;
     chats: BotChat[];
+    response?: BotResponse;
     identityOrigin?: string;
   };
 }
@@ -160,6 +184,10 @@ export const BotWorkerEventSchema = z.discriminatedUnion("type", [
     health: BotChatHealthSchema,
   }),
   z.strictObject({ type: z.literal("checkChat"), requestId: key, ok: z.boolean() }),
+  z.strictObject({
+    type: z.literal("cardStatus"),
+    status: z.enum(["available", "permission", "unavailable"]),
+  }),
   z.strictObject({ type: z.literal("test"), requestId: key, ok: z.boolean() }),
 ]);
 export type BotWorkerEvent = z.infer<typeof BotWorkerEventSchema>;

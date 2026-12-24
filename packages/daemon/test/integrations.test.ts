@@ -5,10 +5,12 @@ import path from "node:path";
 import { execGit, LocalInProcessNode, MockProviderAdapter } from "@vael/node";
 import {
   BRAND,
+  CreateTaskInputSchema,
   INTEGRATION_API,
   IntegrationEventPageSchema,
   IntegrationReceiptSchema,
   type NodeExecuteRunRequest,
+  type NormalizedRunEvent,
   UpsertAgentProfileInputSchema,
 } from "@vael/shared";
 import Database from "better-sqlite3";
@@ -68,6 +70,11 @@ describe("Scoped integration HTTP API", () => {
   }
   async function poll(after = 0, token = bearer) {
     const res = await request(`${INTEGRATION_API}/events?after=${after}`, token);
+    return IntegrationEventPageSchema.parse(await res.json());
+  }
+  async function livePage(after = cp.getLatestEventSeq(), token = bearer) {
+    const res = await request(`${INTEGRATION_API}/events?after=${after}&live=1`, token);
+    expect(res.status).toBe(200);
     return IntegrationEventPageSchema.parse(await res.json());
   }
   beforeEach(async () => {
@@ -263,7 +270,7 @@ describe("Scoped integration HTTP API", () => {
     });
     expect((await command({ ...submit, taskId: first.taskId }, secondToken)).status).toBe(404);
     expect((await poll(0, secondToken)).events).toEqual([]);
-    const web = await cp.createTask({ title: "Another task" });
+    const web = await cp.createTask(CreateTaskInputSchema.parse({ title: "Another task" }));
     expect((await command({ ...submit, taskId: web.id, requestId: "web" })).status).toBe(404);
   });
 
@@ -325,6 +332,39 @@ describe("Scoped integration HTTP API", () => {
     expect((await poll(0, token)).events.at(-1)).toMatchObject({ kind: "turn.failed", text: "" });
   });
 
+  it("keeps adjacent commentary and provider summaries out of the completed reply", async () => {
+    mock.setHandler(async ({ onEvent }) => {
+      await onEvent({
+        kind: "delta",
+        channel: "assistant",
+        phase: "commentary",
+        text: "internal progress",
+      });
+      await onEvent({ kind: "delta", channel: "assistant", text: "unmarked progress" });
+      await onEvent({
+        kind: "delta",
+        channel: "assistant",
+        phase: "final_answer",
+        text: "**Complete",
+      });
+      await onEvent({ kind: "delta", channel: "assistant", phase: "final_answer", text: "**" });
+      await onEvent({ kind: "finished", stopReason: "end_turn", summary: "diagnostics" });
+    });
+    const first = await accepted(submit);
+    await cp.waitForRun(String(first.runId));
+    const page = await poll();
+    expect(page.events.at(-1)).toMatchObject({ kind: "turn.completed", text: "**Complete**" });
+    mock.setHandler(async ({ onEvent }) => {
+      await onEvent({ kind: "finished", stopReason: "end_turn", summary: "diagnostics" });
+    });
+    const second = await accepted({ ...submit, requestId: "two", taskId: first.taskId });
+    await cp.waitForRun(String(second.runId));
+    expect((await poll(page.cursor)).events.at(-1)).toMatchObject({
+      kind: "turn.completed",
+      text: "",
+    });
+  });
+
   it("binds multipart uploads to client and actor and returns only final text across event pages", async () => {
     const form = new FormData();
     form.set("file", new File(["secret upload"], "data.txt", { type: "text/plain" }));
@@ -370,6 +410,80 @@ describe("Scoped integration HTTP API", () => {
     expect(cp.getRun(String(next.runId))).toMatchObject({ readOnly: true, permissionMode: "ask" });
   });
 
+  it("opts in to bounded, dispatch-scoped final answer previews without advancing the durable cursor", async () => {
+    const other = "second-bearer";
+    await request(admin, hub, {
+      ...grant,
+      id: "second",
+      tokenHash: createHash("sha256").update(other).digest("hex"),
+    });
+    const ready = Promise.withResolvers<NodeExecuteRunRequest>();
+    const done = Promise.withResolvers<void>();
+    mock.setHandler(async ({ request, onEvent }) => {
+      ready.resolve(request);
+      await done.promise;
+      await onEvent({ kind: "finished", stopReason: "end_turn" });
+    });
+    const turn = await accepted(submit);
+    const r = await ready.promise;
+    const emit = (event: NormalizedRunEvent, dispatchId = r.dispatchId) =>
+      cp.handleNodeRunEvent(node.descriptor.id, r.runId, dispatchId, event);
+    const delta = {
+      kind: "delta",
+      channel: "assistant",
+      phase: "final_answer",
+      text: "Hello",
+    } as const;
+    const base = {
+      actorId,
+      taskId: turn.taskId,
+      turnId: turn.turnId,
+      runId: r.runId,
+      startedAt: cp.getRun(r.runId).startedAt,
+    };
+    try {
+      const page = await poll();
+      expect(page).not.toHaveProperty("live");
+      expect(await livePage(0)).toEqual({ ...page, live: [{ ...base, state: "working" }] });
+      await emit({ ...delta, text: "private" }, "stale");
+      await emit({ ...delta, channel: "thought", text: "private" });
+      await emit({ kind: "delta", channel: "assistant", text: "intermediate" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      await emit(delta);
+      await emit({ ...delta, text: " world" });
+      expect(await livePage(page.cursor)).toEqual({
+        cursor: page.cursor,
+        hasMore: false,
+        events: [],
+        permissions: [],
+        live: [{ ...base, state: "writing", text: "Hello world" }],
+      });
+      expect((await livePage(0, other)).live).toEqual([]);
+      expect(await poll()).toEqual(page);
+      await emit({ kind: "tool_use", toolCallId: "private", name: "private", input: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
+      await emit(delta);
+      await emit({
+        kind: "tool_result",
+        toolCallId: "private",
+        status: "completed",
+        output: "private",
+      });
+      expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
+      await emit(delta);
+      await emit({ kind: "delta", channel: "assistant", text: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+      await emit({ ...delta, text: "x".repeat(65_000) });
+      expect((await livePage()).live?.[0]?.text).toBe("x".repeat(64_000));
+      await emit({ ...delta, channel: "thought", text: "private" });
+      expect((await livePage()).live).toEqual([{ ...base, state: "working" }]);
+    } finally {
+      done.resolve();
+      await cp.waitForRun(r.runId);
+    }
+    expect((await livePage()).live).toEqual([]);
+  });
+
   it("keeps a decision resume on the same turn and cancels only the requested current turn", async () => {
     const gate = Promise.withResolvers<void>();
     let count = 0;
@@ -387,6 +501,16 @@ describe("Scoped integration HTTP API", () => {
     const { taskId, turnId, runId } = await accepted(submit);
     await cp.waitForRun(String(runId));
     expect((await command({ ...submit, taskId, requestId: "two" })).status).toBe(409);
+    expect((await livePage()).live).toEqual([
+      {
+        actorId,
+        taskId,
+        runId,
+        turnId,
+        state: "waiting",
+        startedAt: cp.getRun(String(runId)).startedAt,
+      },
+    ]);
     const decision = (await poll()).events.find((e) => e.kind === "decision.requested");
     expect(decision?.options).toEqual([{ id: "ok", label: "Yes" }]);
     const decide = {
@@ -403,6 +527,9 @@ describe("Scoped integration HTTP API", () => {
     expect(resumed.runId).not.toBe(runId);
     expect((await command({ ...decide, optionId: "ok" })).status).toBe(409);
     await vi.waitFor(() => expect(count).toBe(2));
+    expect((await livePage()).live).toMatchObject([
+      { runId: resumed.runId, turnId, state: "working" },
+    ]);
     const cancel = { kind: "cancel", actorId, taskId, turnId, requestId: "cancel" };
     expect((await command({ ...cancel, turnId: "stale" })).status).toBe(409);
     expect((await accepted(cancel)).runId).toBe(resumed.runId);
@@ -452,7 +579,7 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("fences MCP, scopes live one-time permissions and propagates ownership through child wakeup", async () => {
-    const web = await cp.createTask({ title: "private title" });
+    const web = await cp.createTask(CreateTaskInputSchema.parse({ title: "private title" }));
     const lead = Promise.withResolvers<NodeExecuteRunRequest>();
     const worker = Promise.withResolvers<NodeExecuteRunRequest>();
     const leadDone = Promise.withResolvers<void>();
@@ -463,6 +590,12 @@ describe("Scoped integration HTTP API", () => {
         await leadDone.promise;
       }
       if (r.prompt.endsWith("delegate")) {
+        await onEvent({
+          kind: "delta",
+          channel: "assistant",
+          phase: "final_answer",
+          text: "private child",
+        });
         worker.resolve(r);
         await workerDone.promise;
       }
@@ -491,6 +624,16 @@ describe("Scoped integration HTTP API", () => {
       ).toBe(403);
     expect((await request("/api/mcp/spawn-run", token, { prompt: "delegate" })).status).toBe(201);
     const child = await worker.promise;
+    expect((await livePage()).live).toEqual([
+      {
+        actorId,
+        taskId: r.taskId,
+        turnId: first.turnId,
+        runId: r.runId,
+        startedAt: cp.getRun(r.runId).startedAt,
+        state: "working",
+      },
+    ]);
     expect(child).toMatchObject({ permissionMode: "ask", readOnly: true, agentId: r.agentId });
     expect((await request("/api/mcp/wait-runs", token, { runIds: [child.runId] })).status).toBe(
       200,

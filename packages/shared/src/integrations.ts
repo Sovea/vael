@@ -97,10 +97,19 @@ export const IntegrationPermissionSchema = z.strictObject({
   options: z.array(z.strictObject({ ...option, kind: z.enum(["allow_once", "reject_once"]) })),
 });
 export type IntegrationPermission = z.infer<typeof IntegrationPermissionSchema>;
+/** Replaceable snapshots for live delivery. Never part of the durable event cursor. */
+export const IntegrationLiveSchema = z.strictObject({
+  ...origin,
+  startedAt: z.number().int().nonnegative(),
+  state: z.enum(["working", "tools", "writing", "waiting"]),
+  text: z.string().max(64000).optional(),
+});
+export type IntegrationLive = z.infer<typeof IntegrationLiveSchema>;
 export const IntegrationEventPageSchema = z.strictObject({
   cursor: z.number().int().nonnegative(),
   hasMore: z.boolean(),
   events: z.array(IntegrationEventSchema),
   permissions: z.array(IntegrationPermissionSchema),
+  live: z.array(IntegrationLiveSchema).optional(),
 });
 export type IntegrationEventPage = z.infer<typeof IntegrationEventPageSchema>;

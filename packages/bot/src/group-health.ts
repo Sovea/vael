@@ -181,6 +181,9 @@ export class GroupHealth {
     const current = () =>
       this.current(group) && epoch === group.epoch && !needsMention(group.health);
     if (!current()) throw new GroupDeliveryError("unreachable");
+    // Card updates can succeed after removal, and a missing card scope says nothing
+    // about membership. Keep the same epoch fence without changing group health.
+    if (message.card) return this.channel.send(address, message, current);
     let receipt: { messageId?: string };
     try {
       receipt = await this.channel.send(address, message, current);

@@ -65,6 +65,28 @@ Pausing, unbinding and disconnecting do not cancel running tasks. Paused or unbo
 
 For automation, supply `VAEL_DINGTALK_CLIENT_ID` and `VAEL_DINGTALK_CLIENT_SECRET` through a secret manager. `vael --json bot connect dingtalk` or `--no-wait` returns the draft. Use `bot status` to inspect the exact request before approving. Protect these outputs because they include short-lived codes and identity information.
 
+## Behavior and replies
+
+Open **Settings → Bots → Channels → Manage → Behavior & replies**. The local preview demonstrates layout, tone, detail and timing with a fixed English example. It does not run the instructions, contact a model or post to a chat.
+
+- **Bot instructions** accept up to 4,000 characters. Set a language, tone and detail level independently. Defaults leave the provider's behavior unchanged. The Hub saves the resulting instructions when a topic starts. Existing topics, follow-ups and resumed decisions keep their original instructions. Use `/new <request>` for a fresh topic after an edit.
+- **Group instructions** are under the paired group’s menu. They replace the custom text for that group. Language, tone and detail still apply. Clear the field to inherit the bot instructions again.
+- **Execution access** remains independent. Instructions cannot grant access to a machine, repository or tool. The lead receives them through [ACP system prompt append](https://agentclientprotocol.com/protocol/v1/session-setup) when advertised, or as a separate section in each provider request. They are stored on the Hub and sent to the provider. Keep secrets out of them.
+- **Reply format** defaults to **Auto**. DingTalk uses [Markdown](https://open.dingtalk.com/document/development/robot-message-type) for formatted answers and plain text for simple messages. Choose **Markdown** or **Plain text** to set a preference. Ordinary DingTalk messages have limited syntax. Tables become labeled rows, fenced code is sent verbatim and long messages split at block or line boundaries where possible. Commands and approvals keep their literal text.
+- **Streaming** defaults to **Automatic**. Fast answers arrive directly. For longer turns the bot can [create a DingTalk AI card](https://open.dingtalk.com/document/development/robot-send-aicard) and [update it in place](https://open.dingtalk.com/document/development/robot-update-aicard). Enable `AICard.Instance.Write` on the DingTalk app and publish the permission change. No card template is required. The optional `--card-template` flag controls direct-message approval buttons separately.
+- **Show progress** allows a short status while the lead works. Only providers that explicitly identify final answer chunks can stream the text. Other providers show progress until the answer arrives. With progress disabled, the first visible update is answer text. **Streaming → Off** skips new cards. A card already sent still receives its final update.
+
+If DingTalk declines the card, the gateway sends an ordinary reply when the turn finishes. The settings panel shows the last known card issue separately from group membership. A permission denial pauses new card attempts for 15 minutes. Other explicit refusals pause them for one minute. An unknown delivery outcome keeps the same card ID so a timeout cannot create a second card.
+
+Use `vael bot status` to find the managed connection and chat IDs. Each command below updates only the specified preferences. The foreground `bot serve` command accepts `--format`, `--streaming` and `--progress`. Only the administrator of a managed connection can set instructions.
+
+```sh
+vael bot preferences "$BOT_ID" --instructions-file ./instructions.txt --language zh --tone professional --detail concise
+vael bot preferences "$BOT_ID" --format auto --streaming auto --progress on
+vael bot preferences "$BOT_ID" --chat-id "$GROUP_CHAT_ID" --instructions-file ./group.txt
+vael bot preferences "$BOT_ID" --chat-id "$GROUP_CHAT_ID" --clear-instructions
+```
+
 ## Foreground gateway
 
 The original `grant`, `serve`, `list` and `revoke` commands support standalone deployments and the local mock channel.
@@ -192,7 +214,7 @@ A plain “yes” is a follow-up. Authorization requires a current code or a ver
 
 - **Control plane.** The Hub owns tasks, runs, approvals and dispatch. Administrator operations use `/api/bots` and `/api/integration-clients`. A scoped bearer authorizes only `/api/integrations/v1/me`, `/commands`, `/events` and `/attachments` under that prefix. Each task is bound to a client and an opaque actor ID. The gateway authenticates the platform sender. Treat it and the integration token as trusted for that installation. The pilot supports one owner per installation.
 - **Runtime.** A channel supplies an authenticated address, business message ID and content. The gateway commits deduplication, target selection and queued work before acknowledging delivery. It submits at most one prompt per idle task and lets control messages pass waiting prompts. The Hub binds the submission ID to the original request and durable turn. A repeated submission returns the original admission, including after a restart.
-- **Results.** The gateway polls a scoped projection of the durable event log, with a snapshot of live permissions. It commits the cursor and pending deliveries together. Decision resumes and child wakeups retain a turn ID. Only the lead's final result is sent. Raw tool calls, provider errors, thoughts, unrelated tasks and independent Web runs are excluded. The Hub revalidates actions, including ones already answered elsewhere.
+- **Results.** The gateway polls a scoped projection of the durable event log, with a snapshot of live permissions. It commits the cursor and pending deliveries together. Decision resumes and child wakeups retain a turn ID. Editable channels opt into `GET /api/integrations/v1/events?after=<cursor>&live=1`. Snapshots are transient, tied to an authorized lead and separate from the replay cursor. The last page replaces earlier progress. Only explicitly labeled final answer text appears before completion. The durable completion event supplies the final answer. Raw tool calls, provider errors, thoughts, unrelated tasks and independent Web runs are excluded. The Hub revalidates actions, including ones already answered elsewhere.
 - **Storage.** New managed bots use private JSON credential files and separate gateway databases in `<dataDir>/bots`. Keep this directory private. The foreground gateway defaults to `<token-file>.sqlite`. Override with `--database <path>`. Keep this private database with its original Hub, grant and channel. It contains contact IDs, task titles, pending prompts, temporary download codes, approval details and unsent replies. Back it up as sensitive data. Losing it loses local routing and pending deliveries.
 - **Delivery.** Transient failures retry with capped exponential delays. Group delivery stops after eight attempts or a permanent rejection. Sent chunks are checkpointed individually. A platform may receive a duplicate when it accepts a message and the gateway loses the acknowledgement. The retry does not start another run. Check the foreground log if Stream credentials or message permissions are invalid.
 - **Revocation.** Run `pnpm vael bot revoke engineering` in the administrator shell. The gateway stops on failed authentication. Already running agents may continue. Stop work before revocation if execution also needs to end. Access to an existing task cannot be transferred by reusing its short number.
@@ -200,6 +222,8 @@ A plain “yes” is a follow-up. Authorization requires a current code or a ver
 ## Add a channel
 
 Implement [Channel](../packages/bot/src/channel.ts) and expose it in the [CLI](../packages/cli/src/bot.ts). Use a stable installation identity, authenticate incoming events, and acknowledge only after the synchronous accept callback succeeds. Implement the synchronous `allows(address)` check if installation settings can restrict access to previously accepted conversations. Supply a stable receipt ID only when native quotes can refer back to it. Declare button, reply and text-size capabilities and provide a download method for supported attachments. Keep platform credentials, APIs, payload parsing and retries in the adapter. The [shared protocol](../packages/shared/src/integrations.ts) contains no platform or browser state.
+
+Implement `renderReply` for channel-specific formatting. Implement `renderCard` for editable replies and handle `Delivery.card` in `send`. Use the turn's `trackId` for the entire reply and `Delivery.id` for each idempotent update. Reject with `CardRejected` only after a definitive refusal. Keep all message layout and platform-specific permission handling inside the adapter.
 
 For groups, expose authorized addresses through `groups()` and optionally implement a silent `checkMembership`. Report confirmed absence only from authoritative evidence. Use `GroupDeliveryError` for classified failures. Honor the delivery guard after asynchronous token refresh, clear temporary sessions in `forgetGroup` and skip session refresh when the accept callback returns `false`.
 

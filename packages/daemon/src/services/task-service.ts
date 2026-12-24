@@ -123,6 +123,7 @@ export class TaskService extends ControlPlaneService {
     internal?: {
       taskId: string;
       botOrigin?: BotTaskOrigin;
+      botInstructions?: string;
       afterTaskInsertInTx: () => void;
     },
   ): Promise<TaskDetail> {
@@ -188,6 +189,7 @@ export class TaskService extends ControlPlaneService {
         .values({
           id: taskId,
           botOriginJson: internal?.botOrigin ? JSON.stringify(internal.botOrigin) : null,
+          botInstructions: internal?.botInstructions ?? "",
           title: resolvedTitle,
           specMd: resolvedSpecMd,
           status: "active",

@@ -12,6 +12,7 @@ import {
 import type { Command } from "commander";
 import type { PrintOutput } from "./bot.js";
 import { botAdmin } from "./bot-hub.js";
+import { preferenceAction, withReplyOptions } from "./bot-preferences.js";
 import {
   clientSecret,
   confirm,
@@ -164,6 +165,23 @@ export function registerBotManagement(program: Command, bot: Command, print: Pri
         for (const connection of list.connections) showConnection(connection);
         showGrants(list.reusable);
       });
+    });
+
+  withReplyOptions(
+    bot
+      .command("preferences <id>")
+      .description("Update managed bot behavior without changing execution access"),
+  )
+    .option("--instructions-file <file>", "Read instructions from a UTF-8 text file")
+    .option("--clear-instructions", "Remove custom instructions")
+    .option("--chat-id <id>", "Apply only the instructions to one paired group")
+    .option("--language <language>", "auto, en, zh, ja, ko, fr, es or de")
+    .option("--tone <style>", "natural, professional or friendly")
+    .option("--detail <level>", "balanced, concise or detailed")
+    .action(async (id: string, options) => {
+      const { client } = await botAdmin(program);
+      const connection = await getConnection(client, id);
+      result(await send(client, id, await preferenceAction(connection, options)));
     });
 
   bot

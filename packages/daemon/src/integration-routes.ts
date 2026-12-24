@@ -44,7 +44,9 @@ export function registerIntegrationRoutes(
       .transform(Number)
       .pipe(z.number().int().nonnegative())
       .parse(c.req.query("after") ?? "0");
-    return c.json(service.events(client.id, Math.max(after, client.startSeq)));
+    const live = c.req.query("live") === "1";
+    if (live) c.header("Cache-Control", "no-store");
+    return c.json(service.events(client.id, Math.max(after, client.startSeq), live));
   });
   app.post(`${INTEGRATION_API}/commands`, async (c) => {
     const client = authenticate(c);

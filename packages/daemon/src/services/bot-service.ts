@@ -10,6 +10,8 @@ import {
   type BotPairing,
   type BotPolicy,
   BotPolicySchema,
+  type BotPreferences,
+  BotPreferencesSchema,
   type BotWorkerConfig,
   BRAND,
   type IntegrationClient,
@@ -24,7 +26,7 @@ import { backfillPairedChat, pairedChat, readBotOrigin } from "../bot-origin.js"
 import { BotRegistration } from "../bot-registration.js";
 import { type BindEvent, BotRuntime } from "../bot-runtime.js";
 import { botConnections, tasks } from "../db/index.js";
-import { extractFinalAssistantText } from "../review-policy.js";
+import { integrationReply } from "../integration-reply.js";
 import { ControlPlaneService } from "./base.js";
 import type { ControlPlaneContext } from "./context.js";
 import { hashRunToken, parseJsonRecord } from "./support.js";
@@ -32,6 +34,7 @@ import { hashRunToken, parseJsonRecord } from "./support.js";
 type BotState = Pick<BotConnection, "label" | "clientId" | "channel" | "owner" | "chats"> & {
   paused: boolean;
   identityOrigin: string;
+  preferences: BotPreferences;
 };
 type RecordState = BotState & { id: string; grantId?: string };
 type Session = {
@@ -55,8 +58,46 @@ function policyOf(client?: IntegrationClient): BotPolicy {
 }
 function stateOf(row: typeof botConnections.$inferSelect): RecordState {
   const state: BotState = JSON.parse(row.stateJson);
-  return { ...state, id: row.id, grantId: row.grantId ?? undefined };
+  return {
+    ...state,
+    preferences: BotPreferencesSchema.parse(state.preferences ?? {}),
+    id: row.id,
+    grantId: row.grantId ?? undefined,
+  };
 }
+
+const languages = {
+  en: "English",
+  zh: "Chinese",
+  ja: "Japanese",
+  ko: "Korean",
+  fr: "French",
+  es: "Spanish",
+  de: "German",
+};
+
+function instructionsFor(preferences: BotPreferences, chat: BotState["chats"][number]) {
+  const { language, style, detail, instructions } = preferences;
+  const custom = chat.kind === "group" ? chat.instructions?.trim() : undefined;
+  return [
+    language !== "auto" && `Reply in ${languages[language]}.`,
+    style !== "natural" && `Use a ${style} tone.`,
+    detail !== "balanced" && `Give a ${detail} answer.`,
+    custom || instructions,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function* activePairings(record: RecordState) {
+  if (record.paused) return;
+  for (const chat of record.chats) {
+    if (chat.paused) continue;
+    const pairing = pairedChat(record, chat);
+    if (pairing) yield { ...pairing, chat };
+  }
+}
+
 function activeChat(record: RecordState, chatId: string) {
   if (record.paused || !record.owner || !record.grantId) return;
   return record.chats.find((chat) => chat.id === chatId && !chat.paused);
@@ -131,7 +172,8 @@ export class BotService extends ControlPlaneService {
   }
 
   private configuration(id: string): BotWorkerConfig {
-    const { clientId, channel, owner, chats, grantId, identityOrigin, paused } = this.get(id);
+    const { clientId, channel, owner, chats, grantId, identityOrigin, paused, preferences } =
+      this.get(id);
     check(!paused && this.endpoint, "The bot is paused.");
     const credentials = this.vault.read(id);
     const config: BotWorkerConfig = { channel, clientId, clientSecret: credentials.clientSecret };
@@ -146,6 +188,7 @@ export class BotService extends ControlPlaneService {
         identityOrigin,
         database: this.vault.database(id, credentials),
         owner,
+        response: preferences.response,
         chats: chats.filter((c) => !c.paused).map(({ id, kind, name }) => ({ id, kind, name })),
       };
     }
@@ -217,6 +260,7 @@ export class BotService extends ControlPlaneService {
       reused: Boolean(data.grantId && data.grantId !== data.id),
       status: paused ? "paused" : (session?.runtime.status ?? "error"),
       issue: paused ? undefined : session?.runtime.issue,
+      cardStatus: session?.runtime.cardStatus,
       pending: session?.pending,
       pairing: !paused && !record.owner && !session?.pending ? session?.pairing : undefined,
     };
@@ -310,7 +354,7 @@ export class BotService extends ControlPlaneService {
       if (endedAt !== null) turn.completedAt = endedAt;
       if (transcript) {
         const parsed = RunTranscriptSchema.safeParse(parseJsonRecord(transcript)).data;
-        const reply = extractFinalAssistantText(parsed ?? null);
+        const reply = integrationReply(parsed ?? null);
         if (reply) turn.reply = reply;
       }
       turns.push(turn);
@@ -345,6 +389,7 @@ export class BotService extends ControlPlaneService {
         label: input.label ?? reused?.client.label ?? `${BRAND.name} Assistant`,
         grantId: reused?.client.id,
         identityOrigin: this.endpoint,
+        preferences: BotPreferencesSchema.parse({}),
         chats: [],
         paused: false,
       };
@@ -384,9 +429,8 @@ export class BotService extends ControlPlaneService {
         ?.runtime.fail("The integration grant was revoked. Disconnect and pair again.");
   }
 
-  // A managed integration is also checked here in case a chat is disabled between
-  // the gateway's local eligibility check and receipt of an HTTP command.
-  assertActor(grantId: string, actor: string) {
+  // A draft cannot change the rights of a pre-existing foreground client.
+  private managedBot(grantId: string) {
     const row = this.ctx.db
       .select()
       .from(botConnections)
@@ -394,13 +438,23 @@ export class BotService extends ControlPlaneService {
       .get();
     if (!row) return;
     const record = stateOf(row);
-    if (!record.owner) return; // A draft cannot change the rights of a pre-existing foreground client.
-    if (!record.paused) {
-      for (const chat of record.chats) {
-        if (chat.paused) continue;
-        const pairing = pairedChat(record, chat);
-        if (pairing?.actorId === actor) return pairing.origin;
-      }
+    return record.owner ? record : undefined;
+  }
+
+  activeActorIds(grantId: string) {
+    const record = this.managedBot(grantId);
+    if (!record) return;
+    const actors = new Set<string>();
+    for (const { actorId } of activePairings(record)) actors.add(actorId);
+    return actors;
+  }
+
+  assertActor(grantId: string, actor: string) {
+    const record = this.managedBot(grantId);
+    if (!record) return;
+    for (const { actorId, origin, chat } of activePairings(record)) {
+      if (actorId === actor)
+        return { botOrigin: origin, botInstructions: instructionsFor(record.preferences, chat) };
     }
     throw new VaelError("FORBIDDEN", "This chat is not active.", { reason: "chat_inactive" });
   }
@@ -500,6 +554,18 @@ export class BotService extends ControlPlaneService {
             runtime.sync();
           } else if (!record.owner) rotate(session);
           session.pending = undefined;
+          break;
+        }
+        case "preferences":
+          record.preferences = BotPreferencesSchema.parse(input.preferences);
+          this.ctx.uow.run(() => this.save(record));
+          if (record.owner && !record.paused) runtime.sync();
+          break;
+        case "chatInstructions": {
+          const chat = record.chats.find((c) => c.id === input.chatId);
+          check(chat?.kind === "group", "Choose a paired group.");
+          chat.instructions = input.instructions.trim() || undefined;
+          this.ctx.uow.run(() => this.save(record));
           break;
         }
         case "policy": {

@@ -144,6 +144,17 @@ export function showConnection(bot: BotConnection) {
       `Owner  ${field(bot.owner.name)}  (${field(bot.owner.sender)}, ${field(bot.owner.tenant)})`,
     );
     console.log(describePolicy(bot.policy));
+    if (bot.preferences) {
+      const { response, language, style, detail, instructions } = bot.preferences;
+      console.log(
+        `Behavior  ${field(language)} · ${field(style)} · ${field(detail)}${instructions ? " · custom instructions" : ""}`,
+      );
+      console.log(
+        `Replies  ${field(response.format)} · streaming ${field(response.streaming)} · progress ${response.progress ? "on" : "off"}`,
+      );
+      if (response.streaming === "auto" && bot.cardStatus === "permission")
+        console.log("DingTalk card access denied. Check AICard.Instance.Write.");
+    }
     for (const chat of bot.chats) {
       const health = chat.health;
       const state =
@@ -156,6 +167,7 @@ export function showConnection(bot: BotConnection) {
       console.log(
         `  ${field(chat.id)}  ${field(chat.name)}  (${chat.kind}${label ? `, ${field(label)}` : ""})`,
       );
+      if (chat.instructions) console.log("    Custom group instructions");
       if (health?.lastConfirmedAt)
         console.log(`    Last confirmed  ${new Date(health.lastConfirmedAt).toISOString()}`);
       if (health?.checkIssue === "permission")
