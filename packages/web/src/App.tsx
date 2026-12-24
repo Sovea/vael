@@ -3,7 +3,6 @@ import { BRAND, type TaskDetail } from "@vael/shared";
 import {
   ArrowLeft,
   Check,
-  ChevronDown,
   ChevronRight,
   FolderGit2,
   FolderPlus,
@@ -32,6 +31,7 @@ import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
   type MachineBeaconState,
+  resolvePreferredNodeIdForRepos,
 } from "./lib/machines.js";
 import {
   clampInspectorWidth,
@@ -44,6 +44,7 @@ import {
   SIDEBAR_MIN_WIDTH,
 } from "./lib/pane-sizing.js";
 import { installMobileViewportSync, registerVaelServiceWorker } from "./lib/pwa.js";
+import { formatCompactRelativeTime } from "./lib/sidebar-time.js";
 import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
 import {
   type InspectorPreviewPayload,
@@ -101,20 +102,27 @@ function SidebarTaskRow({
   selected,
   tone,
   hideRepoMeta = false,
+  showWorkingLabel = true,
   machineName = null,
+  nowMs,
   onSelect,
 }: {
   task: TaskDetail;
   selected: boolean;
   tone: TaskTone;
   hideRepoMeta?: boolean;
+  showWorkingLabel?: boolean;
   machineName?: string | null;
+  nowMs: number;
   onSelect: () => void;
 }) {
-  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const activeMounts = getRelevantMounts(task);
   const isWorking = isTaskWorking(task);
+  const showWorking = showWorkingLabel && isWorking;
   const showMounts = !hideRepoMeta && activeMounts.length > 0;
   const showMachine = Boolean(machineName);
+  const hasMetaLeft = showWorking || showMounts || showMachine;
+  const relativeTime = formatCompactRelativeTime(task.updatedAt, nowMs);
 
   return (
     <button
@@ -122,21 +130,28 @@ function SidebarTaskRow({
       className={layout.taskRow}
       data-selected={selected}
       data-decision={tone === "decision"}
+      data-tone={tone}
       onClick={onSelect}
     >
       <div className={layout.taskRowTop}>
-        <span className={layout.taskDot} data-tone={tone} />
+        <span className={layout.taskDotWrap} aria-hidden="true">
+          <span className={layout.taskDot} data-tone={tone} />
+        </span>
         <span className={layout.taskRowTitle}>{task.title}</span>
+        {!hasMetaLeft && relativeTime && <span className={layout.taskRowTime}>{relativeTime}</span>}
       </div>
-      {(isWorking || showMounts || showMachine) && (
+      {hasMetaLeft && (
         <div className={layout.taskRowMeta}>
-          {isWorking && <span>Working</span>}
-          {showMounts && (
-            <span className={`mono ${layout.taskRowMetaClip}`}>
-              {activeMounts.map((m) => m.mountSlug).join(", ")}
-            </span>
-          )}
-          {showMachine && <span className={layout.taskRowMachine}>{machineName}</span>}
+          <span className={layout.taskRowMetaLeft}>
+            {showWorking && <span className={layout.taskRowWorking}>Running</span>}
+            {showMounts && (
+              <span className={`mono ${layout.taskRowRepo}`}>
+                {activeMounts.map((m) => m.mountSlug).join(", ")}
+              </span>
+            )}
+            {showMachine && <span className={layout.taskRowMachine}>{machineName}</span>}
+          </span>
+          {relativeTime && <span className={layout.taskRowTime}>{relativeTime}</span>}
         </div>
       )}
     </button>
@@ -218,6 +233,12 @@ export function App() {
   const [machineFilterId, setMachineFilterId] = useState<string | null>(null);
   const [collapsedRepoGroups, setCollapsedRepoGroups] = useState<Record<string, boolean>>({});
   const [collapsedMachineGroups, setCollapsedMachineGroups] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     void bootstrap();
@@ -347,12 +368,16 @@ export function App() {
       if (isNarrowViewport) {
         setMobileDrawerOpen(false);
       }
+      const seededRepos = scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined;
+      const resolvedNodeId =
+        machineFilterId ??
+        (seededRepos ? resolvePreferredNodeIdForRepos(seededRepos, repos, nodes) : undefined);
       openNewTaskDraft({
-        repos: scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined,
-        nodeId: machineFilterId ?? undefined,
+        repos: seededRepos,
+        nodeId: resolvedNodeId ?? undefined,
       });
     };
-  }, [openNewTaskDraft, scopeFilter, machineFilterId, isNarrowViewport]);
+  }, [openNewTaskDraft, scopeFilter, machineFilterId, repos, nodes, isNarrowViewport]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K -> Command Palette, Cmd/Ctrl+B -> Toggle sidebar, Cmd/Ctrl+N -> New task
   useEffect(() => {
@@ -934,20 +959,20 @@ export function App() {
                   src="/icons/icon.svg?v=3"
                   alt=""
                   className={layout.brandMark}
-                  width={22}
-                  height={22}
+                  width={20}
+                  height={20}
                 />
                 <span>{BRAND.name}</span>
               </div>
               <div className={layout.brandActions}>
                 <button
                   type="button"
-                  className={layout.meshPill}
-                  title="Connected machines"
-                  onClick={() => openSettingsAndCloseDrawer("nodes")}
+                  className={layout.commandKeyBtn}
+                  title="Command palette (⌘K)"
+                  aria-label="Open command palette"
+                  onClick={() => setPaletteOpen(true)}
                 >
-                  <span className={layout.connDot} data-state={connection} />
-                  <span>{bootstrapped ? `${onlineNodeCount} online` : "Connecting"}</span>
+                  ⌘K
                 </button>
                 <button
                   type="button"
@@ -961,49 +986,48 @@ export function App() {
               </div>
             </div>
 
-            {/* Compact Split Action Strip: Quiet New Task + Subordinate Add Repo */}
-            <div className={layout.railActionStrip}>
-              <button
-                type="button"
-                className={layout.newTaskBtn}
-                data-active={!isSettingsView && draftMode ? "true" : "false"}
-                title={
-                  scopeFilter.kind === "repo" && activeMachineNode
-                    ? `New task in ${scopeFilter.slug} on ${activeMachineNode.name} (⌘N)`
-                    : scopeFilter.kind === "repo"
-                      ? `New task in ${scopeFilter.slug} (⌘N)`
-                      : activeMachineNode
-                        ? `New task on ${activeMachineNode.name} (⌘N)`
-                        : "New task (⌘N)"
-                }
-                onClick={handleNewTaskClick}
-              >
-                <span className={ui.row} style={{ gap: 6, flexWrap: "nowrap" }}>
-                  <SquarePen size={13} />
-                  <span>New task</span>
-                </span>
-                <span className={layout.newTaskShortcut}>⌘N</span>
-              </button>
+            {/* Layered Top Controls: Tactile Primary Action + Recessed Filter Well */}
+            <div className={layout.railControls}>
+              <div className={layout.railActionStrip}>
+                <button
+                  type="button"
+                  className={layout.newTaskBtn}
+                  data-active={!isSettingsView && draftMode ? "true" : "false"}
+                  title={
+                    scopeFilter.kind === "repo" && activeMachineNode
+                      ? `New task in ${scopeFilter.slug} on ${activeMachineNode.name} (⌘N)`
+                      : scopeFilter.kind === "repo"
+                        ? `New task in ${scopeFilter.slug} (⌘N)`
+                        : activeMachineNode
+                          ? `New task on ${activeMachineNode.name} (⌘N)`
+                          : "New task (⌘N)"
+                  }
+                  onClick={handleNewTaskClick}
+                >
+                  <span className={layout.newTaskLabel}>
+                    <SquarePen size={13.5} className={layout.newTaskIcon} />
+                    <span>New task</span>
+                  </span>
+                  <span className={layout.newTaskShortcut}>⌘N</span>
+                </button>
 
-              <button
-                type="button"
-                className={layout.addRepoIconBtn}
-                title="Add repository"
-                aria-label="Add repository"
-                onClick={() => setAddRepoOpen(true)}
-              >
-                <FolderPlus size={14} />
-              </button>
-            </div>
+                <button
+                  type="button"
+                  className={layout.addRepoIconBtn}
+                  title="Add repository"
+                  aria-label="Add repository"
+                  onClick={() => setAddRepoOpen(true)}
+                >
+                  <FolderPlus size={14.5} />
+                </button>
+              </div>
 
-            {/* Compact Filter & Grouping Bar */}
-            <div className={layout.railFilterStrip}>
-              <div className={layout.railSearchBox}>
-                <Search size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+              <div className={layout.railSearchWell}>
+                <Search size={12.5} className={layout.railSearchIcon} />
                 <input
                   type="text"
                   className={layout.railSearchInput}
-                  placeholder="Filter tasks..."
+                  placeholder="Filter tasks…"
                   aria-label="Filter tasks"
                   value={taskSearch}
                   onChange={(e) => setTaskSearch(e.target.value)}
@@ -1018,63 +1042,115 @@ export function App() {
                     <X size={11} />
                   </button>
                 )}
-              </div>
 
-              <Popover.Root open={filterPopoverOpen} onOpenChange={setFilterPopoverOpen}>
-                <Popover.Trigger
-                  className={layout.railFilterBtn}
-                  data-active={
-                    scopeFilter.kind !== "all" || machineFilterId !== null || filterPopoverOpen
-                      ? "true"
-                      : "false"
-                  }
-                  title="Filter & group tasks"
-                  aria-label="Filter and group tasks"
-                >
-                  <ListFilter size={13} />
-                  {(scopeFilter.kind !== "all" || machineFilterId !== null) && (
-                    <span className={layout.railFilterDot} />
-                  )}
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="bottom" align="end" sideOffset={6}>
-                    <Popover.Popup className={layout.filterPopup}>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        <span className={layout.filterSectionLabel}>Group by</span>
-                        <div
-                          className={layout.segmentedGroup}
-                          data-cols={hasMultipleMachines ? "3" : "2"}
-                        >
-                          <button
-                            type="button"
-                            className={layout.segmentedBtn}
-                            data-active={effectiveGroupBy === "status" ? "true" : "false"}
-                            onClick={() => setUiPreferences({ sidebarGroupBy: "status" })}
+                <Popover.Root open={filterPopoverOpen} onOpenChange={setFilterPopoverOpen}>
+                  <Popover.Trigger
+                    className={layout.railFilterBtn}
+                    data-active={
+                      scopeFilter.kind !== "all" || machineFilterId !== null || filterPopoverOpen
+                        ? "true"
+                        : "false"
+                    }
+                    title="Filter & group tasks"
+                    aria-label="Filter and group tasks"
+                  >
+                    <ListFilter size={12.5} />
+                    {(scopeFilter.kind !== "all" || machineFilterId !== null) && (
+                      <span className={layout.railFilterDot} />
+                    )}
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Positioner side="bottom" align="end" sideOffset={6}>
+                      <Popover.Popup className={layout.filterPopup}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <span className={layout.filterSectionLabel}>Group by</span>
+                          <div
+                            className={layout.segmentedGroup}
+                            data-cols={hasMultipleMachines ? "3" : "2"}
                           >
-                            Status
-                          </button>
-                          <button
-                            type="button"
-                            className={layout.segmentedBtn}
-                            data-active={effectiveGroupBy === "repo" ? "true" : "false"}
-                            onClick={() => setUiPreferences({ sidebarGroupBy: "repo" })}
-                          >
-                            {hasMultipleMachines ? "Repo" : "Repository"}
-                          </button>
-                          {hasMultipleMachines && (
                             <button
                               type="button"
                               className={layout.segmentedBtn}
-                              data-active={effectiveGroupBy === "machine" ? "true" : "false"}
-                              onClick={() => setUiPreferences({ sidebarGroupBy: "machine" })}
+                              data-active={effectiveGroupBy === "status" ? "true" : "false"}
+                              onClick={() => setUiPreferences({ sidebarGroupBy: "status" })}
                             >
-                              Machine
+                              Status
                             </button>
-                          )}
+                            <button
+                              type="button"
+                              className={layout.segmentedBtn}
+                              data-active={effectiveGroupBy === "repo" ? "true" : "false"}
+                              onClick={() => setUiPreferences({ sidebarGroupBy: "repo" })}
+                            >
+                              {hasMultipleMachines ? "Repo" : "Repository"}
+                            </button>
+                            {hasMultipleMachines && (
+                              <button
+                                type="button"
+                                className={layout.segmentedBtn}
+                                data-active={effectiveGroupBy === "machine" ? "true" : "false"}
+                                onClick={() => setUiPreferences({ sidebarGroupBy: "machine" })}
+                              >
+                                Machine
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
 
-                      {hasMultipleMachines && (
+                        {hasMultipleMachines && (
+                          <div
+                            style={{
+                              borderTop: "1px solid var(--border-hairline)",
+                              paddingTop: 6,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                            }}
+                          >
+                            <span className={layout.filterSectionLabel}>Machine</span>
+                            <div className={layout.filterScopeScroll} style={{ maxHeight: 136 }}>
+                              <button
+                                type="button"
+                                className={layout.filterScopeItem}
+                                data-active={machineFilterId === null ? "true" : "false"}
+                                onClick={() => setMachineFilterId(null)}
+                              >
+                                <span className={layout.filterScopeItemLabel}>
+                                  {machineFilterId === null && (
+                                    <Check size={12} color="var(--accent-interactive)" />
+                                  )}
+                                  <span>All machines</span>
+                                </span>
+                                <span className={ui.countPill}>{openTasksAll.length}</span>
+                              </button>
+
+                              {sortedNodesForFilter.map((node) => {
+                                const active = machineFilterId === node.id;
+                                return (
+                                  <button
+                                    key={node.id}
+                                    type="button"
+                                    className={layout.filterScopeItem}
+                                    data-active={active ? "true" : "false"}
+                                    onClick={() => setMachineFilterId(active ? null : node.id)}
+                                  >
+                                    <span className={layout.filterScopeItemLabel}>
+                                      <span
+                                        className={layout.machineBeaconSm}
+                                        data-state={getMachineBeaconState(node)}
+                                      />
+                                      <span>{node.name}</span>
+                                    </span>
+                                    <span className={ui.countPill}>
+                                      {machineTaskCounts.get(node.id) ?? 0}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
                         <div
                           style={{
                             borderTop: "1px solid var(--border-hairline)",
@@ -1084,138 +1160,89 @@ export function App() {
                             gap: 4,
                           }}
                         >
-                          <span className={layout.filterSectionLabel}>Machine</span>
-                          <div className={layout.filterScopeScroll} style={{ maxHeight: 136 }}>
+                          <span className={layout.filterSectionLabel}>Workspace</span>
+                          <div className={layout.filterScopeScroll}>
                             <button
                               type="button"
                               className={layout.filterScopeItem}
-                              data-active={machineFilterId === null ? "true" : "false"}
-                              onClick={() => setMachineFilterId(null)}
+                              data-active={scopeFilter.kind === "all" ? "true" : "false"}
+                              onClick={() => {
+                                setScopeFilter({ kind: "all" });
+                                setFilterPopoverOpen(false);
+                              }}
                             >
                               <span className={layout.filterScopeItemLabel}>
-                                {machineFilterId === null && (
+                                {scopeFilter.kind === "all" && (
                                   <Check size={12} color="var(--accent-interactive)" />
                                 )}
-                                <span>All machines</span>
+                                <span>All workspaces</span>
                               </span>
                               <span className={ui.countPill}>{openTasksAll.length}</span>
                             </button>
 
-                            {sortedNodesForFilter.map((node) => {
-                              const active = machineFilterId === node.id;
-                              return (
-                                <button
-                                  key={node.id}
-                                  type="button"
-                                  className={layout.filterScopeItem}
-                                  data-active={active ? "true" : "false"}
-                                  onClick={() => setMachineFilterId(active ? null : node.id)}
+                            <button
+                              type="button"
+                              className={layout.filterScopeItem}
+                              data-active={scopeFilter.kind === "repoless" ? "true" : "false"}
+                              onClick={() => {
+                                setScopeFilter({ kind: "repoless" });
+                                setFilterPopoverOpen(false);
+                              }}
+                            >
+                              <span className={layout.filterScopeItemLabel}>
+                                {scopeFilter.kind === "repoless" && (
+                                  <Check size={12} color="var(--accent-interactive)" />
+                                )}
+                                <span>Repo-less</span>
+                              </span>
+                              <span className={ui.countPill}>{repolessOpenCount}</span>
+                            </button>
+
+                            {repos.length > 0 && (
+                              <>
+                                <span
+                                  className={layout.filterSectionLabel}
+                                  style={{ marginTop: 6 }}
                                 >
-                                  <span className={layout.filterScopeItemLabel}>
-                                    <span
-                                      className={layout.machineBeaconSm}
-                                      data-state={getMachineBeaconState(node)}
-                                    />
-                                    <span>{node.name}</span>
-                                  </span>
-                                  <span className={ui.countPill}>
-                                    {machineTaskCounts.get(node.id) ?? 0}
-                                  </span>
-                                </button>
-                              );
-                            })}
+                                  Repositories
+                                </span>
+                                {repos.map((r) => {
+                                  const active =
+                                    scopeFilter.kind === "repo" && scopeFilter.slug === r.slug;
+                                  return (
+                                    <button
+                                      key={r.id}
+                                      type="button"
+                                      className={layout.filterScopeItem}
+                                      data-active={active ? "true" : "false"}
+                                      onClick={() => {
+                                        setScopeFilter({ kind: "repo", slug: r.slug });
+                                        setFilterPopoverOpen(false);
+                                      }}
+                                    >
+                                      <span className={`${layout.filterScopeItemLabel} mono`}>
+                                        <FolderGit2
+                                          size={11}
+                                          color="var(--text-secondary)"
+                                          style={{ flexShrink: 0 }}
+                                        />
+                                        <span>{r.slug}</span>
+                                      </span>
+                                      <span className={ui.countPill}>
+                                        {repoTaskCounts.get(r.slug) ?? 0}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </>
+                            )}
                           </div>
                         </div>
-                      )}
-
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--border-hairline)",
-                          paddingTop: 6,
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 4,
-                        }}
-                      >
-                        <span className={layout.filterSectionLabel}>Workspace</span>
-                        <div className={layout.filterScopeScroll}>
-                          <button
-                            type="button"
-                            className={layout.filterScopeItem}
-                            data-active={scopeFilter.kind === "all" ? "true" : "false"}
-                            onClick={() => {
-                              setScopeFilter({ kind: "all" });
-                              setFilterPopoverOpen(false);
-                            }}
-                          >
-                            <span className={layout.filterScopeItemLabel}>
-                              {scopeFilter.kind === "all" && (
-                                <Check size={12} color="var(--accent-interactive)" />
-                              )}
-                              <span>All workspaces</span>
-                            </span>
-                            <span className={ui.countPill}>{openTasksAll.length}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className={layout.filterScopeItem}
-                            data-active={scopeFilter.kind === "repoless" ? "true" : "false"}
-                            onClick={() => {
-                              setScopeFilter({ kind: "repoless" });
-                              setFilterPopoverOpen(false);
-                            }}
-                          >
-                            <span className={layout.filterScopeItemLabel}>
-                              {scopeFilter.kind === "repoless" && (
-                                <Check size={12} color="var(--accent-interactive)" />
-                              )}
-                              <span>Repo-less</span>
-                            </span>
-                            <span className={ui.countPill}>{repolessOpenCount}</span>
-                          </button>
-
-                          {repos.length > 0 && (
-                            <>
-                              <span className={layout.filterSectionLabel} style={{ marginTop: 6 }}>
-                                Repositories
-                              </span>
-                              {repos.map((r) => {
-                                const active =
-                                  scopeFilter.kind === "repo" && scopeFilter.slug === r.slug;
-                                return (
-                                  <button
-                                    key={r.id}
-                                    type="button"
-                                    className={layout.filterScopeItem}
-                                    data-active={active ? "true" : "false"}
-                                    onClick={() => {
-                                      setScopeFilter({ kind: "repo", slug: r.slug });
-                                      setFilterPopoverOpen(false);
-                                    }}
-                                  >
-                                    <span className={`${layout.filterScopeItemLabel} mono`}>
-                                      <FolderGit2
-                                        size={11}
-                                        color="var(--text-secondary)"
-                                        style={{ flexShrink: 0 }}
-                                      />
-                                      <span>{r.slug}</span>
-                                    </span>
-                                    <span className={ui.countPill}>
-                                      {repoTaskCounts.get(r.slug) ?? 0}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+                      </Popover.Popup>
+                    </Popover.Positioner>
+                  </Popover.Portal>
+                </Popover.Root>
+              </div>
             </div>
 
             {(activeMachineNode || activeScopeChipLabel) && (
@@ -1320,7 +1347,7 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
-                        <span className={ui.countPill} data-alert="true">
+                        <span className={layout.groupCount} data-alert="true">
                           {machineGroupedView.attention.length}
                         </span>
                       </div>
@@ -1333,6 +1360,7 @@ export function App() {
                             task={t}
                             tone={getTaskTone(t)}
                             machineName={hasMultipleMachines ? mName : null}
+                            nowMs={nowMs}
                             selected={!isSettingsView && selectedTask?.id === t.id}
                             onSelect={() => selectTaskAndCloseDrawer(t.id)}
                           />
@@ -1343,9 +1371,7 @@ export function App() {
 
                   {machineGroupedView.buckets.length === 0 &&
                   machineGroupedView.attention.length === 0 ? (
-                    <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                      No active tasks
-                    </div>
+                    <div className={layout.emptyGroupNote}>No active tasks</div>
                   ) : (
                     machineGroupedView.buckets.map((bucket) => {
                       const collapsed = Boolean(collapsedMachineGroups[bucket.key]);
@@ -1367,7 +1393,11 @@ export function App() {
                                 className={ui.row}
                                 style={{ gap: 6, flexWrap: "nowrap", minWidth: 0 }}
                               >
-                                {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                                <ChevronRight
+                                  size={12}
+                                  className={layout.groupChevron}
+                                  data-open={!collapsed}
+                                />
                                 <span
                                   className={layout.machineBeaconSm}
                                   data-state={bucket.beaconState}
@@ -1382,7 +1412,7 @@ export function App() {
                                   {bucket.label}
                                 </span>
                               </span>
-                              <span className={ui.countPill}>{bucket.tasks.length}</span>
+                              <span className={layout.groupCount}>{bucket.tasks.length}</span>
                             </button>
                             {bucket.nodeId && (
                               <button
@@ -1410,6 +1440,7 @@ export function App() {
                                 key={t.id}
                                 task={t}
                                 tone={getTaskTone(t)}
+                                nowMs={nowMs}
                                 selected={!isSettingsView && selectedTask?.id === t.id}
                                 onSelect={() => selectTaskAndCloseDrawer(t.id)}
                               />
@@ -1425,7 +1456,7 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
-                        <span className={ui.countPill} data-alert="true">
+                        <span className={layout.groupCount} data-alert="true">
                           {repoGroupedView.attention.length}
                         </span>
                       </div>
@@ -1435,6 +1466,7 @@ export function App() {
                           task={t}
                           tone={getTaskTone(t)}
                           machineName={getRowMachineName(t)}
+                          nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
                         />
@@ -1444,9 +1476,7 @@ export function App() {
 
                   {repoGroupedView.buckets.length === 0 &&
                   repoGroupedView.attention.length === 0 ? (
-                    <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                      No active tasks
-                    </div>
+                    <div className={layout.emptyGroupNote}>No active tasks</div>
                   ) : (
                     repoGroupedView.buckets.map((bucket) => {
                       const collapsed = Boolean(collapsedRepoGroups[bucket.key]);
@@ -1468,7 +1498,11 @@ export function App() {
                                 className={ui.row}
                                 style={{ gap: 5, flexWrap: "nowrap", minWidth: 0 }}
                               >
-                                {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                                <ChevronRight
+                                  size={12}
+                                  className={layout.groupChevron}
+                                  data-open={!collapsed}
+                                />
                                 <span
                                   className={bucket.kind === "repo" ? "mono" : undefined}
                                   style={{
@@ -1480,7 +1514,7 @@ export function App() {
                                   {bucket.label}
                                 </span>
                               </span>
-                              <span className={ui.countPill}>{bucket.tasks.length}</span>
+                              <span className={layout.groupCount}>{bucket.tasks.length}</span>
                             </button>
                             {bucket.repoSlug && (
                               <button
@@ -1493,7 +1527,14 @@ export function App() {
                                     if (isNarrowViewport) setMobileDrawerOpen(false);
                                     openNewTaskDraft({
                                       repos: [bucket.repoSlug],
-                                      nodeId: machineFilterId ?? undefined,
+                                      nodeId:
+                                        machineFilterId ??
+                                        resolvePreferredNodeIdForRepos(
+                                          [bucket.repoSlug],
+                                          repos,
+                                          nodes,
+                                        ) ??
+                                        undefined,
                                     });
                                   }
                                 }}
@@ -1511,6 +1552,7 @@ export function App() {
                                 tone={getTaskTone(t)}
                                 hideRepoMeta={bucket.kind === "repo"}
                                 machineName={getRowMachineName(t)}
+                                nowMs={nowMs}
                                 selected={!isSettingsView && selectedTask?.id === t.id}
                                 onSelect={() => selectTaskAndCloseDrawer(t.id)}
                               />
@@ -1526,7 +1568,7 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span style={{ color: "var(--status-decision)" }}>Needs decision</span>
-                        <span className={ui.countPill} data-alert="true">
+                        <span className={layout.groupCount} data-alert="true">
                           {needsDecisionTasks.length}
                         </span>
                       </div>
@@ -1536,6 +1578,7 @@ export function App() {
                           task={t}
                           tone="decision"
                           machineName={getRowMachineName(t)}
+                          nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
                         />
@@ -1547,14 +1590,16 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span>Running</span>
-                        <span className={ui.countPill}>{runningTasks.length}</span>
+                        <span className={layout.groupCount}>{runningTasks.length}</span>
                       </div>
                       {runningTasks.map((t) => (
                         <SidebarTaskRow
                           key={t.id}
                           task={t}
                           tone="active"
+                          showWorkingLabel={false}
                           machineName={getRowMachineName(t)}
+                          nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
                         />
@@ -1569,21 +1614,19 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span>Idle</span>
-                        <span className={ui.countPill}>{idleTasks.length}</span>
+                        <span className={layout.groupCount}>{idleTasks.length}</span>
                       </div>
                       {idleTasks.length === 0 ? (
-                        <div
-                          style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-muted)" }}
-                        >
-                          No open tasks
-                        </div>
+                        <div className={layout.emptyGroupNote}>No open tasks</div>
                       ) : (
                         idleTasks.map((t) => (
                           <SidebarTaskRow
                             key={t.id}
                             task={t}
                             tone="idle"
+                            showWorkingLabel={false}
                             machineName={getRowMachineName(t)}
+                            nowMs={nowMs}
                             selected={!isSettingsView && selectedTask?.id === t.id}
                             onSelect={() => selectTaskAndCloseDrawer(t.id)}
                           />
@@ -1596,14 +1639,16 @@ export function App() {
                     <div className={layout.groupSection}>
                       <div className={layout.groupHeader}>
                         <span style={{ color: "var(--status-failed)" }}>Failed</span>
-                        <span className={ui.countPill}>{failedTasks.length}</span>
+                        <span className={layout.groupCount}>{failedTasks.length}</span>
                       </div>
                       {failedTasks.map((t) => (
                         <SidebarTaskRow
                           key={t.id}
                           task={t}
                           tone="failed"
+                          showWorkingLabel={false}
                           machineName={getRowMachineName(t)}
+                          nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
                         />
@@ -1614,21 +1659,21 @@ export function App() {
               )}
 
               {archivedTasks.length > 0 && (
-                <div className={layout.groupSection}>
+                <div className={layout.groupSection} data-archive="true">
                   <button
                     type="button"
                     className={layout.groupHeaderBtn}
                     onClick={() => setArchiveOpen((v) => !v)}
                   >
-                    <span className={ui.row} style={{ gap: 4 }}>
-                      {effectiveArchiveOpen ? (
-                        <ChevronDown size={12} />
-                      ) : (
-                        <ChevronRight size={12} />
-                      )}
-                      Archive
+                    <span className={ui.row} style={{ gap: 5 }}>
+                      <ChevronRight
+                        size={12}
+                        className={layout.groupChevron}
+                        data-open={effectiveArchiveOpen}
+                      />
+                      <span>Archive</span>
                     </span>
-                    <span className={ui.countPill}>{archivedTasks.length}</span>
+                    <span className={layout.groupCount}>{archivedTasks.length}</span>
                   </button>
                   {effectiveArchiveOpen && (
                     <>
@@ -1637,7 +1682,9 @@ export function App() {
                           key={t.id}
                           task={t}
                           tone="closed"
+                          showWorkingLabel={false}
                           machineName={getRowMachineName(t)}
+                          nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
                         />
@@ -1674,57 +1721,56 @@ export function App() {
                 )}
               </button>
             )}
-            {/* Minimal Footer: Command Palette + Unified Settings + Theme */}
+
+            {/* Grounded Utility Footer: Machine Status Left + Settings & Theme Right */}
             <div className={layout.railFooter}>
               <button
                 type="button"
-                className={layout.footerBtn}
-                title="Command palette (⌘K)"
-                onClick={() => setPaletteOpen(true)}
+                className={layout.meshPill}
+                title="Connected machines"
+                onClick={() => openSettingsAndCloseDrawer("nodes")}
               >
-                <Search size={13} />
-                <span>⌘K</span>
+                <span className={layout.connDot} data-state={connection} />
+                <span className={layout.meshPillLabel}>
+                  {bootstrapped ? `${onlineNodeCount} online` : "Connecting"}
+                </span>
               </button>
 
-              <button
-                type="button"
-                className={layout.footerBtn}
-                data-active={isSettingsView && !inInbox}
-                title={
-                  systemUpdate?.updateAvailable && systemUpdate.latestVersion
-                    ? `Update available (v${systemUpdate.latestVersion})`
-                    : "Settings"
-                }
-                onClick={() =>
-                  openSettingsAndCloseDrawer(
-                    systemUpdate?.updateAvailable ? "general" : "providers",
-                  )
-                }
-              >
-                <Settings size={13} />
-                <span>Settings</span>
-                {bootstrapped &&
-                  (configuredProviderCount === 0 || systemUpdate?.updateAvailable) && (
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: "50%",
-                        background: "var(--brand-gold)",
-                      }}
-                    />
-                  )}
-              </button>
+              <div className={layout.footerActions}>
+                <button
+                  type="button"
+                  className={layout.footerBtn}
+                  data-active={isSettingsView && !inInbox}
+                  title={
+                    systemUpdate?.updateAvailable && systemUpdate.latestVersion
+                      ? `Update available (v${systemUpdate.latestVersion})`
+                      : "Settings"
+                  }
+                  aria-label="Settings"
+                  onClick={() =>
+                    openSettingsAndCloseDrawer(
+                      systemUpdate?.updateAvailable ? "general" : "providers",
+                    )
+                  }
+                >
+                  <Settings size={13.5} />
+                  <span className={layout.footerSettingsLabel}>Settings</span>
+                  {bootstrapped &&
+                    (configuredProviderCount === 0 || systemUpdate?.updateAvailable) && (
+                      <span className={layout.footerAlertDot} aria-hidden="true" />
+                    )}
+                </button>
 
-              <ThemeMenuTrigger
-                preference={themePreference}
-                systemTheme={systemTheme}
-                onChange={setThemePreference}
-                triggerClassName={layout.footerBtn}
-                side="top"
-                align="end"
-                iconSize={14}
-              />
+                <ThemeMenuTrigger
+                  preference={themePreference}
+                  systemTheme={systemTheme}
+                  onChange={setThemePreference}
+                  triggerClassName={layout.footerIconBtn}
+                  side="top"
+                  align="end"
+                  iconSize={14}
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -2005,7 +2051,11 @@ export function App() {
         onToggleTerminalDock={selectedTask && !isNarrowViewport ? toggleTerminalDock : undefined}
       />
 
-      <AddRepoDialog open={addRepoOpen} onOpenChange={setAddRepoOpen} />
+      <AddRepoDialog
+        open={addRepoOpen}
+        onOpenChange={setAddRepoOpen}
+        defaultNodeId={machineFilterId}
+      />
     </div>
   );
 }

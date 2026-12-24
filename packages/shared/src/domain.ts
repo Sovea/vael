@@ -259,8 +259,11 @@ export const RunToolCallRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
   status: z.enum(["running", "completed", "failed"]),
+  kind: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
+  startedAt: z.number().int().optional(),
+  endedAt: z.number().int().optional(),
 });
 export type RunToolCallRecord = z.infer<typeof RunToolCallRecordSchema>;
 
@@ -910,8 +913,6 @@ export const GlobalSettingsSchema = z.object({
   defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
   defaultMountMode: MountModeSchema.default("direct"),
   fetchRemoteOnMount: z.boolean().default(true),
-  /** Review new commits with a different model family when a top-level turn ends. */
-  autoReview: z.boolean().default(true),
   /** Experimental: allow seeking independent multi-model counsel on Lead answers. */
   counselEnabled: z.boolean().default(false),
 });

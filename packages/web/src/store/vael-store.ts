@@ -33,6 +33,7 @@ import {
   vaelApi,
 } from "../api/client.js";
 import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js";
+import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   SIDEBAR_DEFAULT_WIDTH,
@@ -779,7 +780,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     defaultMountMode: "direct",
     defaultBaseStrategy: "remote_default",
     fetchRemoteOnMount: true,
-    autoReview: true,
     counselEnabled: false,
   },
   systemUpdate: null,
@@ -2428,9 +2428,33 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
             if (ev.type.startsWith("repo.")) {
               void get().refreshRepos();
-            } else if (ev.type === "task.closed") {
+            } else if (ev.type === "task.closed" || ev.type === "task.reopened") {
               void get().refreshRepos();
               scheduleRefresh();
+            } else if (ev.type === "task.deleted") {
+              const deletedId = typeof ev.payload.taskId === "string" ? ev.payload.taskId : null;
+              if (deletedId) {
+                deleteComposerDraft(deletedId);
+                set((s) => {
+                  const nextTasks = s.tasks.filter((t) => t.id !== deletedId);
+                  const nextLoaded = { ...s.loadedTaskDetails };
+                  delete nextLoaded[deletedId];
+                  const nextTerminals = { ...s.terminalsByTask };
+                  delete nextTerminals[deletedId];
+                  const nextActiveTerm = { ...s.activeTerminalIdByTask };
+                  delete nextActiveTerm[deletedId];
+                  const wasSelected = s.selectedTaskId === deletedId;
+                  return {
+                    tasks: nextTasks,
+                    loadedTaskDetails: nextLoaded,
+                    terminalsByTask: nextTerminals,
+                    activeTerminalIdByTask: nextActiveTerm,
+                    ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),
+                  };
+                });
+                syncAppBadge(get().tasks, get().pendingPermissions.length);
+              }
+              void get().refreshRepos();
             } else if (ev.type.startsWith("node.")) {
               void get().refreshNodes();
               if (ev.nodeId && (ev.type === "node.online" || ev.type === "node.registered")) {

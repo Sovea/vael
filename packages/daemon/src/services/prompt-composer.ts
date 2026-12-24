@@ -36,7 +36,6 @@ export class PromptComposer extends ControlPlaneService {
       onlineNodeCount: number;
       profiles: AgentProfile[];
       readyAgents: OrchestratorReadyAgent[];
-      autoReview?: boolean;
     },
     currentLead?: { agentId: string; model: string },
   ): string {
@@ -68,11 +67,6 @@ export class PromptComposer extends ControlPlaneService {
     );
     if (sameModel) {
       lines.push("Delegated runs must use your current model.");
-    }
-    if (caps.autoReview) {
-      lines.push(
-        `When your turn ends with new commits, ${BRAND.name} has them reviewed by a different model family; do not arrange that review yourself.`,
-      );
     }
     lines.push("Follow explicit user requests for a specific model, preset, or machine.");
 

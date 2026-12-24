@@ -207,10 +207,13 @@ export function safeMarkdownUrlTransform(
     return null;
   }
   if (key === "src") {
-    if (/^(?:file|sandbox):/i.test(trimmed)) {
-      return null;
+    if (isExternalHref(trimmed)) {
+      return trimmed;
     }
-    return trimmed;
+    if (canOpenFile && parseFileReference(trimmed)) {
+      return encodeVaelFileHref(trimmed);
+    }
+    return null;
   }
 
   const taskLink = parseVaelTaskLink(trimmed);
@@ -249,4 +252,189 @@ export function resolveRunScopedFileReference(
     return { ...ref, path: `${scope}/${normalizedRel}` };
   }
   return ref;
+}
+
+function isAbsoluteFilePath(filePath: string): boolean {
+  return (
+    filePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(filePath) || /^file:\/\//i.test(filePath)
+  );
+}
+
+function normalizePosixPath(raw: string): string {
+  const slashNorm = raw.trim().replace(/\\/g, "/");
+  const leadingSlash = slashNorm.startsWith("/");
+  const driveMatch = /^[A-Za-z]:\//.exec(slashNorm);
+  const prefix = driveMatch ? driveMatch[0] : leadingSlash ? "/" : "";
+  const rest = prefix ? slashNorm.slice(prefix.length) : slashNorm;
+  const parts = rest.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(part);
+  }
+  return `${prefix}${stack.join("/")}`;
+}
+
+function stripTrailingQuery(rawPath: string): string {
+  const qIdx = rawPath.indexOf("?");
+  return qIdx === -1 ? rawPath : rawPath.slice(0, qIdx);
+}
+
+function safeDecodeUriPath(rawPath: string): string {
+  if (!rawPath.includes("%")) return rawPath;
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
+export function getParentDirectory(filePath: string): string {
+  const normalized = normalizePosixPath(filePath);
+  const slashIdx = normalized.lastIndexOf("/");
+  if (slashIdx <= 0) return "";
+  return normalized.slice(0, slashIdx);
+}
+
+/**
+ * Resolves a Markdown link relative to an optional base directory (such as the
+ * directory of a Markdown file being previewed in the side panel).
+ */
+export function resolveRelativeFileReference(
+  ref: ParsedFileReference,
+  baseDir?: string,
+): ParsedFileReference {
+  const cleanPath = ref.path.trim().replace(/\\/g, "/");
+  const scope = (baseDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!scope || scope === "." || isAbsoluteFilePath(cleanPath)) {
+    return ref;
+  }
+  const normalizedRel = cleanPath.replace(/^\.\//, "");
+  if (
+    normalizedRel.startsWith("repos/") ||
+    normalizedRel.startsWith("artifacts/") ||
+    normalizedRel === "spec.md"
+  ) {
+    return { ...ref, path: normalizePosixPath(normalizedRel) };
+  }
+  return { ...ref, path: normalizePosixPath(`${scope}/${cleanPath}`) };
+}
+
+/**
+ * Builds an ordered list of deduplicated workspace/host file path candidates for
+ * a Markdown `![alt](src)` image reference. Tries baseDir-relative paths first
+ * (for run `cwdScope` or previewed `.md` files), then falls back to the raw
+ * workspace-relative path (plus URI-decoded variants when `%` escapes are used).
+ */
+export function resolveMarkdownImageCandidates(rawPath: string, baseDir?: string): string[] {
+  const trimmed = stripTrailingQuery(rawPath.trim()).replace(/\\/g, "/");
+  if (!trimmed) return [];
+
+  const variants = [trimmed];
+  const decoded = safeDecodeUriPath(trimmed);
+  if (decoded !== trimmed) {
+    variants.push(decoded);
+  }
+
+  const scope = (baseDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const out: string[] = [];
+  const pushUnique = (candidate: string) => {
+    const clean = candidate.trim();
+    if (clean && !out.includes(clean)) {
+      out.push(clean);
+    }
+  };
+
+  for (const variant of variants) {
+    if (isAbsoluteFilePath(variant)) {
+      pushUnique(normalizePosixPath(variant));
+      continue;
+    }
+    const workspaceRel = normalizePosixPath(variant);
+    if (scope && scope !== ".") {
+      const joined = normalizePosixPath(`${scope}/${variant}`);
+      pushUnique(joined);
+    }
+    pushUnique(workspaceRel);
+  }
+
+  return out;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function readHtmlAttr(tagHtml: string, attrName: string): string | null {
+  const regex = new RegExp(`\\b${attrName}="([^"]*)"`, "i");
+  const match = regex.exec(tagHtml);
+  return match?.[1] !== undefined ? decodeHtmlEntities(match[1]) : null;
+}
+
+export interface ResolvedInlineImage {
+  src: string;
+  resolvedPath: string;
+}
+
+/**
+ * Rewrites `@pierre/words` generated `<img ...>` tags for local workspace image
+ * references (`#vael-file=...`):
+ * - Cache hit -> renders the authenticated blob/data URL directly with zero flicker
+ * - Cache miss -> emits a phrasing loading slot with no `src` so the browser never
+ *   fires a bogus relative HTTP request or shows a broken-image icon
+ * - External http(s) URL -> preserved as-is with `loading="lazy"`
+ */
+export function transformMarkdownImageTag(
+  imgHtml: string,
+  options: {
+    baseDir?: string;
+    lookupCached: (candidates: readonly string[]) => ResolvedInlineImage | null;
+  },
+): string {
+  const src = readHtmlAttr(imgHtml, "src");
+  if (!src) return imgHtml;
+
+  if (!src.startsWith(VAEL_FILE_HASH_PREFIX)) {
+    if (/\bloading=/i.test(imgHtml)) return imgHtml;
+    return imgHtml.replace(/\/?>$/, ' loading="lazy" />');
+  }
+
+  const parsed = parseFileReference(src);
+  if (!parsed) return "";
+
+  const alt = readHtmlAttr(imgHtml, "alt") ?? "";
+  const title = readHtmlAttr(imgHtml, "title");
+  const candidates = resolveMarkdownImageCandidates(parsed.path, options.baseDir);
+  const cached = options.lookupCached(candidates);
+
+  if (cached) {
+    const titleAttr = title ? ` title="${escapeHtmlAttr(title)}"` : "";
+    return `<img data-markdown="img" src="${escapeHtmlAttr(cached.src)}" alt="${escapeHtmlAttr(alt)}"${titleAttr} data-vael-image-path="${escapeHtmlAttr(cached.resolvedPath)}" data-vael-image-state="loaded" loading="lazy" />`;
+  }
+
+  const label = alt || parsed.path;
+  return `<span data-vael-image-slot="loading" data-vael-image-raw="${escapeHtmlAttr(parsed.path)}" data-vael-image-alt="${escapeHtmlAttr(alt)}"${title ? ` data-vael-image-title="${escapeHtmlAttr(title)}"` : ""}><span data-vael-image-pulse="true" aria-hidden="true"></span><span data-vael-image-label="true">${escapeHtmlAttr(label)}</span></span>`;
 }

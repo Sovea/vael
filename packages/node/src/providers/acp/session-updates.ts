@@ -102,8 +102,7 @@ const MESSAGE_CHANNELS: Record<string, "assistant" | "thought"> = {
  * Translates ACP `session/update` payloads of one session (v1 and v2 shapes) into Vael run
  * events. Stateful per run:
  * - v2 upserts emit an append for an extension and a replacement for a revision;
- * - a tool call is reported once as `tool_use` (from v1 `tool_call` or the first v2
- *   `tool_call_update` upsert) and once as `tool_result` when it reaches a final status.
+ * - `tool_use` creates or enriches a call by ID, and `tool_result` settles it once.
  * Updates that do not affect the run transcript (plans, commands, notices, …) yield nothing.
  */
 export class SessionUpdateNormalizer {
@@ -113,7 +112,10 @@ export class SessionUpdateNormalizer {
   >();
   private tailMessage?: string;
   private anonymousMessage?: string;
-  private readonly startedTools = new Set<string>();
+  private readonly startedTools = new Map<
+    string,
+    { name: string; toolKind?: string; hasInput: boolean }
+  >();
   private readonly finishedTools = new Set<string>();
 
   normalize(update: Record<string, unknown>): NormalizedRunEvent[] {
@@ -214,25 +216,50 @@ export class SessionUpdateNormalizer {
     const events: NormalizedRunEvent[] = [];
     const status = typeof update.status === "string" ? update.status : null;
     const isFinal = status === "completed" || status === "failed";
+    const title = nonEmptyString(update.title);
+    const rawName = nonEmptyString(update.name);
+    const toolKind = nonEmptyString(update.kind);
     const describesTool =
       isCreate ||
-      nonEmptyString(update.title) !== null ||
-      nonEmptyString(update.name) !== null ||
-      nonEmptyString(update.kind) !== null ||
+      title !== null ||
+      rawName !== null ||
+      toolKind !== null ||
       update.rawInput !== undefined;
 
-    if (!this.startedTools.has(toolCallId) && (describesTool || isFinal)) {
-      this.startedTools.add(toolCallId);
+    const resolvedName = title ?? rawName ?? toolKind ?? "tool";
+    const prev = this.startedTools.get(toolCallId);
+
+    if (!prev && (describesTool || isFinal)) {
+      this.startedTools.set(toolCallId, {
+        name: resolvedName,
+        toolKind: toolKind ?? undefined,
+        hasInput: update.rawInput !== undefined,
+      });
       events.push({
         kind: "tool_use",
         toolCallId,
-        name:
-          nonEmptyString(update.title) ??
-          nonEmptyString(update.name) ??
-          nonEmptyString(update.kind) ??
-          "tool",
+        name: resolvedName,
+        ...(toolKind ? { toolKind } : {}),
         input: update.rawInput,
       });
+    } else if (prev && !this.finishedTools.has(toolCallId)) {
+      const nextName = title ?? rawName ?? prev.name;
+      const nextToolKind = toolKind ?? prev.toolKind;
+      const nameImproved = nextName !== prev.name;
+      const kindAdded = Boolean(nextToolKind && nextToolKind !== prev.toolKind);
+      const inputAdded = update.rawInput !== undefined && !prev.hasInput;
+      if (nameImproved || kindAdded || inputAdded) {
+        prev.name = nextName;
+        prev.toolKind = nextToolKind;
+        if (update.rawInput !== undefined) prev.hasInput = true;
+        events.push({
+          kind: "tool_use",
+          toolCallId,
+          name: nextName,
+          ...(nextToolKind ? { toolKind: nextToolKind } : {}),
+          input: update.rawInput,
+        });
+      }
     }
 
     if (isFinal && !this.finishedTools.has(toolCallId)) {

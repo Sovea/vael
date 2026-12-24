@@ -12,8 +12,8 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, desc, eq, gte, isNotNull, isNull } from "drizzle-orm";
-import { events, reviews, runs, taskRepos, tasks } from "../db/index.js";
+import { and, asc, desc, eq, gte, isNull } from "drizzle-orm";
+import { reviews, runs, taskRepos, tasks } from "../db/index.js";
 import {
   buildHandToLeadPrompt,
   buildReviewPrompt,
@@ -23,23 +23,17 @@ import {
 } from "../review-policy.js";
 import { isClosedTaskStatus, isLiveRunStatus } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
-import {
-  continuationInput,
-  describeAgentModel,
-  parseJsonArray,
-  parseJsonRecord,
-} from "./support.js";
+import { continuationInput, describeAgentModel, parseJsonArray } from "./support.js";
 
 type ReviewRow = typeof reviews.$inferSelect;
-type RunRow = typeof runs.$inferSelect;
 
-/** Why a review was not started; manual requests surface it, automatic ones log it. */
+/** Why a review was not started. */
 class ReviewSkipped extends Error {}
 
 /**
- * Automatic cross-family review: when a top-level turn ends with new commits in a mounted repo,
- * a read-only run on a different model family reviews them. The user decides whether the Lead
- * acts on the findings; nothing is fed back automatically.
+ * On-demand cross-family review: when explicitly requested by the user, a read-only run on a
+ * different model family reviews new commits in a mounted repository. The user decides whether
+ * the Lead acts on the findings; nothing is fed back automatically.
  */
 export class ReviewService extends ControlPlaneService {
   private readonly startLock = new KeyedAsyncLock();
@@ -67,122 +61,17 @@ export class ReviewService extends ControlPlaneService {
     return this.mapReviewRow(row.review, row.mountSlug);
   }
 
-  /** Keep the latest trigger per mount until review admission or a definitive skip. */
-  queueAutoReviewInTx(taskId: string, runId: string): void {
-    if (!this.services.agents.getSettings().autoReview) return;
-    this.ctx.db
-      .update(taskRepos)
-      .set({ pendingReviewRunId: runId })
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .run();
-  }
-
-  private clearPendingReview(mountId: string, runId: string): void {
-    this.ctx.db
-      .update(taskRepos)
-      .set({ pendingReviewRunId: null })
-      .where(and(eq(taskRepos.id, mountId), eq(taskRepos.pendingReviewRunId, runId)))
-      .run();
-  }
-
-  async recoverPendingReviews(nodeId: string): Promise<void> {
-    const pending = this.ctx.db
-      .select({ id: taskRepos.id, runId: taskRepos.pendingReviewRunId })
-      .from(taskRepos)
-      .where(
-        and(
-          eq(taskRepos.nodeId, nodeId),
-          eq(taskRepos.status, "mounted"),
-          isNotNull(taskRepos.pendingReviewRunId),
-        ),
-      )
-      .all();
-    for (const mount of pending) {
-      if (mount.runId) await this.maybeAutoReview(mount.runId, mount.id);
-    }
-  }
-
-  /** Called after a run completes; reviews new commits when it was an editing top-level turn. */
-  async maybeAutoReview(runId: string, onlyMountId?: string): Promise<void> {
-    if (!this.ctx.sqlite.open) return;
-    const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (
-      !run ||
-      run.parentRunId ||
-      run.readOnly === 1 ||
-      isSideRunTrigger(run.triggerKind) ||
-      run.status !== "completed" ||
-      run.supersededByRewindId
-    ) {
-      return;
-    }
-    const mounts = this.ctx.db
-      .select()
-      .from(taskRepos)
-      .where(
-        and(
-          eq(taskRepos.taskId, run.taskId),
-          eq(taskRepos.pendingReviewRunId, runId),
-          eq(taskRepos.status, "mounted"),
-          onlyMountId ? eq(taskRepos.id, onlyMountId) : undefined,
-        ),
-      )
-      .all();
-    for (const mount of mounts) {
-      try {
-        if (!this.services.agents.getSettings().autoReview)
-          throw new ReviewSkipped("Automatic review disabled.");
-        await this.startReviewInternal(run.taskId, mount.mountSlug, "auto", run, mount.id);
-      } catch (err) {
-        if (err instanceof ReviewSkipped) {
-          this.ctx.uow.run(() => this.clearPendingReview(mount.id, runId));
-          this.ctx.logger.debug(
-            { taskId: run.taskId, mount: mount.mountSlug, reason: err.message },
-            "Automatic review skipped",
-          );
-        } else {
-          this.ctx.logger.warn(
-            { err, taskId: run.taskId, mount: mount.mountSlug },
-            "Automatic review failed to start",
-          );
-        }
-      }
-    }
-  }
-
-  /** Coalesce overlapping turns per mount, including across a reviewer reattach. */
-  async resumeDeferredReview(reviewRunId: string): Promise<void> {
-    if (!this.ctx.sqlite.open) return;
-    const deferred = this.ctx.db
-      .select({ payloadJson: events.payloadJson })
-      .from(events)
-      .where(and(eq(events.runId, reviewRunId), eq(events.type, "review.deferred")))
-      .orderBy(desc(events.seq))
-      .get();
-    if (!deferred) return;
-    const { triggerRunId, mountId } = parseJsonRecord(deferred.payloadJson);
-    if (typeof triggerRunId === "string" && typeof mountId === "string") {
-      await this.maybeAutoReview(triggerRunId, mountId);
-    }
-  }
-
   /** Manual review of the commits a mounted repository gained since its last review. */
   async startManualReview(taskId: string, mountSlug: string): Promise<ReviewRecord> {
     try {
-      return await this.startReviewInternal(taskId, mountSlug, "manual", null);
+      return await this.startReviewInternal(taskId, mountSlug);
     } catch (err) {
       if (err instanceof ReviewSkipped) throw new VaelError("CONFLICT", err.message);
       throw err;
     }
   }
 
-  private async startReviewInternal(
-    taskId: string,
-    mountSlug: string,
-    trigger: "auto" | "manual",
-    triggerRun: RunRow | null,
-    expectedMountId?: string,
-  ): Promise<ReviewRecord> {
+  private async startReviewInternal(taskId: string, mountSlug: string): Promise<ReviewRecord> {
     return this.startLock.withLock(`${taskId}:${mountSlug}`, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -194,16 +83,11 @@ export class ReviewService extends ControlPlaneService {
           and(
             eq(taskRepos.taskId, taskId),
             eq(taskRepos.mountSlug, mountSlug),
-            expectedMountId ? eq(taskRepos.id, expectedMountId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )
         .get();
       if (!mount) throw new VaelError("NOT_FOUND", `Repository '${mountSlug}' is not mounted`);
-
-      if (triggerRun && mount.pendingReviewRunId !== triggerRun.id) {
-        throw new ReviewSkipped("The automatic review was superseded.");
-      }
 
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
       const mountRef = {
@@ -216,20 +100,8 @@ export class ReviewService extends ControlPlaneService {
       };
       const status = await executor.getMountGitStatus?.(mountRef);
       const headSha = status?.headSha ?? null;
-      // The reviewer can settle during the node call. Check and record the pending
-      // turn synchronously so its completion cannot miss the request.
       const previous = this.latestEffectiveReview(mount.id);
       if (previous && isLiveRunStatus(previous.runStatus)) {
-        if (triggerRun && headSha && previous.review.headSha !== headSha) {
-          this.ctx.insertEventInTx({
-            taskId,
-            runId: previous.review.runId,
-            type: "review.deferred",
-            payload: { triggerRunId: triggerRun.id, mountId: mount.id, headSha },
-            now: Date.now(),
-          });
-          return this.getReview(previous.review.id);
-        }
         throw new ReviewSkipped(`A review of '${mountSlug}' is already running.`);
       }
       if (!headSha) throw new ReviewSkipped(`Could not read HEAD of '${mountSlug}'.`);
@@ -243,7 +115,7 @@ export class ReviewService extends ControlPlaneService {
         throw new ReviewSkipped(`No new commits in '${mountSlug}' since the last review.`);
       }
 
-      const parentRun = triggerRun ?? this.services.runs.latestTopLevelRun(taskId);
+      const parentRun = this.services.runs.latestTopLevelRun(taskId);
       if (!parentRun) throw new ReviewSkipped("Start a turn before requesting a review.");
 
       // Everyone who could have written these commits: editing runs since the previous review.
@@ -336,11 +208,10 @@ export class ReviewService extends ControlPlaneService {
         {
           routing: {
             source: "policy_review",
-            reason: `${trigger === "auto" ? "Automatic" : "Requested"} review of ${diff.commits.length} commit${diff.commits.length === 1 ? "" : "s"} in ${mountSlug}; ${familyNote}`,
+            reason: `Requested review of ${diff.commits.length} commit${diff.commits.length === 1 ? "" : "s"} in ${mountSlug}; ${familyNote}`,
           },
           suppressHandoff: true,
           afterRunInsertInTx: (runId, now) => {
-            if (triggerRun) this.clearPendingReview(mount.id, triggerRun.id);
             this.ctx.db
               .insert(reviews)
               .values({
@@ -348,7 +219,7 @@ export class ReviewService extends ControlPlaneService {
                 taskId,
                 mountId: mount.id,
                 runId,
-                trigger,
+                trigger: "manual",
                 baseRef,
                 headSha,
                 commitCount: diff.commits.length,

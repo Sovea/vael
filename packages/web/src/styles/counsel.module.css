@@ -288,6 +288,43 @@
   color: var(--text-secondary);
 }
 
+.progressLive {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.progressDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  transform: rotate(45deg);
+  background: var(--frontier-live);
+  flex-shrink: 0;
+  animation: adviserPulse 2s ease-in-out infinite;
+}
+
+@keyframes adviserPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progressDot {
+    animation: none;
+    opacity: 1;
+  }
+}
+
 .error {
   font-size: 13px;
   line-height: 1.55;

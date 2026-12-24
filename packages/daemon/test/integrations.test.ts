@@ -125,20 +125,20 @@ describe("Scoped integration HTTP API", () => {
       leadOnboarding: { state: "automatic" },
       counselEnabled: true,
     });
-    await patch({ autoReview: false });
+    expect((await patch({ fetchRemoteOnMount: false })).status).toBe(200);
     const first = await accepted(submit);
     expect(await cp.waitForRun(String(first.runId))).toMatchObject({
       agentId: "mock",
       model: "chosen",
     });
-    expect(cp.getSettings()).toMatchObject({ autoReview: false, counselEnabled: true });
+    expect(cp.getSettings()).toMatchObject({ fetchRemoteOnMount: false, counselEnabled: true });
     const url = "/api/settings/undo-auto-lead";
     expect((await request(url, bearer, {})).status).not.toBe(200);
     expect((await request(url, hub, {})).status).toBe(200);
     expect(cp.getSettings()).toMatchObject({
       defaultLeadAgentId: "",
       defaultLeadModel: "default",
-      autoReview: false,
+      fetchRemoteOnMount: false,
     });
     cp.stop();
     await start(false);
@@ -218,6 +218,20 @@ describe("Scoped integration HTTP API", () => {
     const next = await accepted({ ...submit, requestId: "two", taskId: receipt.taskId });
     await cp.waitForRun(String(next.runId));
     expect(mock.traces).toHaveLength(2);
+  });
+
+  it("keeps turn ownership across archive and reopen and removes it on task deletion", async () => {
+    const first = await accepted(submit);
+    const { taskId } = first;
+    await cp.waitForRun(String(first.runId));
+    await cp.closeTask(taskId, { mode: "completed", deleteBranches: false, force: false });
+    await cp.reopenTask(taskId);
+    const next = await accepted({ ...submit, taskId, requestId: "two" });
+    await cp.waitForRun(String(next.runId));
+
+    expect(await cp.deleteTask(taskId)).toEqual({ deleted: true, taskId });
+    expect((await command({ ...submit, taskId, requestId: "three" })).status).toBe(404);
+    expect((await poll()).events).toEqual([]);
   });
 
   it("rechecks the grant if it is revoked between admission and node dispatch", async () => {

@@ -78,11 +78,19 @@ describe("review state for the diff panel", () => {
     });
   });
 
-  it("asks for a decision only on unhandled findings", () => {
-    expect(reviewNeedsDecision(review({ verdict: "issues" }))).toBe(true);
-    expect(reviewNeedsDecision(review({ verdict: "unknown" }))).toBe(true);
-    expect(reviewNeedsDecision(review({ verdict: "clean" }))).toBe(false);
-    expect(reviewNeedsDecision(review({ verdict: null }))).toBe(false);
-    expect(reviewNeedsDecision(review({ verdict: "blocking", outcome: "dismissed" }))).toBe(false);
+  it("asks for a decision only on unhandled non-empty findings", () => {
+    expect(reviewNeedsDecision(review({ verdict: "issues", findings: "1. Bug here." }))).toBe(true);
+    expect(
+      reviewNeedsDecision(review({ verdict: "unknown", findings: "Potential edge case." })),
+    ).toBe(true);
+    expect(reviewNeedsDecision(review({ verdict: "unknown", findings: "" }))).toBe(false);
+    expect(reviewNeedsDecision(review({ verdict: "issues", findings: null }))).toBe(false);
+    expect(reviewNeedsDecision(review({ verdict: "clean", findings: "Looks good." }))).toBe(false);
+    expect(reviewNeedsDecision(review({ verdict: null, findings: "Draft" }))).toBe(false);
+    expect(
+      reviewNeedsDecision(
+        review({ verdict: "blocking", findings: "Must fix.", outcome: "dismissed" }),
+      ),
+    ).toBe(false);
   });
 });

@@ -2,11 +2,17 @@ import type { NodeRecord, RepoWithLocations, TaskDetail } from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import {
   classifyRepoForMachine,
+  formatDraftRepoTriggerLabel,
+  formatDraftRepoTriggerTitle,
   getMachineBeaconState,
   getMachineTopologyLabel,
   getNodeLocalRepoCount,
   getTaskPrimaryNodeId,
+  groupReposForMachine,
+  pruneRepoBaseOverridesForNode,
   resolveDefaultOnlineNodeId,
+  resolvePreferredNodeIdForRepos,
+  summarizeReposForMachine,
 } from "./machines.js";
 
 function makeNode(overrides: Partial<NodeRecord> & { id: string; name: string }): NodeRecord {
@@ -208,5 +214,176 @@ describe("machines web helpers", () => {
         runs: [{ id: "r1", nodeId: "node_local" }] as TaskDetail["runs"],
       }),
     ).toBe("node_local");
+  });
+
+  it("summarizes and formats draft repo trigger labels consistently per machine", () => {
+    const local = makeNode({ id: "node_local", name: "linux-hub", connectionMode: "in_process" });
+    const mac = makeNode({ id: "node_mac", name: "mac-studio", connectionMode: "node_outbound" });
+    const nodes = [local, mac];
+
+    const localOnlyOnHub = makeRepo({
+      id: "r1",
+      slug: "private-local",
+      remoteUrl: null,
+      locations: [
+        {
+          id: "nr1",
+          nodeId: "node_local",
+          repoId: "r1",
+          sourceMode: "local",
+          localPath: "/home/dev/private-local",
+          barePath: null,
+          lastIndexedAt: 1,
+        },
+      ],
+    });
+    const remoteRepoOnHub = makeRepo({
+      id: "r2",
+      slug: "shared-app",
+      remoteUrl: "git@github.com:org/shared-app.git",
+      locations: [
+        {
+          id: "nr2",
+          nodeId: "node_local",
+          repoId: "r2",
+          sourceMode: "local",
+          localPath: "/home/dev/shared-app",
+          barePath: null,
+          lastIndexedAt: 1,
+        },
+      ],
+    });
+    const macLocal = makeRepo({
+      id: "r3",
+      slug: "ios-app",
+      remoteUrl: null,
+      locations: [
+        {
+          id: "nr3",
+          nodeId: "node_mac",
+          repoId: "r3",
+          sourceMode: "local",
+          localPath: "/Users/dev/ios-app",
+          barePath: null,
+          lastIndexedAt: 1,
+        },
+      ],
+    });
+
+    // Only a local-only repo on linux-hub -> mac has 0 local and 0 remote
+    const onlyOtherSummary = summarizeReposForMachine([localOnlyOnHub], "node_mac", nodes);
+    expect(onlyOtherSummary).toEqual({
+      localCount: 0,
+      remoteCloneCount: 0,
+      otherLocalOnlyCount: 1,
+      availableCount: 0,
+      totalCount: 1,
+    });
+    expect(formatDraftRepoTriggerLabel(onlyOtherSummary, 0, true)).toBe("Add repo");
+    expect(formatDraftRepoTriggerTitle(onlyOtherSummary, "mac-studio", 0, true)).toContain(
+      "1 on other machines",
+    );
+
+    // 1 remote-cloneable repo -> mac shows "Auto · 1 cloneable"
+    const remoteOnlySummary = summarizeReposForMachine([remoteRepoOnHub], "node_mac", nodes);
+    expect(formatDraftRepoTriggerLabel(remoteOnlySummary, 0, true)).toBe("Auto · 1 cloneable");
+
+    // 1 local + 1 remote + 1 other -> mac shows "Auto · 2 available"
+    const mixedSummary = summarizeReposForMachine(
+      [localOnlyOnHub, remoteRepoOnHub, macLocal],
+      "node_mac",
+      nodes,
+    );
+    expect(formatDraftRepoTriggerLabel(mixedSummary, 0, true)).toBe("Auto · 2 available");
+    expect(formatDraftRepoTriggerTitle(mixedSummary, "mac-studio", 0, true)).toBe(
+      "Repositories for mac-studio: 1 local, 1 cloneable, 1 on other machines",
+    );
+    expect(formatDraftRepoTriggerLabel(mixedSummary, 2, true)).toBe("2 repos");
+
+    // Local-only on target machine
+    const localOnlySummary = summarizeReposForMachine([macLocal], "node_mac", nodes);
+    expect(formatDraftRepoTriggerLabel(localOnlySummary, 0, true)).toBe("Auto · 1 local");
+
+    // Single-machine mode keeps classic global label
+    expect(formatDraftRepoTriggerLabel(mixedSummary, 0, false)).toBe("Auto · 3 repos");
+
+    const grouped = groupReposForMachine(
+      [localOnlyOnHub, remoteRepoOnHub, macLocal],
+      "node_mac",
+      nodes,
+    );
+    expect(grouped.local.map((r) => r.slug)).toEqual(["ios-app"]);
+    expect(grouped.remoteClone.map((r) => r.slug)).toEqual(["shared-app"]);
+    expect(grouped.otherLocalOnly.map((o) => o.repo.slug)).toEqual(["private-local"]);
+  });
+
+  it("resolves preferred node for seeded repos and prunes stale overrides on machine switch", () => {
+    const local = makeNode({
+      id: "node_local",
+      name: "linux-hub",
+      connectionMode: "in_process",
+      capabilities: ["mounts.direct.v1"],
+    });
+    const mac = makeNode({
+      id: "node_mac",
+      name: "mac-studio",
+      connectionMode: "node_outbound",
+      capabilities: ["mounts.direct.v1"],
+    });
+    const nodes = [local, mac];
+
+    const macRepo = makeRepo({
+      id: "r1",
+      slug: "mac-only",
+      remoteUrl: null,
+      locations: [
+        {
+          id: "nr1",
+          nodeId: "node_mac",
+          repoId: "r1",
+          sourceMode: "local",
+          localPath: "/Users/dev/mac-only",
+          barePath: null,
+          lastIndexedAt: 1,
+        },
+      ],
+    });
+    const sharedRepo = makeRepo({
+      id: "r2",
+      slug: "shared",
+      remoteUrl: "git@github.com:org/shared.git",
+      locations: [
+        {
+          id: "nr2",
+          nodeId: "node_local",
+          repoId: "r2",
+          sourceMode: "local",
+          localPath: "/home/dev/shared",
+          barePath: null,
+          lastIndexedAt: 1,
+        },
+      ],
+    });
+
+    expect(resolvePreferredNodeIdForRepos(["mac-only"], [macRepo, sharedRepo], nodes)).toBe(
+      "node_mac",
+    );
+    expect(resolvePreferredNodeIdForRepos(["shared"], [macRepo, sharedRepo], nodes)).toBe(
+      "node_local",
+    );
+
+    const pruned = pruneRepoBaseOverridesForNode(
+      {
+        shared: { mountMode: "direct", baseRef: "feat/local-branch", fetchRemote: true },
+        "mac-only": { mountMode: "direct", baseRef: "main" },
+      },
+      "node_mac",
+      [macRepo, sharedRepo],
+      nodes,
+    );
+    // `shared` is remote_clone on mac -> direct & baseRef stripped, fetchRemote kept
+    expect(pruned.shared).toEqual({ fetchRemote: true });
+    // `mac-only` is local on mac -> direct kept, previous machine baseRef stripped
+    expect(pruned["mac-only"]).toEqual({ mountMode: "direct" });
   });
 });

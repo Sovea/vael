@@ -45,6 +45,7 @@
 
 /* Composer Surface (shared by Draft & Active Thread) */
 .composerSurface {
+  position: relative;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-composer);
@@ -52,6 +53,49 @@
   flex-direction: column;
   overflow: hidden;
   transition: box-shadow 140ms var(--ease-out);
+}
+
+/* 1.5px peripheral hairline along top edge of composer during active or blocked runs */
+.composerHairline {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.composerSurface[data-run-state="active"] .composerHairline {
+  opacity: 1;
+  background: linear-gradient(90deg, transparent 0%, var(--frontier-live) 50%, transparent 100%);
+  background-size: 55% 100%;
+  background-repeat: no-repeat;
+  animation: composerHairlineScan 2.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.composerSurface[data-run-state="blocked"] .composerHairline {
+  opacity: 1;
+  background: var(--brand-gold);
+}
+
+@keyframes composerHairlineScan {
+  0% {
+    background-position: -60% 0;
+  }
+  100% {
+    background-position: 160% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composerSurface[data-run-state="active"] .composerHairline {
+    animation: none;
+    background: var(--frontier-live);
+    opacity: 0.65;
+  }
 }
 
 .composerSurface:focus-within {
@@ -2106,240 +2150,24 @@
   color: var(--text-secondary);
 }
 
-.activityDetails {
-  border-left: 1.5px solid var(--border-subtle);
-  padding: 2px 0 2px 12px;
-  font-size: 12.5px;
-  transition: border-color 140ms var(--ease-out);
-}
-
-.activityDetails[data-active="true"] {
-  border-left-color: var(--status-active);
-}
-
-.activityDetails[open] {
-  border-left-color: var(--border-strong);
-}
-
-.activityDetails[data-nested="true"] {
-  border-left: none;
-  padding: 0;
-}
-
-.activitySummary {
-  cursor: pointer;
-  color: var(--text-muted);
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  list-style: none;
-  user-select: none;
-  padding: 1px 0;
-  border-radius: 4px;
-}
-
-.activitySummary::-webkit-details-marker {
-  display: none;
-}
-
-.activitySummary:hover {
-  color: var(--text-primary);
-}
-
-.activitySummary:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 2px;
-}
-
-.activityChevron {
-  flex-shrink: 0;
-  opacity: 0.7;
-  transition: transform 150ms var(--ease-out);
-}
-
-.activityDetails[open] > .activitySummary .activityChevron {
-  transform: rotate(90deg);
-}
-
-.activityCount {
-  flex-shrink: 0;
-  color: var(--text-secondary);
-}
-
-.activitySummary:hover .activityCount {
-  color: var(--text-primary);
-}
-
-.activityPreview {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
-  font-weight: 400;
-}
-
-.activityLiveDot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--status-active);
-  flex-shrink: 0;
-  animation: activityPulse 1.6s ease-in-out infinite;
-}
-
-@keyframes activityPulse {
-  0%,
-  100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-.activityBody {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.activityDetails[data-nested="true"] .activityBody {
-  padding-left: 16px;
-}
-
-.thoughtNote {
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  line-height: 1.6;
-  padding: 2px 0;
-}
-
-.thoughtNote + .thoughtNote {
-  border-top: 1px solid var(--border-hairline);
-  padding-top: 8px;
-}
-
-.thoughtNote p {
-  margin: 0 0 6px;
-}
-
-.thoughtNote p:last-child {
-  margin-bottom: 0;
-}
-
-.traceContainer {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.traceToggle {
-  appearance: none;
-  background: transparent;
-  border: none;
-  padding: 2px 4px 2px 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font: inherit;
-  font-size: 12.5px;
-  color: var(--text-muted);
-  cursor: pointer;
-  text-align: left;
-  width: fit-content;
-  max-width: 100%;
-  border-radius: 4px;
-  transition: color 140ms var(--ease-out);
-}
-
-.traceToggle:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 2px;
-}
-
-.traceToggle:hover {
-  color: var(--text-primary);
-}
-
-.traceChevron {
-  flex-shrink: 0;
-  opacity: 0.72;
-  transition: transform 150ms var(--ease-out);
-}
-
-.traceToggle[data-expanded="true"] .traceChevron {
-  transform: rotate(90deg);
-}
-
-.traceLabel {
-  flex-shrink: 0;
-  font-weight: 500;
-  color: var(--text-secondary);
-  transition: color 140ms var(--ease-out);
-}
-
-.traceToggle:hover .traceLabel {
-  color: var(--text-primary);
-}
-
-.traceRail {
-  margin-left: 5px;
-  padding: 2px 0 4px 14px;
-  border-left: 1.5px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  transition: border-color 140ms var(--ease-out);
-}
-
-.traceRail[data-active="true"] {
-  border-left-color: var(--status-active);
-}
-
-.traceProse {
-  color: var(--text-secondary);
-}
-
-.traceProse .traceMarkdown,
-.thoughtNote .traceMarkdown {
+.traceMarkdown {
   color: var(--text-secondary);
   font-size: 12.5px;
   line-height: 1.56;
 }
 
-.traceProse .traceMarkdown :global([data-markdown="root"]),
-.thoughtNote .traceMarkdown :global([data-markdown="root"]) {
+.traceMarkdown :global([data-markdown="root"]) {
   line-height: 1.56;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .activityLiveDot {
-    animation: none;
-  }
-  .activityChevron,
-  .activityDetails,
-  .traceChevron,
-  .traceToggle,
-  .traceRail {
-    transition: none;
-  }
-}
-
-.toolRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 0;
-  border-top: 1px solid var(--border-hairline);
-  font-size: 12px;
 }
 
 /* Delegated Child Run Card (collapsed lineage view) */
+.delegationStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
 .delegationCard {
   border: 1px solid var(--border-hairline);
   border-left: 2.5px solid var(--border-strong);
@@ -2558,47 +2386,10 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
 }
 
-/* Multi-Brain Squad Strip & Cross-Model Delta Sync Divider */
-.squadStrip {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 7px 22px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-canvas);
-  overflow-x: auto;
-  flex-shrink: 0;
-}
-
-.squadPill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 520;
-  white-space: nowrap;
-  transition:
-    background 110ms var(--ease-out),
-    color 110ms var(--ease-out);
-}
-
-.squadPill:hover {
-  background: var(--bg-surface-hover);
-  color: var(--text-primary);
-}
-
-.squadPill[data-active="true"] {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-card);
-}
+/* Cross-Model Delta Sync Divider */
 
 .handoffDivider {
   display: flex;
@@ -2817,10 +2608,6 @@
   .headerDesktopViewBtn,
   .headerDivider {
     display: none;
-  }
-
-  .squadStrip {
-    padding: 6px 12px;
   }
 
   .timelineScroll {

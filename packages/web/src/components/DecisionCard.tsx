@@ -113,7 +113,7 @@ export function DecisionCard({
           {error}
         </span>
       )}
-      {decision.contextMd && <MarkdownView content={decision.contextMd} />}
+      {decision.contextMd && <MarkdownView content={decision.contextMd} taskId={decision.taskId} />}
 
       {decision.options.length > 0 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

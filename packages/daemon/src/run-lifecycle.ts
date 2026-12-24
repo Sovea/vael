@@ -107,14 +107,15 @@ const ANY_TASK_TARGET = [...OPEN_TASK_STATUSES, "completed", "killed"] as const;
 
 /**
  * Legal task status transitions. A task's attention status moves freely while it is open (agents
- * and humans can always re-activate or ask); closing is final.
+ * and humans can always re-activate or ask); closed tasks can only be explicitly reopened back to
+ * `active` (never pulled directly into `needs_decision` or `failed`).
  */
 export const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   active: ANY_TASK_TARGET,
   needs_decision: ANY_TASK_TARGET,
   failed: ANY_TASK_TARGET,
-  completed: [],
-  killed: [],
+  completed: ["active"],
+  killed: ["active"],
 };
 
 export function canTransitionRun(from: string, to: RunStatus): boolean {

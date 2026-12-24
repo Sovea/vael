@@ -281,18 +281,31 @@ export class WorktreeManager {
         input.baseStrategy,
       );
 
-      const baseBranchName = `${BRAND.branchPrefix}/${shortTaskId(input.taskId)}/${input.mountSlug}`;
-      let branchName = baseBranchName;
-      let suffix = 2;
-      while (await hasGitRef(sourceGitDir, `refs/heads/${branchName}`)) {
-        branchName = `${baseBranchName}-${suffix}`;
-        suffix += 1;
-      }
+      let branchName: string;
+      if (input.existingBranchName) {
+        const exists = await hasGitRef(sourceGitDir, `refs/heads/${input.existingBranchName}`);
+        if (!exists) {
+          throw new VaelError(
+            "NOT_FOUND",
+            `Branch '${input.existingBranchName}' no longer exists in '${input.repoSlug}'.`,
+          );
+        }
+        branchName = input.existingBranchName;
+        await execGit(["worktree", "add", worktreePath, branchName], sourceGitDir);
+      } else {
+        const baseBranchName = `${BRAND.branchPrefix}/${shortTaskId(input.taskId)}/${input.mountSlug}`;
+        branchName = baseBranchName;
+        let suffix = 2;
+        while (await hasGitRef(sourceGitDir, `refs/heads/${branchName}`)) {
+          branchName = `${baseBranchName}-${suffix}`;
+          suffix += 1;
+        }
 
-      await execGit(
-        ["worktree", "add", "-b", branchName, worktreePath, resolvedBaseRef],
-        sourceGitDir,
-      );
+        await execGit(
+          ["worktree", "add", "-b", branchName, worktreePath, resolvedBaseRef],
+          sourceGitDir,
+        );
+      }
 
       const headShaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], worktreePath);
       const headSha = headShaRes?.stdout || null;
@@ -660,10 +673,15 @@ export class WorktreeManager {
     await this.unlinkDirectSymlinksInWorkspace(workspaceDir);
 
     // Burn-after-use: delete heavy workspace/ and tmp/, preserve spec.md & artifacts/
-    await Promise.all([
-      rm(workspaceDir, { recursive: true, force: true }),
-      rm(tmpDir, { recursive: true, force: true }),
-    ]);
+    // When deleting a task permanently (`removeTaskDir`), remove the entire task directory.
+    if (input.removeTaskDir) {
+      await rm(taskDir, { recursive: true, force: true });
+    } else {
+      await Promise.all([
+        rm(workspaceDir, { recursive: true, force: true }),
+        rm(tmpDir, { recursive: true, force: true }),
+      ]);
+    }
 
     return {
       killedPgids,

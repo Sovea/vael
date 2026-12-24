@@ -216,4 +216,18 @@ export class AttachmentService extends ControlPlaneService {
     }
     return orphans.length;
   }
+
+  async deleteUnreferencedStoragePaths(storageRelPaths: readonly string[]): Promise<void> {
+    const unique = new Set(storageRelPaths.filter((p) => p.length > 0));
+    for (const relPath of unique) {
+      const stillUsed = this.ctx.db
+        .select({ id: attachments.id })
+        .from(attachments)
+        .where(eq(attachments.storageRelPath, relPath))
+        .get();
+      if (stillUsed) continue;
+      const fullPath = this.resolveAttachmentStoragePath(relPath);
+      await unlink(fullPath).catch(() => {});
+    }
+  }
 }

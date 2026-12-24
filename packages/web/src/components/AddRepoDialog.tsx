@@ -2,8 +2,9 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
 import type { BrowseDirectoryResult, RepoWithLocations } from "@vael/shared";
 import { FolderGit2, FolderOpen, FolderPlus, GitBranch, Server, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/folder-browser.module.css";
 import ui from "../styles/ui.module.css";
@@ -11,18 +12,27 @@ import { FolderBrowser } from "./FolderBrowser.js";
 
 const LAST_BROWSE_DIR_KEY = "vael.lastRepoBrowseDir";
 
-function getSavedBrowseDir(): string {
+function getBrowseDirStorageKey(nodeId?: string): string {
+  return nodeId ? `${LAST_BROWSE_DIR_KEY}:${nodeId}` : LAST_BROWSE_DIR_KEY;
+}
+
+function getSavedBrowseDir(nodeId?: string, allowLegacyFallback = false): string {
   try {
-    return localStorage.getItem(LAST_BROWSE_DIR_KEY) ?? "";
+    const scoped = localStorage.getItem(getBrowseDirStorageKey(nodeId));
+    if (scoped) return scoped;
+    if (allowLegacyFallback) {
+      return localStorage.getItem(LAST_BROWSE_DIR_KEY) ?? "";
+    }
+    return "";
   } catch {
     return "";
   }
 }
 
-function saveBrowseDir(dir: string): void {
+function saveBrowseDir(dir: string, nodeId?: string): void {
   try {
     if (dir.trim()) {
-      localStorage.setItem(LAST_BROWSE_DIR_KEY, dir.trim());
+      localStorage.setItem(getBrowseDirStorageKey(nodeId), dir.trim());
     }
   } catch {
     // Ignore storage errors
@@ -62,52 +72,93 @@ type AddMode = "local" | "clone" | "create";
 export function AddRepoDialog({
   open,
   onOpenChange,
+  defaultNodeId,
   onAdded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onAdded?: (repo: RepoWithLocations, message: string) => void;
+  defaultNodeId?: string | null;
+  onAdded?: (repo: RepoWithLocations, message: string, nodeId?: string) => void;
 }) {
   const nodes = useVaelStore((s) => s.nodes);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
 
   const onlineNodes = useMemo(() => nodes.filter((n) => n.status === "online"), [nodes]);
+  const defaultOnlineNodeId = useMemo(() => resolveDefaultOnlineNodeId(nodes), [nodes]);
   const [targetNodeId, setTargetNodeId] = useState<string | undefined>(undefined);
+  const [offlineFallbackNotice, setOfflineFallbackNotice] = useState<string | null>(null);
   const [mode, setMode] = useState<AddMode>("local");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const prevOpenRef = useRef(false);
 
   // Local folder tab state
-  const [initialBrowseDir, setInitialBrowseDir] = useState<string>(() => getSavedBrowseDir());
+  const [initialBrowseDir, setInitialBrowseDir] = useState<string>("");
   const [currentDir, setCurrentDir] = useState<BrowseDirectoryResult | null>(null);
 
   // Clone tab state
   const [cloneUrl, setCloneUrl] = useState("");
-  const [cloneParentDir, setCloneParentDir] = useState<string>(() => getSavedBrowseDir());
+  const [cloneParentDir, setCloneParentDir] = useState<string>("");
   const [cloneFolderName, setCloneFolderName] = useState("");
   const [cloneFolderEdited, setCloneFolderEdited] = useState(false);
   const [showCloneBrowser, setShowCloneBrowser] = useState(false);
 
   // Create new tab state
   const [createName, setCreateName] = useState("");
-  const [createParentDir, setCreateParentDir] = useState<string>(() => getSavedBrowseDir());
+  const [createParentDir, setCreateParentDir] = useState<string>("");
   const [showCreateBrowser, setShowCreateBrowser] = useState(false);
 
+  // Initialize dialog state only on open transition so live node heartbeats never wipe user input
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
+
     setError(null);
-    const saved = getSavedBrowseDir();
-    setInitialBrowseDir(saved);
-    if (saved) {
-      setCloneParentDir((prev) => prev || saved);
-      setCreateParentDir((prev) => prev || saved);
-    }
-    if (onlineNodes.length > 0) {
-      setTargetNodeId((prev) =>
-        prev && onlineNodes.some((n) => n.id === prev) ? prev : onlineNodes[0]?.id,
+    const requestedNode = defaultNodeId ? nodes.find((n) => n.id === defaultNodeId) : undefined;
+    const preferredOnline =
+      requestedNode && requestedNode.status === "online"
+        ? requestedNode.id
+        : (defaultOnlineNodeId ?? onlineNodes[0]?.id);
+    const fallbackNode = preferredOnline ? nodes.find((n) => n.id === preferredOnline) : undefined;
+    if (requestedNode && requestedNode.status !== "online") {
+      setOfflineFallbackNotice(
+        fallbackNode
+          ? `${requestedNode.name} is ${requestedNode.status}. Adding to ${fallbackNode.name} instead.`
+          : `${requestedNode.name} is ${requestedNode.status}. Reconnect a machine to add repositories.`,
       );
+    } else {
+      setOfflineFallbackNotice(null);
     }
-  }, [open, onlineNodes]);
+    setTargetNodeId(preferredOnline);
+    const saved = getSavedBrowseDir(preferredOnline, preferredOnline === defaultOnlineNodeId);
+    setInitialBrowseDir(saved);
+    setCurrentDir(null);
+    setCloneParentDir(saved);
+    setCreateParentDir(saved);
+  }, [open, defaultNodeId, defaultOnlineNodeId, nodes, onlineNodes]);
+
+  // Recover cleanly if the currently chosen machine goes offline while the dialog stays open
+  useEffect(() => {
+    if (!open || !targetNodeId) return;
+    if (onlineNodes.some((n) => n.id === targetNodeId)) return;
+    const nextOnline = defaultOnlineNodeId ?? onlineNodes[0]?.id;
+    if (nextOnline && nextOnline !== targetNodeId) {
+      const prevNode = nodes.find((n) => n.id === targetNodeId);
+      const nextNode = nodes.find((n) => n.id === nextOnline);
+      if (prevNode && nextNode) {
+        setOfflineFallbackNotice(
+          `${prevNode.name} went offline. Switched target to ${nextNode.name}.`,
+        );
+      }
+      const saved = getSavedBrowseDir(nextOnline, nextOnline === defaultOnlineNodeId);
+      setTargetNodeId(nextOnline);
+      setInitialBrowseDir(saved);
+      setCurrentDir(null);
+      setCloneParentDir(saved);
+      setCreateParentDir(saved);
+    }
+  }, [open, targetNodeId, defaultOnlineNodeId, nodes, onlineNodes]);
 
   // Seed default parent dir from node's home directory when no saved dir exists
   useEffect(() => {
@@ -143,8 +194,8 @@ export function AddRepoDialog({
       });
       await refreshRepos();
       const parentOfAdded = currentDir?.parentPath ?? currentDir?.currentPath ?? "";
-      if (parentOfAdded) saveBrowseDir(parentOfAdded);
-      onAdded?.(repo, `Added repository ${repo.slug} (${repo.defaultBranch}).`);
+      if (parentOfAdded) saveBrowseDir(parentOfAdded, targetNodeId);
+      onAdded?.(repo, `Added repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -165,13 +216,13 @@ export function AddRepoDialog({
         folderName: effectiveCloneFolder || undefined,
         nodeId: targetNodeId,
       });
-      saveBrowseDir(cloneParentDir.trim());
+      saveBrowseDir(cloneParentDir.trim(), targetNodeId);
       await refreshRepos();
       setCloneUrl("");
       setCloneFolderName("");
       setCloneFolderEdited(false);
       setShowCloneBrowser(false);
-      onAdded?.(repo, `Cloned and added ${repo.slug} (${repo.defaultBranch}).`);
+      onAdded?.(repo, `Cloned and added ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -191,11 +242,11 @@ export function AddRepoDialog({
         name: createName.trim(),
         nodeId: targetNodeId,
       });
-      saveBrowseDir(createParentDir.trim());
+      saveBrowseDir(createParentDir.trim(), targetNodeId);
       await refreshRepos();
       setCreateName("");
       setShowCreateBrowser(false);
-      onAdded?.(repo, `Created Git repository ${repo.slug} (${repo.defaultBranch}).`);
+      onAdded?.(repo, `Created Git repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -228,7 +279,7 @@ export function AddRepoDialog({
             </Dialog.Close>
           </div>
 
-          {onlineNodes.length > 1 && (
+          {nodes.length > 1 && (
             <label className={ui.field}>
               <span className={ui.fieldLabel}>
                 <Server size={11} style={{ marginRight: 4, verticalAlign: "middle" }} />
@@ -238,19 +289,29 @@ export function AddRepoDialog({
                 className={ui.select}
                 value={targetNodeId ?? ""}
                 onChange={(e) => {
-                  setTargetNodeId(e.target.value || undefined);
+                  const nextId = e.target.value || undefined;
+                  const saved = getSavedBrowseDir(nextId, nextId === defaultOnlineNodeId);
+                  setTargetNodeId(nextId);
+                  setOfflineFallbackNotice(null);
+                  setInitialBrowseDir(saved);
                   setCurrentDir(null);
-                  setCloneParentDir("");
-                  setCreateParentDir("");
+                  setCloneParentDir(saved);
+                  setCreateParentDir(saved);
                 }}
               >
-                {onlineNodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name} ({n.os}/{n.arch})
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id} disabled={n.status !== "online"}>
+                    {n.name} ({n.os}/{n.arch}){n.status !== "online" ? ` — ${n.status}` : ""}
                   </option>
                 ))}
               </select>
             </label>
+          )}
+
+          {offlineFallbackNotice && (
+            <div className={styles.noteText} style={{ marginTop: -4 }}>
+              {offlineFallbackNotice}
+            </div>
           )}
 
           {error && (
@@ -291,13 +352,14 @@ export function AddRepoDialog({
 
             <Tabs.Panel value="local" className={ui.tabPanel}>
               <FolderBrowser
+                key={targetNodeId ?? "default"}
                 nodeId={targetNodeId}
                 initialPath={initialBrowseDir || undefined}
                 quickSelectLabel="Add"
                 quickSelectGitOnly={true}
                 onDirectoryLoaded={(res) => {
                   setCurrentDir(res);
-                  saveBrowseDir(res.currentPath);
+                  saveBrowseDir(res.currentPath, targetNodeId);
                 }}
                 onQuickSelect={(entryPath) => void addLocalPath(entryPath)}
               />
@@ -390,6 +452,7 @@ export function AddRepoDialog({
 
                 {showCloneBrowser && (
                   <FolderBrowser
+                    key={`clone:${targetNodeId ?? "default"}`}
                     nodeId={targetNodeId}
                     initialPath={cloneParentDir || undefined}
                     compact={true}
@@ -472,6 +535,7 @@ export function AddRepoDialog({
 
                 {showCreateBrowser && (
                   <FolderBrowser
+                    key={`create:${targetNodeId ?? "default"}`}
                     nodeId={targetNodeId}
                     initialPath={createParentDir || undefined}
                     compact={true}

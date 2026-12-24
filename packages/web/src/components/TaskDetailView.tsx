@@ -13,11 +13,11 @@ import {
   modelFamilyLabel,
   type PendingPermissionRequest,
   parseCounselWeighing,
+  type ReopenTaskSkippedMount,
   type ReviewRecord,
   type ReviewVerdict,
   type RunRecord,
   type RunRewindPreview,
-  type RunToolCallRecord,
   type RunTranscript,
   type RunTranscriptBlock,
   type RunTriggerKind,
@@ -30,17 +30,16 @@ import {
 } from "@vael/shared";
 import {
   AlertCircle,
+  Archive,
+  ArchiveX,
   ArrowDown,
   ArrowRightLeft,
-  Brain,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Copy,
-  FileCode2,
   FileDiff,
   FolderGit2,
   FolderOpen,
@@ -52,7 +51,6 @@ import {
   MoreHorizontal,
   PanelLeft,
   PanelRight,
-  PanelRightOpen,
   Pencil,
   Plus,
   RefreshCw,
@@ -60,21 +58,23 @@ import {
   Scale,
   Search,
   Shield,
-  Skull,
   Terminal,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { ApiError, vaelApi } from "../api/client.js";
+import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
+import { deriveRunLiveState, fileBasename } from "../lib/live-activity.js";
 import {
+  classifyRepoForMachine,
   getMachineBeaconState,
   getMachineTopologyLabel,
   getTaskPrimaryNodeId,
+  groupReposForMachine,
   nodeHasCapability,
 } from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
@@ -83,12 +83,18 @@ import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
 import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
 import {
+  chainContainsRunId,
+  type GroupedRunChain,
+  groupRunsIntoTimelineTree,
+} from "../lib/timeline-grouping.js";
+import {
   type InspectorPreviewPayload,
   type InspectorToolId,
   useVaelStore,
 } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import layout from "../styles/layout.module.css";
+import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
@@ -102,6 +108,7 @@ import {
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
 import { DecisionCard } from "./DecisionCard.js";
+import { LiveElapsedClock, LiveFrontierPill, LiveWorkSpine } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
 import { PromptRichText } from "./PromptRichText.js";
@@ -229,199 +236,6 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
         )}
       </div>
     </div>
-  );
-}
-
-const EXPLICIT_TOOL_PATH_KEYS = [
-  "path",
-  "file_path",
-  "filePath",
-  "Path",
-  "TargetFile",
-  "target_file",
-  "AbsolutePath",
-  "absolute_path",
-] as const;
-
-function extractToolFilePath(input: unknown): string | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const rec = input as Record<string, unknown>;
-  for (const key of EXPLICIT_TOOL_PATH_KEYS) {
-    const val = rec[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return null;
-}
-
-function fileBasename(rawPath: string): string {
-  const clean = rawPath.replace(/[\\/]+$/, "");
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? clean;
-}
-
-function ToolCallItem({
-  tool,
-  onOpenFile,
-  onOpenToolOutput,
-}: {
-  tool: RunToolCallRecord;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenToolOutput?: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-}) {
-  const inputText = formatToolPayload(tool.input);
-  const outputText = formatToolPayload(tool.output);
-  const hasDetails = Boolean(inputText || outputText);
-  const toolFilePath = extractToolFilePath(tool.input);
-
-  const fileChip =
-    toolFilePath && onOpenFile ? (
-      <button
-        type="button"
-        className={ui.monoChip}
-        style={{
-          cursor: "pointer",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 4,
-          fontSize: 11,
-          padding: "1px 6px",
-        }}
-        title={`Open ${toolFilePath} in side panel`}
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onOpenFile({ path: toolFilePath });
-        }}
-      >
-        <FileCode2 size={10} />
-        {fileBasename(toolFilePath)}
-      </button>
-    ) : null;
-
-  if (!hasDetails) {
-    return (
-      <div className={styles.toolRow}>
-        <span className={ui.row} style={{ gap: 6 }}>
-          <span className="mono">{tool.name}</span>
-          {fileChip}
-        </span>
-        <span
-          className={ui.badge}
-          data-tone={
-            tool.status === "completed" ? "review" : tool.status === "failed" ? "failed" : "active"
-          }
-        >
-          {tool.status}
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <details style={{ borderTop: "1px solid var(--border-hairline)", padding: "4px 0" }}>
-      <summary
-        style={{
-          cursor: "pointer",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          fontSize: 12,
-          listStyle: "none",
-        }}
-      >
-        <span className={ui.row} style={{ gap: 6, minWidth: 0 }}>
-          <span className="mono" style={{ color: "var(--text-primary)" }}>
-            {tool.name}
-          </span>
-          {fileChip}
-        </span>
-        <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-          {onOpenToolOutput && (
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "2px 5px", fontSize: 11 }}
-              title="Inspect tool output in side panel"
-              aria-label="Inspect tool output in side panel"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onOpenToolOutput({
-                  toolName: tool.name,
-                  status: tool.status,
-                  inputText,
-                  outputText,
-                });
-              }}
-            >
-              <PanelRightOpen size={11} />
-            </button>
-          )}
-          <span
-            className={ui.badge}
-            data-tone={
-              tool.status === "completed"
-                ? "review"
-                : tool.status === "failed"
-                  ? "failed"
-                  : "active"
-            }
-          >
-            {tool.status}
-          </span>
-        </span>
-      </summary>
-      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-        {inputText && (
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: "7px 9px",
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-canvas)",
-              border: "1px solid var(--border-hairline)",
-              fontSize: 11,
-              color: "var(--text-secondary)",
-              maxHeight: 160,
-              overflow: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {inputText}
-          </pre>
-        )}
-        {outputText && (
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: "7px 9px",
-              borderRadius: "var(--radius-sm)",
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-hairline)",
-              fontSize: 11,
-              color: "var(--text-muted)",
-              maxHeight: 160,
-              overflow: "auto",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {outputText}
-          </pre>
-        )}
-      </div>
-    </details>
   );
 }
 
@@ -793,6 +607,8 @@ function ReviewTurn({
     <MarkdownView
       content={review.findings}
       className={styles.traceMarkdown}
+      taskId={run.taskId}
+      baseDir={run.cwdScope}
       onOpenFile={onOpenFile}
       knownFileRefs={knownFileRefs}
       mountedSlugs={mountedSlugs}
@@ -829,10 +645,14 @@ function ReviewTurn({
               {tokenLabel}
             </span>
           )}
-          {durationLabel && (
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {durationLabel}
-            </span>
+          {isStreaming ? (
+            <LiveElapsedClock startedAt={run.startedAt} createdAt={run.createdAt} active />
+          ) : (
+            durationLabel && (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {durationLabel}
+              </span>
+            )
           )}
           <span
             className={ui.badge}
@@ -1027,168 +847,19 @@ function RunErrorCard({
   );
 }
 
-function groupRetryChains(runs: RunRecord[]): Array<[RunRecord, ...RunRecord[]]> {
-  const byId = new Map<string, RunRecord>();
-  for (const r of runs) byId.set(r.id, r);
-
-  const rootOf = (r: RunRecord): string => {
-    let curr = r;
-    const seen = new Set<string>([curr.id]);
-    while (curr.retriedFromRunId && byId.has(curr.retriedFromRunId)) {
-      const parent = byId.get(curr.retriedFromRunId);
-      if (!parent || seen.has(parent.id)) break;
-      seen.add(parent.id);
-      curr = parent;
-    }
-    return curr.id;
-  };
-
-  const groups = new Map<string, [RunRecord, ...RunRecord[]]>();
-  for (const r of runs) {
-    const key = rootOf(r);
-    const existing = groups.get(key);
-    if (existing) {
-      existing.push(r);
-    } else {
-      groups.set(key, [r]);
-    }
-  }
-  return Array.from(groups.values());
-}
-
-type TimelineDisplaySegment =
-  | { kind: "text"; key: string; text: string }
-  | {
-      kind: "activity";
-      key: string;
-      items: Array<
-        { kind: "thought"; key: string; text: string } | { kind: "tool"; tool: RunToolCallRecord }
-      >;
-    };
-
-function extractThoughtHeadline(text: string): string {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => stripMarkdownToPlainText(line).trim())
-    .filter((line) => line.length > 0);
-  const candidate = lines[lines.length - 1] ?? "";
-  return candidate.length > 76 ? `${candidate.slice(0, 75)}…` : candidate;
-}
-
-function groupBlocksIntoSegments(blocks: RunTranscriptBlock[]): TimelineDisplaySegment[] {
-  const segments: TimelineDisplaySegment[] = [];
-  for (let i = 0; i < blocks.length; i += 1) {
-    const block = blocks[i];
-    if (!block) continue;
-    if (block.kind === "text") {
-      if (block.text.trim().length === 0) continue;
-      segments.push({ kind: "text", key: `txt-${i}`, text: block.text });
-      continue;
-    }
-    const prev = segments[segments.length - 1];
-    const item =
-      block.kind === "thought"
-        ? ({ kind: "thought", key: `th-${i}`, text: block.text } as const)
-        : ({ kind: "tool", tool: block.tool } as const);
-    if (prev?.kind === "activity") {
-      prev.items.push(item);
-    } else {
-      segments.push({ kind: "activity", key: `act-${i}`, items: [item] });
-    }
-  }
-  return segments;
-}
-
-function ActivityCluster({
-  items,
-  nested = false,
-  onOpenFile,
-  onOpenToolOutput,
-  knownFileRefs,
-  mountedSlugs,
-}: {
-  items: Extract<TimelineDisplaySegment, { kind: "activity" }>["items"];
-  nested?: boolean;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenToolOutput?: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-  knownFileRefs?: ReadonlySet<string>;
-  mountedSlugs?: readonly string[];
-}) {
-  let toolCount = 0;
-  let runningToolName: string | null = null;
-  let latestThoughtHeadline = "";
-
-  for (const item of items) {
-    if (item.kind === "tool") {
-      toolCount += 1;
-      if (item.tool.status === "running") {
-        runningToolName = item.tool.name;
-      }
-    } else {
-      const headline = extractThoughtHeadline(item.text);
-      if (headline) latestThoughtHeadline = headline;
-    }
-  }
-
-  const primaryLabel =
-    toolCount > 0 ? `${toolCount} tool call${toolCount > 1 ? "s" : ""}` : "Reasoning";
-  const previewText = runningToolName ?? latestThoughtHeadline;
-
-  return (
-    <details
-      className={styles.activityDetails}
-      data-nested={nested ? "true" : "false"}
-      data-active={runningToolName ? "true" : "false"}
-    >
-      <summary className={styles.activitySummary}>
-        <ChevronRight size={12} className={styles.activityChevron} />
-        {runningToolName ? (
-          <span className={styles.activityLiveDot} aria-hidden="true" />
-        ) : toolCount > 0 ? (
-          <Wrench size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
-        ) : (
-          <Brain size={12} style={{ flexShrink: 0, opacity: 0.72 }} />
-        )}
-        <span className={styles.activityCount}>{primaryLabel}</span>
-        {previewText && <span className={styles.activityPreview}>{previewText}</span>}
-      </summary>
-
-      <div className={styles.activityBody}>
-        {items.map((item) =>
-          item.kind === "thought" ? (
-            <div key={item.key} className={styles.thoughtNote}>
-              <MarkdownView
-                content={item.text}
-                className={styles.traceMarkdown}
-                onOpenFile={onOpenFile}
-                knownFileRefs={knownFileRefs}
-                mountedSlugs={mountedSlugs}
-              />
-            </div>
-          ) : (
-            <ToolCallItem
-              key={item.tool.id}
-              tool={item.tool}
-              onOpenFile={onOpenFile}
-              onOpenToolOutput={onOpenToolOutput}
-            />
-          ),
-        )}
-      </div>
-    </details>
-  );
-}
-
 function RunTranscriptTimeline({
+  run,
   blocks,
   runMountEvents,
+  delegatedChildren,
+  activeSubagentCount = 0,
+  hasPendingPermission = false,
+  hasPendingDecision = false,
+  hasDeltaContext = false,
   isStreaming,
   idlePlaceholder,
+  taskId,
+  baseDir,
   onOpenFile,
   onOpenToolOutput,
   onOpenInspectorTool,
@@ -1196,10 +867,21 @@ function RunTranscriptTimeline({
   mountedSlugs,
   skillPathByNamespacedName,
 }: {
+  run: Pick<
+    RunRecord,
+    "status" | "startedAt" | "endedAt" | "createdAt" | "waitingForRunIds" | "cwdScope"
+  >;
   blocks: RunTranscriptBlock[];
   runMountEvents: VaelEvent[];
+  delegatedChildren?: React.ReactNode;
+  activeSubagentCount?: number;
+  hasPendingPermission?: boolean;
+  hasPendingDecision?: boolean;
+  hasDeltaContext?: boolean;
   isStreaming: boolean;
   idlePlaceholder: string;
+  taskId?: string;
+  baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
     toolName: string;
@@ -1212,156 +894,36 @@ function RunTranscriptTimeline({
   mountedSlugs?: readonly string[];
   skillPathByNamespacedName: Map<string, string>;
 }) {
-  // Explicit user toggle preference; null follows lifecycle (expanded while streaming,
-  // auto-collapsed once a completed turn has a distinct final answer).
-  const [userTracePref, setUserTracePref] = useState<boolean | null>(null);
-
-  const segments = useMemo(() => groupBlocksIntoSegments(blocks), [blocks]);
-
-  const { processSegments, finalTextSegment, traceSummary, liveToolName } = useMemo(() => {
-    const last = segments[segments.length - 1] ?? null;
-    const hasTrailingText = last?.kind === "text";
-    const preceding = hasTrailingText ? segments.slice(0, -1) : segments;
-    const finalSeg = hasTrailingText ? last : null;
-
-    let updateCount = 0;
-    let toolCount = 0;
-    let thoughtCount = 0;
-    let runningTool: string | null = null;
-
-    for (const seg of preceding) {
-      if (seg.kind === "text") {
-        updateCount += 1;
-      } else {
-        for (const item of seg.items) {
-          if (item.kind === "tool") {
-            toolCount += 1;
-            if (item.tool.status === "running") {
-              runningTool = item.tool.name;
-            }
-          } else {
-            thoughtCount += 1;
-          }
-        }
-      }
-    }
-
-    const summaryParts: string[] = [];
-    if (toolCount > 0) {
-      summaryParts.push(`${toolCount} tool call${toolCount > 1 ? "s" : ""}`);
-    }
-    if (updateCount > 0) {
-      summaryParts.push(`${updateCount} update${updateCount > 1 ? "s" : ""}`);
-    }
-    if (thoughtCount > 0 && toolCount === 0) {
-      summaryParts.push(`${thoughtCount} reasoning note${thoughtCount > 1 ? "s" : ""}`);
-    }
-    if (runMountEvents.length > 0) {
-      summaryParts.push(
-        `${runMountEvents.length} repo${runMountEvents.length > 1 ? "s" : ""} mounted`,
-      );
-    }
-
-    return {
-      processSegments: preceding,
-      finalTextSegment: finalSeg,
-      traceSummary: summaryParts.join(", ") || "Process",
-      liveToolName: runningTool,
-    };
-  }, [segments, runMountEvents.length]);
-
-  if (segments.length === 0 && runMountEvents.length === 0) {
-    return isStreaming ? (
-      <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{idlePlaceholder}</span>
-    ) : null;
-  }
-
-  const hasTrace = processSegments.length > 0 || runMountEvents.length > 0;
-  const isSingleActivityOnly =
-    runMountEvents.length === 0 &&
-    processSegments.length === 1 &&
-    processSegments[0]?.kind === "activity";
-  const traceActive = isStreaming && finalTextSegment === null;
-  const traceExpanded = userTracePref ?? (isStreaming || finalTextSegment === null);
-
   return (
-    <>
-      {hasTrace &&
-        (isSingleActivityOnly && processSegments[0]?.kind === "activity" ? (
-          <ActivityCluster
-            items={processSegments[0].items}
-            onOpenFile={onOpenFile}
-            onOpenToolOutput={onOpenToolOutput}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-          />
-        ) : (
-          <div className={styles.traceContainer}>
-            <button
-              type="button"
-              className={styles.traceToggle}
-              data-expanded={traceExpanded ? "true" : "false"}
-              data-active={traceActive ? "true" : "false"}
-              aria-expanded={traceExpanded}
-              onClick={() => setUserTracePref(!traceExpanded)}
-            >
-              <ChevronRight size={12} className={styles.traceChevron} />
-              {traceActive && <span className={styles.activityLiveDot} aria-hidden="true" />}
-              <span className={styles.traceLabel}>{traceSummary}</span>
-              {traceActive && liveToolName && (
-                <span className={styles.activityPreview}>{liveToolName}</span>
-              )}
-            </button>
-
-            {traceExpanded && (
-              <div className={styles.traceRail} data-active={traceActive ? "true" : "false"}>
-                {runMountEvents.map((ev) => (
-                  <WorkspaceMountEventCard
-                    key={`mnt-${ev.seq}`}
-                    event={ev}
-                    skillPathByNamespacedName={skillPathByNamespacedName}
-                    onOpenFile={onOpenFile}
-                    onOpenInspectorTool={onOpenInspectorTool}
-                  />
-                ))}
-                {processSegments.map((seg) =>
-                  seg.kind === "text" ? (
-                    <div key={seg.key} className={styles.traceProse}>
-                      <MarkdownView
-                        content={seg.text}
-                        className={styles.traceMarkdown}
-                        onOpenFile={onOpenFile}
-                        knownFileRefs={knownFileRefs}
-                        mountedSlugs={mountedSlugs}
-                      />
-                    </div>
-                  ) : (
-                    <ActivityCluster
-                      key={seg.key}
-                      items={seg.items}
-                      nested
-                      onOpenFile={onOpenFile}
-                      onOpenToolOutput={onOpenToolOutput}
-                      knownFileRefs={knownFileRefs}
-                      mountedSlugs={mountedSlugs}
-                    />
-                  ),
-                )}
-              </div>
-            )}
-          </div>
-        ))}
-
-      {finalTextSegment && (
-        <MarkdownView
-          content={finalTextSegment.text}
-          mode={isStreaming ? "streaming" : "static"}
+    <LiveWorkSpine
+      run={run}
+      blocks={blocks}
+      runMountEvents={runMountEvents}
+      renderMountEvent={(ev) => (
+        <WorkspaceMountEventCard
+          event={ev}
+          skillPathByNamespacedName={skillPathByNamespacedName}
           onOpenFile={onOpenFile}
-          knownFileRefs={knownFileRefs}
-          mountedSlugs={mountedSlugs}
+          onOpenInspectorTool={onOpenInspectorTool}
         />
       )}
-    </>
+      delegatedChildren={
+        delegatedChildren ? <div className={styles.delegationStack}>{delegatedChildren}</div> : null
+      }
+      activeSubagentCount={activeSubagentCount}
+      hasPendingPermission={hasPendingPermission}
+      hasPendingDecision={hasPendingDecision}
+      hasDeltaContext={hasDeltaContext}
+      isStreaming={isStreaming}
+      idlePlaceholder={idlePlaceholder}
+      cwdScope={run.cwdScope}
+      taskId={taskId}
+      baseDir={baseDir}
+      onOpenFile={onOpenFile}
+      onOpenToolOutput={onOpenToolOutput}
+      knownFileRefs={knownFileRefs}
+      mountedSlugs={mountedSlugs}
+    />
   );
 }
 
@@ -1375,6 +937,7 @@ function withoutWeighingLines(blocks: RunTranscriptBlock[]): RunTranscriptBlock[
 
 const RunTurn = memo(function RunTurn({
   attempts,
+  delegatedChildren,
   review,
   handedReview,
   weighedCounsel,
@@ -1390,6 +953,7 @@ const RunTurn = memo(function RunTurn({
   eventsByRun,
   mountEventsByRunId,
   decisionsByRun,
+  pendingPermissionsByRunId,
   primaryPendingDecisionId,
   agentById,
   agentNameById,
@@ -1413,6 +977,7 @@ const RunTurn = memo(function RunTurn({
   onOpenInspectorTool,
 }: {
   attempts: [RunRecord, ...RunRecord[]];
+  delegatedChildren?: readonly GroupedRunChain[];
   review: ReviewRecord | null;
   /** The review whose findings this turn received through "Hand to Lead". */
   handedReview: ReviewRecord | null;
@@ -1431,6 +996,7 @@ const RunTurn = memo(function RunTurn({
   eventsByRun: Map<string, VaelEvent[]>;
   mountEventsByRunId: Map<string, VaelEvent[]>;
   decisionsByRun: Map<string, DecisionRecord[]>;
+  pendingPermissionsByRunId: ReadonlyMap<string, PendingPermissionRequest[]>;
   primaryPendingDecisionId: string | null;
   agentById: Map<string, AgentCatalogEntry>;
   agentNameById: Map<string, string>;
@@ -1556,7 +1122,50 @@ const RunTurn = memo(function RunTurn({
     };
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
-  const isStreaming = run.status === "running" || run.status === "starting";
+  const isStreaming =
+    run.status === "queued" || run.status === "running" || run.status === "starting";
+  const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
+  const hasPendingDecision = decisions.some((d) => d.status === "pending");
+  const activeSubagentCount = useMemo(
+    () =>
+      (delegatedChildren ?? []).filter(
+        (child) =>
+          child.run.status === "queued" ||
+          child.run.status === "starting" ||
+          child.run.status === "running" ||
+          child.run.status === "waiting_children",
+      ).length,
+    [delegatedChildren],
+  );
+  const runLiveState = useMemo(
+    () =>
+      deriveRunLiveState({
+        run,
+        blocks,
+        mountEventCount: runMountEvents.length,
+        activeSubagentCount,
+        hasPendingPermission,
+        hasPendingDecision,
+        hasDeltaContext,
+      }),
+    [
+      run,
+      blocks,
+      runMountEvents.length,
+      activeSubagentCount,
+      hasPendingPermission,
+      hasPendingDecision,
+      hasDeltaContext,
+    ],
+  );
+  const showLiveClock =
+    isStreaming ||
+    hasPendingPermission ||
+    hasPendingDecision ||
+    run.status === "waiting_decision" ||
+    run.status === "waiting_children";
+  const clockPaused =
+    hasPendingPermission || hasPendingDecision || run.status === "waiting_decision";
   const assistantTextForCopy = useMemo(
     () =>
       blocks
@@ -1605,6 +1214,51 @@ const RunTurn = memo(function RunTurn({
   const showHandoffDivider = !isDelegatedChild && brainChanged;
   const hideSyntheticUserTurn = isSyntheticSystemResumeRun(run);
 
+  const renderedDelegatedChildren =
+    delegatedChildren && delegatedChildren.length > 0
+      ? delegatedChildren.map((child) => (
+          <RunTurn
+            key={child.rootRunId}
+            attempts={child.attempts}
+            delegatedChildren={child.delegatedChildren}
+            review={null}
+            handedReview={null}
+            weighedCounsel={null}
+            canActOnReview={canActOnReview}
+            leadBusy={leadBusy}
+            onHandReview={onHandReview}
+            onDismissReview={onDismissReview}
+            onShowRun={onShowRun}
+            prevRun={null}
+            rewindRecord={null}
+            canUndoRewind={false}
+            undoingRewind={false}
+            eventsByRun={eventsByRun}
+            mountEventsByRunId={mountEventsByRunId}
+            decisionsByRun={decisionsByRun}
+            pendingPermissionsByRunId={pendingPermissionsByRunId}
+            primaryPendingDecisionId={primaryPendingDecisionId}
+            agentById={agentById}
+            agentNameById={agentNameById}
+            profileNameById={profileNameById}
+            taskPrimaryNodeId={taskPrimaryNodeId}
+            nodeNameById={nodeNameById}
+            skillPathByNamespacedName={skillPathByNamespacedName}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={mountedSlugs}
+            promptCatalog={promptCatalog}
+            canRetry={canRetry}
+            canEditFromHere={false}
+            onRetryRun={onRetryRun}
+            onEditFromHere={onEditFromHere}
+            onUndoRewind={onUndoRewind}
+            onOpenFile={onOpenFile}
+            onOpenToolOutput={onOpenToolOutput}
+            onOpenInspectorTool={onOpenInspectorTool}
+          />
+        ))
+      : null;
+
   if (run.triggerKind === "review") {
     return (
       <ReviewTurn
@@ -1624,10 +1278,16 @@ const RunTurn = memo(function RunTurn({
         mountedSlugs={mountedSlugs}
       >
         <RunTranscriptTimeline
+          run={run}
           blocks={blocks}
           runMountEvents={runMountEvents}
+          hasPendingPermission={hasPendingPermission}
+          hasPendingDecision={hasPendingDecision}
+          hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Reading the changes..."
+          idlePlaceholder="Reading the changes"
+          taskId={run.taskId}
+          baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
           onOpenToolOutput={onOpenToolOutput}
           onOpenInspectorTool={onOpenInspectorTool}
@@ -1676,6 +1336,16 @@ const RunTurn = memo(function RunTurn({
                   {ROUTING_SOURCE_TAGS[run.routingSource]}
                 </span>
               )}
+              {showLiveClock && (
+                <span className={liveSpine.subagentLivePreview}>
+                  <span
+                    className={liveSpine.subagentLiveDot}
+                    data-tone={runLiveState.tone === "blocked" ? "blocked" : "live"}
+                    aria-hidden="true"
+                  />
+                  <span>{runLiveState.frontierLabel}</span>
+                </span>
+              )}
             </div>
             <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
               {tokenLabel && (
@@ -1683,25 +1353,37 @@ const RunTurn = memo(function RunTurn({
                   {tokenLabel}
                 </span>
               )}
-              {durationLabel && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {durationLabel}
+              {showLiveClock ? (
+                <LiveElapsedClock
+                  startedAt={run.startedAt}
+                  createdAt={run.createdAt}
+                  active
+                  paused={clockPaused}
+                  showDot={false}
+                />
+              ) : (
+                durationLabel && (
+                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {durationLabel}
+                  </span>
+                )
+              )}
+              {!isStreaming && (
+                <span
+                  className={ui.badge}
+                  data-tone={
+                    run.status === "completed"
+                      ? "review"
+                      : run.status === "failed"
+                        ? "failed"
+                        : run.status === "waiting_decision" || run.status === "waiting_children"
+                          ? "decision"
+                          : "active"
+                  }
+                >
+                  {run.status.replace(/_/g, " ")}
                 </span>
               )}
-              <span
-                className={ui.badge}
-                data-tone={
-                  run.status === "completed"
-                    ? "review"
-                    : run.status === "failed"
-                      ? "failed"
-                      : run.status === "waiting_decision" || run.status === "waiting_children"
-                        ? "decision"
-                        : "active"
-                }
-              >
-                {isStreaming ? "Working" : run.status.replace(/_/g, " ")}
-              </span>
             </div>
           </summary>
 
@@ -1728,10 +1410,18 @@ const RunTurn = memo(function RunTurn({
             </div>
 
             <RunTranscriptTimeline
+              run={run}
               blocks={blocks}
               runMountEvents={runMountEvents}
+              delegatedChildren={renderedDelegatedChildren}
+              activeSubagentCount={activeSubagentCount}
+              hasPendingPermission={hasPendingPermission}
+              hasPendingDecision={hasPendingDecision}
+              hasDeltaContext={hasDeltaContext}
               isStreaming={isStreaming}
-              idlePlaceholder="Working..."
+              idlePlaceholder="Waking subagent"
+              taskId={run.taskId}
+              baseDir={run.cwdScope}
               onOpenFile={handleOpenRunFile}
               onOpenToolOutput={onOpenToolOutput}
               onOpenInspectorTool={onOpenInspectorTool}
@@ -1991,7 +1681,7 @@ const RunTurn = memo(function RunTurn({
             {crossMachineName && (
               <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
             )}
-            {run.status !== "completed" && (
+            {run.status !== "completed" && !isStreaming && (
               <span
                 className={ui.badge}
                 data-tone={
@@ -1999,14 +1689,12 @@ const RunTurn = memo(function RunTurn({
                     ? "decision"
                     : run.status === "failed"
                       ? "failed"
-                      : "active"
+                      : "closed"
                 }
               >
-                {isStreaming
-                  ? "Working"
-                  : run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                    ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                    : run.status.replace(/_/g, " ")}
+                {run.status === "waiting_children" && run.waitingForRunIds.length > 0
+                  ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
+                  : run.status.replace(/_/g, " ")}
               </span>
             )}
           </div>
@@ -2041,10 +1729,19 @@ const RunTurn = memo(function RunTurn({
                 {tokenLabel}
               </span>
             )}
-            {durationLabel && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {durationLabel}
-              </span>
+            {showLiveClock ? (
+              <LiveElapsedClock
+                startedAt={run.startedAt}
+                createdAt={run.createdAt}
+                active
+                paused={clockPaused}
+              />
+            ) : (
+              durationLabel && (
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {durationLabel}
+                </span>
+              )
             )}
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {new Date(run.createdAt).toLocaleTimeString([], {
@@ -2056,10 +1753,18 @@ const RunTurn = memo(function RunTurn({
         </div>
 
         <RunTranscriptTimeline
+          run={run}
           blocks={blocks}
           runMountEvents={runMountEvents}
+          delegatedChildren={renderedDelegatedChildren}
+          activeSubagentCount={activeSubagentCount}
+          hasPendingPermission={hasPendingPermission}
+          hasPendingDecision={hasPendingDecision}
+          hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Thinking..."
+          idlePlaceholder="Waking session"
+          taskId={run.taskId}
+          baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
           onOpenToolOutput={onOpenToolOutput}
           onOpenInspectorTool={onOpenInspectorTool}
@@ -2123,18 +1828,6 @@ const RunTurn = memo(function RunTurn({
     </div>
   );
 });
-
-interface SquadMember {
-  key: string;
-  alias: string;
-  role: string;
-  agentId: string;
-  model: string;
-  cwdScope: string;
-  nodeId: string;
-  isActive: boolean;
-  turnCount: number;
-}
 
 export function TaskDetailView({
   task,
@@ -2235,7 +1928,6 @@ export function TaskDetailView({
     }
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
-  const [selectedSquadKey, setSelectedSquadKey] = useState<string>("all");
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2254,6 +1946,11 @@ export function TaskDetailView({
   const [quickMountFetchRemote, setQuickMountFetchRemote] = useState(settings.fetchRemoteOnMount);
   const [preferredCwdScope, setPreferredCwdScope] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
+  const [reopening, setReopening] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [reopenNotice, setReopenNotice] = useState<string | null>(null);
   const [closeWarning, setCloseWarning] = useState<{ message: string; dirty: boolean } | null>(
     null,
   );
@@ -2444,10 +2141,56 @@ export function TaskDetailView({
     },
     [onOpenPreview, task.id],
   );
-  const relatedSuggestions = useMemo(
-    () => computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3),
-    [activeMountSlugs, repos, repoEdges],
+  const relatedSuggestions = useMemo(() => {
+    const suggestions = computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3);
+    if (nodes.length < 2 || !primaryNodeId) return suggestions;
+    return suggestions.filter(
+      (sug) =>
+        classifyRepoForMachine(sug.repo, primaryNodeId, nodes).availability !== "other_local_only",
+    );
+  }, [activeMountSlugs, repos, repoEdges, nodes, primaryNodeId]);
+  const normalizedQuickMountSearch = quickMountSearch.trim().toLowerCase();
+  const filteredQuickMountRepos = useMemo(
+    () =>
+      repos.filter(
+        (r) =>
+          !normalizedQuickMountSearch ||
+          r.slug.toLowerCase().includes(normalizedQuickMountSearch) ||
+          r.name.toLowerCase().includes(normalizedQuickMountSearch) ||
+          r.summary.toLowerCase().includes(normalizedQuickMountSearch),
+      ),
+    [repos, normalizedQuickMountSearch],
   );
+  const groupedQuickMountRepos = useMemo(
+    () => groupReposForMachine(filteredQuickMountRepos, primaryNodeId, nodes),
+    [filteredQuickMountRepos, primaryNodeId, nodes],
+  );
+  const matchedDialogRepo = useMemo(
+    () => repos.find((r) => r.slug === repoRef.trim() || r.id === repoRef.trim()) ?? null,
+    [repos, repoRef],
+  );
+  const matchedDialogClassification = useMemo(
+    () =>
+      matchedDialogRepo ? classifyRepoForMachine(matchedDialogRepo, primaryNodeId, nodes) : null,
+    [matchedDialogRepo, primaryNodeId, nodes],
+  );
+  const isDialogRemoteUrl = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef.trim());
+  const dialogDirectSupported = nodeHasCapability(primaryNode, "mounts.direct.v1");
+  const canUseDirectInDialog = Boolean(
+    dialogDirectSupported &&
+      !isDialogRemoteUrl &&
+      (!matchedDialogClassification || matchedDialogClassification.availability === "local"),
+  );
+  const isDialogRepoOtherLocalOnly = Boolean(
+    nodes.length >= 2 &&
+      primaryNode &&
+      matchedDialogClassification?.availability === "other_local_only",
+  );
+  useEffect(() => {
+    if (!canUseDirectInDialog && mountMode === "direct") {
+      setMountMode("worktree");
+    }
+  }, [canUseDirectInDialog, mountMode]);
   const mountEvents = useMemo(
     () =>
       events.filter(
@@ -2464,7 +2207,8 @@ export function TaskDetailView({
   const activeRun =
     task.runs.find(
       (r) =>
-        (r.status === "running" || r.status === "starting") && !isSideRunTrigger(r.triggerKind),
+        (r.status === "queued" || r.status === "running" || r.status === "starting") &&
+        !isSideRunTrigger(r.triggerKind),
     ) ?? null;
   // Mirrors the daemon's single-active rule for the Lead lane: findings wait until its turn ends.
   const leadBusy = task.runs.some(
@@ -2574,47 +2318,6 @@ export function TaskDetailView({
     return map;
   }, [profiles]);
 
-  const squadMembers = useMemo<SquadMember[]>(() => {
-    const map = new Map<string, SquadMember>();
-    for (const r of task.runs) {
-      // Advisers appear on their counsel card, not as members of the conversation.
-      if (r.triggerKind === "counsel") continue;
-      const key = `${r.alias}:${r.agentId}:${r.model}:${r.cwdScope}`;
-      const existing = map.get(key);
-      const running = r.status === "running" || r.status === "starting";
-      if (existing) {
-        existing.turnCount += 1;
-        existing.isActive = existing.isActive || running;
-      } else {
-        map.set(key, {
-          key,
-          alias: r.alias,
-          role: r.role,
-          agentId: r.agentId,
-          model: r.model,
-          cwdScope: r.cwdScope,
-          nodeId: r.nodeId,
-          isActive: running,
-          turnCount: 1,
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [task.runs]);
-
-  useEffect(() => {
-    if (selectedSquadKey !== "all" && !squadMembers.some((m) => m.key === selectedSquadKey)) {
-      setSelectedSquadKey("all");
-    }
-  }, [squadMembers, selectedSquadKey]);
-
-  const visibleRuns = useMemo(() => {
-    if (selectedSquadKey === "all") return task.runs;
-    return task.runs.filter(
-      (r) => `${r.alias}:${r.agentId}:${r.model}:${r.cwdScope}` === selectedSquadKey,
-    );
-  }, [task.runs, selectedSquadKey]);
-
   const eventsByRun = useMemo(() => {
     const map = new Map<string, VaelEvent[]>();
     for (const ev of events) {
@@ -2636,13 +2339,27 @@ export function TaskDetailView({
     return map;
   }, [task.decisions]);
 
+  const taskPermissions = useMemo(
+    () => pendingPermissions.filter((p) => p.taskId === task.id),
+    [pendingPermissions, task.id],
+  );
+  const pendingPermissionsByRunId = useMemo(() => {
+    const map = new Map<string, PendingPermissionRequest[]>();
+    for (const perm of taskPermissions) {
+      const list = map.get(perm.runId);
+      if (list) list.push(perm);
+      else map.set(perm.runId, [perm]);
+    }
+    return map;
+  }, [taskPermissions]);
+
   const loadedRunsById = useMemo(() => {
     const map = new Map<string, RunRecord>();
     for (const r of task.runs) map.set(r.id, r);
     return map;
   }, [task.runs]);
 
-  const hasMoreRuns = Boolean(task.hasMoreRuns) && selectedSquadKey === "all";
+  const hasMoreRuns = Boolean(task.hasMoreRuns);
   const remainingOlderCount = Math.max(0, (task.totalRuns ?? task.runs.length) - task.runs.length);
 
   const { scrubberItems, earlierTopLevelCount } = useMemo<{
@@ -2653,14 +2370,14 @@ export function TaskDetailView({
     for (const item of task.runIndex ?? []) {
       if (item.retriedFromRunId) supersededIds.add(item.retriedFromRunId);
     }
-    for (const r of visibleRuns) {
+    for (const r of task.runs) {
       if (r.retriedFromRunId) supersededIds.add(r.retriedFromRunId);
     }
 
-    const topLevelRuns = visibleRuns.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
+    const topLevelRuns = task.runs.filter((r) => !r.parentRunId && !supersededIds.has(r.id));
 
     let earlierCount = 0;
-    if (selectedSquadKey === "all" && task.runIndex && task.runIndex.length > 0) {
+    if (task.runIndex && task.runIndex.length > 0) {
       let unloadedTopLevel = 0;
       for (const entry of task.runIndex) {
         if (!entry.parentRunId && !supersededIds.has(entry.id) && !loadedRunsById.has(entry.id)) {
@@ -2692,7 +2409,8 @@ export function TaskDetailView({
       const hasPendingReview = turnsWithPendingReview.has(run.id);
       const hasPendingCounsel = turnsWithPendingCounsel.has(run.id);
       const isFailed = run.status === "failed" || run.status === "cancelled";
-      const isActive = run.status === "running" || run.status === "starting";
+      const isActive =
+        run.status === "queued" || run.status === "running" || run.status === "starting";
       const agentName = agentNameById.get(run.agentId) ?? run.agentId;
       const profileName = run.profileId
         ? (profileNameById.get(run.profileId) ?? run.profileId)
@@ -2738,10 +2456,9 @@ export function TaskDetailView({
 
     return { scrubberItems: items, earlierTopLevelCount: earlierCount };
   }, [
-    selectedSquadKey,
     task.runIndex,
     loadedRunsById,
-    visibleRuns,
+    task.runs,
     hasMoreRuns,
     remainingOlderCount,
     decisionsByRun,
@@ -2814,6 +2531,7 @@ export function TaskDetailView({
     setPendingRewindConfirm(null);
     setPendingUndoConfirm(null);
     setRewindError(null);
+    setPreferredCwdScope(null);
   }, [task.id]);
 
   useEffect(() => {
@@ -2923,7 +2641,9 @@ export function TaskDetailView({
     [refreshTasks],
   );
 
-  async function handleSendMessage(payload: ChatComposerSubmitPayload) {
+  async function handleSendMessage(
+    payload: ChatComposerSubmitPayload,
+  ): Promise<boolean | undefined> {
     if (editingTurn) {
       let preview = editingTurn.preview;
       if (!preview) {
@@ -2932,7 +2652,7 @@ export function TaskDetailView({
           preview = res.preview;
         } catch (err) {
           setRewindError(err instanceof Error ? err.message : String(err));
-          return;
+          return false;
         }
       }
 
@@ -2945,7 +2665,7 @@ export function TaskDetailView({
 
       if (isSimpleLatestRetry) {
         await executeRewindSubmit(editingTurn.run, payload, false);
-        return;
+        return true;
       }
 
       setPendingRewindConfirm({
@@ -2954,7 +2674,7 @@ export function TaskDetailView({
         payload,
         restoreCode: Boolean(preview.checkpointId && preview.hasCodeChanges),
       });
-      return;
+      return false;
     }
 
     isFollowingBottomRef.current = true;
@@ -2976,6 +2696,7 @@ export function TaskDetailView({
       reuseSession: true,
     });
     await refreshTasks();
+    return true;
   }
 
   async function handleCancelRun(runId: string) {
@@ -2985,14 +2706,16 @@ export function TaskDetailView({
 
   async function handleMount(e: React.FormEvent) {
     e.preventDefault();
-    if (!repoRef.trim()) return;
+    if (!repoRef.trim() || isDialogRepoOtherLocalOnly) return;
     setMountBusy(true);
     setMountDialogError(null);
     try {
+      const effectiveMode: MountMode = canUseDirectInDialog ? mountMode : "worktree";
       await vaelApi.mountRepo(task.id, {
         repoRef: repoRef.trim(),
-        mountMode,
-        baseRef: mountMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
+        nodeId: primaryNodeId ?? undefined,
+        mountMode: effectiveMode,
+        baseRef: effectiveMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
         fetchRemote: mountFetchRemote,
       });
       await refreshTasks();
@@ -3016,6 +2739,7 @@ export function TaskDetailView({
     try {
       await vaelApi.mountRepo(task.id, {
         repoRef: slug,
+        nodeId: primaryNodeId ?? undefined,
         mountMode: options?.mountMode,
         baseRef: options?.baseRef,
         fetchRemote: options?.fetchRemote,
@@ -3042,7 +2766,7 @@ export function TaskDetailView({
     const standaloneMounts: VaelEvent[] = [];
 
     for (const ev of mountEvents) {
-      const ownerRun = ev.runId ? visibleRuns.find((r) => r.id === ev.runId) : undefined;
+      const ownerRun = ev.runId ? task.runs.find((r) => r.id === ev.runId) : undefined;
       if (ownerRun) {
         const list = byRun.get(ownerRun.id) ?? [];
         list.push(ev);
@@ -3052,8 +2776,7 @@ export function TaskDetailView({
       }
     }
 
-    // Advisers are shown on the card under the answer they are about.
-    const groupedChains = groupRetryChains(visibleRuns.filter((r) => r.triggerKind !== "counsel"));
+    const groupedChains = groupRunsIntoTimelineTree(task.runs);
     const items: Array<
       | {
           kind: "run";
@@ -3061,33 +2784,32 @@ export function TaskDetailView({
           rootRunId: string;
           run: RunRecord;
           attempts: [RunRecord, ...RunRecord[]];
+          delegatedChildren: GroupedRunChain[];
           prevRun: RunRecord | null;
         }
       | { kind: "mount_event"; ts: number; event: VaelEvent }
     > = [];
-    // Delegated and review runs sit between top-level turns; a change of agent or model is only
+    // Review runs sit between top-level turns; a change of agent or model is only
     // meaningful between top-level turns, so children never count as the previous turn.
     let prevTopLevelRun: RunRecord | null = null;
     for (const chain of groupedChains) {
-      const latest = chain[chain.length - 1] ?? chain[0];
       items.push({
         kind: "run",
-        ts: chain[0].createdAt,
-        rootRunId: chain[0].id,
-        run: latest,
-        attempts: chain,
+        ts: chain.ts,
+        rootRunId: chain.rootRunId,
+        run: chain.run,
+        attempts: chain.attempts,
+        delegatedChildren: chain.delegatedChildren,
         prevRun: prevTopLevelRun,
       });
-      if (!latest.parentRunId) prevTopLevelRun = latest;
+      if (!chain.run.parentRunId) prevTopLevelRun = chain.run;
     }
-    if (selectedSquadKey === "all") {
-      for (const ev of standaloneMounts) {
-        items.push({ kind: "mount_event", ts: ev.createdAt, event: ev });
-      }
+    for (const ev of standaloneMounts) {
+      items.push({ kind: "mount_event", ts: ev.createdAt, event: ev });
     }
     items.sort((a, b) => a.ts - b.ts);
     return { timelineItems: items, mountEventsByRunId: byRun };
-  }, [visibleRuns, mountEvents, selectedSquadKey]);
+  }, [task.runs, mountEvents]);
 
   // Deterministically detect a true head-prepend render so Virtua receives shift={true}
   // ONLY on the exact commit where older turns are inserted at index 0 (never during fetch/loading).
@@ -3474,7 +3196,7 @@ export function TaskDetailView({
           ? (requested.parentRunId ?? requestedRunId)
           : requestedRunId;
       const idx = timelineItems.findIndex(
-        (it) => it.kind === "run" && it.attempts.some((a) => a.id === runId),
+        (it) => it.kind === "run" && chainContainsRunId(it, runId),
       );
       if (idx === -1) return false;
       const matched = timelineItems[idx];
@@ -3546,7 +3268,10 @@ export function TaskDetailView({
     if (taskChanged) {
       pendingJumpRunIdRef.current = null;
       setKillConfirmOpen(false);
+      setDeleteConfirmOpen(false);
+      setDeleteError(null);
       setCloseWarning(null);
+      setReopenNotice(null);
       if (!useVaelStore.getState().targetRunId) {
         enterFollowing({ twoPass: true });
       }
@@ -3609,10 +3334,13 @@ export function TaskDetailView({
   const renderAdviserActivity = useCallback(
     (run: RunRecord) => (
       <RunTranscriptTimeline
+        run={run}
         blocks={getTranscriptBlocks(run.transcript, run.summary ?? undefined)}
         runMountEvents={EMPTY_EVENTS}
         isStreaming={false}
         idlePlaceholder=""
+        taskId={run.taskId}
+        baseDir={run.cwdScope}
         onOpenFile={handleOpenFilePreview}
         onOpenToolOutput={handleOpenToolOutputPreview}
         onOpenInspectorTool={onOpenInspectorTool}
@@ -3671,6 +3399,7 @@ export function TaskDetailView({
         >
           <RunTurn
             attempts={item.attempts}
+            delegatedChildren={item.delegatedChildren}
             review={reviewsByRunId.get(run.id) ?? null}
             handedReview={reviewsByHandedRunId.get(run.id) ?? null}
             weighedCounsel={counselByWeighedRunId.get(run.id) ?? null}
@@ -3688,6 +3417,7 @@ export function TaskDetailView({
             eventsByRun={eventsByRun}
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
+            pendingPermissionsByRunId={pendingPermissionsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -3779,6 +3509,7 @@ export function TaskDetailView({
       eventsByRun,
       mountEventsByRunId,
       decisionsByRun,
+      pendingPermissionsByRunId,
       primaryPendingDecisionId,
       agentById,
       agentNameById,
@@ -3798,13 +3529,35 @@ export function TaskDetailView({
     ],
   );
 
+  const hasActiveWorktreeMount = activeMounts.some((m) => m.mountMode !== "direct");
+  const hasActiveDirectMount = activeMounts.some((m) => m.mountMode === "direct");
+  const hadWorktreeMount = task.mounts.some((m) => m.mountMode !== "direct");
+  const hadDirectMount = task.mounts.some((m) => m.mountMode === "direct");
+
+  const archiveButtonTooltip = hasActiveWorktreeMount
+    ? "Archive task and clean up temporary worktrees (branches preserved)"
+    : hasActiveDirectMount
+      ? "Archive task and release local repository lock (local files untouched)"
+      : "Archive task and release workspace resources";
+
+  const closedBannerText =
+    task.status === "killed"
+      ? "Task discarded. Temporary worktrees and task branches were removed."
+      : hadWorktreeMount
+        ? "Task archived. Temporary worktrees were cleaned up; task branches were preserved."
+        : hadDirectMount
+          ? "Task archived. Local repository lock and workspace resources were released."
+          : "Task archived. Workspace resources were released.";
+
   async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
     setKillConfirmOpen(false);
     setClosing(true);
     setCloseWarning(null);
+    setReopenNotice(null);
     try {
       await vaelApi.closeTask(task.id, mode, mode === "killed", force);
+      deleteComposerDraft(task.id);
       openNewTaskDraft();
       onTaskClosed?.();
       await refreshTasks();
@@ -3818,9 +3571,96 @@ export function TaskDetailView({
     }
   }
 
-  const taskPermissions = pendingPermissions.filter((p) => p.taskId === task.id);
+  async function handleReopen() {
+    if (reopening) return;
+    setMenuOpen(false);
+    setReopening(true);
+    setCloseWarning(null);
+    setReopenNotice(null);
+    try {
+      const res = await vaelApi.reopenTask(task.id);
+      await refreshTasks();
+      const notes: string[] = [];
+      for (const m of res.restoredMounts) {
+        if (m.fallbackReason === "local_mount_in_use") {
+          notes.push(`${m.mountSlug} switched to a worktree (local checkout in use)`);
+        }
+      }
+      for (const s of res.skippedMounts as ReopenTaskSkippedMount[]) {
+        if (s.reason === "branch_discarded") {
+          notes.push(`${s.mountSlug} was not remounted (branch was discarded)`);
+        } else if (s.reason === "branch_missing") {
+          notes.push(`${s.mountSlug} was not remounted (branch no longer exists)`);
+        } else if (s.reason === "node_offline") {
+          notes.push(`${s.mountSlug} skipped (machine offline)`);
+        } else if (s.reason === "repo_removed") {
+          notes.push(`${s.mountSlug} skipped (repository removed)`);
+        } else {
+          notes.push(`${s.mountSlug} skipped (${s.message})`);
+        }
+      }
+      if (notes.length > 0) {
+        setReopenNotice(`Task reopened: ${notes.join("; ")}.`);
+      }
+    } catch (err) {
+      setCloseWarning({
+        message: err instanceof Error ? err.message : String(err),
+        dirty: false,
+      });
+    } finally {
+      setReopening(false);
+    }
+  }
 
-  const renderedRunIds = new Set(visibleRuns.map((r) => r.id));
+  async function handleDeleteTask() {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await vaelApi.deleteTask(task.id, { deleteBranches: true, force: true });
+      deleteComposerDraft(task.id);
+      setDeleteConfirmOpen(false);
+      openNewTaskDraft();
+      onTaskClosed?.();
+      await refreshTasks();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  const activeRunFrontier = useMemo(() => {
+    if (!activeRun) return null;
+    const activeEvents = eventsByRun.get(activeRun.id) ?? EMPTY_EVENTS;
+    const transcript =
+      activeRun.transcript ??
+      liveTranscripts[activeRun.id] ??
+      buildTranscriptFromEvents(activeEvents, activeRun.summary ?? undefined);
+    const activeBlocks = getTranscriptBlocks(transcript, activeRun.summary ?? undefined);
+    const startedEvent = activeEvents.find((ev) => ev.type === "run.started");
+    const hasPendingPermission = (pendingPermissionsByRunId.get(activeRun.id)?.length ?? 0) > 0;
+    const hasPendingDecision = (decisionsByRun.get(activeRun.id) ?? EMPTY_DECISIONS).some(
+      (d) => d.status === "pending",
+    );
+    return deriveRunLiveState({
+      run: activeRun,
+      blocks: activeBlocks,
+      mountEventCount: (mountEventsByRunId.get(activeRun.id) ?? EMPTY_EVENTS).length,
+      hasPendingPermission,
+      hasPendingDecision,
+      hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
+    });
+  }, [
+    activeRun,
+    eventsByRun,
+    liveTranscripts,
+    pendingPermissionsByRunId,
+    decisionsByRun,
+    mountEventsByRunId,
+  ]);
+
+  const renderedRunIds = new Set(task.runs.map((r) => r.id));
   const knownRunIds = new Set([
     ...task.runs.map((r) => r.id),
     ...(task.runIndex ?? []).map((r) => r.id),
@@ -3996,65 +3836,90 @@ export function TaskDetailView({
           </div>
 
           <div className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-            {!isClosed && (
+            {!isClosed ? (
               <>
                 <div className={styles.headerLifecycleGroup}>
                   <button
                     type="button"
                     className={`${ui.btn} ${styles.headerApproveBtn}`}
-                    title="Approve task and clean up worktrees"
-                    aria-label="Approve and clean up"
+                    title={archiveButtonTooltip}
+                    aria-label="Archive task"
                     disabled={closing}
                     onClick={() => void handleClose("completed")}
                   >
-                    <CheckCircle2 size={14} color="var(--status-review)" />
-                    <span className={styles.headerBtnLabel}>Approve</span>
+                    <Archive size={14} color="var(--status-review)" />
+                    <span className={styles.headerBtnLabel}>
+                      {closing ? "Archiving..." : "Archive"}
+                    </span>
                   </button>
 
-                  <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
-                    <Popover.Trigger
-                      className={`${ui.btn} ${styles.headerKillBtn}`}
-                      title="Kill task and discard worktrees"
-                      aria-label="Kill and discard"
-                      disabled={closing}
-                    >
-                      <Skull size={14} />
-                      <span className={styles.headerBtnLabel}>Kill</span>
-                    </Popover.Trigger>
-                    <Popover.Portal>
-                      <Popover.Positioner sideOffset={6} align="end">
-                        <Popover.Popup
-                          className={styles.killConfirmPopup}
-                          initialFocus={skipTouchInitialFocus}
-                        >
-                          <div className={styles.killConfirmTitle}>Kill &amp; discard task?</div>
-                          <div className={styles.killConfirmDesc}>
-                            Stops active runs and removes temporary worktrees and task branches.
-                          </div>
-                          <div className={styles.killConfirmActions}>
-                            <button
-                              type="button"
-                              className={`${ui.btn} ${ui.btnGhost}`}
-                              onClick={() => setKillConfirmOpen(false)}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              className={`${ui.btn} ${ui.btnDanger}`}
-                              disabled={closing}
-                              onClick={() => void handleClose("killed")}
-                            >
-                              <Skull size={13} />
-                              <span>{closing ? "Killing..." : "Kill & discard"}</span>
-                            </button>
-                          </div>
-                        </Popover.Popup>
-                      </Popover.Positioner>
-                    </Popover.Portal>
-                  </Popover.Root>
+                  {hasActiveWorktreeMount && (
+                    <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
+                      <Popover.Trigger
+                        className={`${ui.btn} ${styles.headerKillBtn}`}
+                        title="Discard temporary worktrees and task branches"
+                        aria-label="Discard worktrees"
+                        disabled={closing}
+                      >
+                        <ArchiveX size={14} />
+                        <span className={styles.headerBtnLabel}>Discard</span>
+                      </Popover.Trigger>
+                      <Popover.Portal>
+                        <Popover.Positioner sideOffset={6} align="end">
+                          <Popover.Popup
+                            className={styles.killConfirmPopup}
+                            initialFocus={skipTouchInitialFocus}
+                          >
+                            <div className={styles.killConfirmTitle}>
+                              Discard worktrees &amp; archive?
+                            </div>
+                            <div className={styles.killConfirmDesc}>
+                              {hasActiveDirectMount
+                                ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
+                                : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."}
+                            </div>
+                            <div className={styles.killConfirmActions}>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnGhost}`}
+                                onClick={() => setKillConfirmOpen(false)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnDanger}`}
+                                disabled={closing}
+                                onClick={() => void handleClose("killed")}
+                              >
+                                <ArchiveX size={13} />
+                                <span>{closing ? "Discarding..." : "Discard & archive"}</span>
+                              </button>
+                            </div>
+                          </Popover.Popup>
+                        </Popover.Positioner>
+                      </Popover.Portal>
+                    </Popover.Root>
+                  )}
                 </div>
 
+                <span className={styles.headerDivider} aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${styles.headerApproveBtn}`}
+                  title="Reopen task and restore workspace"
+                  aria-label="Reopen task"
+                  disabled={reopening}
+                  onClick={() => void handleReopen()}
+                >
+                  <RotateCcw size={13} color="var(--status-review)" />
+                  <span className={styles.headerBtnLabel}>
+                    {reopening ? "Reopening..." : "Reopen"}
+                  </span>
+                </button>
                 <span className={styles.headerDivider} aria-hidden="true" />
               </>
             )}
@@ -4105,34 +3970,34 @@ export function TaskDetailView({
               )}
             </button>
 
-            {!isClosed && (
-              <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-                <Popover.Trigger
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  style={{ padding: "6px 7px" }}
-                  aria-label="More task actions"
-                >
-                  <MoreHorizontal size={15} />
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner sideOffset={6} align="end">
-                    <Popover.Popup
-                      className={prim.menuPopup}
-                      style={{ minWidth: 184 }}
-                      initialFocus={skipTouchInitialFocus}
+            <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
+              <Popover.Trigger
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{ padding: "6px 7px" }}
+                aria-label="More task actions"
+              >
+                <MoreHorizontal size={15} />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner sideOffset={6} align="end">
+                  <Popover.Popup
+                    className={prim.menuPopup}
+                    style={{ minWidth: 184 }}
+                    initialFocus={skipTouchInitialFocus}
+                  >
+                    <button
+                      type="button"
+                      className={prim.menuItem}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setEditingTitle(true);
+                      }}
                     >
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setEditingTitle(true);
-                        }}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <Pencil size={13} /> Rename task
-                        </span>
-                      </button>
+                      <span className={ui.row} style={{ gap: 8 }}>
+                        <Pencil size={13} /> Rename task
+                      </span>
+                    </button>
+                    {!isClosed ? (
                       <button
                         type="button"
                         className={prim.menuItem}
@@ -4145,11 +4010,43 @@ export function TaskDetailView({
                           <Plus size={13} /> Mount repository
                         </span>
                       </button>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
-            )}
+                    ) : (
+                      <button
+                        type="button"
+                        className={prim.menuItem}
+                        disabled={reopening}
+                        onClick={() => void handleReopen()}
+                      >
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <RotateCcw size={13} /> {reopening ? "Reopening..." : "Reopen task"}
+                        </span>
+                      </button>
+                    )}
+                    <div
+                      style={{
+                        height: 1,
+                        background: "var(--border-hairline)",
+                        margin: "4px 6px",
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={prim.menuItem}
+                      style={{ color: "var(--status-failed)" }}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setDeleteError(null);
+                        setDeleteConfirmOpen(true);
+                      }}
+                    >
+                      <span className={ui.row} style={{ gap: 8 }}>
+                        <Trash2 size={13} /> Delete task
+                      </span>
+                    </button>
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
           </div>
         </div>
 
@@ -4322,18 +4219,199 @@ export function TaskDetailView({
                             )}
                           </div>
                           <div className={ws.repoPickerScroll}>
-                            {repos
-                              .filter(
-                                (r) =>
-                                  !quickMountSearch.trim() ||
-                                  r.slug
-                                    .toLowerCase()
-                                    .includes(quickMountSearch.trim().toLowerCase()) ||
-                                  r.summary
-                                    .toLowerCase()
-                                    .includes(quickMountSearch.trim().toLowerCase()),
-                              )
-                              .map((r) => {
+                            {filteredQuickMountRepos.length === 0 ? (
+                              <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+                            ) : nodes.length >= 2 && primaryNode ? (
+                              <>
+                                {groupedQuickMountRepos.local.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>On {primaryNode.name}</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.local.length}
+                                      </span>
+                                    </div>
+                                    {groupedQuickMountRepos.local.map((r) => {
+                                      const isMounted = activeMountSlugs.includes(r.slug);
+                                      return (
+                                        <div key={r.id} className={ws.repoPickerRowWrap}>
+                                          <button
+                                            type="button"
+                                            className={ws.repoPickerItem}
+                                            style={{ flex: 1, minWidth: 0 }}
+                                            data-selected={isMounted ? "true" : "false"}
+                                            disabled={isMounted || Boolean(mountingSlug)}
+                                            onClick={() => {
+                                              setQuickMountOpen(false);
+                                              void handleQuickMountRepo(r.slug);
+                                            }}
+                                          >
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="local"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            {isMounted ? (
+                                              <Check size={12} color="var(--status-review)" />
+                                            ) : (
+                                              <Plus size={12} color="var(--text-muted)" />
+                                            )}
+                                          </button>
+                                          {!isMounted && (
+                                            <button
+                                              type="button"
+                                              className={ws.repoPickerBranchBtn}
+                                              disabled={Boolean(mountingSlug)}
+                                              title={`Choose base branch for ${r.slug}`}
+                                              aria-label={`Choose base branch for ${r.slug}`}
+                                              onClick={() =>
+                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                              }
+                                            >
+                                              <GitBranch size={12} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </>
+                                )}
+
+                                {groupedQuickMountRepos.remoteClone.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>Remote clone on {primaryNode.name}</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.remoteClone.length}
+                                      </span>
+                                    </div>
+                                    {groupedQuickMountRepos.remoteClone.map((r) => {
+                                      const isMounted = activeMountSlugs.includes(r.slug);
+                                      return (
+                                        <div key={r.id} className={ws.repoPickerRowWrap}>
+                                          <button
+                                            type="button"
+                                            className={ws.repoPickerItem}
+                                            style={{ flex: 1, minWidth: 0 }}
+                                            data-selected={isMounted ? "true" : "false"}
+                                            disabled={isMounted || Boolean(mountingSlug)}
+                                            onClick={() => {
+                                              setQuickMountOpen(false);
+                                              void handleQuickMountRepo(r.slug);
+                                            }}
+                                          >
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="remote"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            <span className={ws.repoPickerRight}>
+                                              {!isMounted && (
+                                                <span className={ws.repoAvailHint}>
+                                                  Clone remote
+                                                </span>
+                                              )}
+                                              {isMounted ? (
+                                                <Check size={12} color="var(--status-review)" />
+                                              ) : (
+                                                <Plus size={12} color="var(--text-muted)" />
+                                              )}
+                                            </span>
+                                          </button>
+                                          {!isMounted && (
+                                            <button
+                                              type="button"
+                                              className={ws.repoPickerBranchBtn}
+                                              disabled={Boolean(mountingSlug)}
+                                              title={`Choose base branch for ${r.slug}`}
+                                              aria-label={`Choose base branch for ${r.slug}`}
+                                              onClick={() =>
+                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                              }
+                                            >
+                                              <GitBranch size={12} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </>
+                                )}
+
+                                {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
+                                  <>
+                                    <div className={ws.repoPickerSection}>
+                                      <span>Only on other machines</span>
+                                      <span className="mono">
+                                        {groupedQuickMountRepos.otherLocalOnly.length}
+                                      </span>
+                                    </div>
+                                    <div className={ws.repoPickerNote}>
+                                      No remote URL — start a task on that machine to use them.
+                                    </div>
+                                    {groupedQuickMountRepos.otherLocalOnly.map(
+                                      ({ repo: r, ownerNodeName }) => {
+                                        const isMounted = activeMountSlugs.includes(r.slug);
+                                        return (
+                                          <div key={r.id} className={ws.repoPickerItemMuted}>
+                                            <span className={ws.repoPickerItemLeading}>
+                                              <span
+                                                className={ws.repoAvailDot}
+                                                data-kind="other"
+                                                aria-hidden="true"
+                                              />
+                                              <span className={ws.repoPickerItemText}>
+                                                <span className={`${ws.repoPickerItemName} mono`}>
+                                                  {r.slug}
+                                                </span>
+                                                {r.summary && (
+                                                  <span className={ws.repoPickerItemSub}>
+                                                    {r.summary}
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </span>
+                                            <span className={ws.repoPickerRight}>
+                                              <span className={ws.repoAvailHint}>
+                                                {ownerNodeName}
+                                              </span>
+                                              {isMounted && (
+                                                <Check size={12} color="var(--status-review)" />
+                                              )}
+                                            </span>
+                                          </div>
+                                        );
+                                      },
+                                    )}
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              filteredQuickMountRepos.map((r) => {
                                 const isMounted = activeMountSlugs.includes(r.slug);
                                 return (
                                   <div key={r.id} className={ws.repoPickerRowWrap}>
@@ -4378,17 +4456,15 @@ export function TaskDetailView({
                                     )}
                                   </div>
                                 );
-                              })}
+                              })
+                            )}
+                          </div>
 
+                          <div className={ws.repoPickerFooter}>
                             <button
                               type="button"
                               className={ws.repoPickerItem}
-                              style={{
-                                borderTop: "1px solid var(--border-hairline)",
-                                marginTop: 4,
-                                color: "var(--text-secondary)",
-                                fontSize: 11.5,
-                              }}
+                              style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
                               onClick={() => {
                                 setQuickMountOpen(false);
                                 setMountFetchRemote(settings.fetchRemoteOnMount);
@@ -4409,37 +4485,6 @@ export function TaskDetailView({
           </div>
         )}
       </header>
-
-      {/* Multi-Brain Squad Strip */}
-      {squadMembers.length > 1 && (
-        <div className={styles.squadStrip}>
-          <button
-            type="button"
-            className={styles.squadPill}
-            data-active={selectedSquadKey === "all"}
-            onClick={() => setSelectedSquadKey("all")}
-          >
-            All ({task.runs.filter((r) => r.triggerKind !== "counsel").length})
-          </button>
-          {squadMembers.map((m) => (
-            <button
-              key={m.key}
-              type="button"
-              className={styles.squadPill}
-              data-active={selectedSquadKey === m.key}
-              onClick={() => setSelectedSquadKey(m.key)}
-            >
-              <span
-                className={styles.statusDot}
-                data-status={m.isActive ? "auth_required" : "ready"}
-              />
-              <span>{m.alias}</span>
-              <span style={{ opacity: 0.72 }}>{agentNameById.get(m.agentId) ?? m.agentId}</span>
-              {m.cwdScope !== "." && <span className="mono">{m.cwdScope}</span>}
-            </button>
-          ))}
-        </div>
-      )}
 
       {/* Editorial Conversation Timeline */}
       <div ref={timelineViewportRef} className={styles.timelineViewport}>
@@ -4482,6 +4527,7 @@ export function TaskDetailView({
                 {task.specMd ? (
                   <MarkdownView
                     content={task.specMd}
+                    taskId={task.id}
                     onOpenFile={handleOpenFilePreview}
                     knownFileRefs={knownFileRefs}
                     mountedSlugs={activeMountSlugs}
@@ -4492,7 +4538,7 @@ export function TaskDetailView({
               </div>
             ) : (
               <Virtualizer
-                key={`${task.id}:${selectedSquadKey}`}
+                key={task.id}
                 ref={virtualizerRef}
                 scrollRef={timelineScrollRef}
                 data={timelineItems}
@@ -4525,7 +4571,7 @@ export function TaskDetailView({
                 <div className={ui.decisionCard}>
                   <div className={ui.rowBetween}>
                     <strong style={{ fontSize: 13.5 }}>
-                      {closeWarning.dirty ? "Uncommitted changes detected" : "Could not close task"}
+                      {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
                     </strong>
                     <button
                       type="button"
@@ -4557,10 +4603,24 @@ export function TaskDetailView({
                         disabled={closing}
                         onClick={() => void handleClose("completed", true)}
                       >
-                        Discard uncommitted & clean up
+                        Discard uncommitted &amp; archive
                       </button>
                     </div>
                   )}
+                </div>
+              )}
+
+              {reopenNotice && (
+                <div className={styles.closedBanner} style={{ marginTop: 6 }}>
+                  <span>{reopenNotice}</span>
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
+                    onClick={() => setReopenNotice(null)}
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -4569,21 +4629,29 @@ export function TaskDetailView({
           </div>
         </div>
 
-        {showScrollToBottom && (
-          <button
-            type="button"
-            className={styles.scrollToBottomBtn}
-            data-unread={hasUnreadBelow || activeRun ? "true" : "false"}
-            aria-label="Scroll to latest message"
-            title="Scroll to latest message"
-            onClick={() => enterFollowing({ twoPass: true })}
-          >
-            {(hasUnreadBelow || Boolean(activeRun)) && (
-              <span className={styles.scrollToBottomDot} aria-hidden="true" />
-            )}
-            <ArrowDown size={14} />
-          </button>
-        )}
+        {showScrollToBottom &&
+          (activeRun && activeRunFrontier ? (
+            <LiveFrontierPill
+              label={activeRunFrontier.frontierLabel}
+              tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+              startedAt={activeRun.startedAt}
+              createdAt={activeRun.createdAt}
+              paused={activeRunFrontier.tone === "blocked"}
+              onClick={() => enterFollowing({ twoPass: true })}
+            />
+          ) : (
+            <button
+              type="button"
+              className={styles.scrollToBottomBtn}
+              data-unread={hasUnreadBelow ? "true" : "false"}
+              aria-label="Scroll to latest message"
+              title="Scroll to latest message"
+              onClick={() => enterFollowing({ twoPass: true })}
+            >
+              {hasUnreadBelow && <span className={styles.scrollToBottomDot} aria-hidden="true" />}
+              <ArrowDown size={14} />
+            </button>
+          ))}
       </div>
 
       {/* Pinned Bottom Composer */}
@@ -4591,9 +4659,17 @@ export function TaskDetailView({
         <div className={styles.composerDockInner}>
           {isClosed ? (
             <div className={styles.closedBanner}>
-              <span>
-                Task {task.status}. Temporary worktrees and port leases have been cleaned up.
-              </span>
+              <span>{closedBannerText}</span>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ flexShrink: 0 }}
+                disabled={reopening}
+                onClick={() => void handleReopen()}
+              >
+                <RotateCcw size={13} />
+                <span>{reopening ? "Reopening..." : "Reopen"}</span>
+              </button>
             </div>
           ) : (
             <>
@@ -4638,6 +4714,9 @@ export function TaskDetailView({
                 </div>
               )}
               <ChatComposer
+                key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
+                draftKey={editingTurn ? null : task.id}
+                optimisticClear={!editingTurn}
                 mode="reply"
                 initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
                 initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
@@ -4649,6 +4728,13 @@ export function TaskDetailView({
                 targetNodeId={primaryNodeId}
                 taskMachineMissing={taskMachineMissing}
                 activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                activeRunState={
+                  editingTurn || !activeRun
+                    ? "idle"
+                    : activeRunFrontier?.tone === "blocked"
+                      ? "blocked"
+                      : "active"
+                }
                 busy={rewindBusy}
                 prefillPrompt={prefillPrompt}
                 prefillAttachments={prefillAttachments}
@@ -4664,6 +4750,62 @@ export function TaskDetailView({
           )}
         </div>
       </div>
+
+      {/* Delete Task Confirmation Dialog */}
+      <Dialog.Root
+        open={deleteConfirmOpen}
+        onOpenChange={(open) => {
+          if (!deleting) {
+            setDeleteConfirmOpen(open);
+            if (!open) setDeleteError(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup
+            className={ui.dialogPopup}
+            style={{ width: "min(440px, calc(100vw - 28px))" }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <Dialog.Title className={ui.dialogTitle}>Delete task permanently?</Dialog.Title>
+                <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
+                  Permanently deletes this task, its conversation history, runs, and attachments.
+                  {hasActiveWorktreeMount
+                    ? " Temporary worktrees and task branches will also be removed."
+                    : ""}
+                  {hasActiveDirectMount
+                    ? " Local direct repository checkouts and branches will not be touched."
+                    : ""}
+                </Dialog.Description>
+              </div>
+              {deleteError && (
+                <div style={{ fontSize: 12.5, color: "var(--status-failed)" }}>{deleteError}</div>
+              )}
+              <div className={ui.row} style={{ justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  disabled={deleting}
+                  onClick={() => setDeleteConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnDanger}`}
+                  disabled={deleting}
+                  onClick={() => void handleDeleteTask()}
+                >
+                  <Trash2 size={13} />
+                  <span>{deleting ? "Deleting..." : "Delete permanently"}</span>
+                </button>
+              </div>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Rewind & Code Snapshot Confirmation Dialog */}
       <Dialog.Root
@@ -4948,7 +5090,7 @@ export function TaskDetailView({
         onOpenChange={(open) => {
           setMountOpen(open);
           if (open) {
-            setMountMode(settings.defaultMountMode);
+            setMountMode(dialogDirectSupported ? settings.defaultMountMode : "worktree");
             setMountFetchRemote(settings.fetchRemoteOnMount);
             setMountDialogError(null);
           } else {
@@ -4964,7 +5106,9 @@ export function TaskDetailView({
               Mount repository
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
-              Pick an indexed repository or paste a Git URL to mount into this task workspace.
+              {nodes.length >= 2 && primaryNode
+                ? `Pick an indexed repository or paste a Git URL to mount into this task workspace on ${primaryNode.name}.`
+                : "Pick an indexed repository or paste a Git URL to mount into this task workspace."}
             </Dialog.Description>
             <form
               onSubmit={handleMount}
@@ -4984,11 +5128,30 @@ export function TaskDetailView({
                   required
                 />
                 <datalist id="vael-repo-suggestions">
-                  {repos.map((r) => (
-                    <option key={r.id} value={r.slug} />
-                  ))}
+                  {repos
+                    .filter(
+                      (r) =>
+                        nodes.length < 2 ||
+                        !primaryNodeId ||
+                        classifyRepoForMachine(r, primaryNodeId, nodes).availability !==
+                          "other_local_only",
+                    )
+                    .map((r) => (
+                      <option key={r.id} value={r.slug} />
+                    ))}
                 </datalist>
               </label>
+
+              {isDialogRepoOtherLocalOnly && matchedDialogRepo && primaryNode && (
+                <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
+                  <span className="mono">{matchedDialogRepo.slug}</span> is only available locally
+                  on{" "}
+                  <strong>
+                    {matchedDialogClassification?.localNodes[0]?.name ?? "another machine"}
+                  </strong>{" "}
+                  and has no remote URL to clone onto <strong>{primaryNode.name}</strong>.
+                </div>
+              )}
 
               <div className={ui.field}>
                 <span className={ui.fieldLabel}>Mount mode</span>
@@ -4996,6 +5159,17 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className={mountMode === "direct" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
+                    disabled={!canUseDirectInDialog}
+                    title={
+                      !dialogDirectSupported
+                        ? `${primaryNode?.name ?? "This machine"} does not support direct local directory mounts`
+                        : isDialogRemoteUrl
+                          ? "Remote Git URLs must be mounted as an isolated worktree"
+                          : matchedDialogClassification &&
+                              matchedDialogClassification.availability !== "local"
+                            ? `No local checkout on ${primaryNode?.name ?? "this machine"}`
+                            : undefined
+                    }
                     onClick={() => {
                       setMountMode("direct");
                       setMountDialogPickerOpen(false);
@@ -5014,66 +5188,63 @@ export function TaskDetailView({
                 <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
                   {mountMode === "direct"
                     ? "Edits happen directly inside your local checkout on its current branch. Closing or killing the task never deletes local files or branches."
-                    : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
+                    : matchedDialogClassification?.availability === "remote_clone" && primaryNode
+                      ? `No local checkout on ${primaryNode.name} — will clone from remote into an isolated Git worktree.`
+                      : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
                 </span>
               </div>
 
-              {mountMode === "worktree" &&
-                (() => {
-                  const matchedRepo = repos.find(
-                    (r) => r.slug === repoRef.trim() || r.id === repoRef.trim(),
-                  );
-                  return (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <label className={ui.field}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                          }}
+              {mountMode === "worktree" && !isDialogRepoOtherLocalOnly && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <label className={ui.field}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
+                      {matchedDialogRepo && (
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          style={{ padding: "2px 8px", fontSize: 11.5 }}
+                          onClick={() => setMountDialogPickerOpen((v) => !v)}
                         >
-                          <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
-                          {matchedRepo && (
-                            <button
-                              type="button"
-                              className={ui.btn}
-                              style={{ padding: "2px 8px", fontSize: 11.5 }}
-                              onClick={() => setMountDialogPickerOpen((v) => !v)}
-                            >
-                              <GitBranch size={11} />
-                              {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          className={`${ui.input} mono`}
-                          value={mountBaseRef}
-                          onChange={(e) => setMountBaseRef(e.target.value)}
-                          placeholder={
-                            matchedRepo
-                              ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedRepo.defaultBranch}`})`
-                              : "origin/main, feat/branch, or commit SHA"
-                          }
-                        />
-                      </label>
-
-                      {matchedRepo && mountDialogPickerOpen && (
-                        <BranchPickerPanel
-                          embedded
-                          repoRef={matchedRepo.id}
-                          selectedRef={mountBaseRef.trim() || undefined}
-                          excludeTaskId={task.id}
-                          fetchRemote={mountFetchRemote}
-                          onSelect={(ref) => {
-                            setMountBaseRef(ref);
-                            setMountDialogPickerOpen(false);
-                          }}
-                        />
+                          <GitBranch size={11} />
+                          {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
+                        </button>
                       )}
                     </div>
-                  );
-                })()}
+                    <input
+                      className={`${ui.input} mono`}
+                      value={mountBaseRef}
+                      onChange={(e) => setMountBaseRef(e.target.value)}
+                      placeholder={
+                        matchedDialogRepo
+                          ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedDialogRepo.defaultBranch}`})`
+                          : "origin/main, feat/branch, or commit SHA"
+                      }
+                    />
+                  </label>
+
+                  {matchedDialogRepo && mountDialogPickerOpen && (
+                    <BranchPickerPanel
+                      embedded
+                      repoRef={matchedDialogRepo.id}
+                      nodeId={primaryNodeId ?? undefined}
+                      selectedRef={mountBaseRef.trim() || undefined}
+                      excludeTaskId={task.id}
+                      fetchRemote={mountFetchRemote}
+                      onSelect={(ref) => {
+                        setMountBaseRef(ref);
+                        setMountDialogPickerOpen(false);
+                      }}
+                    />
+                  )}
+                </div>
+              )}
 
               <BranchFetchSwitch
                 standalone
@@ -5094,7 +5265,11 @@ export function TaskDetailView({
 
               <div className={ui.dialogActions}>
                 <Dialog.Close className={ui.btn}>Cancel</Dialog.Close>
-                <button type="submit" className={`${ui.btn} ${ui.btnPrimary}`} disabled={mountBusy}>
+                <button
+                  type="submit"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={mountBusy || isDialogRepoOtherLocalOnly}
+                >
                   {mountBusy
                     ? "Mounting..."
                     : mountMode === "direct"

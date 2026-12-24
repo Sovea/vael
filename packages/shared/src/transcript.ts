@@ -15,8 +15,21 @@ type TextDelta = Extract<NormalizedRunEvent, { kind: "delta" }>;
  */
 export type RunStreamOp =
   | TextDelta
-  | { kind: "tool_use"; toolCallId: string; name: string; input?: unknown }
-  | { kind: "tool_result"; toolCallId: string; status: "completed" | "failed"; output?: unknown };
+  | {
+      kind: "tool_use";
+      toolCallId: string;
+      name: string;
+      toolKind?: string;
+      input?: unknown;
+      ts?: number;
+    }
+  | {
+      kind: "tool_result";
+      toolCallId: string;
+      status: "completed" | "failed";
+      output?: unknown;
+      ts?: number;
+    };
 
 /** Payload of the `vael.runStream` client notification. */
 export interface RunStreamMessage {
@@ -138,13 +151,24 @@ export class TranscriptAccumulator {
     }
   }
 
-  pushToolUse(toolCallId: string, name: string, input?: unknown): void {
+  pushToolUse(
+    toolCallId: string,
+    name: string,
+    input?: unknown,
+    meta?: { toolKind?: string; ts?: number },
+  ): void {
     const id = toolCallId || `tool_${this.toolMap.size + 1}`;
     const existing = this.toolMap.get(id);
     if (existing) {
-      existing.name = name || existing.name;
+      if (name) existing.name = name;
+      if (meta?.toolKind) existing.kind = meta.toolKind;
       if (input !== undefined) existing.input = input;
-      existing.status = "running";
+      if (existing.startedAt === undefined && typeof meta?.ts === "number") {
+        existing.startedAt = meta.ts;
+      }
+      if (existing.status !== "completed" && existing.status !== "failed") {
+        existing.status = "running";
+      }
       this.lastToolBoundary = this.blocks.length;
       return;
     }
@@ -152,20 +176,28 @@ export class TranscriptAccumulator {
       id,
       name: name || id,
       status: "running",
+      ...(meta?.toolKind ? { kind: meta.toolKind } : {}),
       input,
+      ...(typeof meta?.ts === "number" ? { startedAt: meta.ts } : {}),
     };
     this.toolMap.set(id, tool);
     this.blocks.push({ kind: "tool", tool });
     this.lastToolBoundary = this.blocks.length;
   }
 
-  pushToolResult(toolCallId: string, status: "completed" | "failed", output?: unknown): void {
+  pushToolResult(
+    toolCallId: string,
+    status: "completed" | "failed",
+    output?: unknown,
+    meta?: { ts?: number },
+  ): void {
     if (!toolCallId) return;
     const existing = this.toolMap.get(toolCallId);
     if (existing) {
       existing.status = status;
       existing.output = output;
       this.lastToolBoundary = this.blocks.length;
+      if (typeof meta?.ts === "number") existing.endedAt = meta.ts;
       return;
     }
     const tool: RunToolCallRecord = {
@@ -173,13 +205,19 @@ export class TranscriptAccumulator {
       name: toolCallId,
       status,
       output,
+      ...(typeof meta?.ts === "number" ? { endedAt: meta.ts } : {}),
     };
     this.toolMap.set(toolCallId, tool);
     this.blocks.push({ kind: "tool", tool });
     this.lastToolBoundary = this.blocks.length;
   }
 
-  applyVaelEvent(ev: { type: string; payload: Record<string, unknown>; seq?: number }): void {
+  applyVaelEvent(ev: {
+    type: string;
+    payload: Record<string, unknown>;
+    seq?: number;
+    ts?: number;
+  }): void {
     if (ev.type === "run.delta") {
       const channel = ev.payload.channel === "thought" ? "thought" : "assistant";
       const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
@@ -193,11 +231,12 @@ export class TranscriptAccumulator {
             ? String(ev.seq)
             : `tool_${this.toolMap.size + 1}`;
       const name = typeof ev.payload.name === "string" ? ev.payload.name : toolCallId;
-      this.pushToolUse(toolCallId, name, ev.payload.input);
+      const toolKind = typeof ev.payload.toolKind === "string" ? ev.payload.toolKind : undefined;
+      this.pushToolUse(toolCallId, name, ev.payload.input, { toolKind, ts: ev.ts });
     } else if (ev.type === "run.tool_result") {
       const toolCallId = typeof ev.payload.toolCallId === "string" ? ev.payload.toolCallId : "";
       const status = ev.payload.status === "failed" ? "failed" : "completed";
-      this.pushToolResult(toolCallId, status, ev.payload.output);
+      this.pushToolResult(toolCallId, status, ev.payload.output, { ts: ev.ts });
     }
   }
 
@@ -206,9 +245,12 @@ export class TranscriptAccumulator {
       if (op.replace) this.replaceMessage(op);
       else this.pushDelta(op.channel, op.text, op.phase, op.messageId);
     } else if (op.kind === "tool_use") {
-      this.pushToolUse(op.toolCallId, op.name, op.input);
+      this.pushToolUse(op.toolCallId, op.name, op.input, {
+        toolKind: op.toolKind,
+        ts: op.ts,
+      });
     } else {
-      this.pushToolResult(op.toolCallId, op.status, op.output);
+      this.pushToolResult(op.toolCallId, op.status, op.output, { ts: op.ts });
     }
   }
 
@@ -291,7 +333,12 @@ export function toolBoundary(
 }
 
 export function buildTranscriptFromEvents(
-  events: ReadonlyArray<{ type: string; payload: Record<string, unknown>; seq?: number }>,
+  events: ReadonlyArray<{
+    type: string;
+    payload: Record<string, unknown>;
+    seq?: number;
+    ts?: number;
+  }>,
   fallbackSummary?: string,
 ): RunTranscript {
   const acc = new TranscriptAccumulator();

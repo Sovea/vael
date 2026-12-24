@@ -24,6 +24,7 @@ import type {
   CreateTerminalInput,
   DecisionRecord,
   DelegationPolicy,
+  DeleteTaskInput,
   ExchangeHubPairingCodeInput,
   ExchangeHubPairingCodeResult,
   GlobalSettings,
@@ -66,6 +67,8 @@ import type {
   RegisterRepoInput,
   RelayAuthCallbackInput,
   RelayAuthCallbackResult,
+  ReopenTaskRestoredMount,
+  ReopenTaskSkippedMount,
   RepoCoChangeNeighbor,
   RepoEdgeRecord,
   RepoRefsResult,
@@ -742,7 +745,6 @@ export class VaelControlPlane {
 
   listOrchestrationCapabilities(): Promise<{
     delegationPolicy: DelegationPolicy;
-    autoReview: boolean;
     onlineNodeCount: number;
     profiles: AgentProfile[];
     readyAgents: OrchestratorReadyAgent[];
@@ -1099,6 +1101,18 @@ export class VaelControlPlane {
 
   closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
     return this.services.tasks.closeTask(taskId, input);
+  }
+
+  reopenTask(taskId: string): Promise<{
+    task: TaskDetail;
+    restoredMounts: ReopenTaskRestoredMount[];
+    skippedMounts: ReopenTaskSkippedMount[];
+  }> {
+    return this.services.tasks.reopenTask(taskId);
+  }
+
+  deleteTask(taskId: string, input?: DeleteTaskInput): Promise<{ deleted: true; taskId: string }> {
+    return this.services.tasks.deleteTask(taskId, input);
   }
 
   registerProcessGroup(input: {

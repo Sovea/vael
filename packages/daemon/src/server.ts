@@ -20,6 +20,7 @@ import {
   CreateRepoInputSchema,
   CreateTaskInputSchema,
   CreateTerminalInputSchema,
+  DeleteTaskInputSchema,
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   HUB_CAPABILITIES,
@@ -841,6 +842,18 @@ export class VaelServer {
       const body = CloseTaskInputSchema.parse(await c.req.json());
       const task = await this.controlPlane.closeTask(c.req.param("id"), body);
       return c.json({ task });
+    });
+
+    app.post("/api/tasks/:id/reopen", async (c) => {
+      const result = await this.controlPlane.reopenTask(c.req.param("id"));
+      return c.json(result);
+    });
+
+    app.delete("/api/tasks/:id", async (c) => {
+      const rawBody = await c.req.json().catch(() => ({}));
+      const body = DeleteTaskInputSchema.parse(rawBody);
+      const result = await this.controlPlane.deleteTask(c.req.param("id"), body);
+      return c.json(result);
     });
 
     app.post("/api/tasks/:id/files/list", async (c) => {
@@ -2148,6 +2161,17 @@ export class VaelServer {
         if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
         const input = CloseTaskInputSchema.parse(params);
         return { task: await this.controlPlane.closeTask(p.taskId, input) };
+      }
+      case "tasks.reopen": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        return await this.controlPlane.reopenTask(p.taskId);
+      }
+      case "tasks.delete": {
+        const p = (params ?? {}) as { taskId?: string };
+        if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
+        const input = DeleteTaskInputSchema.parse(params);
+        return await this.controlPlane.deleteTask(p.taskId, input);
       }
       default:
         throw new VaelError("NOT_FOUND", `Unknown JSON-RPC method '${method}'`);

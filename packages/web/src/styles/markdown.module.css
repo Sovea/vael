@@ -240,9 +240,152 @@
   .markdown :global([data-markdown="a"][data-vael-file-link="true"]),
   .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]),
   .markdown :global([data-markdown="a"][data-vael-task-link="true"]),
-  .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]) {
+  .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]),
+  .markdown :global(img[data-vael-image-path]),
+  .markdown :global([data-vael-image-fallback="true"]),
+  .markdown :global([data-vael-image-pulse="true"]) {
     transition: none;
+    animation: none;
   }
+}
+
+/* Inline & Workspace Markdown Images */
+.markdown :global(img[data-markdown="img"]) {
+  max-width: 100%;
+  height: auto;
+}
+
+.markdown :global(img[data-vael-image-path]) {
+  display: block;
+  max-width: 100%;
+  max-height: 480px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  margin-block: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  transition:
+    border-color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
+}
+
+.markdown :global(img[data-vael-image-clickable="true"]) {
+  cursor: zoom-in;
+}
+
+.markdown :global(img[data-vael-image-clickable="true"]:hover) {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card);
+}
+
+.markdown :global(img[data-vael-image-clickable="true"]:focus-visible) {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 2px;
+}
+
+@keyframes vaelImagePulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.markdown :global([data-vael-image-slot="loading"]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-block: 6px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-hover);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.markdown :global([data-vael-image-pulse="true"]) {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-interactive);
+  flex-shrink: 0;
+  animation: vaelImagePulse 1.2s ease-in-out infinite;
+}
+
+.markdown :global([data-vael-image-label="true"]) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.markdown :global([data-vael-image-fallback="true"]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  margin-block: 6px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  transition:
+    border-color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.markdown :global([data-vael-image-fallback="true"]::before) {
+  content: "";
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  background-color: var(--text-muted);
+  -webkit-mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='2.5' width='12' height='11' rx='1.5'/%3E%3Ccircle cx='5.5' cy='6' r='1'/%3E%3Cpath d='M14 10.5l-3.2-3.2a1 1 0 0 0-1.4 0L4 13.5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='2.5' width='12' height='11' rx='1.5'/%3E%3Ccircle cx='5.5' cy='6' r='1'/%3E%3Cpath d='M14 10.5l-3.2-3.2a1 1 0 0 0-1.4 0L4 13.5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+.markdown :global([data-vael-image-fallback="true"][role="button"]) {
+  cursor: pointer;
+}
+
+.markdown :global([data-vael-image-fallback="true"][role="button"]:hover) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.markdown :global([data-vael-image-fallback="true"][role="button"]:focus-visible) {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 2px;
+}
+
+.markdown :global([data-vael-image-fallback-title="true"]) {
+  font-weight: 540;
+  color: var(--text-primary);
+}
+
+.markdown :global([data-vael-image-fallback-path="true"]) {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.markdown :global([data-vael-image-fallback-meta="true"]) {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .markdown :global([data-markdown="table"]) {

@@ -1187,7 +1187,6 @@ export class AgentCatalogService extends ControlPlaneService {
 
   async listOrchestrationCapabilities(): Promise<{
     delegationPolicy: DelegationPolicy;
-    autoReview: boolean;
     onlineNodeCount: number;
     profiles: AgentProfile[];
     readyAgents: OrchestratorReadyAgent[];
@@ -1224,7 +1223,6 @@ export class AgentCatalogService extends ControlPlaneService {
 
     return {
       delegationPolicy: settings.delegationPolicy,
-      autoReview: settings.autoReview,
       onlineNodeCount: this.ctx.executors.size,
       profiles,
       readyAgents,

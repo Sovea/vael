@@ -244,15 +244,12 @@ export class RunService extends ControlPlaneService {
   }
 
   /** Drops every in-memory handle of a settled run (permissions, tokens, context, waiters). */
-  releaseRunResources(run: Pick<typeof runs.$inferSelect, "id" | "triggerKind">): void {
+  releaseRunResources(run: Pick<typeof runs.$inferSelect, "id">): void {
     const runId = run.id;
     this.clearPendingPermissionsForRun(runId);
     this.revokeTokensForRun(runId);
     this.dropRunContext(runId);
     this.resolveRunWaiters(runId);
-    if (run.triggerKind === "review") {
-      this.ctx.runDetached(() => this.services.reviews.resumeDeferredReview(runId));
-    }
   }
 
   private dropRunContext(runId: string): void {
@@ -1460,7 +1457,6 @@ export class RunService extends ControlPlaneService {
   ): Promise<void> {
     let ackPayload: { ackedSeq: number; terminalAck: boolean } | null = null;
     let wakeTaskId: string | null = null;
-    let autoReviewRunId: string | null = null;
 
     await this.runIngestLock.withLock(runId, async () => {
       if (!this.ctx.sqlite.open) return;
@@ -1656,12 +1652,20 @@ export class RunService extends ControlPlaneService {
       } else if (ev.kind === "tool_use" || ev.kind === "tool_result") {
         const op: RunStreamOp =
           ev.kind === "tool_use"
-            ? { kind: "tool_use", toolCallId: ev.toolCallId, name: ev.name, input: ev.input }
+            ? {
+                kind: "tool_use",
+                toolCallId: ev.toolCallId,
+                name: ev.name,
+                ...(ev.toolKind ? { toolKind: ev.toolKind } : {}),
+                input: ev.input,
+                ts: now,
+              }
             : {
                 kind: "tool_result",
                 toolCallId: ev.toolCallId,
                 status: ev.status,
                 output: ev.output,
+                ts: now,
               };
         this.recordRunOp(ctx, op, nodeEventSeq);
         this.flushRunStream(ctx);
@@ -1834,10 +1838,6 @@ export class RunService extends ControlPlaneService {
               this.services.counsel.recordAnswerInTx(runId, counselAnswer, now);
             } else if (!fresh.parentRunId) {
               this.services.counsel.recordWeighingInTx(runId, finalTranscript, now);
-              if (!fresh.integrationTurnId && fresh.readOnly === 0) {
-                this.services.reviews.queueAutoReviewInTx(fresh.taskId, runId);
-                autoReviewRunId = runId;
-              }
             }
           }
 
@@ -1898,10 +1898,6 @@ export class RunService extends ControlPlaneService {
     const taskToWake: string | null = wakeTaskId;
     if (taskToWake) {
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(taskToWake));
-    }
-    const reviewTrigger: string | null = autoReviewRunId;
-    if (reviewTrigger) {
-      this.ctx.runDetached(() => this.services.reviews.maybeAutoReview(reviewTrigger));
     }
   }
 
