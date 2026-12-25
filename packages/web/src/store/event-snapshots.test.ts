@@ -4,10 +4,14 @@ import { vaelApi } from "../api/client.js";
 import {
   appendEventBounded,
   appendOptimisticRun,
+  appendOptimisticTask,
   applyEventSnapshot,
+  buildOptimisticTaskId,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
+  reconcileOptimisticTask,
   removeOptimisticRun,
+  removeOptimisticTask,
   replaceRun,
 } from "./event-snapshots.js";
 import { useVaelStore } from "./vael-store.js";
@@ -549,6 +553,84 @@ describe("atomic SWR task hydration", () => {
       expect(updated?.runs.map((r) => r.id)).toEqual(["run_5", "run_20"]);
     } finally {
       vi.restoreAllMocks();
+      useVaelStore.setState(original, true);
+    }
+  });
+});
+
+describe("optimistic task launch and reconciliation", () => {
+  it("reconciles an optimistic task in-place when WS task.created overtakes POST /api/tasks", () => {
+    const clientRequestId = "req_ws_first";
+    const optTaskId = buildOptimisticTaskId(clientRequestId);
+    const optTask = task({
+      id: optTaskId,
+      title: "Ship mobile fix",
+      status: "active",
+      runs: [run(`opt_${clientRequestId}`, { taskId: optTaskId, status: "queued" })],
+      totalRuns: 1,
+    });
+
+    const realRun = run("run_real_1", { taskId: "tsk_real_1", status: "queued" });
+    const realTask = task({
+      id: "tsk_real_1",
+      title: "Ship mobile fix",
+      status: "active",
+      runs: [realRun],
+      totalRuns: 1,
+    });
+
+    const createdEvent: VaelEvent = {
+      seq: 10,
+      taskId: "tsk_real_1",
+      runId: null,
+      nodeId: "node_remote",
+      type: "task.created",
+      payload: { taskId: "tsk_real_1", clientRequestId },
+      createdAt: 10,
+      snapshot: { task: realTask },
+    };
+
+    const withOpt = appendOptimisticTask([], optTask);
+    const applied = applyEventSnapshot(withOpt, { [optTaskId]: true }, createdEvent);
+
+    expect(applied.reconciledTask).toEqual({ optimisticId: optTaskId, realId: "tsk_real_1" });
+    expect(applied.tasks).toHaveLength(1);
+    expect(applied.tasks[0]?.id).toBe("tsk_real_1");
+    expect(applied.tasks[0]?.runs.map((r) => [r.id, r.status])).toEqual([["run_real_1", "queued"]]);
+
+    // When the slower HTTP POST /api/tasks response later arrives, reconciling again must
+    // not duplicate the task or downgrade a run that already advanced to `running`.
+    const runningTasks = applied.tasks.map((t) =>
+      t.id === "tsk_real_1" ? { ...t, runs: [{ ...realRun, status: "running" as const }] } : t,
+    );
+    const afterHttp = reconcileOptimisticTask(runningTasks, optTaskId, realTask);
+    expect(afterHttp).toHaveLength(1);
+    expect(afterHttp[0]?.id).toBe("tsk_real_1");
+    expect(afterHttp[0]?.runs[0]?.status).toBe("running");
+  });
+
+  it("removes the optimistic task and returns to draft mode when creation fails", () => {
+    const original = useVaelStore.getState();
+    const optTaskId = buildOptimisticTaskId("req_fail");
+    const optTask = task({
+      id: optTaskId,
+      status: "active",
+      runs: [run("opt_req_fail", { taskId: optTaskId, status: "queued" })],
+      totalRuns: 1,
+    });
+
+    try {
+      useVaelStore.setState({ tasks: [], selectedTaskId: null, draftMode: true });
+      useVaelStore.getState().startOptimisticTask(optTask);
+      expect(useVaelStore.getState().selectedTaskId).toBe(optTaskId);
+      expect(useVaelStore.getState().draftMode).toBe(false);
+      expect(useVaelStore.getState().tasks.map((t) => t.id)).toEqual([optTaskId]);
+
+      useVaelStore.getState().cancelOptimisticTask(optTaskId);
+      expect(useVaelStore.getState().selectedTaskId).toBeNull();
+      expect(useVaelStore.getState().draftMode).toBe(true);
+      expect(removeOptimisticTask(useVaelStore.getState().tasks, optTaskId)).toEqual([]);
+    } finally {
       useVaelStore.setState(original, true);
     }
   });

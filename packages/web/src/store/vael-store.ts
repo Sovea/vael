@@ -58,13 +58,17 @@ import {
 import {
   appendEventBounded,
   appendOptimisticRun,
+  appendOptimisticTask,
   applyEventSnapshot,
   isDetailEventType,
   isOptimisticRunId,
+  isOptimisticTaskId,
   mergeTaskSnapshot,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
+  reconcileOptimisticTask,
   removeOptimisticRun,
+  removeOptimisticTask,
   replaceRun,
   type TaskDetailCache,
 } from "./event-snapshots.js";
@@ -658,6 +662,12 @@ interface VaelStoreState {
   loadRunDetail: (taskId: string, run: RunRecord, options?: { force?: boolean }) => void;
   /** Refetches one run with its transcript (after it settled). */
   loadRunRecord: (runId: string) => Promise<void>;
+  /** Inserts an optimistic task + selects it immediately at 0ms when launching from New Task. */
+  startOptimisticTask: (task: TaskDetail) => void;
+  /** Reconciles an optimistic task placeholder with the real server TaskDetail. */
+  confirmOptimisticTask: (optimisticTaskId: string, realTask: TaskDetail) => void;
+  /** Removes an optimistic task placeholder if creation failed and returns to New Task draft. */
+  cancelOptimisticTask: (optimisticTaskId: string) => void;
   /** Inserts a client-side optimistic run immediately on send so the timeline updates at 0ms. */
   addOptimisticRun: (taskId: string, run: RunRecord) => void;
   /** Reconciles an optimistic run with the server's created RunRecord and starts live tracking. */
@@ -1040,16 +1050,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   selectTask(taskId, options) {
     const runId = options?.runId ?? null;
-    syncRoute(
-      {
-        nav: "tasks",
-        settingsTab: get().settingsTab,
-        selectedTaskId: taskId,
-        draftMode: taskId === null,
-        runId,
-      },
-      options?.replace ? "replace" : "push",
-    );
+    if (!taskId || !isOptimisticTaskId(taskId)) {
+      syncRoute(
+        {
+          nav: "tasks",
+          settingsTab: get().settingsTab,
+          selectedTaskId: taskId,
+          draftMode: taskId === null,
+          runId,
+        },
+        options?.replace ? "replace" : "push",
+      );
+    }
     set((s) => ({
       nav: "tasks",
       selectedTaskId: taskId,
@@ -1057,7 +1069,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       targetRunId: runId,
       targetRunNonce: runId ? s.targetRunNonce + 1 : s.targetRunNonce,
     }));
-    if (taskId) {
+    if (taskId && !isOptimisticTaskId(taskId)) {
       void get().hydrateTask(taskId, { targetRunId: runId });
     }
   },
@@ -1484,6 +1496,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async hydrateTask(taskId, options) {
+    if (isOptimisticTaskId(taskId)) return;
     const targetRunId = options?.targetRunId?.trim() || undefined;
     const state = get();
     const existing = state.tasks.find((t) => t.id === taskId);
@@ -1672,6 +1685,71 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
+  startOptimisticTask(task) {
+    set((s) => ({
+      nav: "tasks",
+      draftMode: false,
+      selectedTaskId: task.id,
+      targetRunId: null,
+      tasks: appendOptimisticTask(s.tasks, task),
+      loadedTaskDetails: { ...s.loadedTaskDetails, [task.id]: true },
+    }));
+  },
+
+  confirmOptimisticTask(optimisticTaskId, realTask) {
+    let shouldSyncRoute = false;
+    set((s) => {
+      const nextLoaded = { ...s.loadedTaskDetails, [realTask.id]: true as const };
+      delete nextLoaded[optimisticTaskId];
+      const nextErrors =
+        realTask.id in s.taskDetailErrors
+          ? (() => {
+              const copy = { ...s.taskDetailErrors };
+              delete copy[realTask.id];
+              return copy;
+            })()
+          : s.taskDetailErrors;
+      const wasSelected = s.selectedTaskId === optimisticTaskId;
+      shouldSyncRoute = wasSelected;
+      return {
+        tasks: reconcileOptimisticTask(s.tasks, optimisticTaskId, realTask),
+        loadedTaskDetails: nextLoaded,
+        taskDetailErrors: nextErrors,
+        ...(wasSelected ? { selectedTaskId: realTask.id, draftMode: false } : {}),
+      };
+    });
+    if (shouldSyncRoute) {
+      syncRoute(
+        {
+          nav: "tasks",
+          settingsTab: get().settingsTab,
+          selectedTaskId: realTask.id,
+          draftMode: false,
+          runId: null,
+        },
+        "push",
+      );
+    }
+    for (const run of realTask.runs) {
+      if (!run.transcript) {
+        get().loadRunDetail(realTask.id, run);
+      }
+    }
+  },
+
+  cancelOptimisticTask(optimisticTaskId) {
+    set((s) => {
+      const nextLoaded = { ...s.loadedTaskDetails };
+      delete nextLoaded[optimisticTaskId];
+      const wasSelected = s.selectedTaskId === optimisticTaskId;
+      return {
+        tasks: removeOptimisticTask(s.tasks, optimisticTaskId),
+        loadedTaskDetails: nextLoaded,
+        ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),
+      };
+    });
+  },
+
   addOptimisticRun(_taskId, run) {
     set((s) => ({ tasks: appendOptimisticRun(s.tasks, run) }));
   },
@@ -1791,6 +1869,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async loadTaskTerminals(taskId) {
+    if (isOptimisticTaskId(taskId)) return [];
     try {
       const { terminals } = await vaelApi.listTaskTerminals(taskId);
       set((s) => {
@@ -1870,21 +1949,23 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async refreshTasks() {
     const selectedTaskId = get().selectedTaskId;
-    const existingSelected = selectedTaskId
-      ? get().tasks.find((t) => t.id === selectedTaskId)
+    const realSelectedTaskId =
+      selectedTaskId && !isOptimisticTaskId(selectedTaskId) ? selectedTaskId : null;
+    const existingSelected = realSelectedTaskId
+      ? get().tasks.find((t) => t.id === realSelectedTaskId)
       : undefined;
     const selectedRunLimit = Math.max(
       INITIAL_RUN_PAGE_SIZE,
-      selectedTaskId && get().loadedTaskDetails[selectedTaskId]
+      realSelectedTaskId && get().loadedTaskDetails[realSelectedTaskId]
         ? (existingSelected?.runs.length ?? 0)
         : INITIAL_RUN_PAGE_SIZE,
     );
 
     const [summaryRes, selectedDetailRes] = await Promise.all([
       vaelApi.listTasks({ summary: true }),
-      selectedTaskId
+      realSelectedTaskId
         ? vaelApi
-            .getTask(selectedTaskId, { runLimit: selectedRunLimit, includeRunIndex: true })
+            .getTask(realSelectedTaskId, { runLimit: selectedRunLimit, includeRunIndex: true })
             .catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -1936,7 +2017,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         return summaryTask;
       });
 
-      return { tasks: mergedTasks, loadedTaskDetails: nextLoadedDetails };
+      const pendingOptimisticTasks = s.tasks.filter((t) => isOptimisticTaskId(t.id));
+      const finalTasks =
+        pendingOptimisticTasks.length > 0
+          ? [...pendingOptimisticTasks, ...mergedTasks]
+          : mergedTasks;
+
+      return { tasks: finalTasks, loadedTaskDetails: nextLoadedDetails };
     });
     pruneLiveTranscripts(get().tasks, get().liveTranscripts);
     syncAppBadge(get().tasks, get().pendingPermissions.length);
@@ -2289,7 +2376,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     // Detail traffic (tool events, run streams) is scoped to the selected task.
     const desiredScope = (): string[] => {
       const id = get().selectedTaskId;
-      return id ? [id] : [];
+      return id && !isOptimisticTaskId(id) ? [id] : [];
     };
     let scope = desiredScope();
     let tasksAwaitingResync = new Set<string>();
@@ -2594,17 +2681,46 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             // A summary can advance updatedAt and totalRuns without supplying the new
             // run index, decisions or reviews. The next refresh must not reuse that detail.
             const needsRefresh = !isDetailEventType(ev.type) && !applied.complete;
-            set((s) => ({
-              lastSeq: ev.seq,
-              ...(needsRefresh && ev.taskId && s.loadedTaskDetails[ev.taskId] === true
-                ? { loadedTaskDetails: { ...s.loadedTaskDetails, [ev.taskId]: "stale" as const } }
-                : {}),
-              events: appendEventBounded(s.events, ev, {
-                maxEvents: MAX_STORED_EVENTS,
-                maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
-              }),
-              ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
-            }));
+            let syncReconciledRealId: string | null = null;
+            set((s) => {
+              let nextLoaded = s.loadedTaskDetails;
+              let nextSelectedTaskId = s.selectedTaskId;
+              if (applied.reconciledTask) {
+                const { optimisticId, realId } = applied.reconciledTask;
+                nextLoaded = { ...nextLoaded, [realId]: true as const };
+                delete nextLoaded[optimisticId];
+                if (s.selectedTaskId === optimisticId) {
+                  nextSelectedTaskId = realId;
+                  syncReconciledRealId = realId;
+                }
+              } else if (needsRefresh && ev.taskId && nextLoaded[ev.taskId] === true) {
+                nextLoaded = { ...nextLoaded, [ev.taskId]: "stale" as const };
+              }
+              return {
+                lastSeq: ev.seq,
+                ...(nextLoaded !== s.loadedTaskDetails ? { loadedTaskDetails: nextLoaded } : {}),
+                ...(nextSelectedTaskId !== s.selectedTaskId
+                  ? { selectedTaskId: nextSelectedTaskId, draftMode: false }
+                  : {}),
+                events: appendEventBounded(s.events, ev, {
+                  maxEvents: MAX_STORED_EVENTS,
+                  maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
+                }),
+                ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
+              };
+            });
+            if (syncReconciledRealId) {
+              syncRoute(
+                {
+                  nav: "tasks",
+                  settingsTab: get().settingsTab,
+                  selectedTaskId: syncReconciledRealId,
+                  draftMode: false,
+                  runId: null,
+                },
+                "push",
+              );
+            }
             if (ev.snapshot?.task) syncAppBadge(get().tasks, get().pendingPermissions.length);
 
             maybeNotifyUser(ev);

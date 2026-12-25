@@ -185,6 +185,131 @@ export class TaskService extends ControlPlaneService {
     const executor = this.services.nodes.getOnlineExecutor(nodeId);
     const taskId = createTaskId();
     const now = Date.now();
+    const initialRepos = input.initialRepos ?? [];
+    const effectiveCwdScope = input.cwdScope ?? ".";
+    const canAsyncStart = Boolean(input.autoStart && input.asyncStart && effectiveCwdScope === ".");
+
+    const settings = input.autoStart ? this.services.agents.getSettings() : null;
+    const autoStartRunInput = input.autoStart
+      ? {
+          profileId: initialProfile?.id,
+          role: "lead" as const,
+          alias: initialProfile?.id ?? "lead",
+          nodeId: effectiveCwdScope === "." ? nodeId : undefined,
+          agentId:
+            input.defaultAgentId ?? initialProfile?.agentId ?? settings?.defaultLeadAgentId ?? "",
+          model:
+            input.defaultModel ?? initialProfile?.model ?? settings?.defaultLeadModel ?? "default",
+          cwdScope: effectiveCwdScope,
+          prompt: launchPrompt,
+          attachmentIds: input.attachmentIds,
+          permissionMode: input.permissionMode,
+          readOnly: input.readOnly,
+          providerOptions: input.providerOptions ?? {},
+          reuseSession: true,
+          clientRequestId: input.clientRequestId,
+        }
+      : null;
+
+    if (canAsyncStart && autoStartRunInput) {
+      // Validate registry repo references synchronously before admitting the task so
+      // invalid slugs fail fast instead of failing asynchronously after navigation.
+      for (const repoSpec of initialRepos) {
+        const repoRef = typeof repoSpec === "string" ? repoSpec : repoSpec.repoRef;
+        const isRemoteUrlRef = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef);
+        const isLocalPathRef =
+          path.isAbsolute(repoRef) || repoRef.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(repoRef);
+        if (!isRemoteUrlRef && !isLocalPathRef) {
+          const found =
+            this.ctx.db.select({ id: repos.id }).from(repos).where(eq(repos.id, repoRef)).get() ??
+            this.ctx.db.select({ id: repos.id }).from(repos).where(eq(repos.slug, repoRef)).get() ??
+            this.ctx.db
+              .select({ id: repos.id })
+              .from(repos)
+              .where(eq(repos.remoteUrl, normalizeRemoteUrl(repoRef) ?? ""))
+              .get();
+          if (!found) {
+            throw new VaelError("NOT_FOUND", `Repo '${repoRef}' not found in registry`);
+          }
+        }
+      }
+
+      const draftTaskRow = {
+        id: taskId,
+        title: resolvedTitle,
+        status: "active" as const,
+        preferredNodeId: input.preferredNodeId ?? nodeId,
+        defaultAgentId: input.defaultAgentId ?? initialProfile?.agentId ?? null,
+        defaultModel: input.defaultModel ?? initialProfile?.model ?? null,
+      };
+      const preparedRun = this.services.runs.prepareRunAdmission(draftTaskRow, autoStartRunInput);
+
+      this.ctx.uow.run((tx) => {
+        this.ctx.db
+          .insert(tasks)
+          .values({
+            id: taskId,
+            title: resolvedTitle,
+            titleSource: resolvedTitleSource,
+            titleVersion: 0,
+            titleContextHash: null,
+            specMd: resolvedSpecMd,
+            status: "active",
+            preferredNodeId: draftTaskRow.preferredNodeId,
+            defaultAgentId: draftTaskRow.defaultAgentId,
+            defaultModel: draftTaskRow.defaultModel,
+            createdAt: now,
+            updatedAt: now,
+            closedAt: null,
+          })
+          .run();
+
+        const lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+
+        if (input.clientRequestId) {
+          this.ctx.db
+            .insert(idempotencyKeys)
+            .values({
+              key: `createTask:${input.clientRequestId}`,
+              responseJson: JSON.stringify({ taskId }),
+              createdAt: now,
+            })
+            .run();
+        }
+
+        tx.event({
+          taskId,
+          nodeId,
+          type: "task.created",
+          payload: {
+            taskId,
+            title: resolvedTitle,
+            nodeId,
+            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+            portSlot: {
+              slotId: lease.slotId,
+              portBase: lease.portBase,
+              portEnd: lease.portEnd,
+            },
+          },
+          now,
+        });
+
+        // Admit the initial queued run in the same transaction so `task.created` snapshots
+        // already carry the live run (never flashing into Idle) and outbox delivery starts
+        // workspace provisioning + repo mounting + agent launch asynchronously after commit.
+        this.services.runs.admitRunInTx(tx, draftTaskRow, preparedRun, autoStartRunInput, {
+          initialRepos,
+          skipTaskTransition: true,
+        });
+      });
+
+      if (resolvedTitleSource === "heuristic") {
+        this.services.titles.scheduleInitialTitle(taskId);
+      }
+
+      return this.getTask(taskId);
+    }
 
     let lease!: PortLease;
 
@@ -229,6 +354,7 @@ export class TaskService extends ControlPlaneService {
           taskId,
           title: resolvedTitle,
           nodeId,
+          ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
           portSlot: {
             slotId: lease.slotId,
             portBase: lease.portBase,
@@ -239,42 +365,40 @@ export class TaskService extends ControlPlaneService {
       });
     });
 
-    await executor.ensureTaskWorkspace({
-      taskId,
-      specMd: resolvedSpecMd,
-      portSlot: {
-        slotId: lease.slotId,
-        portBase: lease.portBase,
-        portEnd: lease.portEnd,
-      },
-    });
-
     // The task's preferred node is a fallback, not an explicit location for every repo.
-    for (const repoSpec of input.initialRepos ?? []) {
-      await this.mountTaskRepoDetailed(
+    let workspaceEnsuredOnPrimaryNode = false;
+    for (const repoSpec of initialRepos) {
+      const mounted = await this.mountTaskRepoDetailed(
         taskId,
         typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
         { skipTitleRefinement: true },
       );
+      if (mounted.mount.nodeId === nodeId) {
+        workspaceEnsuredOnPrimaryNode = true;
+      }
     }
 
-    if (input.autoStart) {
-      const settings = this.services.agents.getSettings();
-      await this.services.runs.startRun(taskId, {
-        profileId: initialProfile?.id,
-        role: "lead",
-        alias: initialProfile?.id ?? "lead",
-        nodeId: !input.cwdScope || input.cwdScope === "." ? nodeId : undefined,
-        agentId: input.defaultAgentId ?? initialProfile?.agentId ?? settings.defaultLeadAgentId,
-        model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
-        cwdScope: input.cwdScope ?? ".",
-        prompt: launchPrompt,
-        attachmentIds: input.attachmentIds,
-        permissionMode: input.permissionMode,
-        readOnly: input.readOnly,
-        providerOptions: input.providerOptions ?? {},
-        reuseSession: true,
+    if (!workspaceEnsuredOnPrimaryNode) {
+      await executor.ensureTaskWorkspace({
+        taskId,
+        specMd: resolvedSpecMd,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
       });
+      workspaceEnsuredOnPrimaryNode = true;
+    }
+
+    if (autoStartRunInput) {
+      await this.services.runs.startRun(
+        taskId,
+        autoStartRunInput,
+        workspaceEnsuredOnPrimaryNode && effectiveCwdScope === "."
+          ? { workspaceReady: true }
+          : undefined,
+      );
     }
 
     if (resolvedTitleSource === "heuristic") {
@@ -383,7 +507,12 @@ export class TaskService extends ControlPlaneService {
     if (options?.summary) {
       const activeOrLatestIds = new Set<string>();
       for (const r of allRunRows) {
-        if (r.status === "running" || r.status === "starting" || r.status === "waiting_decision") {
+        if (
+          r.status === "queued" ||
+          r.status === "running" ||
+          r.status === "starting" ||
+          r.status === "waiting_decision"
+        ) {
           activeOrLatestIds.add(r.id);
         }
       }

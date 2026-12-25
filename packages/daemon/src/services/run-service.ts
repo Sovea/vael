@@ -39,6 +39,7 @@ import {
   portRangeForSlot,
   reconcileAcpConfigOptions,
   sanitizeStoredAcpOptions,
+  slugify,
   stripMarkdownToPlainText,
   TranscriptAccumulator,
   VaelError,
@@ -56,6 +57,7 @@ import {
   portSlots,
   processGroups,
   providerSessions,
+  repos,
   runJournal,
   runs,
   taskQueuedMessages,
@@ -74,6 +76,7 @@ import {
   terminalRunPatch,
 } from "../run-lifecycle.js";
 import { deriveRunToken, loadOrCreateRunTokenKey } from "../runtime-security.js";
+import type { UnitOfWorkTx } from "../uow.js";
 import { ControlPlaneService } from "./base.js";
 import type { RunIngestionContext, RunTokenClaims, StartRunInternalOptions } from "./support.js";
 import {
@@ -627,6 +630,452 @@ export class RunService extends ControlPlaneService {
     return this.services.nodes.resolveTargetNodeId(target.nodeId);
   }
 
+  /**
+   * Validates and resolves every field required to admit a run without touching the database
+   * or making remote RPCs, so both `startRun` and atomic async `createTask` share one path.
+   */
+  prepareRunAdmission(
+    task: Pick<
+      typeof tasks.$inferSelect,
+      "id" | "title" | "status" | "preferredNodeId" | "defaultAgentId" | "defaultModel"
+    >,
+    input: StartRunInput,
+    internalOptions?: StartRunInternalOptions,
+  ) {
+    const taskId = task.id;
+    if (task.status === "completed" || task.status === "killed") {
+      throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
+    }
+
+    const parentRun = input.parentRunId
+      ? this.ctx.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
+      : null;
+    const profile = input.profileId ? this.services.agents.getProfile(input.profileId) : null;
+    const effectiveRole: RunRole =
+      input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
+    const effectiveTriggerKind: RunTriggerKind =
+      input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
+    const settings = this.services.agents.getSettings();
+    const resolvedAgentId =
+      input.agentId?.trim() ||
+      profile?.agentId?.trim() ||
+      parentRun?.agentId?.trim() ||
+      task.defaultAgentId?.trim() ||
+      settings.defaultLeadAgentId.trim() ||
+      (this.ctx.enableMockAgent ? "mock" : "");
+    if (!resolvedAgentId) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
+      );
+    }
+    const effectiveAgentId = resolvedAgentId;
+    const effectiveModel =
+      input.model ??
+      profile?.model ??
+      (parentRun && parentRun.agentId === effectiveAgentId ? parentRun.model : undefined) ??
+      task.defaultModel ??
+      "default";
+
+    if (
+      parentRun &&
+      settings.delegationPolicy === "same_model" &&
+      !isSideRunTrigger(effectiveTriggerKind)
+    ) {
+      if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
+        throw new VaelError(
+          "CONFLICT",
+          `Delegation policy is 'same_model': delegated runs must use the parent's model (${parentRun.agentId}/${parentRun.model}), not ${effectiveAgentId}/${effectiveModel}.`,
+        );
+      }
+    }
+
+    const nodeId = this.resolveRunNode(
+      taskId,
+      input,
+      profile?.nodeTags ?? [],
+      parentRun?.nodeId ?? task.preferredNodeId,
+    );
+    const runId = createPrefixedId("run");
+    const dispatchId = createPrefixedId("dsp");
+    const alias = input.alias ?? profile?.id ?? effectiveRole;
+    const now = Date.now();
+    const routing =
+      internalOptions?.routing ??
+      deriveRunRouting({
+        triggerKind: effectiveTriggerKind,
+        retriedFromRunId: input.retriedFromRunId ?? null,
+        profile: profile ? { id: profile.id, name: profile.name } : null,
+        requestedAgentId: input.agentId?.trim() || null,
+        requestedModel: input.model ?? null,
+        agentId: effectiveAgentId,
+        model: effectiveModel,
+      });
+
+    const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
+    const effectiveReadOnly = Boolean(parentRun?.readOnly || profile?.readOnly || input.readOnly);
+    const effectivePermissionMode: PermissionMode =
+      effectiveReadOnly || parentRun?.permissionMode === "ask"
+        ? "ask"
+        : (input.permissionMode ??
+          profile?.permissionMode ??
+          (agentCfg?.permissionMode as PermissionMode) ??
+          "auto_edits");
+    const agentDefaultOptions = agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {};
+    const discoveredOptions = agentCfg ? parseConfigOptions(agentCfg.discoveredOptionsJson) : [];
+    const reconciledOptions = reconcileAcpConfigOptions({
+      availableOptions: discoveredOptions,
+      sources: [input.providerOptions, profile?.providerOptions, agentDefaultOptions],
+      includeCurrentDefaults: false,
+      enforceRestrictiveExplicit: true,
+    });
+    const rejectedRestrictive = reconciledOptions.rejectedRestrictive[0];
+    if (rejectedRestrictive) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        formatAcpOptionError(
+          "rejected",
+          rejectedRestrictive.configId,
+          rejectedRestrictive.value,
+          rejectedRestrictive.allowedValues,
+          "restrictive mode cannot be silently downgraded",
+        ),
+      );
+    }
+    const effectiveProviderOptions: Record<string, string> = reconciledOptions.options;
+    const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
+    if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
+      );
+    }
+
+    return {
+      profile,
+      effectiveRole,
+      effectiveTriggerKind,
+      effectiveAgentId,
+      effectiveModel,
+      nodeId,
+      runId,
+      dispatchId,
+      alias,
+      now,
+      routing,
+      effectiveReadOnly,
+      effectivePermissionMode,
+      effectiveProviderOptions,
+      requestedAttachmentIds,
+    };
+  }
+
+  /**
+   * Inserts a validated run row, binds attachments, emits `run.started`, and enqueues the
+   * transactional outbox `start_run` command inside the caller's unit of work.
+   */
+  admitRunInTx(
+    tx: UnitOfWorkTx,
+    task: Pick<typeof tasks.$inferSelect, "id" | "title">,
+    prepared: ReturnType<RunService["prepareRunAdmission"]>,
+    input: StartRunInput,
+    internalOptions?: StartRunInternalOptions,
+  ): { runId: string; nodeId: string; dispatchId: string } {
+    const taskId = task.id;
+    const {
+      profile,
+      effectiveRole,
+      effectiveTriggerKind,
+      effectiveAgentId,
+      effectiveModel,
+      nodeId,
+      runId,
+      dispatchId,
+      alias,
+      now,
+      routing,
+      effectiveReadOnly,
+      effectivePermissionMode,
+      effectiveProviderOptions,
+      requestedAttachmentIds,
+    } = prepared;
+
+    let resumeProviderSessionId: string | null = null;
+    let deltaContextMd: string | null = null;
+    let handoffMeta: ProviderHandoffMetadata | null = null;
+    // Sent along with a resume so the node can seed a fresh session if the agent rejects it.
+    let resumeFallbackContextMd: string | null = null;
+    const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
+
+    // Single-active invariant: never allow concurrent in-flight runs to collide on the same
+    // lead lane or shared provider session within a task.
+    if (effectiveRole === "lead" || input.reuseSession) {
+      const conflicting = this.ctx.db
+        .select({ id: runs.id, alias: runs.alias, status: runs.status })
+        .from(runs)
+        .where(
+          and(
+            eq(runs.taskId, taskId),
+            eq(runs.alias, alias),
+            isNull(runs.supersededByRewindId),
+            inArray(runs.status, [...LIVE_RUN_STATUSES]),
+          ),
+        )
+        .get();
+      if (conflicting) {
+        throw new VaelError(
+          "CONFLICT",
+          `Run '${conflicting.id}' (alias '${conflicting.alias}') is still '${conflicting.status}'. Wait for it to finish or cancel it before starting another run on the same session.`,
+        );
+      }
+    }
+
+    this.services.tasks.ensurePortLeaseInTx(nodeId, taskId, now);
+
+    // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
+    if (input.reuseSession && !internalOptions?.forkFromSessionId) {
+      const existingSession = this.ctx.db
+        .select()
+        .from(providerSessions)
+        .where(
+          and(
+            eq(providerSessions.taskId, taskId),
+            eq(providerSessions.nodeId, nodeId),
+            eq(providerSessions.alias, alias),
+            eq(providerSessions.agentId, effectiveAgentId),
+            eq(providerSessions.model, effectiveModel),
+          ),
+        )
+        .get();
+
+      if (existingSession && internalOptions?.suppressHandoff) {
+        resumeProviderSessionId = existingSession.providerSessionId;
+      } else if (existingSession) {
+        resumeProviderSessionId = existingSession.providerSessionId;
+        const delta = this.services.prompts.buildDeltaHandoffForSession(
+          taskId,
+          task.title,
+          existingSession.syncedUntilSeq,
+          runId,
+        );
+        if (delta) {
+          deltaContextMd = delta.markdown;
+          handoffMeta = delta.metadata;
+        }
+        resumeFallbackContextMd =
+          this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
+          null;
+      } else if (
+        !input.parentRunId &&
+        !internalOptions?.initialDeltaContextMd &&
+        !internalOptions?.suppressHandoff
+      ) {
+        // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
+        const fullHandoff = this.services.prompts.buildFullHandoffForTask(
+          taskId,
+          task.title,
+          runId,
+        );
+        if (fullHandoff) {
+          deltaContextMd = fullHandoff.markdown;
+          handoffMeta = fullHandoff.metadata;
+        }
+      }
+    }
+
+    if (!deltaContextMd && internalOptions?.initialDeltaContextMd) {
+      deltaContextMd = internalOptions.initialDeltaContextMd;
+    }
+
+    this.ctx.db
+      .insert(runs)
+      .values({
+        id: runId,
+        taskId,
+        nodeId,
+        parentRunId: input.parentRunId ?? null,
+        retriedFromRunId: input.retriedFromRunId ?? null,
+        steeredFromRunId: internalOptions?.steeredFromRunId ?? null,
+        profileId: profile?.id ?? null,
+        alias,
+        role: effectiveRole,
+        triggerKind: effectiveTriggerKind,
+        routingSource: routing.source,
+        routingReason: routing.reason,
+        agentId: effectiveAgentId,
+        model: effectiveModel,
+        cwdScope: input.cwdScope ?? ".",
+        prompt: input.prompt,
+        permissionMode: effectivePermissionMode,
+        readOnly: effectiveReadOnly ? 1 : 0,
+        providerOptionsJson: JSON.stringify(effectiveProviderOptions),
+        providerSessionId: resumeProviderSessionId,
+        providerCursorBefore: null,
+        supersededByRewindId: null,
+        currentDispatchId: dispatchId,
+        status: "queued",
+        waitingForRunIdsJson: "[]",
+        resumeNote: null,
+        summary: null,
+        errorMessage: null,
+        interruptedReason: null,
+        runTokenHash: null,
+        lastNodeEventSeq: 0,
+        tokenUsageJson: null,
+        createdAt: now,
+        startedAt: now,
+        endedAt: null,
+      })
+      .run();
+    internalOptions?.afterRunInsertInTx?.(runId, now);
+
+    // Bind attachments atomically inside the same transaction as the run creation
+    for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
+      const existingAtt = this.ctx.db
+        .select()
+        .from(attachments)
+        .where(eq(attachments.id, attId))
+        .get();
+      if (!existingAtt) {
+        throw new VaelError("NOT_FOUND", `Attachment '${attId}' not found`);
+      }
+      if (existingAtt.taskId !== null && existingAtt.taskId !== taskId) {
+        throw new VaelError(
+          "CONFLICT",
+          `Attachment '${attId}' belongs to a different task and cannot be attached here`,
+        );
+      }
+
+      if (existingAtt.runId === null) {
+        const workspaceRelPath =
+          existingAtt.workspaceRelPath ??
+          buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+        this.ctx.db
+          .update(attachments)
+          .set({
+            taskId,
+            runId,
+            workspaceRelPath,
+          })
+          .where(eq(attachments.id, existingAtt.id))
+          .run();
+        boundAttachments.push({
+          record: this.services.attachments.mapAttachmentRow({
+            ...existingAtt,
+            taskId,
+            runId,
+            workspaceRelPath,
+          }),
+          storageRelPath: existingAtt.storageRelPath,
+        });
+      } else {
+        // Reuse within the same task (e.g. retry or rewind): create a lightweight metadata reference
+        // pointing at the same stored file and workspace path without duplicating bytes on disk.
+        const clonedId = createPrefixedId("att");
+        const workspaceRelPath =
+          existingAtt.workspaceRelPath ??
+          buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
+        const clonedRow = {
+          id: clonedId,
+          taskId,
+          runId,
+          kind: existingAtt.kind,
+          source: existingAtt.source,
+          name: existingAtt.name,
+          mimeType: existingAtt.mimeType,
+          sizeBytes: existingAtt.sizeBytes,
+          sha256: existingAtt.sha256,
+          storageRelPath: existingAtt.storageRelPath,
+          workspaceRelPath,
+          lineCount: existingAtt.lineCount,
+          previewText: existingAtt.previewText,
+          createdAt: now + attIdx,
+        };
+        this.ctx.db.insert(attachments).values(clonedRow).run();
+        boundAttachments.push({
+          record: this.services.attachments.mapAttachmentRow(clonedRow),
+          storageRelPath: existingAtt.storageRelPath,
+        });
+      }
+    }
+
+    // Side runs go on beside the conversation: they must not pull a task out of needs_decision.
+    if (!internalOptions?.skipTaskTransition && !isSideRunTrigger(effectiveTriggerKind)) {
+      const pending = this.ctx.db
+        .select({ id: decisions.id })
+        .from(decisions)
+        .innerJoin(runs, eq(decisions.runId, runs.id))
+        .where(
+          and(
+            eq(decisions.taskId, taskId),
+            eq(decisions.status, "pending"),
+            isNull(runs.supersededByRewindId),
+          ),
+        )
+        .get();
+      this.ctx.transitionTaskInTx(taskId, pending ? "needs_decision" : "active", {
+        ...(effectiveRole === "lead"
+          ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
+          : {}),
+        updatedAt: now,
+      });
+    }
+
+    tx.event({
+      taskId,
+      runId,
+      nodeId,
+      type: "run.started",
+      payload: {
+        runId,
+        dispatchId,
+        parentRunId: input.parentRunId ?? null,
+        profileId: profile?.id ?? null,
+        alias,
+        role: effectiveRole,
+        agentId: effectiveAgentId,
+        model: effectiveModel,
+        routingSource: routing.source,
+        routingReason: routing.reason,
+        cwdScope: input.cwdScope ?? ".",
+        providerOptions: effectiveProviderOptions,
+        resumedSession: resumeProviderSessionId !== null,
+        hasDeltaContext: deltaContextMd !== null,
+        ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+        ...(boundAttachments.length > 0
+          ? { attachments: boundAttachments.map((a) => a.record) }
+          : {}),
+        ...(handoffMeta ? { handoff: handoffMeta } : {}),
+      },
+      now,
+    });
+
+    const startPayload: StartRunCommandPayload = {
+      runId,
+      dispatchId,
+      deltaContextMd,
+      forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
+      forkCursorId: internalOptions?.forkCursorId ?? null,
+      forkFallbackContextMd:
+        internalOptions?.forkFallbackContextMd ?? resumeFallbackContextMd ?? null,
+      ...(internalOptions?.initialRepos && internalOptions.initialRepos.length > 0
+        ? { initialRepos: internalOptions.initialRepos }
+        : {}),
+      ...(internalOptions?.workspaceReady ? { workspaceReady: true } : {}),
+    };
+    tx.enqueue({
+      nodeId,
+      taskId,
+      runId,
+      dispatchId,
+      commandType: "start_run",
+      payload: startPayload,
+      now,
+    });
+
+    return { runId, nodeId, dispatchId };
+  }
+
   async startRun(
     taskId: string,
     input: StartRunInput,
@@ -639,385 +1088,10 @@ export class RunService extends ControlPlaneService {
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
       }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot start run on closed task '${taskId}'`);
-      }
-
-      const parentRun = input.parentRunId
-        ? this.ctx.db.select().from(runs).where(eq(runs.id, input.parentRunId)).get()
-        : null;
-      const profile = input.profileId ? this.services.agents.getProfile(input.profileId) : null;
-      const effectiveRole: RunRole =
-        input.role ?? (input.parentRunId ? "worker" : (profile?.role ?? "lead"));
-      const effectiveTriggerKind: RunTriggerKind =
-        input.triggerKind ?? (input.parentRunId ? "delegation" : "user");
-      const settings = this.services.agents.getSettings();
-      const resolvedAgentId =
-        input.agentId?.trim() ||
-        profile?.agentId?.trim() ||
-        parentRun?.agentId?.trim() ||
-        task.defaultAgentId?.trim() ||
-        settings.defaultLeadAgentId.trim() ||
-        (this.ctx.enableMockAgent ? "mock" : "");
-      if (!resolvedAgentId) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          "No agent configured. Configure an ACP provider in Settings → Providers or specify agentId.",
-        );
-      }
-      const effectiveAgentId = resolvedAgentId;
-      const effectiveModel =
-        input.model ??
-        profile?.model ??
-        (parentRun && parentRun.agentId === effectiveAgentId ? parentRun.model : undefined) ??
-        task.defaultModel ??
-        "default";
-
-      if (
-        parentRun &&
-        settings.delegationPolicy === "same_model" &&
-        !isSideRunTrigger(effectiveTriggerKind)
-      ) {
-        if (effectiveAgentId !== parentRun.agentId || effectiveModel !== parentRun.model) {
-          throw new VaelError(
-            "CONFLICT",
-            `Delegation policy is 'same_model': delegated runs must use the parent's model (${parentRun.agentId}/${parentRun.model}), not ${effectiveAgentId}/${effectiveModel}.`,
-          );
-        }
-      }
-
-      const nodeId = this.resolveRunNode(
-        taskId,
-        input,
-        profile?.nodeTags ?? [],
-        parentRun?.nodeId ?? task.preferredNodeId,
+      const prepared = this.prepareRunAdmission(task, input, internalOptions);
+      return this.ctx.uow.run((tx) =>
+        this.admitRunInTx(tx, task, prepared, input, internalOptions),
       );
-      const runId = createPrefixedId("run");
-      const dispatchId = createPrefixedId("dsp");
-      const alias = input.alias ?? profile?.id ?? effectiveRole;
-      const now = Date.now();
-      const routing =
-        internalOptions?.routing ??
-        deriveRunRouting({
-          triggerKind: effectiveTriggerKind,
-          retriedFromRunId: input.retriedFromRunId ?? null,
-          profile: profile ? { id: profile.id, name: profile.name } : null,
-          requestedAgentId: input.agentId?.trim() || null,
-          requestedModel: input.model ?? null,
-          agentId: effectiveAgentId,
-          model: effectiveModel,
-        });
-
-      const agentCfg = this.services.agents.getAgentConfigRow(nodeId, effectiveAgentId);
-      const effectiveReadOnly = Boolean(parentRun?.readOnly || profile?.readOnly || input.readOnly);
-      const effectivePermissionMode: PermissionMode =
-        effectiveReadOnly || parentRun?.permissionMode === "ask"
-          ? "ask"
-          : (input.permissionMode ??
-            profile?.permissionMode ??
-            (agentCfg?.permissionMode as PermissionMode) ??
-            "auto_edits");
-      const agentDefaultOptions = agentCfg ? parseStringRecord(agentCfg.defaultOptionsJson) : {};
-      const discoveredOptions = agentCfg ? parseConfigOptions(agentCfg.discoveredOptionsJson) : [];
-      const reconciledOptions = reconcileAcpConfigOptions({
-        availableOptions: discoveredOptions,
-        sources: [input.providerOptions, profile?.providerOptions, agentDefaultOptions],
-        includeCurrentDefaults: false,
-        enforceRestrictiveExplicit: true,
-      });
-      const rejectedRestrictive = reconciledOptions.rejectedRestrictive[0];
-      if (rejectedRestrictive) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          formatAcpOptionError(
-            "rejected",
-            rejectedRestrictive.configId,
-            rejectedRestrictive.value,
-            rejectedRestrictive.allowedValues,
-            "restrictive mode cannot be silently downgraded",
-          ),
-        );
-      }
-      const effectiveProviderOptions: Record<string, string> = reconciledOptions.options;
-
-      let resumeProviderSessionId: string | null = null;
-      let deltaContextMd: string | null = null;
-      let handoffMeta: ProviderHandoffMetadata | null = null;
-      // Sent along with a resume so the node can seed a fresh session if the agent rejects it.
-      let resumeFallbackContextMd: string | null = null;
-      const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
-      const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
-      if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
-        );
-      }
-      this.ctx.uow.run((tx) => {
-        // Single-active invariant: never allow concurrent in-flight runs to collide on the same
-        // lead lane or shared provider session within a task.
-        if (effectiveRole === "lead" || input.reuseSession) {
-          const conflicting = this.ctx.db
-            .select({ id: runs.id, alias: runs.alias, status: runs.status })
-            .from(runs)
-            .where(
-              and(
-                eq(runs.taskId, taskId),
-                eq(runs.alias, alias),
-                isNull(runs.supersededByRewindId),
-                inArray(runs.status, [...LIVE_RUN_STATUSES]),
-              ),
-            )
-            .get();
-          if (conflicting) {
-            throw new VaelError(
-              "CONFLICT",
-              `Run '${conflicting.id}' (alias '${conflicting.alias}') is still '${conflicting.status}'. Wait for it to finish or cancel it before starting another run on the same session.`,
-            );
-          }
-        }
-
-        this.services.tasks.ensurePortLeaseInTx(nodeId, taskId, now);
-
-        // Dual-Layer Thread lookup: reuse existing provider session + budgeted handoff / delta sync
-        if (input.reuseSession && !internalOptions?.forkFromSessionId) {
-          const existingSession = this.ctx.db
-            .select()
-            .from(providerSessions)
-            .where(
-              and(
-                eq(providerSessions.taskId, taskId),
-                eq(providerSessions.nodeId, nodeId),
-                eq(providerSessions.alias, alias),
-                eq(providerSessions.agentId, effectiveAgentId),
-                eq(providerSessions.model, effectiveModel),
-              ),
-            )
-            .get();
-
-          if (existingSession && internalOptions?.suppressHandoff) {
-            resumeProviderSessionId = existingSession.providerSessionId;
-          } else if (existingSession) {
-            resumeProviderSessionId = existingSession.providerSessionId;
-            const delta = this.services.prompts.buildDeltaHandoffForSession(
-              taskId,
-              task.title,
-              existingSession.syncedUntilSeq,
-              runId,
-            );
-            if (delta) {
-              deltaContextMd = delta.markdown;
-              handoffMeta = delta.metadata;
-            }
-            resumeFallbackContextMd =
-              this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
-              null;
-          } else if (
-            !input.parentRunId &&
-            !internalOptions?.initialDeltaContextMd &&
-            !internalOptions?.suppressHandoff
-          ) {
-            // Fresh provider/model joining an existing top-level conversation: inject budgeted full handoff
-            const fullHandoff = this.services.prompts.buildFullHandoffForTask(
-              taskId,
-              task.title,
-              runId,
-            );
-            if (fullHandoff) {
-              deltaContextMd = fullHandoff.markdown;
-              handoffMeta = fullHandoff.metadata;
-            }
-          }
-        }
-
-        if (!deltaContextMd && internalOptions?.initialDeltaContextMd) {
-          deltaContextMd = internalOptions.initialDeltaContextMd;
-        }
-
-        this.ctx.db
-          .insert(runs)
-          .values({
-            id: runId,
-            taskId,
-            nodeId,
-            parentRunId: input.parentRunId ?? null,
-            retriedFromRunId: input.retriedFromRunId ?? null,
-            steeredFromRunId: internalOptions?.steeredFromRunId ?? null,
-            profileId: profile?.id ?? null,
-            alias,
-            role: effectiveRole,
-            triggerKind: effectiveTriggerKind,
-            routingSource: routing.source,
-            routingReason: routing.reason,
-            agentId: effectiveAgentId,
-            model: effectiveModel,
-            cwdScope: input.cwdScope ?? ".",
-            prompt: input.prompt,
-            permissionMode: effectivePermissionMode,
-            readOnly: effectiveReadOnly ? 1 : 0,
-            providerOptionsJson: JSON.stringify(effectiveProviderOptions),
-            providerSessionId: resumeProviderSessionId,
-            providerCursorBefore: null,
-            supersededByRewindId: null,
-            currentDispatchId: dispatchId,
-            status: "queued",
-            waitingForRunIdsJson: "[]",
-            resumeNote: null,
-            summary: null,
-            errorMessage: null,
-            interruptedReason: null,
-            runTokenHash: null,
-            lastNodeEventSeq: 0,
-            tokenUsageJson: null,
-            createdAt: now,
-            startedAt: now,
-            endedAt: null,
-          })
-          .run();
-        internalOptions?.afterRunInsertInTx?.(runId, now);
-
-        // Bind attachments atomically inside the same transaction as the run creation
-        for (const [attIdx, attId] of requestedAttachmentIds.entries()) {
-          const existingAtt = this.ctx.db
-            .select()
-            .from(attachments)
-            .where(eq(attachments.id, attId))
-            .get();
-          if (!existingAtt) {
-            throw new VaelError("NOT_FOUND", `Attachment '${attId}' not found`);
-          }
-          if (existingAtt.taskId !== null && existingAtt.taskId !== taskId) {
-            throw new VaelError(
-              "CONFLICT",
-              `Attachment '${attId}' belongs to a different task and cannot be attached here`,
-            );
-          }
-
-          if (existingAtt.runId === null) {
-            const workspaceRelPath =
-              existingAtt.workspaceRelPath ??
-              buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
-            this.ctx.db
-              .update(attachments)
-              .set({
-                taskId,
-                runId,
-                workspaceRelPath,
-              })
-              .where(eq(attachments.id, existingAtt.id))
-              .run();
-            boundAttachments.push({
-              record: this.services.attachments.mapAttachmentRow({
-                ...existingAtt,
-                taskId,
-                runId,
-                workspaceRelPath,
-              }),
-              storageRelPath: existingAtt.storageRelPath,
-            });
-          } else {
-            // Reuse within the same task (e.g. retry or rewind): create a lightweight metadata reference
-            // pointing at the same stored file and workspace path without duplicating bytes on disk.
-            const clonedId = createPrefixedId("att");
-            const workspaceRelPath =
-              existingAtt.workspaceRelPath ??
-              buildWorkspaceAttachmentRelPath(existingAtt.id, existingAtt.name);
-            const clonedRow = {
-              id: clonedId,
-              taskId,
-              runId,
-              kind: existingAtt.kind,
-              source: existingAtt.source,
-              name: existingAtt.name,
-              mimeType: existingAtt.mimeType,
-              sizeBytes: existingAtt.sizeBytes,
-              sha256: existingAtt.sha256,
-              storageRelPath: existingAtt.storageRelPath,
-              workspaceRelPath,
-              lineCount: existingAtt.lineCount,
-              previewText: existingAtt.previewText,
-              createdAt: now + attIdx,
-            };
-            this.ctx.db.insert(attachments).values(clonedRow).run();
-            boundAttachments.push({
-              record: this.services.attachments.mapAttachmentRow(clonedRow),
-              storageRelPath: existingAtt.storageRelPath,
-            });
-          }
-        }
-
-        // Side runs go on beside the conversation: they must not pull a task out of needs_decision.
-        if (!isSideRunTrigger(effectiveTriggerKind)) {
-          const pending = this.ctx.db
-            .select({ id: decisions.id })
-            .from(decisions)
-            .innerJoin(runs, eq(decisions.runId, runs.id))
-            .where(
-              and(
-                eq(decisions.taskId, taskId),
-                eq(decisions.status, "pending"),
-                isNull(runs.supersededByRewindId),
-              ),
-            )
-            .get();
-          this.ctx.transitionTaskInTx(taskId, pending ? "needs_decision" : "active", {
-            ...(effectiveRole === "lead"
-              ? { defaultAgentId: effectiveAgentId, defaultModel: effectiveModel }
-              : {}),
-            updatedAt: now,
-          });
-        }
-
-        this.ctx.insertEventInTx({
-          taskId,
-          runId,
-          nodeId,
-          type: "run.started",
-          payload: {
-            runId,
-            dispatchId,
-            parentRunId: input.parentRunId ?? null,
-            profileId: profile?.id ?? null,
-            alias,
-            role: effectiveRole,
-            agentId: effectiveAgentId,
-            model: effectiveModel,
-            routingSource: routing.source,
-            routingReason: routing.reason,
-            cwdScope: input.cwdScope ?? ".",
-            providerOptions: effectiveProviderOptions,
-            resumedSession: resumeProviderSessionId !== null,
-            hasDeltaContext: deltaContextMd !== null,
-            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-            ...(boundAttachments.length > 0
-              ? { attachments: boundAttachments.map((a) => a.record) }
-              : {}),
-            ...(handoffMeta ? { handoff: handoffMeta } : {}),
-          },
-          now,
-        });
-
-        const startPayload: StartRunCommandPayload = {
-          runId,
-          dispatchId,
-          deltaContextMd,
-          forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
-          forkCursorId: internalOptions?.forkCursorId ?? null,
-          forkFallbackContextMd:
-            internalOptions?.forkFallbackContextMd ?? resumeFallbackContextMd ?? null,
-        };
-        tx.enqueue({
-          nodeId,
-          taskId,
-          runId,
-          dispatchId,
-          commandType: "start_run",
-          payload: startPayload,
-          now,
-        });
-      });
-
-      return { runId, nodeId };
     });
 
     // Deliver now (the commit already kicked delivery; this waits for the first attempt) so
@@ -1132,15 +1206,69 @@ export class RunService extends ControlPlaneService {
         storageRelPath: row.storageRelPath,
       }));
 
-    await executor.ensureTaskWorkspace({
-      taskId,
-      specMd: task.specMd,
-      portSlot: {
-        slotId: lease.slotId,
-        portBase: lease.portBase,
-        portEnd: lease.portEnd,
-      },
-    });
+    let workspaceEnsuredOnRunNode = Boolean(payload.workspaceReady);
+
+    if (payload.initialRepos && payload.initialRepos.length > 0) {
+      const existingMounts = this.ctx.db
+        .select({
+          repoId: taskRepos.repoId,
+          mountSlug: taskRepos.mountSlug,
+          nodeId: taskRepos.nodeId,
+        })
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .all();
+      const mountedSlugs = new Set(existingMounts.map((m) => m.mountSlug));
+      const mountedRepoIds = new Set(existingMounts.map((m) => m.repoId));
+      if (existingMounts.some((m) => m.nodeId === nodeId)) {
+        workspaceEnsuredOnRunNode = true;
+      }
+
+      for (const repoSpec of payload.initialRepos) {
+        if (!this.isDispatchCurrent(runId, dispatchId)) {
+          return;
+        }
+        const normalizedSpec = typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec;
+        const explicitSlug = normalizedSpec.mountSlug ? slugify(normalizedSpec.mountSlug) : null;
+        if (explicitSlug && mountedSlugs.has(explicitSlug)) {
+          continue;
+        }
+        if (!explicitSlug) {
+          const repoRow =
+            this.ctx.db.select().from(repos).where(eq(repos.id, normalizedSpec.repoRef)).get() ??
+            this.ctx.db.select().from(repos).where(eq(repos.slug, normalizedSpec.repoRef)).get();
+          if (repoRow && (mountedRepoIds.has(repoRow.id) || mountedSlugs.has(repoRow.slug))) {
+            continue;
+          }
+        }
+
+        const mounted = await this.services.tasks.mountTaskRepoDetailed(taskId, normalizedSpec, {
+          runId,
+          skipTitleRefinement: true,
+        });
+        mountedSlugs.add(mounted.mount.mountSlug);
+        mountedRepoIds.add(mounted.mount.repoId);
+        if (mounted.mount.nodeId === nodeId) {
+          workspaceEnsuredOnRunNode = true;
+        }
+      }
+
+      if (!this.isDispatchCurrent(runId, dispatchId)) {
+        return;
+      }
+    }
+
+    if (!workspaceEnsuredOnRunNode) {
+      await executor.ensureTaskWorkspace({
+        taskId,
+        specMd: task.specMd,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
+      });
+    }
 
     // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
     // can time-travel ("Edit from here") and restore multi-repo workspace state later.

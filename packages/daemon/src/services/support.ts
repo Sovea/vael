@@ -4,6 +4,7 @@ import type {
   AgentConfigOption,
   AgentSlashCommand,
   DiscoveredSkill,
+  InitialRepoMountSpec,
   NodeExecutor,
   PermissionMode,
   RunRole,
@@ -105,6 +106,12 @@ export interface StartRunInternalOptions {
   steeredFromRunId?: string | null;
   /** Runs inside the admission transaction right after the run row is inserted. */
   afterRunInsertInTx?: (runId: string, now: number) => void;
+  /** Repos to mount asynchronously during outbox delivery before starting the agent. */
+  initialRepos?: InitialRepoMountSpec[];
+  /** True when the caller already ensured the task workspace on the target node. */
+  workspaceReady?: boolean;
+  /** Skip updating tasks.status during admission (e.g. brand-new active task in same tx). */
+  skipTaskTransition?: boolean;
 }
 
 /** Start request that continues a run's lane: same agent, session, scope, and permissions. */

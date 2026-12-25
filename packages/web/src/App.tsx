@@ -57,6 +57,7 @@ import {
   installViewportSync,
   useViewport,
 } from "./lib/viewport.js";
+import { isOptimisticTaskId } from "./store/event-snapshots.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -68,7 +69,9 @@ import ui from "./styles/ui.module.css";
 type TaskTone = "decision" | "active" | "idle" | "failed" | "closed";
 
 function isTaskWorking(task: TaskDetail): boolean {
-  return task.runs.some((r) => r.status === "running" || r.status === "starting");
+  return task.runs.some(
+    (r) => r.status === "queued" || r.status === "running" || r.status === "starting",
+  );
 }
 
 type SidebarScopeFilter = { kind: "all" } | { kind: "repoless" } | { kind: "repo"; slug: string };
@@ -734,7 +737,7 @@ export function App() {
 
   // Discover any live PTY terminals on vael-node whenever the active task changes
   useEffect(() => {
-    if (!selectedTask?.id) return;
+    if (!selectedTask?.id || isOptimisticTaskId(selectedTask.id)) return;
     void loadTaskTerminals(selectedTask.id);
   }, [selectedTask?.id, loadTaskTerminals]);
 

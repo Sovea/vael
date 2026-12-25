@@ -182,6 +182,7 @@ export const CreateTaskInputSchema = z
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
     attachmentIds: z.array(z.string().min(1)).max(20).optional(),
     autoStart: z.boolean().default(false),
+    asyncStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
     clientRequestId: z.string().min(1).optional(),
   })

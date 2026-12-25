@@ -102,7 +102,11 @@ import {
   groupRunsIntoTimelineTree,
 } from "../lib/timeline-grouping.js";
 import { useViewport } from "../lib/viewport.js";
-import { isOptimisticRunId, OPTIMISTIC_RUN_ID_PREFIX } from "../store/event-snapshots.js";
+import {
+  isOptimisticRunId,
+  isOptimisticTaskId,
+  OPTIMISTIC_RUN_ID_PREFIX,
+} from "../store/event-snapshots.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -5488,7 +5492,7 @@ export function TaskDetailView({
               activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
               queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
               queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
-              busy={rewindBusy}
+              busy={rewindBusy || isOptimisticTaskId(task.id)}
               prefillPrompt={prefillPrompt}
               prefillAttachments={prefillAttachments}
               onPrefillConsumed={() => setPrefillPrompt(null)}

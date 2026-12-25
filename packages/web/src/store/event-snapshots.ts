@@ -1,9 +1,18 @@
 import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 
 export const OPTIMISTIC_RUN_ID_PREFIX = "opt_";
+export const OPTIMISTIC_TASK_ID_PREFIX = "opt_tsk_";
 
 export function isOptimisticRunId(runId: string): boolean {
   return runId.startsWith(OPTIMISTIC_RUN_ID_PREFIX);
+}
+
+export function isOptimisticTaskId(taskId: string): boolean {
+  return taskId.startsWith(OPTIMISTIC_TASK_ID_PREFIX);
+}
+
+export function buildOptimisticTaskId(clientRequestId: string): string {
+  return `${OPTIMISTIC_TASK_ID_PREFIX}${clientRequestId}`;
 }
 
 /**
@@ -37,6 +46,8 @@ export interface SnapshotApplyResult {
   tasks: TaskDetail[];
   /** True when the snapshots fully account for the event, so no refetch is needed. */
   complete: boolean;
+  /** Set when a `task.created` event reconciled an in-flight optimistic task placeholder. */
+  reconciledTask?: { optimisticId: string; realId: string };
 }
 
 /**
@@ -52,8 +63,19 @@ export function applyEventSnapshot(
   if (!snapshot) return { tasks, complete: false };
   let next = tasks;
   let complete = SNAPSHOT_COVERED_EVENT_TYPES.has(event.type);
+  let reconciledTask: { optimisticId: string; realId: string } | undefined;
   if (snapshot.task) {
-    next = mergeTaskSnapshot(next, snapshot.task, Boolean(loadedTaskDetails[snapshot.task.id]));
+    const clientRequestId =
+      event.type === "task.created" && typeof event.payload?.clientRequestId === "string"
+        ? event.payload.clientRequestId
+        : null;
+    const matchedOptTaskId = clientRequestId ? buildOptimisticTaskId(clientRequestId) : null;
+    if (matchedOptTaskId && next.some((t) => t.id === matchedOptTaskId)) {
+      next = reconcileOptimisticTask(next, matchedOptTaskId, snapshot.task);
+      reconciledTask = { optimisticId: matchedOptTaskId, realId: snapshot.task.id };
+    } else {
+      next = mergeTaskSnapshot(next, snapshot.task, Boolean(loadedTaskDetails[snapshot.task.id]));
+    }
   }
   if (snapshot.run) {
     const clientRequestId =
@@ -63,7 +85,7 @@ export function applyEventSnapshot(
     // A run the loaded detail does not know yet: refetch to get it with its run index entry.
     if (!merged.known) complete = false;
   }
-  return { tasks: next, complete };
+  return { tasks: next, complete, ...(reconciledTask ? { reconciledTask } : {}) };
 }
 
 export function mergeTaskSnapshot(
@@ -168,6 +190,109 @@ export function replaceRun(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
   const runs = task.runs.slice();
   runs[runIdx] = run;
   return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/** Inserts a client-side optimistic task immediately on submit so navigation happens at 0ms. */
+export function appendOptimisticTask(tasks: TaskDetail[], task: TaskDetail): TaskDetail[] {
+  if (tasks.some((t) => t.id === task.id)) return tasks;
+  return [task, ...tasks];
+}
+
+const RUN_LIFECYCLE_RANK: Record<string, number> = {
+  queued: 0,
+  starting: 1,
+  running: 2,
+  waiting_decision: 3,
+  waiting_children: 3,
+  suspended: 4,
+  completed: 5,
+  failed: 5,
+  cancelled: 5,
+};
+
+function mergeFresherRun(existing: RunRecord, incoming: RunRecord): RunRecord {
+  const existingRank = RUN_LIFECYCLE_RANK[existing.status] ?? 0;
+  const incomingRank = RUN_LIFECYCLE_RANK[incoming.status] ?? 0;
+  if (existingRank > incomingRank) {
+    return {
+      ...incoming,
+      ...existing,
+      transcript: existing.transcript ?? incoming.transcript,
+    };
+  }
+  return {
+    ...existing,
+    ...incoming,
+    transcript: incoming.transcript ?? existing.transcript,
+  };
+}
+
+/**
+ * Replaces an optimistic task placeholder with the real server TaskDetail once `POST /api/tasks`
+ * or a matching WebSocket `task.created` event arrives, without creating duplicate sidebar rows
+ * or downgrading any fresher live run state already received over WebSocket.
+ */
+export function reconcileOptimisticTask(
+  tasks: TaskDetail[],
+  optimisticTaskId: string,
+  realTask: TaskDetail,
+): TaskDetail[] {
+  const existingReal = tasks.find((t) => t.id === realTask.id);
+  const existingOpt = tasks.find((t) => t.id === optimisticTaskId);
+
+  let mergedReal: TaskDetail = realTask;
+  if (existingReal) {
+    const existingById = new Map(existingReal.runs.map((r) => [r.id, r]));
+    const mergedRuns = realTask.runs.map((r) => {
+      const prev = existingById.get(r.id);
+      return prev ? mergeFresherRun(prev, r) : r;
+    });
+    for (const prev of existingReal.runs) {
+      if (!isOptimisticRunId(prev.id) && !mergedRuns.some((r) => r.id === prev.id)) {
+        mergedRuns.push(prev);
+      }
+    }
+    mergedReal = {
+      ...realTask,
+      mounts:
+        realTask.mounts.length >= existingReal.mounts.length
+          ? realTask.mounts
+          : existingReal.mounts,
+      runs: mergedRuns,
+      totalRuns: Math.max(
+        realTask.totalRuns ?? mergedRuns.length,
+        existingReal.totalRuns ?? 0,
+        mergedRuns.length,
+      ),
+      updatedAt: Math.max(realTask.updatedAt, existingReal.updatedAt),
+    };
+  } else if (existingOpt && realTask.runs.length === 0 && existingOpt.runs.length > 0) {
+    // Keep the optimistic queued run attached if a non-atomic `task.created` snapshot arrived
+    // before the initial run was admitted, so the task stays in Running instead of flashing Idle.
+    mergedReal = {
+      ...realTask,
+      runs: existingOpt.runs,
+      totalRuns: Math.max(realTask.totalRuns ?? 0, existingOpt.runs.length),
+    };
+  }
+
+  if (existingReal) {
+    return tasks
+      .filter((t) => t.id !== optimisticTaskId)
+      .map((t) => (t.id === realTask.id ? mergedReal : t));
+  }
+
+  const optIdx = tasks.findIndex((t) => t.id === optimisticTaskId);
+  if (optIdx >= 0) {
+    return replaceTask(tasks, optIdx, mergedReal);
+  }
+  return [mergedReal, ...tasks];
+}
+
+/** Removes an optimistic task placeholder when `POST /api/tasks` fails. */
+export function removeOptimisticTask(tasks: TaskDetail[], optimisticTaskId: string): TaskDetail[] {
+  if (!tasks.some((t) => t.id === optimisticTaskId)) return tasks;
+  return tasks.filter((t) => t.id !== optimisticTaskId);
 }
 
 /** Appends a client-side optimistic run immediately on send so the timeline updates at 0ms. */

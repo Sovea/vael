@@ -1,13 +1,37 @@
-import { BRAND } from "@vael/shared";
+import { BRAND, type RunRecord, type TaskDetail } from "@vael/shared";
 import { vaelApi } from "../api/client.js";
 import { NEW_TASK_DRAFT_KEY } from "../lib/composer-drafts.js";
 import { useViewport } from "../lib/viewport.js";
+import { buildOptimisticTaskId, OPTIMISTIC_RUN_ID_PREFIX } from "../store/event-snapshots.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/composer.module.css";
 import shellStyles from "../styles/page-shell.module.css";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { ComposerDock, StageTopBar } from "./PageShell.js";
 import { VaelBrandMark } from "./ThemeControls.js";
+
+function deriveOptimisticTitle(payload: ChatComposerSubmitPayload): string {
+  const firstLine = payload.prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine) {
+    const cleaned = firstLine
+      .replace(/^#+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned.length > 0) {
+      return cleaned.length > 72 ? `${cleaned.slice(0, 71).trimEnd()}…` : cleaned;
+    }
+  }
+  if (payload.attachments.length === 1 && payload.attachments[0]) {
+    return `Attached: ${payload.attachments[0].name}`;
+  }
+  if (payload.attachments.length > 1) {
+    return `Attached ${payload.attachments.length} files`;
+  }
+  return "Untitled Task";
+}
 
 export function DraftTaskView({
   sidebarCollapsed = false,
@@ -19,9 +43,9 @@ export function DraftTaskView({
   onToggleSidebar?: () => void;
 }) {
   const { isCompact } = useViewport();
-  const refreshTasks = useVaelStore((s) => s.refreshTasks);
-  const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
-  const selectTask = useVaelStore((s) => s.selectTask);
+  const startOptimisticTask = useVaelStore((s) => s.startOptimisticTask);
+  const confirmOptimisticTask = useVaelStore((s) => s.confirmOptimisticTask);
+  const cancelOptimisticTask = useVaelStore((s) => s.cancelOptimisticTask);
   const draftSeedRepos = useVaelStore((s) => s.draftSeedRepos);
   const consumeDraftSeedRepos = useVaelStore((s) => s.consumeDraftSeedRepos);
   const draftSeedNodeId = useVaelStore((s) => s.draftSeedNodeId);
@@ -30,23 +54,100 @@ export function DraftTaskView({
   const consumeDraftSeedPrompt = useVaelStore((s) => s.consumeDraftSeedPrompt);
 
   async function handleStartTask(payload: ChatComposerSubmitPayload) {
-    const { task } = await vaelApi.createTask({
+    const now = Date.now();
+    const clientRequestId = `req_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const optimisticTaskId = buildOptimisticTaskId(clientRequestId);
+    const optimisticRunId = `${OPTIMISTIC_RUN_ID_PREFIX}${clientRequestId}`;
+    const optimisticRun: RunRecord = {
+      id: optimisticRunId,
+      taskId: optimisticTaskId,
+      nodeId: payload.nodeId ?? "",
+      parentRunId: null,
+      retriedFromRunId: null,
+      steeredFromRunId: null,
+      profileId: payload.profileId ?? null,
+      alias: payload.profileId ?? "lead",
+      role: "lead",
+      triggerKind: "user",
+      routingSource: payload.profileId ? "user_preset" : "user_selected",
+      routingReason: null,
+      agentId: payload.agentId,
+      model: payload.model,
+      cwdScope: ".",
       prompt: payload.prompt,
-      attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
-      profileId: payload.profileId,
-      preferredNodeId: payload.nodeId,
+      attachments: payload.attachments,
+      permissionMode: payload.permissionMode,
+      readOnly: Boolean(payload.readOnly),
+      providerOptions: payload.providerOptions,
+      providerSessionId: null,
+      providerCursorBefore: null,
+      supersededByRewindId: null,
+      currentDispatchId: null,
+      status: "queued",
+      waitingForRunIds: [],
+      summary: null,
+      errorMessage: null,
+      interruptedReason: null,
+      tokenUsage: null,
+      createdAt: now,
+      startedAt: now,
+      endedAt: null,
+    };
+    const optimisticTask: TaskDetail = {
+      id: optimisticTaskId,
+      title: deriveOptimisticTitle(payload),
+      titleSource: "heuristic",
+      titleVersion: 0,
+      specMd: payload.prompt,
+      status: "active",
+      preferredNodeId: payload.nodeId ?? null,
       defaultAgentId: payload.agentId,
       defaultModel: payload.model,
-      permissionMode: payload.permissionMode,
-      readOnly: payload.readOnly,
-      providerOptions: payload.providerOptions,
-      initialRepos: payload.initialRepos,
-      autoStart: true,
-      cwdScope: ".",
-    });
-    upsertTaskDetail(task);
-    selectTask(task.id);
-    void refreshTasks();
+      queuePausedReason: null,
+      createdAt: now,
+      updatedAt: now,
+      closedAt: null,
+      mounts: [],
+      portLeases: [],
+      runs: [optimisticRun],
+      decisions: [],
+      artifacts: [],
+      rewinds: [],
+      reviews: [],
+      counsels: [],
+      queuedMessages: [],
+      totalRuns: 1,
+      hasMoreRuns: false,
+    };
+
+    // Switch immediately into the task conversation (and Running sidebar bucket) at 0ms.
+    startOptimisticTask(optimisticTask);
+
+    try {
+      const { task } = await vaelApi.createTask({
+        prompt: payload.prompt,
+        attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        profileId: payload.profileId,
+        preferredNodeId: payload.nodeId,
+        defaultAgentId: payload.agentId,
+        defaultModel: payload.model,
+        permissionMode: payload.permissionMode,
+        readOnly: payload.readOnly,
+        providerOptions: payload.providerOptions,
+        initialRepos: payload.initialRepos,
+        autoStart: true,
+        asyncStart: true,
+        cwdScope: ".",
+        clientRequestId,
+      });
+      confirmOptimisticTask(optimisticTaskId, task);
+    } catch (err) {
+      // Allow ChatComposer's catch handler to restore the persisted draft first, then navigate back.
+      window.setTimeout(() => {
+        cancelOptimisticTask(optimisticTaskId);
+      }, 0);
+      throw err;
+    }
   }
 
   const composerElement = (

@@ -1,4 +1,4 @@
-import { isVaelError } from "@vael/shared";
+import { type InitialRepoMountSpec, isVaelError } from "@vael/shared";
 
 /**
  * Delivery policy for run lifecycle commands carried by the transactional outbox.
@@ -22,6 +22,10 @@ export interface StartRunCommandPayload {
   forkFromSessionId: string | null;
   forkCursorId: string | null;
   forkFallbackContextMd: string | null;
+  /** Repos to mount onto the task workspace before dispatching the run (async task launch). */
+  initialRepos?: InitialRepoMountSpec[];
+  /** True when the caller already ensured the task workspace on `nodeId` right before dispatch. */
+  workspaceReady?: boolean;
 }
 
 export interface CancelRunCommandPayload {

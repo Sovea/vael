@@ -884,7 +884,9 @@ export const vaelApi = {
     initialRepos?: InitialRepoMountSpec[];
     attachmentIds?: string[];
     autoStart?: boolean;
+    asyncStart?: boolean;
     cwdScope?: string;
+    clientRequestId?: string;
   }) => apiFetch<{ task: TaskDetail }>("POST", "/api/tasks", input),
   updateTask: (
     taskId: string,
