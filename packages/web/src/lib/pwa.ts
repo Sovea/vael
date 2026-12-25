@@ -202,12 +202,96 @@ export function syncThemeColorMeta(theme: "dark" | "light", customColor?: string
   meta.content = color;
 }
 
+export interface MobileKeyboardEvaluationInput {
+  innerHeight: number;
+  visualHeight: number;
+  visualWidth: number;
+  visualScale: number;
+  lastWidth: number;
+  baselineHeight: number;
+  hasEditableFocus: boolean;
+}
+
+export interface MobileKeyboardEvaluationResult {
+  isKeyboardOpen: boolean;
+  nextLastWidth: number;
+  nextBaselineHeight: number;
+}
+
+const KEYBOARD_HEIGHT_DROP_THRESHOLD_PX = 120;
+const WIDTH_RESET_THRESHOLD_PX = 40;
+
+/**
+ * Pure virtual-keyboard detector that distinguishes software keyboards from
+ * foldable split-screen / multi-window resizes:
+ * - iOS / overlay keyboards shrink `visualViewport.height` relative to `window.innerHeight`.
+ * - Android `resizes-content` shrinks both `window.innerHeight` and `visualViewport.height`
+ *   while an editable element has focus.
+ * - Split-screen / freeform multi-window resizes shrink both without an editable focus,
+ *   so `baselineHeight` recalibrates downward instead of getting stuck open.
+ */
+export function evaluateMobileKeyboardState({
+  innerHeight,
+  visualHeight,
+  visualWidth,
+  visualScale,
+  lastWidth,
+  baselineHeight,
+  hasEditableFocus,
+}: MobileKeyboardEvaluationInput): MobileKeyboardEvaluationResult {
+  let nextLastWidth = lastWidth;
+  let nextBaselineHeight = baselineHeight;
+  const currentMaxHeight = Math.max(innerHeight, visualHeight);
+  const zoomed = visualScale > 1.05;
+
+  if (Math.abs(visualWidth - lastWidth) > WIDTH_RESET_THRESHOLD_PX) {
+    nextLastWidth = visualWidth;
+    nextBaselineHeight = currentMaxHeight;
+  } else if (!zoomed) {
+    const visualDeltaFromWindow = innerHeight - visualHeight;
+    const baselineDrop = nextBaselineHeight - visualHeight;
+    // Window itself shrank (e.g. foldable split-screen or freeform resize) while
+    // no text control is focused -> adopt the new smaller window height as baseline.
+    if (
+      !hasEditableFocus &&
+      visualDeltaFromWindow <= KEYBOARD_HEIGHT_DROP_THRESHOLD_PX &&
+      baselineDrop > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX
+    ) {
+      nextBaselineHeight = currentMaxHeight;
+    } else {
+      nextBaselineHeight = Math.max(nextBaselineHeight, currentMaxHeight);
+    }
+  }
+
+  const visualDeltaFromWindow = innerHeight - visualHeight;
+  const baselineDrop = nextBaselineHeight - visualHeight;
+  const isKeyboardOpen =
+    !zoomed &&
+    (visualDeltaFromWindow > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX ||
+      (hasEditableFocus && baselineDrop > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX));
+
+  return {
+    isKeyboardOpen,
+    nextLastWidth,
+    nextBaselineHeight,
+  };
+}
+
+function isEditableActiveElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA") return true;
+  const htmlEl = el as HTMLElement;
+  return htmlEl.isContentEditable === true || htmlEl.getAttribute?.("contenteditable") === "true";
+}
+
 /**
  * Syncs mobile virtual-keyboard viewport metrics (`--app-height`, `--app-offset-top`,
  * and `data-keyboard-open`) on touch devices so both iOS (which ignores
  * `interactive-widget=resizes-content`) and Android keep the composer and terminal
  * shortcut bar docked flush above the software keyboard without breaking iOS
- * standalone PWA full-bleed `100vh` sizing when the keyboard is closed.
+ * standalone PWA full-bleed `100vh` sizing when the keyboard is closed, and without
+ * misclassifying foldable split-screen resizes as an open keyboard.
  */
 export function installMobileViewportSync(): () => void {
   if (typeof window === "undefined") return () => {};
@@ -223,17 +307,19 @@ export function installMobileViewportSync(): () => void {
   let blurTimer: number | null = null;
 
   const sync = () => {
-    // Reset baseline when rotating between portrait and landscape
-    if (Math.abs(vv.width - lastWidth) > 40) {
-      lastWidth = vv.width;
-      baselineHeight = Math.max(window.innerHeight, vv.height);
-    } else if (vv.scale <= 1.05) {
-      baselineHeight = Math.max(baselineHeight, window.innerHeight, vv.height);
-    }
+    const result = evaluateMobileKeyboardState({
+      innerHeight: window.innerHeight,
+      visualHeight: vv.height,
+      visualWidth: vv.width,
+      visualScale: vv.scale,
+      lastWidth,
+      baselineHeight,
+      hasEditableFocus: isEditableActiveElement(document.activeElement),
+    });
+    lastWidth = result.nextLastWidth;
+    baselineHeight = result.nextBaselineHeight;
 
-    const zoomed = vv.scale > 1.05;
-    const heightDrop = baselineHeight - vv.height;
-    const isKeyboardOpen = !zoomed && heightDrop > 120;
+    const { isKeyboardOpen } = result;
     const prevKeyboardOpen = docEl.dataset.keyboardOpen === "true";
 
     if (isKeyboardOpen) {

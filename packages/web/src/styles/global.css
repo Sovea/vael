@@ -26,6 +26,11 @@ html[data-keyboard-open="true"] {
   --safe-bottom: 0px;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 html,
 body {
   height: var(--app-height);

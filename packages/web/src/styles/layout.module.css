@@ -1402,6 +1402,43 @@
     display: contents;
   }
 
+  .shell[data-mobile-drawer-open="true"] .rail {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+    border-right-color: var(--border-subtle);
+  }
+
+  .drawerBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 44;
+    background: rgba(0, 0, 0, 0.48);
+  }
+
+  .draftTopBar {
+    padding: 10px 12px 0;
+  }
+
+  .attentionBar {
+    padding: 8px 12px;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .fullPage {
+    padding: 16px 14px var(--page-pad-bottom);
+    gap: 16px;
+  }
+
+  .stageGrid[data-inspector-open="true"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Touch ergonomics decoupled from width: applies to phones, tablets, and >900px unfolded foldables */
+@media (max-width: 900px), (pointer: coarse) {
   .sidebarToggleBtn {
     width: 36px;
     height: 36px;
@@ -1458,38 +1495,24 @@
     width: 36px;
     height: 36px;
   }
+}
 
-  .shell[data-mobile-drawer-open="true"] .rail {
-    transform: translateX(0);
-    opacity: 1;
-    pointer-events: auto;
-    border-right-color: var(--border-subtle);
+@media (hover: none), (pointer: coarse) {
+  .repoGroupNewBtn {
+    opacity: 0.72;
+    width: 28px;
+    height: 28px;
   }
 
-  .drawerBackdrop {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 44;
-    background: rgba(0, 0, 0, 0.48);
+  .splitSash {
+    width: 15px;
   }
 
-  .draftTopBar {
-    padding: 10px 12px 0;
+  .splitSash[data-edge="right"] {
+    right: -8px;
   }
 
-  .attentionBar {
-    padding: 8px 12px;
-    gap: 8px;
-    font-size: 12.5px;
-  }
-
-  .fullPage {
-    padding: 16px 14px var(--page-pad-bottom);
-    gap: 16px;
-  }
-
-  .stageGrid[data-inspector-open="true"] {
-    grid-template-columns: minmax(0, 1fr);
+  .splitSash[data-edge="left"] {
+    left: -8px;
   }
 }

@@ -37,11 +37,17 @@
 
 .markdown :global([data-markdown="code-block"]) {
   position: relative;
+  max-width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: codeblock;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-code, var(--bg-input));
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: var(--code-font-size);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .markdown :global([data-markdown="code-header"]) {
@@ -95,18 +101,22 @@
 .markdown :global([data-markdown="code-block"] pre) {
   display: flex;
   align-items: flex-start;
-  gap: 14px;
+  gap: var(--code-gutter-gap);
   overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   margin: 0;
-  padding: 12px 14px;
+  padding: var(--code-pad-y) 0 var(--code-pad-y) var(--code-pad-x);
   max-height: 28rem;
   background: transparent;
   border: 0;
   border-radius: 0;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.65;
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
   tab-size: 2;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .markdown :global([data-markdown="code-block"] pre code),
@@ -114,14 +124,17 @@
   display: block;
   flex: 1 0 auto;
   min-width: 0;
-  padding: 0;
+  padding: 0 var(--code-pad-x) 0 0;
   margin: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
-  font: inherit;
-  line-height: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
   white-space: pre;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .markdown :global([data-markdown="code-block"] [data-markdown="line-numbers"]) {
@@ -131,7 +144,12 @@
   text-align: right;
   user-select: none;
   white-space: pre;
-  line-height: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
+  line-height: var(--code-line-height);
+  font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .markdown :global([data-markdown="blockquote"]) {
@@ -404,6 +422,8 @@
   width: 100%;
   border-collapse: collapse;
   font-size: 12.5px;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }
 
 .markdown :global([data-markdown="th"]),
@@ -416,4 +436,25 @@
 .markdown :global([data-markdown="th"]) {
   background: var(--bg-surface-hover);
   font-weight: 600;
+}
+
+@container codeblock (max-width: 480px) {
+  .markdown :global([data-markdown="code-block"] pre) {
+    --code-font-size: 12px;
+    --code-line-height: 1.6;
+    --code-pad-y: 10px;
+    --code-pad-x: 12px;
+    --code-gutter-gap: 10px;
+  }
+
+  .markdown :global([data-markdown="code-header"]) {
+    padding: 5px 8px 5px 12px;
+  }
+}
+
+@media (max-width: 900px) {
+  .markdown :global([data-markdown="ul"]),
+  .markdown :global([data-markdown="ol"]) {
+    padding-inline-start: 1.25em;
+  }
 }

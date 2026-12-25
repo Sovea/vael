@@ -74,6 +74,15 @@
   display: none;
 }
 
+:global(html[data-short-viewport="true"]) .draftHeroCompact {
+  padding-bottom: 8px;
+  gap: 4px;
+}
+
+:global(html[data-short-viewport="true"]) .draftHeroCompact .draftSubtitle {
+  display: none;
+}
+
 /* Self-contained composer container (responsive to its own width via container queries) */
 .composerContainer {
   position: relative;
@@ -3209,6 +3218,35 @@
   }
 }
 
+/* Ultra-narrow screens (e.g. Fold cover displays ~344px) */
+@container composer (max-width: 380px) {
+  .composerFooter {
+    gap: 4px;
+  }
+
+  .composerControls {
+    gap: 4px;
+  }
+
+  .agentCapsule {
+    padding: 0 7px 0 6px;
+    gap: 4px;
+  }
+
+  .contextTrigger {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .contextTrigger > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 @media (max-width: 900px) {
   .draftTitle {
     font-size: 24px;
@@ -3344,15 +3382,23 @@
 }
 
 @media (max-width: 640px) {
-  .queuedRowActions {
-    opacity: 1;
-  }
-
   .headerBtnLabel {
     display: none;
   }
 
   .headerLifecycleGroup button {
     padding: 6px 8px;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .queuedRowActions {
+    opacity: 1;
+  }
+
+  .titleActionBtn {
+    opacity: 0.72;
+    width: 30px;
+    height: 30px;
   }
 }

@@ -115,7 +115,9 @@
 
 .codeFrame {
   min-height: 100%;
-  font-size: 12.5px;
+  font-size: var(--code-font-size);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .markdownFrame {

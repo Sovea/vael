@@ -2,73 +2,97 @@ import { useSyncExternalStore } from "react";
 import { installMobileViewportSync } from "./pwa.js";
 
 /**
- * Single source of truth for Vael's responsive layout tiers, pointer capability,
- * and virtual-keyboard state across both React components and root `<html>` data
- * attributes (`data-layout`, `data-narrow`, `data-input`, `data-keyboard-open`).
+ * Single source of truth for Vael's orthogonal 3D viewport contract across
+ * phones, wide-aspect phones, foldables (cover / dual-fold / tri-fold),
+ * tablets, and desktop viewports.
  *
- * Canonical breakpoints:
- * - `<= 900px` (`compact`): Mobile / narrow tablet shell (drawer sidebar, full-screen
- *   inspector, bottom-docked composer, bottom-sheet overlays).
- * - `<= 640px` (`narrow`): Dense phone refinements (circular primary send button,
- *   stacked multi-column pickers).
- * - `< 1280px` (desktop): Auto-collapse left sidebar when opening the right inspector.
+ * Syncs root `<html>` data attributes:
+ * - `data-layout`: `"compact"` (`<= 900px`) | `"expanded"` (`> 900px`)
+ * - `data-width-tier`: `"compact"` (`<= 640px`) | `"medium"` (`641–900px`) | `"expanded"` (`> 900px`)
+ * - `data-narrow`: `"true"` when `<= 640px`
+ * - `data-short-viewport`: `"true"` when `height <= 540px` (landscape phones / foldable split-screen)
+ * - `data-input`: `"coarse"` (touch-primary, even on >900px tri-folds/iPads) | `"fine"` (pointer/mouse)
+ * - `data-keyboard-open`: `"true"` when software keyboard is open (managed by `pwa.ts`)
  */
 export const LAYOUT_COMPACT_MAX_PX = 900;
 export const LAYOUT_NARROW_MAX_PX = 640;
+export const LAYOUT_SHORT_MAX_PX = 540;
 export const DESKTOP_COMPACT_SIDEBAR_MAX_PX = 1280;
 
 export const COMPACT_MEDIA_QUERY = `(max-width: ${LAYOUT_COMPACT_MAX_PX}px)`;
 export const NARROW_MEDIA_QUERY = `(max-width: ${LAYOUT_NARROW_MAX_PX}px)`;
+export const SHORT_VIEWPORT_MEDIA_QUERY = `(max-height: ${LAYOUT_SHORT_MAX_PX}px)`;
 export const COARSE_POINTER_MEDIA_QUERY = "(pointer: coarse)";
 
 export const VIEWPORT_SYNC_EVENT = "vael:viewport-sync";
 
 export type LayoutTier = "compact" | "expanded";
+export type WidthTier = "compact" | "medium" | "expanded";
 export type InputModality = "coarse" | "fine";
 
 export interface ViewportSnapshot {
   layout: LayoutTier;
+  widthTier: WidthTier;
   isCompact: boolean;
+  isMedium: boolean;
   isNarrow: boolean;
+  isShort: boolean;
   isCoarsePointer: boolean;
   inputModality: InputModality;
   isKeyboardOpen: boolean;
   width: number;
+  height: number;
 }
 
 const SERVER_SNAPSHOT: ViewportSnapshot = Object.freeze({
   layout: "expanded",
+  widthTier: "expanded",
   isCompact: false,
+  isMedium: false,
   isNarrow: false,
+  isShort: false,
   isCoarsePointer: false,
   inputModality: "fine",
   isKeyboardOpen: false,
   width: 1280,
+  height: 800,
 });
 
 export function classifyViewport({
   width,
+  height = 800,
   isCompact,
   isNarrow,
+  isShort,
   isCoarsePointer,
   isKeyboardOpen,
 }: {
   width: number;
+  height?: number;
   isCompact?: boolean;
   isNarrow?: boolean;
+  isShort?: boolean;
   isCoarsePointer: boolean;
   isKeyboardOpen: boolean;
 }): ViewportSnapshot {
   const compact = isCompact ?? width <= LAYOUT_COMPACT_MAX_PX;
   const narrow = isNarrow ?? width <= LAYOUT_NARROW_MAX_PX;
+  const medium = compact && !narrow;
+  const short = isShort ?? height <= LAYOUT_SHORT_MAX_PX;
+  const widthTier: WidthTier = narrow ? "compact" : compact ? "medium" : "expanded";
+
   return {
     layout: compact ? "compact" : "expanded",
+    widthTier,
     isCompact: compact,
+    isMedium: medium,
     isNarrow: narrow,
+    isShort: short,
     isCoarsePointer,
     inputModality: isCoarsePointer ? "coarse" : "fine",
     isKeyboardOpen,
     width,
+    height,
   };
 }
 
@@ -77,17 +101,21 @@ function readWindowViewport(): ViewportSnapshot {
     return SERVER_SNAPSHOT;
   }
   const width = Math.round(window.innerWidth || 1280);
+  const height = Math.round(window.visualViewport?.height || window.innerHeight || 800);
   const mm = typeof window.matchMedia === "function" ? window.matchMedia.bind(window) : null;
   const isCompact = mm ? mm(COMPACT_MEDIA_QUERY).matches : width <= LAYOUT_COMPACT_MAX_PX;
   const isNarrow = mm ? mm(NARROW_MEDIA_QUERY).matches : width <= LAYOUT_NARROW_MAX_PX;
+  const isShort = mm ? mm(SHORT_VIEWPORT_MEDIA_QUERY).matches : height <= LAYOUT_SHORT_MAX_PX;
   const isCoarsePointer = mm ? mm(COARSE_POINTER_MEDIA_QUERY).matches : false;
   const isKeyboardOpen =
     typeof document !== "undefined" && document.documentElement?.dataset?.keyboardOpen === "true";
 
   return classifyViewport({
     width,
+    height,
     isCompact,
     isNarrow,
+    isShort,
     isCoarsePointer,
     isKeyboardOpen,
   });
@@ -96,11 +124,15 @@ function readWindowViewport(): ViewportSnapshot {
 function snapshotsEqual(a: ViewportSnapshot, b: ViewportSnapshot): boolean {
   return (
     a.layout === b.layout &&
+    a.widthTier === b.widthTier &&
     a.isCompact === b.isCompact &&
+    a.isMedium === b.isMedium &&
     a.isNarrow === b.isNarrow &&
+    a.isShort === b.isShort &&
     a.isCoarsePointer === b.isCoarsePointer &&
     a.isKeyboardOpen === b.isKeyboardOpen &&
-    a.width === b.width
+    a.width === b.width &&
+    a.height === b.height
   );
 }
 
@@ -108,11 +140,17 @@ export function syncDocumentViewportAttributes(snapshot: ViewportSnapshot): void
   if (typeof document === "undefined" || !document.documentElement) return;
   const { dataset } = document.documentElement;
   dataset.layout = snapshot.layout;
+  dataset.widthTier = snapshot.widthTier;
   dataset.input = snapshot.inputModality;
   if (snapshot.isNarrow) {
     dataset.narrow = "true";
   } else {
     delete dataset.narrow;
+  }
+  if (snapshot.isShort) {
+    dataset.shortViewport = "true";
+  } else {
+    delete dataset.shortViewport;
   }
 }
 
@@ -138,12 +176,14 @@ function ensureDomListeners(): void {
   const mm = typeof window.matchMedia === "function" ? window.matchMedia.bind(window) : null;
   const compactMq = mm ? mm(COMPACT_MEDIA_QUERY) : null;
   const narrowMq = mm ? mm(NARROW_MEDIA_QUERY) : null;
+  const shortMq = mm ? mm(SHORT_VIEWPORT_MEDIA_QUERY) : null;
   const coarseMq = mm ? mm(COARSE_POINTER_MEDIA_QUERY) : null;
 
   const onUpdate = () => refreshViewportSnapshot();
 
   compactMq?.addEventListener?.("change", onUpdate);
   narrowMq?.addEventListener?.("change", onUpdate);
+  shortMq?.addEventListener?.("change", onUpdate);
   coarseMq?.addEventListener?.("change", onUpdate);
   window.addEventListener("resize", onUpdate, { passive: true });
   window.addEventListener(VIEWPORT_SYNC_EVENT, onUpdate);
@@ -151,6 +191,7 @@ function ensureDomListeners(): void {
   detachDomListeners = () => {
     compactMq?.removeEventListener?.("change", onUpdate);
     narrowMq?.removeEventListener?.("change", onUpdate);
+    shortMq?.removeEventListener?.("change", onUpdate);
     coarseMq?.removeEventListener?.("change", onUpdate);
     window.removeEventListener("resize", onUpdate);
     window.removeEventListener(VIEWPORT_SYNC_EVENT, onUpdate);
