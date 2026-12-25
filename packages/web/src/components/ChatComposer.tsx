@@ -2627,9 +2627,16 @@ export function ChatComposer({
       >
         {isDraggingFiles && (
           <div className={attStyles.dropScrim} aria-hidden="true">
-            <div className={attStyles.dropScrimInner}>
-              <Paperclip size={14} color="var(--accent-interactive)" />
-              <span>Drop files to attach</span>
+            <div className={attStyles.dropScrimFrame}>
+              <span className={attStyles.dropScrimIcon}>
+                <Paperclip size={15} />
+              </span>
+              <span className={attStyles.dropScrimText}>
+                <span className={attStyles.dropScrimTitle}>Drop files to attach</span>
+                <span className={attStyles.dropScrimHint}>
+                  Images, code, documents, or pasted snippets
+                </span>
+              </span>
             </div>
           </div>
         )}
@@ -3912,6 +3919,7 @@ export function ChatComposer({
             <button
               type="button"
               className={attStyles.attachTriggerBtn}
+              data-has-attachments={attachments.length > 0 ? "true" : undefined}
               aria-label="Attach images or files"
               title="Attach images or files (or paste / drop)"
               disabled={submitting || busy}

@@ -1656,6 +1656,7 @@ const RunTurn = memo(function RunTurn({
                 <RunAttachmentGallery
                   attachments={run.attachments ?? []}
                   hasPromptText={run.prompt.trim().length > 0}
+                  align="start"
                   onOpenFile={(filePath) => onOpenFile({ path: filePath })}
                 />
               )}
@@ -1826,123 +1827,147 @@ const RunTurn = memo(function RunTurn({
         </div>
       )}
 
-      {/* Editorial User Turn (hidden for automated decision/child-wakeup resumes) */}
-      {!hideSyntheticUserTurn && (
-        <div className={styles.userTurnBlock}>
-          <div className={styles.userTurn} data-editing={isEditingThisTurn ? "true" : undefined}>
-            <div className={styles.userTurnContent}>
-              {handedReview ? (
-                <HandedPrompt
-                  icon={Shield}
-                  linkLabel="Show findings"
-                  onShow={() => onShowRun(handedReview.runId)}
+      {/* Right-aligned User Turn (hidden for automated decision/child-wakeup resumes) */}
+      {!hideSyntheticUserTurn &&
+        (() => {
+          const hasUserPromptBubble = Boolean(
+            handedReview || weighedCounsel || run.prompt.trim().length > 0,
+          );
+          const hasUserAttachments = (run.attachments?.length ?? 0) > 0;
+          return (
+            <div className={styles.userTurnBlock}>
+              {hasUserAttachments && (
+                <div
+                  className={styles.userTurnAttachments}
+                  data-editing={isEditingThisTurn && !hasUserPromptBubble ? "true" : undefined}
                 >
-                  Handed the review of <span className="mono">{handedReview.mountSlug}</span> to the
-                  Lead
-                </HandedPrompt>
-              ) : weighedCounsel ? (
-                <HandedPrompt
-                  icon={Scale}
-                  linkLabel="Show counsel"
-                  onShow={() => onShowRun(weighedCounsel.targetRunId)}
-                >
-                  Asked the Lead to weigh the counsel on its answer
-                </HandedPrompt>
-              ) : (
-                run.prompt.trim().length > 0 && (
-                  <div className={styles.userTurnText}>
-                    <PromptRichText
-                      text={run.prompt}
-                      catalog={promptCatalog}
-                      onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                      onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                    />
-                  </div>
-                )
+                  <RunAttachmentGallery
+                    attachments={run.attachments ?? []}
+                    align="end"
+                    onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                  />
+                  {isEditingThisTurn && !hasUserPromptBubble && (
+                    <span className={styles.userTurnEditingBadge}>
+                      <Pencil size={10} />
+                      <span>Editing</span>
+                    </span>
+                  )}
+                </div>
               )}
-              {(run.attachments?.length ?? 0) > 0 && (
-                <RunAttachmentGallery
-                  attachments={run.attachments ?? []}
-                  hasPromptText={run.prompt.trim().length > 0}
-                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                />
-              )}
-            </div>
-            {isEditingThisTurn && (
-              <span className={styles.userTurnEditingBadge}>
-                <Pencil size={10} />
-                <span>Editing</span>
-              </span>
-            )}
-          </div>
 
-          <div className={styles.userTurnFooter}>
-            <div className={styles.userTurnMeta}>
-              {run.steeredFromRunId && (
-                <span className={styles.userTurnSteeredMeta}>
-                  <CornerDownRight size={11} />
-                  <span>Steered</span>
-                </span>
+              {hasUserPromptBubble && (
+                <div
+                  className={styles.userTurn}
+                  data-editing={isEditingThisTurn ? "true" : undefined}
+                >
+                  <div className={styles.userTurnContent}>
+                    {handedReview ? (
+                      <HandedPrompt
+                        icon={Shield}
+                        linkLabel="Show findings"
+                        onShow={() => onShowRun(handedReview.runId)}
+                      >
+                        Handed the review of <span className="mono">{handedReview.mountSlug}</span>{" "}
+                        to the Lead
+                      </HandedPrompt>
+                    ) : weighedCounsel ? (
+                      <HandedPrompt
+                        icon={Scale}
+                        linkLabel="Show counsel"
+                        onShow={() => onShowRun(weighedCounsel.targetRunId)}
+                      >
+                        Asked the Lead to weigh the counsel on its answer
+                      </HandedPrompt>
+                    ) : (
+                      <div className={styles.userTurnText}>
+                        <PromptRichText
+                          text={run.prompt}
+                          catalog={promptCatalog}
+                          onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                          onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  {isEditingThisTurn && (
+                    <span className={styles.userTurnEditingBadge}>
+                      <Pencil size={10} />
+                      <span>Editing</span>
+                    </span>
+                  )}
+                </div>
               )}
-              {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
-              {rewindRecord && !rewindRecord.codeRestored && rewindRecord.supersededCount <= 1 && (
-                <span className={styles.userTurnEditedMeta}>
-                  <span>Edited</span>
-                  {canUndoRewind && (
+
+              <div className={styles.userTurnFooter}>
+                <div
+                  className={styles.userTurnActions}
+                  data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
+                >
+                  {canEditFromHere && !isOptimisticRun && !isEditingThisTurn && (
                     <button
                       type="button"
-                      className={styles.rewindUndoLink}
-                      disabled={undoingRewind}
-                      onClick={() => void onUndoRewind(rewindRecord.id)}
+                      className={styles.userTurnIconBtn}
+                      title="Edit from here"
+                      aria-label="Edit from here"
+                      onClick={() => onEditFromHere(run)}
                     >
-                      {undoingRewind ? "Undoing…" : "Undo"}
+                      <Pencil size={13} />
                     </button>
                   )}
-                </span>
-              )}
-            </div>
+                  {!isOptimisticRun && (
+                    <button
+                      type="button"
+                      className={styles.userTurnIconBtn}
+                      data-copied={copiedRunLink ? "true" : undefined}
+                      title={copiedRunLink ? "Link copied" : "Copy turn link"}
+                      aria-label="Copy turn link"
+                      onClick={handleCopyRunLink}
+                    >
+                      {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.userTurnIconBtn}
+                    data-copied={copiedPrompt ? "true" : undefined}
+                    title={copiedPrompt ? "Copied" : "Copy message"}
+                    aria-label="Copy message"
+                    onClick={handleCopyPrompt}
+                  >
+                    {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
+                  </button>
+                </div>
 
-            <div
-              className={styles.userTurnActions}
-              data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
-            >
-              {canEditFromHere && !isOptimisticRun && !isEditingThisTurn && (
-                <button
-                  type="button"
-                  className={styles.userTurnIconBtn}
-                  title="Edit from here"
-                  aria-label="Edit from here"
-                  onClick={() => onEditFromHere(run)}
-                >
-                  <Pencil size={13} />
-                </button>
-              )}
-              {!isOptimisticRun && (
-                <button
-                  type="button"
-                  className={styles.userTurnIconBtn}
-                  data-copied={copiedRunLink ? "true" : undefined}
-                  title={copiedRunLink ? "Link copied" : "Copy turn link"}
-                  aria-label="Copy turn link"
-                  onClick={handleCopyRunLink}
-                >
-                  {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
-                </button>
-              )}
-              <button
-                type="button"
-                className={styles.userTurnIconBtn}
-                data-copied={copiedPrompt ? "true" : undefined}
-                title={copiedPrompt ? "Copied" : "Copy message"}
-                aria-label="Copy message"
-                onClick={handleCopyPrompt}
-              >
-                {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
-              </button>
+                <div className={styles.userTurnMeta}>
+                  {run.steeredFromRunId && (
+                    <span className={styles.userTurnSteeredMeta}>
+                      <CornerDownRight size={11} />
+                      <span>Steered</span>
+                    </span>
+                  )}
+                  {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
+                  {rewindRecord &&
+                    !rewindRecord.codeRestored &&
+                    rewindRecord.supersededCount <= 1 && (
+                      <span className={styles.userTurnEditedMeta}>
+                        <span>Edited</span>
+                        {canUndoRewind && (
+                          <button
+                            type="button"
+                            className={styles.rewindUndoLink}
+                            disabled={undoingRewind}
+                            onClick={() => void onUndoRewind(rewindRecord.id)}
+                          >
+                            {undoingRewind ? "Undoing…" : "Undo"}
+                          </button>
+                        )}
+                      </span>
+                    )}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* Borderless Editorial Agent Turn */}
       <div className={styles.agentTurn}>
