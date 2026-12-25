@@ -1224,31 +1224,47 @@ export class RunService extends ControlPlaneService {
         workspaceEnsuredOnRunNode = true;
       }
 
+      const pendingSpecs: Array<Exclude<(typeof payload.initialRepos)[number], string>> = [];
+      const seenKeys = new Set<string>();
       for (const repoSpec of payload.initialRepos) {
-        if (!this.isDispatchCurrent(runId, dispatchId)) {
-          return;
-        }
         const normalizedSpec = typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec;
         const explicitSlug = normalizedSpec.mountSlug ? slugify(normalizedSpec.mountSlug) : null;
         if (explicitSlug && mountedSlugs.has(explicitSlug)) {
           continue;
         }
+        let dedupeKey = explicitSlug ? `slug:${explicitSlug}` : `ref:${normalizedSpec.repoRef}`;
         if (!explicitSlug) {
           const repoRow =
             this.ctx.db.select().from(repos).where(eq(repos.id, normalizedSpec.repoRef)).get() ??
             this.ctx.db.select().from(repos).where(eq(repos.slug, normalizedSpec.repoRef)).get();
-          if (repoRow && (mountedRepoIds.has(repoRow.id) || mountedSlugs.has(repoRow.slug))) {
-            continue;
+          if (repoRow) {
+            if (mountedRepoIds.has(repoRow.id) || mountedSlugs.has(repoRow.slug)) {
+              continue;
+            }
+            dedupeKey = `repo:${repoRow.id}`;
           }
         }
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        pendingSpecs.push(normalizedSpec);
+      }
 
-        const mounted = await this.services.tasks.mountTaskRepoDetailed(taskId, normalizedSpec, {
-          runId,
-          skipTitleRefinement: true,
-        });
-        mountedSlugs.add(mounted.mount.mountSlug);
-        mountedRepoIds.add(mounted.mount.repoId);
-        if (mounted.mount.nodeId === nodeId) {
+      if (pendingSpecs.length > 0) {
+        if (!this.isDispatchCurrent(runId, dispatchId)) {
+          return;
+        }
+        // Mount distinct initial repositories concurrently so large repos fetch & check out in parallel.
+        const batchMountedAt = Date.now();
+        const mountedResults = await Promise.all(
+          pendingSpecs.map((spec, idx) =>
+            this.services.tasks.mountTaskRepoDetailed(taskId, spec, {
+              runId,
+              skipTitleRefinement: true,
+              mountedAt: batchMountedAt + idx,
+            }),
+          ),
+        );
+        if (mountedResults.some((m) => m.mount.nodeId === nodeId)) {
           workspaceEnsuredOnRunNode = true;
         }
       }

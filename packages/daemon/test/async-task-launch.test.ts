@@ -161,4 +161,61 @@ describe("Async task launch (atomic admission + background provisioning)", () =>
     expect(settled.status).toBe("failed");
     expect(settled.errorMessage).toMatch(/no-such-branch|not found|failed/i);
   });
+
+  it("mounts multiple distinct initial repositories concurrently rather than serially", async () => {
+    const repoADir = path.join(tmpRoot, "large-repo-a");
+    const repoBDir = path.join(tmpRoot, "large-repo-b");
+    await initTempGitRepo(repoADir, { "a.txt": "repo-a\n" });
+    await initTempGitRepo(repoBDir, { "b.txt": "repo-b\n" });
+    cp.registerRepo({ localPath: repoADir, slug: "large-repo-a" });
+    cp.registerRepo({ localPath: repoBDir, slug: "large-repo-b" });
+
+    // Barrier that only releases once BOTH mountRepo calls are in-flight simultaneously.
+    // Serial mounting would deadlock here and fail the timeout.
+    const entered = new Set<string>();
+    let releaseBoth!: () => void;
+    const bothEntered = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+
+    const origMount = localNode.mountRepo.bind(localNode);
+    localNode.mountRepo = async (input) => {
+      entered.add(input.repoSlug);
+      if (entered.size === 2) {
+        releaseBoth();
+      }
+      await Promise.race([
+        bothEntered,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Expected concurrent mountRepo calls")), 3_000),
+        ),
+      ]);
+      return origMount(input);
+    };
+
+    const created = await cp.createTask({
+      prompt: "Analyze both large repos together",
+      initialRepos: [
+        { repoRef: "large-repo-a", fetchRemote: false },
+        { repoRef: "large-repo-b", fetchRemote: false },
+      ],
+      autoStart: true,
+      asyncStart: true,
+      defaultAgentId: "mock",
+    });
+
+    const leadRun = created.runs[0];
+    expect(leadRun?.status).toBe("queued");
+    if (!leadRun) return;
+
+    const settled = await cp.waitForRun(leadRun.id, 10_000);
+    expect(settled.status).toBe("completed");
+    expect(entered).toEqual(new Set(["large-repo-a", "large-repo-b"]));
+
+    const finalTask = cp.getTask(created.id);
+    expect(finalTask.mounts.map((m) => m.mountSlug).sort()).toEqual([
+      "large-repo-a",
+      "large-repo-b",
+    ]);
+  });
 });

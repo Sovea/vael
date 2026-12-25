@@ -82,6 +82,7 @@ function readWorktreeStatus(worktreePath: string) {
 
 export class WorktreeManager {
   private readonly repoLock = new KeyedAsyncLock();
+  private readonly workspaceLock = new KeyedAsyncLock();
   readonly dataDir: string;
   readonly tasksDir: string;
   readonly repoPoolDir: string;
@@ -105,45 +106,47 @@ export class WorktreeManager {
     specMd: string;
     portSlot: { slotId: number; portBase: number; portEnd: number };
   }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }> {
-    const taskDir = this.getTaskDir(input.taskId);
-    const workspaceDir = path.join(taskDir, "workspace");
-    const reposDir = path.join(workspaceDir, "repos");
-    const artifactsDir = path.join(taskDir, "artifacts");
-    const tmpDir = path.join(taskDir, "tmp");
+    return this.workspaceLock.withLock(input.taskId, async () => {
+      const taskDir = this.getTaskDir(input.taskId);
+      const workspaceDir = path.join(taskDir, "workspace");
+      const reposDir = path.join(workspaceDir, "repos");
+      const artifactsDir = path.join(taskDir, "artifacts");
+      const tmpDir = path.join(taskDir, "tmp");
 
-    await Promise.all([
-      mkdir(reposDir, { recursive: true }),
-      mkdir(artifactsDir, { recursive: true }),
-      mkdir(tmpDir, { recursive: true }),
-    ]);
+      await Promise.all([
+        mkdir(reposDir, { recursive: true }),
+        mkdir(artifactsDir, { recursive: true }),
+        mkdir(tmpDir, { recursive: true }),
+      ]);
 
-    const shortId = shortTaskId(input.taskId);
-    const envFilePath = path.join(taskDir, ".env.task");
-    const envLines = [
-      `VAEL_TASK_ID=${input.taskId}`,
-      `VAEL_SLOT_ID=${input.portSlot.slotId}`,
-      `VAEL_PORT_BASE=${input.portSlot.portBase}`,
-      `VAEL_PORT_END=${input.portSlot.portEnd}`,
-      `PORT=${input.portSlot.portBase}`,
-      `API_PORT=${input.portSlot.portBase + 1}`,
-      `COMPOSE_PROJECT_NAME=${BRAND.cli.replace(/[^a-z0-9]/gi, "_") || "vael"}_${shortId}`,
-      `TMPDIR=${tmpDir}`,
-      "",
-    ];
+      const shortId = shortTaskId(input.taskId);
+      const envFilePath = path.join(taskDir, ".env.task");
+      const envLines = [
+        `VAEL_TASK_ID=${input.taskId}`,
+        `VAEL_SLOT_ID=${input.portSlot.slotId}`,
+        `VAEL_PORT_BASE=${input.portSlot.portBase}`,
+        `VAEL_PORT_END=${input.portSlot.portEnd}`,
+        `PORT=${input.portSlot.portBase}`,
+        `API_PORT=${input.portSlot.portBase + 1}`,
+        `COMPOSE_PROJECT_NAME=${BRAND.cli.replace(/[^a-z0-9]/gi, "_") || "vael"}_${shortId}`,
+        `TMPDIR=${tmpDir}`,
+        "",
+      ];
 
-    await Promise.all([
-      writeFile(path.join(taskDir, "spec.md"), input.specMd, "utf8"),
-      writeFile(envFilePath, envLines.join("\n"), "utf8"),
-    ]);
+      await Promise.all([
+        writeFile(path.join(taskDir, "spec.md"), input.specMd, "utf8"),
+        writeFile(envFilePath, envLines.join("\n"), "utf8"),
+      ]);
 
-    await projectWorkspaceContext({
-      taskId: input.taskId,
-      workspaceDir,
-      specMd: input.specMd,
-      portSlot: input.portSlot,
+      await projectWorkspaceContext({
+        taskId: input.taskId,
+        workspaceDir,
+        specMd: input.specMd,
+        portSlot: input.portSlot,
+      });
+
+      return { taskDir, workspaceDir, envFilePath };
     });
-
-    return { taskDir, workspaceDir, envFilePath };
   }
 
   async mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
@@ -196,20 +199,22 @@ export class WorktreeManager {
 
         await linkDirectory(input.localPath, worktreePath);
 
-        const projected = await projectWorkspaceContext({
-          taskId: input.taskId,
-          workspaceDir,
-          specMd: input.specMd,
-          portSlot: input.portSlot,
-          mountMetaBySlug: {
-            [input.mountSlug]: {
-              mountMode: "direct",
-              localPath: input.localPath,
-              branchName,
-              baseRef,
+        const projected = await this.workspaceLock.withLock(input.taskId, () =>
+          projectWorkspaceContext({
+            taskId: input.taskId,
+            workspaceDir,
+            specMd: input.specMd,
+            portSlot: input.portSlot,
+            mountMetaBySlug: {
+              [input.mountSlug]: {
+                mountMode: "direct",
+                localPath: input.localPath ?? "",
+                branchName,
+                baseRef,
+              },
             },
-          },
-        });
+          }),
+        );
         const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
 
         return {
@@ -324,19 +329,21 @@ export class WorktreeManager {
         }
       }
 
-      const projected = await projectWorkspaceContext({
-        taskId: input.taskId,
-        workspaceDir,
-        specMd: input.specMd,
-        portSlot: input.portSlot,
-        mountMetaBySlug: {
-          [input.mountSlug]: {
-            mountMode: "worktree",
-            branchName,
-            baseRef: resolvedBaseRef,
+      const projected = await this.workspaceLock.withLock(input.taskId, () =>
+        projectWorkspaceContext({
+          taskId: input.taskId,
+          workspaceDir,
+          specMd: input.specMd,
+          portSlot: input.portSlot,
+          mountMetaBySlug: {
+            [input.mountSlug]: {
+              mountMode: "worktree",
+              branchName,
+              baseRef: resolvedBaseRef,
+            },
           },
-        },
-      });
+        }),
+      );
       const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
 
       return {

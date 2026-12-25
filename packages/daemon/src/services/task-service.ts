@@ -365,17 +365,21 @@ export class TaskService extends ControlPlaneService {
       });
     });
 
-    // The task's preferred node is a fallback, not an explicit location for every repo.
+    // Mount initial repositories in parallel; each distinct repo runs git fetch/worktree
+    // concurrently while per-repo and per-task workspace projection locks preserve safety.
     let workspaceEnsuredOnPrimaryNode = false;
-    for (const repoSpec of initialRepos) {
-      const mounted = await this.mountTaskRepoDetailed(
-        taskId,
-        typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
-        { skipTitleRefinement: true },
+    if (initialRepos.length > 0) {
+      const batchMountedAt = Date.now();
+      const mountResults = await Promise.all(
+        initialRepos.map((repoSpec, idx) =>
+          this.mountTaskRepoDetailed(
+            taskId,
+            typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
+            { skipTitleRefinement: true, mountedAt: batchMountedAt + idx },
+          ),
+        ),
       );
-      if (mounted.mount.nodeId === nodeId) {
-        workspaceEnsuredOnPrimaryNode = true;
-      }
+      workspaceEnsuredOnPrimaryNode = mountResults.some((m) => m.mount.nodeId === nodeId);
     }
 
     if (!workspaceEnsuredOnPrimaryNode) {
@@ -638,9 +642,13 @@ export class TaskService extends ControlPlaneService {
       preferredMountMode?: MountMode;
       existingBranchName?: string;
       skipTitleRefinement?: boolean;
+      mountedAt?: number;
     } = {},
   ): Promise<MountTaskRepoDetailedResult> {
-    return this.ctx.withTaskLock(taskId, async () => {
+    // Phase 1 (short task lock): validate task state, resolve repo/node, and lease port slot.
+    // Releasing the task lock before `executor.mountRepo` allows multiple large repositories on
+    // the same task to fetch and check out worktrees concurrently without blocking each other.
+    const prepared = await this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -699,7 +707,7 @@ export class TaskService extends ControlPlaneService {
       const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
 
       const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
-      const sourceMode =
+      const sourceMode: "local" | "bare_pool" =
         nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
       const mountSlug = slugify(input.mountSlug ?? repo.slug);
 
@@ -715,109 +723,165 @@ export class TaskService extends ControlPlaneService {
       const preferredMode: MountMode =
         requestedMode ?? refs.preferredMountMode ?? settings.defaultMountMode;
 
-      const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
-        let effectiveMountMode: MountMode = preferredMode;
-        let mountModeFallbackReason: string | undefined;
+      return {
+        specMd: task.specMd,
+        repo,
+        targetNodeId,
+        executor,
+        nodeLoc,
+        sourceMode,
+        mountSlug,
+        lease,
+        settings,
+        shouldFetchRemote,
+        requestedMode,
+        preferredMode,
+      };
+    });
 
-        if (preferredMode === "direct") {
-          const supportsDirect = this.services.nodes.hasNodeCapability(
-            targetNodeId,
-            "mounts.direct.v1",
-          );
-          const hasLocalCheckout = sourceMode === "local" && Boolean(nodeLoc?.localPath);
-          const hasExplicitBaseRef = Boolean(input.baseRef?.trim());
+    const {
+      specMd,
+      repo,
+      targetNodeId,
+      executor,
+      nodeLoc,
+      sourceMode,
+      mountSlug,
+      lease,
+      settings,
+      shouldFetchRemote,
+      requestedMode,
+      preferredMode,
+    } = prepared;
 
-          const conflictingDirect = this.ctx.db
-            .select({
-              taskId: taskRepos.taskId,
-              mountSlug: taskRepos.mountSlug,
-              taskTitle: tasks.title,
-            })
-            .from(taskRepos)
-            .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
-            .where(
-              and(
-                eq(taskRepos.nodeId, targetNodeId),
-                eq(taskRepos.repoId, repo.id),
-                eq(taskRepos.status, "mounted"),
-                eq(taskRepos.mountMode, "direct"),
-                inArray(tasks.status, ACTIVE_TASK_STATUSES),
-              ),
-            )
-            .all()
-            .find((row) => row.taskId !== taskId || row.mountSlug !== mountSlug);
+    // Phase 2 (outside task lock): perform git fetch / worktree checkout on the target node,
+    // then re-acquire the short task lock for atomic DB commit + event broadcast.
+    const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
+      let effectiveMountMode: MountMode = preferredMode;
+      let mountModeFallbackReason: string | undefined;
 
-          if (!supportsDirect) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "CAPABILITY_UNSUPPORTED",
-                `Node '${targetNodeId}' does not support direct local directory mounts. Upgrade the node or mount as a worktree.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "node_unsupported";
-          } else if (!hasLocalCheckout) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "VALIDATION_ERROR",
-                `Repository '${repo.slug}' has no local checkout on node '${targetNodeId}'. Mount as a worktree instead.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "no_local_checkout";
-          } else if (hasExplicitBaseRef) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "VALIDATION_ERROR",
-                `Cannot specify baseRef '${input.baseRef?.trim()}' with local directory mount mode. Omit baseRef or mount as a worktree.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "custom_base_ref";
-          } else if (conflictingDirect) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "CONFLICT",
-                `Repository '${repo.slug}' is already mounted in local mode by active task '${conflictingDirect.taskTitle}' (${conflictingDirect.taskId}). Mount as a worktree instead.`,
-                {
-                  conflictingTaskId: conflictingDirect.taskId,
-                  conflictingTaskTitle: conflictingDirect.taskTitle,
-                },
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "local_mount_in_use";
+      if (preferredMode === "direct") {
+        const supportsDirect = this.services.nodes.hasNodeCapability(
+          targetNodeId,
+          "mounts.direct.v1",
+        );
+        const hasLocalCheckout = sourceMode === "local" && Boolean(nodeLoc?.localPath);
+        const hasExplicitBaseRef = Boolean(input.baseRef?.trim());
+
+        const conflictingDirect = this.ctx.db
+          .select({
+            taskId: taskRepos.taskId,
+            mountSlug: taskRepos.mountSlug,
+            taskTitle: tasks.title,
+          })
+          .from(taskRepos)
+          .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
+          .where(
+            and(
+              eq(taskRepos.nodeId, targetNodeId),
+              eq(taskRepos.repoId, repo.id),
+              eq(taskRepos.status, "mounted"),
+              eq(taskRepos.mountMode, "direct"),
+              inArray(tasks.status, ACTIVE_TASK_STATUSES),
+            ),
+          )
+          .all()
+          .find((row) => row.taskId !== taskId || row.mountSlug !== mountSlug);
+
+        if (!supportsDirect) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "CAPABILITY_UNSUPPORTED",
+              `Node '${targetNodeId}' does not support direct local directory mounts. Upgrade the node or mount as a worktree.`,
+            );
           }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "node_unsupported";
+        } else if (!hasLocalCheckout) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              `Repository '${repo.slug}' has no local checkout on node '${targetNodeId}'. Mount as a worktree instead.`,
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "no_local_checkout";
+        } else if (hasExplicitBaseRef) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              `Cannot specify baseRef '${input.baseRef?.trim()}' with local directory mount mode. Omit baseRef or mount as a worktree.`,
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "custom_base_ref";
+        } else if (conflictingDirect) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "CONFLICT",
+              `Repository '${repo.slug}' is already mounted in local mode by active task '${conflictingDirect.taskTitle}' (${conflictingDirect.taskId}). Mount as a worktree instead.`,
+              {
+                conflictingTaskId: conflictingDirect.taskId,
+                conflictingTaskTitle: conflictingDirect.taskTitle,
+              },
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "local_mount_in_use";
+        }
+      }
+
+      const mountResult = await executor.mountRepo({
+        taskId,
+        specMd,
+        repoId: repo.id,
+        repoSlug: repo.slug,
+        mountSlug,
+        mountMode: effectiveMountMode,
+        sourceMode,
+        localPath: nodeLoc?.localPath ?? null,
+        barePath: nodeLoc?.barePath ?? null,
+        remoteUrl: repo.remoteUrl,
+        defaultBranch: repo.defaultBranch,
+        baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
+        existingBranchName: effectiveMountMode === "direct" ? undefined : refs.existingBranchName,
+        baseStrategy: settings.defaultBaseStrategy,
+        envCopyPatterns: repo.envCopyPatterns,
+        fetchRemote: shouldFetchRemote,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
+      });
+
+      const resolvedMountMode: MountMode =
+        mountResult.mountMode === "direct" ? "direct" : "worktree";
+
+      // Phase 3 (short task lock): verify task remained open during IO, then commit atomically.
+      return this.ctx.withTaskLock(taskId, async () => {
+        const freshTask = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+        if (!freshTask || freshTask.status === "completed" || freshTask.status === "killed") {
+          const sourceGitDir =
+            sourceMode === "local" && nodeLoc?.localPath
+              ? nodeLoc.localPath
+              : (mountResult.barePath ?? nodeLoc?.barePath ?? mountResult.worktreePath);
+          await executor
+            .unmountRepo({
+              taskId,
+              repoId: repo.id,
+              sourceGitDir,
+              worktreePath: mountResult.worktreePath,
+              mountMode: resolvedMountMode,
+              branchName: mountResult.branchName,
+              deleteBranch: resolvedMountMode === "worktree",
+            })
+            .catch(() => {});
+          throw new VaelError("CONFLICT", `Cannot mount repo on closed task '${taskId}'`);
         }
 
-        const mountResult = await executor.mountRepo({
-          taskId,
-          specMd: task.specMd,
-          repoId: repo.id,
-          repoSlug: repo.slug,
-          mountSlug,
-          mountMode: effectiveMountMode,
-          sourceMode,
-          localPath: nodeLoc?.localPath ?? null,
-          barePath: nodeLoc?.barePath ?? null,
-          remoteUrl: repo.remoteUrl,
-          defaultBranch: repo.defaultBranch,
-          baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
-          existingBranchName: effectiveMountMode === "direct" ? undefined : refs.existingBranchName,
-          baseStrategy: settings.defaultBaseStrategy,
-          envCopyPatterns: repo.envCopyPatterns,
-          fetchRemote: shouldFetchRemote,
-          portSlot: {
-            slotId: lease.slotId,
-            portBase: lease.portBase,
-            portEnd: lease.portEnd,
-          },
-        });
-
-        const resolvedMountMode: MountMode =
-          mountResult.mountMode === "direct" ? "direct" : "worktree";
         let mountId = createPrefixedId("mnt");
-        const mountedAt = Date.now();
+        const mountedAt = refs.mountedAt ?? Date.now();
 
         this.ctx.uow.run(() => {
           if (mountResult.barePath) {
@@ -947,12 +1011,12 @@ export class TaskService extends ControlPlaneService {
           discoveredSkills: mountResult.discoveredSkills,
           ...(mountModeFallbackReason ? { mountModeFallbackReason } : {}),
         };
-      };
+      });
+    };
 
-      return preferredMode === "direct"
-        ? this.directMountLock.withLock(`${targetNodeId}:${repo.id}`, executeMount)
-        : executeMount();
-    });
+    return preferredMode === "direct"
+      ? this.directMountLock.withLock(`${targetNodeId}:${repo.id}`, executeMount)
+      : executeMount();
   }
 
   private resolveTaskFileNodeIds(

@@ -81,7 +81,11 @@ import {
   resolveDefaultOnlineNodeId,
   summarizeReposForMachine,
 } from "../lib/machines.js";
-import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
+import {
+  type PromptReferenceCatalog,
+  type PromptReferenceKind,
+  tokenizePromptReferences,
+} from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useViewport } from "../lib/viewport.js";
@@ -133,6 +137,8 @@ function StagedRepoChip({
   onUpdateOverride,
   onResetOverride,
   onRemove,
+  onOpenTask,
+  onRefreshTasks,
 }: {
   slug: string;
   repo: RepoWithLocations | undefined;
@@ -147,28 +153,44 @@ function StagedRepoChip({
   onUpdateOverride: (next: DraftRepoBaseOverride) => void;
   onResetOverride: () => void;
   onRemove: () => void;
+  onOpenTask: (taskId: string) => void;
+  onRefreshTasks: () => Promise<void>;
 }) {
+  const [lockPopoverOpen, setLockPopoverOpen] = useState(false);
+  const [releasingDirect, setReleasingDirect] = useState(false);
+  const [releaseError, setReleaseError] = useState<string | null>(null);
+
   const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
   const repoAvailability = repo
     ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
     : "local";
   const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
-  const occupyingTask =
-    repo && effectiveNodeId
-      ? tasks.find(
-          (t) =>
-            t.status !== "completed" &&
-            t.status !== "killed" &&
-            t.mounts.some(
-              (m) =>
-                m.status === "mounted" &&
-                m.mountMode === "direct" &&
-                m.repoId === repo.id &&
-                m.nodeId === effectiveNodeId,
-            ),
-        )
-      : undefined;
-  const canUseDirect = repoAvailability === "local" && nodeSupportsDirect && !occupyingTask;
+  const canEverUseDirect = repoAvailability === "local" && nodeSupportsDirect;
+
+  let occupyingDirect: { task: TaskDetail; mount: TaskRepoRecord } | undefined;
+  if (repo && effectiveNodeId) {
+    for (const t of tasks) {
+      if (t.status === "completed" || t.status === "killed") continue;
+      const matchedMount = t.mounts.find(
+        (m) =>
+          m.status === "mounted" &&
+          m.mountMode === "direct" &&
+          m.repoId === repo.id &&
+          m.nodeId === effectiveNodeId,
+      );
+      if (matchedMount) {
+        occupyingDirect = { task: t, mount: matchedMount };
+        break;
+      }
+    }
+  }
+  const occupyingTask = occupyingDirect?.task;
+  const occupyingIsRunning = Boolean(
+    occupyingTask?.runs.some(
+      (r) => r.status === "queued" || r.status === "starting" || r.status === "running",
+    ),
+  );
+  const canUseDirect = canEverUseDirect && !occupyingDirect;
   const effectiveMountMode: MountMode =
     override?.mountMode === "direct" && canUseDirect
       ? "direct"
@@ -225,6 +247,26 @@ function StagedRepoChip({
         ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local checkout; worktrees use committed state)`
         : `Worktree base: ${effectiveBaseLabel} — click to pick a branch`);
 
+  async function handleReleaseAndUseLocal() {
+    if (!occupyingDirect || releasingDirect) return;
+    setReleasingDirect(true);
+    setReleaseError(null);
+    try {
+      await vaelApi.unmountRepo(occupyingDirect.task.id, occupyingDirect.mount.mountSlug);
+      await onRefreshTasks();
+      onUpdateOverride({
+        ...override,
+        mountMode: "direct",
+        baseRef: undefined,
+      });
+      setLockPopoverOpen(false);
+    } catch (err) {
+      setReleaseError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReleasingDirect(false);
+    }
+  }
+
   return (
     <span
       className={ws.stagedChip}
@@ -253,11 +295,11 @@ function StagedRepoChip({
         </button>
       ) : (
         <>
-          {canUseDirect && (
+          {canUseDirect ? (
             <button
               type="button"
               className={ws.stagedChipBranchBtn}
-              title="Isolated worktree — click to switch back to local directory"
+              title="Isolated worktree — click to switch to local directory"
               onClick={() => {
                 onUpdateOverride({
                   ...override,
@@ -270,14 +312,83 @@ function StagedRepoChip({
               <GitBranch size={10} style={{ flexShrink: 0 }} />
               <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
             </button>
-          )}
+          ) : canEverUseDirect && occupyingDirect ? (
+            <AdaptiveOverlay.Root
+              open={lockPopoverOpen}
+              onOpenChange={(nextOpen) => {
+                setLockPopoverOpen(nextOpen);
+                if (nextOpen) setReleaseError(null);
+              }}
+            >
+              <AdaptiveOverlay.Trigger
+                className={ws.stagedChipBranchBtn}
+                title={`Local directory is in use by "${occupyingDirect.task.title}" — click for options`}
+              >
+                <Lock size={9.5} style={{ flexShrink: 0, opacity: 0.78 }} />
+                <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Local directory in use"
+                side="top"
+                align="start"
+                sideOffset={8}
+                className={ws.directLockPopup}
+                initialFocus={skipTouchInitialFocus}
+              >
+                <div className={ws.directLockLead}>
+                  <div className={ws.directLockTitle}>
+                    <span className="mono">{slug}</span> is locked in local mode
+                  </div>
+                  <div className={ws.directLockDesc}>
+                    {occupyingIsRunning
+                      ? "Only one open task can edit the local directory directly at a time. Continue with an isolated worktree, or wait for the active run to finish."
+                      : "Only one open task can edit the local directory directly at a time. Release it from the idle task below to switch to local mode."}
+                  </div>
+                </div>
+                <div className={ws.directLockTaskRow}>
+                  <span className={ws.directLockTaskName}>{occupyingDirect.task.title}</span>
+                  <span
+                    className={ws.directLockTaskState}
+                    data-running={occupyingIsRunning ? "true" : "false"}
+                  >
+                    {occupyingIsRunning ? "Running" : "Idle"}
+                  </span>
+                </div>
+                {releaseError && <div className={ws.directLockError}>{releaseError}</div>}
+                <div className={ws.directLockActions}>
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    style={{ padding: "5px 10px", fontSize: 12 }}
+                    onClick={() => {
+                      setLockPopoverOpen(false);
+                      onOpenTask(occupyingDirect.task.id);
+                    }}
+                  >
+                    Open task
+                  </button>
+                  {!occupyingIsRunning && (
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      style={{ padding: "5px 10px", fontSize: 12 }}
+                      disabled={releasingDirect}
+                      onClick={() => void handleReleaseAndUseLocal()}
+                    >
+                      {releasingDirect ? "Releasing…" : "Release & use local"}
+                    </button>
+                  )}
+                </div>
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
+          ) : null}
           <AdaptiveOverlay.Root open={open} onOpenChange={onOpenChange}>
             <AdaptiveOverlay.Trigger
               className={ws.stagedChipBranchBtn}
               data-custom-base={isCustomBase ? "true" : "false"}
               title={branchBtnTitle}
             >
-              {!canUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
+              {!canEverUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
               <span className={`${ws.stagedChipBranchLabel} mono`}>{effectiveBaseLabel}</span>
               <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
             </AdaptiveOverlay.Trigger>
@@ -499,6 +610,8 @@ export function ChatComposer({
   const upsertProfile = useVaelStore((s) => s.upsertProfile);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
+  const selectTask = useVaelStore((s) => s.selectTask);
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
 
   const persistedDraft = useSyncExternalStore(
     subscribeComposerDrafts,
@@ -754,6 +867,12 @@ export function ChatComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
+  /**
+   * Tracks repo slugs staged solely via `@repo` mentions so deleting the mention cleans up the chip.
+   * Starts as "pending_insert" until Lexical commits the inserted token into `prompt`, preventing
+   * premature pruning before `OnChangePlugin` fires.
+   */
+  const mentionStagedReposRef = useRef<Map<string, "pending_insert" | "synced">>(new Map());
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
@@ -1451,14 +1570,65 @@ export function ChatComposer({
   }
 
   function toggleInitialRepo(slug: string) {
+    mentionStagedReposRef.current.delete(slug);
     setSelectedRepos((prev) =>
       prev.includes(slug) ? prev.filter((r) => r !== slug) : [...prev, slug],
     );
   }
 
-  function addInitialRepos(slugs: string[]) {
-    setSelectedRepos((prev) => Array.from(new Set([...prev, ...slugs])));
+  function addInitialRepos(slugs: string[], options?: { fromMention?: boolean }) {
+    setSelectedRepos((prev) => {
+      if (options?.fromMention) {
+        for (const slug of slugs) {
+          if (!prev.includes(slug)) {
+            mentionStagedReposRef.current.set(slug, "pending_insert");
+          }
+        }
+      } else {
+        for (const slug of slugs) {
+          mentionStagedReposRef.current.delete(slug);
+        }
+      }
+      return Array.from(new Set([...prev, ...slugs]));
+    });
   }
+
+  // Bidirectional cleanup: when the user deletes an `@repo` mention in the editor that was
+  // staged automatically by `@`, remove the corresponding staged chip as well.
+  useEffect(() => {
+    if (mode !== "draft" || mentionStagedReposRef.current.size === 0) return;
+    const referencedSlugs = new Set<string>();
+    for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
+      if (seg.kind === "repo") {
+        referencedSlugs.add(seg.name);
+      }
+    }
+    const removedSlugs: string[] = [];
+    for (const [slug, state] of mentionStagedReposRef.current.entries()) {
+      if (referencedSlugs.has(slug)) {
+        if (state !== "synced") {
+          mentionStagedReposRef.current.set(slug, "synced");
+        }
+      } else if (state === "synced") {
+        mentionStagedReposRef.current.delete(slug);
+        removedSlugs.push(slug);
+      }
+    }
+    if (removedSlugs.length === 0) return;
+    const removedSet = new Set(removedSlugs);
+    setSelectedRepos((prev) => prev.filter((s) => !removedSet.has(s)));
+    setSelectedRepoBases((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of removedSlugs) {
+        if (s in next) {
+          delete next[s];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -1790,7 +1960,7 @@ export function ChatComposer({
 
     if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
-        addInitialRepos(candidate.repoSlugs);
+        addInitialRepos(candidate.repoSlugs, { fromMention: true });
       } else if (mode === "reply") {
         const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
         if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
@@ -1905,6 +2075,7 @@ export function ChatComposer({
       });
       editorRef.current?.clear(clearOptions);
       if (mode === "draft") {
+        mentionStagedReposRef.current.clear();
         setOpenBranchPickerSlug(null);
       }
       try {
@@ -2784,12 +2955,14 @@ export function ChatComposer({
                 settings={settings}
                 open={openBranchPickerSlug === slug}
                 onOpenChange={(nextOpen) => setOpenBranchPickerSlug(nextOpen ? slug : null)}
-                onUpdateOverride={(nextOverride) =>
+                onUpdateOverride={(nextOverride) => {
+                  // Explicit branch or mount-mode customization promotes the repo to explicit staging.
+                  mentionStagedReposRef.current.delete(slug);
                   setSelectedRepoBases((prev) => ({
                     ...prev,
                     [slug]: nextOverride,
-                  }))
-                }
+                  }));
+                }}
                 onResetOverride={() =>
                   setSelectedRepoBases((prev) => {
                     const current = prev[slug];
@@ -2812,7 +2985,10 @@ export function ChatComposer({
                     delete next[slug];
                     return next;
                   });
+                  editorRef.current?.removeReference("repo", slug);
                 }}
+                onOpenTask={selectTask}
+                onRefreshTasks={refreshTasks}
               />
             ))}
 

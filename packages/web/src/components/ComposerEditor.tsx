@@ -70,6 +70,7 @@ export interface ComposerEditorHandle {
   insertText: (text: string) => void;
   removeTrigger: (match: ComposerTriggerMatch) => void;
   insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
+  removeReference: (kind: PromptReferenceKind, name: string) => void;
 }
 
 type SerializedReferenceNode = Spread<
@@ -397,6 +398,41 @@ function ComposerBridgePlugin({
         });
         editor.focus();
       },
+      removeReference: (kind: PromptReferenceKind, name: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (
+                child instanceof ReferenceNode &&
+                child.__refKind === kind &&
+                child.__name === name
+              ) {
+                const prev = child.getPreviousSibling();
+                const next = child.getNextSibling();
+                // Collapse the auto-inserted trailing space when removing the reference pill
+                if (
+                  $isTextNode(next) &&
+                  next.getTextContent().startsWith(" ") &&
+                  (!prev || prev.getTextContent().length === 0 || /\s$/.test(prev.getTextContent()))
+                ) {
+                  const rest = next.getTextContent().slice(1);
+                  if (rest.length === 0) {
+                    next.remove();
+                  } else {
+                    next.setTextContent(rest);
+                  }
+                }
+                child.remove();
+              }
+            }
+          }
+        });
+      },
     };
     return () => {
       editorHandleRef.current = null;
@@ -710,6 +746,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
           editorHandleRef.current?.removeTrigger(match),
         insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) =>
           editorHandleRef.current?.insertReference(match, refPayload),
+        removeReference: (kind: PromptReferenceKind, name: string) =>
+          editorHandleRef.current?.removeReference(kind, name),
       }),
       [],
     );
