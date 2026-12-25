@@ -18,6 +18,18 @@
   flex-shrink: 0;
 }
 
+:global(html[data-window-controls-overlay="true"]) .topBar {
+  min-height: max(48px, var(--wco-height, 0px));
+  padding: 8px calc(20px + var(--wco-right, 0px)) 8px calc(20px + var(--wco-left, 0px));
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+:global(html[data-window-controls-overlay="true"]) .topBar :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;

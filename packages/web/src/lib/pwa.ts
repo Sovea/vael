@@ -2,12 +2,34 @@ import { BRAND } from "@vael/shared";
 
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
- * dynamic theme-color sync, and App Badging API.
+ * dynamic theme-color sync, Window Controls Overlay sync, and App Badging API.
  */
+
+export interface WindowControlsOverlayRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WindowControlsOverlayMetrics {
+  active: boolean;
+  leftInset: number;
+  rightInset: number;
+  height: number;
+}
+
+export interface WindowControlsOverlayLike {
+  readonly visible: boolean;
+  getTitlebarAreaRect(): WindowControlsOverlayRect;
+  addEventListener?(type: "geometrychange", listener: EventListenerOrEventListenerObject): void;
+  removeEventListener?(type: "geometrychange", listener: EventListenerOrEventListenerObject): void;
+}
 
 export interface PwaEnvironment {
   isSecureContext: boolean;
   isStandalone: boolean;
+  isWindowControlsOverlay: boolean;
   isIos: boolean;
   serviceWorkerSupported: boolean;
   pushSupported: boolean;
@@ -30,6 +52,7 @@ export function getPwaEnvironment(): PwaEnvironment {
     return {
       isSecureContext: false,
       isStandalone: false,
+      isWindowControlsOverlay: false,
       isIos: false,
       serviceWorkerSupported: false,
       pushSupported: false,
@@ -37,13 +60,21 @@ export function getPwaEnvironment(): PwaEnvironment {
     };
   }
 
-  const nav = window.navigator as Navigator & { standalone?: boolean };
+  const nav = window.navigator as Navigator & {
+    standalone?: boolean;
+    windowControlsOverlay?: WindowControlsOverlayLike;
+  };
   const ua = nav.userAgent ?? "";
   const isIos =
     /iPad|iPhone|iPod/i.test(ua) ||
     (ua.includes("Macintosh") && typeof document !== "undefined" && "ontouchend" in document);
+  const isWindowControlsOverlay =
+    Boolean(nav.windowControlsOverlay?.visible) ||
+    window.matchMedia("(display-mode: window-controls-overlay)").matches;
   const isStandalone =
-    Boolean(nav.standalone) || window.matchMedia("(display-mode: standalone)").matches;
+    Boolean(nav.standalone) ||
+    isWindowControlsOverlay ||
+    window.matchMedia("(display-mode: standalone)").matches;
   const serviceWorkerSupported = "serviceWorker" in nav;
   const pushSupported =
     window.isSecureContext &&
@@ -54,6 +85,7 @@ export function getPwaEnvironment(): PwaEnvironment {
   return {
     isSecureContext: window.isSecureContext,
     isStandalone,
+    isWindowControlsOverlay,
     isIos,
     serviceWorkerSupported,
     pushSupported,
@@ -373,5 +405,119 @@ export function installMobileViewportSync(): () => void {
     delete docEl.dataset.keyboardOpen;
     docEl.style.removeProperty("--app-height");
     docEl.style.removeProperty("--app-offset-top");
+  };
+}
+
+export function computeWindowControlsOverlayMetrics(
+  visible: boolean,
+  rect: WindowControlsOverlayRect | null | undefined,
+  viewportWidth: number,
+): WindowControlsOverlayMetrics {
+  if (!visible || !rect) {
+    return { active: false, leftInset: 0, rightInset: 0, height: 0 };
+  }
+
+  const height = Number.isFinite(rect.height) ? Math.max(0, Math.round(rect.height)) : 0;
+  if (height <= 0) {
+    return { active: false, leftInset: 0, rightInset: 0, height: 0 };
+  }
+
+  const x = Number.isFinite(rect.x) ? Math.max(0, rect.x) : 0;
+  const width = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
+  const safeViewportWidth = Number.isFinite(viewportWidth) ? Math.max(0, viewportWidth) : 0;
+  const leftInset = Math.round(x);
+  const rightInset =
+    safeViewportWidth > 0 ? Math.max(0, Math.round(safeViewportWidth - (x + width))) : 0;
+
+  return {
+    active: true,
+    leftInset,
+    rightInset,
+    height,
+  };
+}
+
+interface WcoTargetRoot {
+  dataset: Record<string, string | undefined>;
+  style: {
+    setProperty(name: string, value: string): void;
+    removeProperty(name: string): void;
+  };
+}
+
+export function applyWindowControlsOverlayMetrics(
+  root: WcoTargetRoot,
+  metrics: WindowControlsOverlayMetrics,
+): void {
+  if (metrics.active) {
+    root.dataset.windowControlsOverlay = "true";
+    if (metrics.leftInset > 0) {
+      root.dataset.wcoLeft = "true";
+    } else {
+      delete root.dataset.wcoLeft;
+    }
+    if (metrics.rightInset > 0) {
+      root.dataset.wcoRight = "true";
+    } else {
+      delete root.dataset.wcoRight;
+    }
+    root.style.setProperty("--wco-left", `${metrics.leftInset}px`);
+    root.style.setProperty("--wco-right", `${metrics.rightInset}px`);
+    root.style.setProperty("--wco-height", `${metrics.height}px`);
+  } else {
+    delete root.dataset.windowControlsOverlay;
+    delete root.dataset.wcoLeft;
+    delete root.dataset.wcoRight;
+    root.style.setProperty("--wco-left", "0px");
+    root.style.setProperty("--wco-right", "0px");
+    root.style.setProperty("--wco-height", "0px");
+  }
+}
+
+/**
+ * Keeps desktop PWA Window Controls Overlay insets (`--wco-left`, `--wco-right`,
+ * `--wco-height`) and root data attributes in sync with OS window controls across
+ * macOS (left traffic lights + right browser menu) and Windows (right window buttons).
+ */
+export function installWindowControlsOverlaySync(): () => void {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return () => {};
+  }
+
+  const nav = window.navigator as Navigator & {
+    windowControlsOverlay?: WindowControlsOverlayLike;
+  };
+  const wco = nav.windowControlsOverlay;
+  if (!wco || typeof wco.getTitlebarAreaRect !== "function") {
+    return () => {};
+  }
+
+  const docEl = document.documentElement;
+  const sync = () => {
+    let rect: WindowControlsOverlayRect | null = null;
+    if (wco.visible) {
+      try {
+        rect = wco.getTitlebarAreaRect();
+      } catch {
+        rect = null;
+      }
+    }
+    const metrics = computeWindowControlsOverlayMetrics(wco.visible, rect, window.innerWidth);
+    applyWindowControlsOverlayMetrics(docEl, metrics);
+  };
+
+  wco.addEventListener?.("geometrychange", sync);
+  window.addEventListener("resize", sync);
+  sync();
+
+  return () => {
+    wco.removeEventListener?.("geometrychange", sync);
+    window.removeEventListener("resize", sync);
+    delete docEl.dataset.windowControlsOverlay;
+    delete docEl.dataset.wcoLeft;
+    delete docEl.dataset.wcoRight;
+    docEl.style.removeProperty("--wco-left");
+    docEl.style.removeProperty("--wco-right");
+    docEl.style.removeProperty("--wco-height");
   };
 }

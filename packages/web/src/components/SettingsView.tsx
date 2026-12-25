@@ -106,38 +106,9 @@ export function SettingsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <header
-        style={{
-          position: "relative",
-          zIndex: 6,
-          padding: "10px 14px 0",
-          borderBottom: "1px solid var(--border-hairline)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          flexShrink: 0,
-          minWidth: 0,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            minWidth: 0,
-            flex: 1,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-              marginBottom: 8,
-              flexShrink: 0,
-            }}
-          >
+      <header className={layout.settingsHeader}>
+        <div className={layout.settingsHeaderInner}>
+          <div className={layout.settingsHeaderLead}>
             {sidebarCollapsed && onToggleSidebar && (
               <button
                 type="button"
@@ -159,17 +130,7 @@ export function SettingsView({
             </button>
           </div>
 
-          <nav
-            style={{
-              display: "flex",
-              gap: 4,
-              overflowX: "auto",
-              scrollbarWidth: "none",
-              minWidth: 0,
-              flex: 1,
-              WebkitOverflowScrolling: "touch",
-            }}
-          >
+          <nav className={layout.settingsTabs}>
             {tabs.map((tab) => {
               const active = settingsTab === tab.id;
               return (
@@ -178,38 +139,13 @@ export function SettingsView({
                   type="button"
                   title={tab.alert ? "Update available" : undefined}
                   onClick={() => openSettings(tab.id)}
-                  style={{
-                    border: 0,
-                    background: "transparent",
-                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    borderBottom: active
-                      ? "2px solid var(--accent-interactive)"
-                      : "2px solid transparent",
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                    padding: "8px 12px 10px",
-                    fontSize: 13,
-                    fontWeight: active ? 600 : 500,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 7,
-                    marginBottom: -1,
-                  }}
+                  className={layout.settingsTabBtn}
+                  data-active={active ? "true" : "false"}
                 >
                   {tab.icon}
                   <span>{tab.label}</span>
                   {tab.count !== undefined && <span className={ui.countPill}>{tab.count}</span>}
-                  {tab.alert && (
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: "50%",
-                        background: "var(--brand-gold)",
-                      }}
-                      aria-hidden="true"
-                    />
-                  )}
+                  {tab.alert && <span className={layout.settingsTabAlertDot} aria-hidden="true" />}
                 </button>
               );
             })}
