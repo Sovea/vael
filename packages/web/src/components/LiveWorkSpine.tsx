@@ -743,6 +743,7 @@ export function LiveWorkSpine({
                                 blocks.findLast((b) => b.kind === "thought")?.text ??
                                 live.latestThought
                               }
+                              mode={isStreaming ? "streaming" : "static"}
                               className={styles.ledgerProseMarkdown}
                               taskId={taskId}
                               baseDir={baseDir}
@@ -828,7 +829,7 @@ export function LiveWorkSpine({
             <div className={styles.streamingReplyWrap}>
               <MarkdownView
                 content={trailingStreamingProse}
-                mode="streaming"
+                mode={isStreaming ? "streaming" : "static"}
                 taskId={taskId}
                 baseDir={baseDir}
                 onOpenFile={onOpenFile}

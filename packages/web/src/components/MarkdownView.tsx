@@ -177,6 +177,14 @@ export function MarkdownView({
     // 1. Tag in-app task deep links, file links, and external links
     const links = root.querySelectorAll<HTMLAnchorElement>('a[data-markdown="a"], a[href]');
     for (const a of links) {
+      if (a.hasAttribute("data-markdown-incomplete")) {
+        a.removeAttribute("target");
+        a.removeAttribute("rel");
+        a.removeAttribute("data-vael-file-link");
+        a.removeAttribute("data-vael-task-link");
+        a.removeAttribute("title");
+        continue;
+      }
       const href = a.getAttribute("href") ?? "";
       const taskLink = parseVaelTaskLink(href);
       if (taskLink) {
@@ -480,6 +488,8 @@ export function MarkdownView({
     };
   }, []);
 
+  const isStreamingMode = mode === "streaming";
+
   return (
     <div
       ref={containerRef}
@@ -487,6 +497,8 @@ export function MarkdownView({
     >
       <Markdown
         mode={mode}
+        isAnimating={isStreamingMode}
+        parseIncompleteMarkdown={isStreamingMode}
         cjk={true}
         plugins={plugins}
         components={components}
