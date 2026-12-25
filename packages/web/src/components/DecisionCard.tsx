@@ -1,6 +1,11 @@
 import type { DecisionRecord } from "@vael/shared";
 import { useCallback, useEffect, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import {
+  dismissVirtualKeyboard,
+  type SubmitTriggerSource,
+  shouldDismissKeyboardOnSubmit,
+} from "../lib/input-device.js";
 import { useVaelStore } from "../store/vael-store.js";
 import ui from "../styles/ui.module.css";
 import { MarkdownView } from "./MarkdownView.js";
@@ -22,25 +27,31 @@ export function DecisionCard({
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const submit = useCallback(async () => {
-    if (submitting || (!selected && !answerText.trim())) return;
-    setSubmitting(true);
-    setError("");
-    try {
-      await vaelApi.respondDecision(decision.id, {
-        selectedOption: selected || undefined,
-        answerText: answerText.trim() || undefined,
-      });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not submit the decision.");
-    } finally {
-      // A second client may already have answered. Reconcile with the Hub in either case.
-      await refreshTasks().catch(() =>
-        setError("Could not refresh this decision. Check the task before retrying."),
-      );
-      setSubmitting(false);
-    }
-  }, [submitting, selected, answerText, decision.id, refreshTasks]);
+  const submit = useCallback(
+    async (source: SubmitTriggerSource) => {
+      if (submitting || (!selected && !answerText.trim())) return;
+      if (shouldDismissKeyboardOnSubmit(source)) {
+        dismissVirtualKeyboard();
+      }
+      setSubmitting(true);
+      setError("");
+      try {
+        await vaelApi.respondDecision(decision.id, {
+          selectedOption: selected || undefined,
+          answerText: answerText.trim() || undefined,
+        });
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Could not submit the decision.");
+      } finally {
+        // A second client may already have answered. Reconcile with the Hub in either case.
+        await refreshTasks().catch(() =>
+          setError("Could not refresh this decision. Check the task before retrying."),
+        );
+        setSubmitting(false);
+      }
+    },
+    [submitting, selected, answerText, decision.id, refreshTasks],
+  );
 
   // Keyboard-first Decision Triage: press 1-9 to pick option, Cmd/Ctrl+Enter to confirm
   useEffect(() => {
@@ -60,7 +71,7 @@ export function DecisionCard({
       }
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        void submit();
+        void submit("keyboard");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -169,7 +180,7 @@ export function DecisionCard({
           type="button"
           className={`${ui.btn} ${ui.btnPrimary}`}
           disabled={submitting || (!selected && !answerText.trim())}
-          onClick={() => void submit()}
+          onClick={() => void submit("pointer")}
         >
           {submitting ? "Resuming..." : "Confirm & resume"}
         </button>

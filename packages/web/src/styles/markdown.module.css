@@ -314,6 +314,13 @@
   font-size: 12px;
 }
 
+.markdown :global([data-vael-image-slot="loading"][data-vael-image-sized="true"]) {
+  display: flex;
+  justify-content: center;
+  margin-block: 8px;
+  box-sizing: border-box;
+}
+
 .markdown :global([data-vael-image-pulse="true"]) {
   width: 8px;
   height: 8px;

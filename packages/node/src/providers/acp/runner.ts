@@ -1,4 +1,7 @@
+import crypto from "node:crypto";
+import { mkdirSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type * as acpV1 from "@agentclientprotocol/sdk";
 import {
   type AgentConfigOption,
@@ -12,6 +15,8 @@ import {
   createPrefixedId,
   formatAcpOptionError,
   isReadOnlyMcpToolTitle,
+  type NodeCompleteTextRequest,
+  type NodeCompleteTextResult,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   type ProviderSessionContinuity,
@@ -20,9 +25,11 @@ import {
   type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
+import { KeyedAsyncLock } from "@vael/shared/locks";
 import { formatAttachedFilesPromptBlock } from "../../attachments.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import {
+  type AcpConnection,
   type AcpProcessHandle,
   createAcpConnection,
   extractAvailableCommands,
@@ -302,14 +309,37 @@ function supportsAirPhases(agentId: string, command: string, args: string[]): bo
   );
 }
 
+interface PooledUtilityConnection {
+  acp: AcpConnection;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  onUpdate: ((update: Record<string, unknown>) => void) | null;
+}
+
+const DEFAULT_UTILITY_IDLE_TTL_MS = 90_000;
+const DEFAULT_UTILITY_TIMEOUT_MS = 25_000;
+const DEFAULT_UTILITY_MAX_OUTPUT_CHARS = 2_000;
+
+export interface AcpAgentAdapterOptions {
+  /** Empty isolated directory used as cwd for stateless utility completions. */
+  utilityCwd?: string;
+  /** Idle TTL before a warm utility ACP process is disposed (default: 90s). */
+  utilityIdleTtlMs?: number;
+}
+
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
   readonly id = "acp";
   private readonly registry: AcpRegistryManager;
+  private readonly utilityCwd: string;
+  private readonly utilityIdleTtlMs: number;
   private readonly activeRuns = new Map<string, ActiveAcpProcess>();
   private readonly activeAuthFlows = new Map<string, ActiveAuthFlow>();
+  private readonly utilityPool = new Map<string, PooledUtilityConnection>();
+  private readonly utilityLock = new KeyedAsyncLock();
 
-  constructor(registry: AcpRegistryManager) {
+  constructor(registry: AcpRegistryManager, options?: AcpAgentAdapterOptions) {
     this.registry = registry;
+    this.utilityCwd = options?.utilityCwd ?? path.join(os.tmpdir(), `${BRAND.cli}-utility-cwd`);
+    this.utilityIdleTtlMs = options?.utilityIdleTtlMs ?? DEFAULT_UTILITY_IDLE_TTL_MS;
   }
 
   canHandle(agentId: string): boolean {
@@ -1513,5 +1543,283 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
 
     await active.dispose();
+  }
+
+  private utilityPoolKey(
+    agentId: string,
+    command: string,
+    args: readonly string[],
+    launchEnv: Record<string, string> | undefined,
+    hostEnv: Record<string, string> | undefined,
+  ): string {
+    const hash = crypto.createHash("sha256");
+    hash.update(agentId);
+    hash.update("\0");
+    hash.update(command);
+    hash.update("\0");
+    hash.update(JSON.stringify(args));
+    hash.update("\0");
+    const sortedEnv = (env?: Record<string, string>) =>
+      env
+        ? Object.keys(env)
+            .sort()
+            .map((k) => [k, env[k]])
+        : [];
+    hash.update(JSON.stringify(sortedEnv(launchEnv)));
+    hash.update("\0");
+    hash.update(JSON.stringify(sortedEnv(hostEnv)));
+    return hash.digest("hex");
+  }
+
+  private async evictUtilityConnection(poolKey: string): Promise<void> {
+    const entry = this.utilityPool.get(poolKey);
+    if (!entry) return;
+    this.utilityPool.delete(poolKey);
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    entry.onUpdate = null;
+    await entry.acp.dispose(1_500).catch(() => {});
+  }
+
+  private armUtilityIdleTimer(poolKey: string, entry: PooledUtilityConnection): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (this.utilityIdleTtlMs <= 0) {
+      void this.evictUtilityConnection(poolKey);
+      return;
+    }
+    entry.idleTimer = setTimeout(() => {
+      if (this.utilityPool.get(poolKey) === entry && entry.onUpdate === null) {
+        void this.evictUtilityConnection(poolKey);
+      }
+    }, this.utilityIdleTtlMs);
+    entry.idleTimer.unref();
+  }
+
+  private async applyUtilityConfigOptions(
+    conn: acpV1.ClientConnection,
+    sessionId: string,
+    model: string | null | undefined,
+    providerOptions: Record<string, string> | undefined,
+    initialOptions: AgentConfigOption[],
+  ): Promise<void> {
+    const desiredOptions: Record<string, string> = { ...(providerOptions ?? {}) };
+    if (model && model !== "default") {
+      const modelOpt = initialOptions.find((o) => o.category === "model" || o.id === "model");
+      const modelConfigId = modelOpt?.id ?? "model";
+      if (modelConfigId !== "model") delete desiredOptions.model;
+      desiredOptions[modelConfigId] = model;
+    }
+
+    for (const [configId, value] of Object.entries(desiredOptions)) {
+      if (!value) continue;
+      const currentOpt = initialOptions.find((o) => o.id === configId);
+      if (currentOpt?.currentValue === value) continue;
+      const category = currentOpt?.category ?? configId;
+      try {
+        await conn.agent.request("session/set_config_option", {
+          sessionId,
+          configId,
+          value,
+        });
+      } catch (err) {
+        if (!isAgentRejection(err)) throw err;
+        // Best-effort fallback for older ACP v1 adapters; ignore rejected utility hints.
+        if (category === "model") {
+          await conn.agent
+            .request("session/set_model", { sessionId, modelId: value })
+            .catch(() => {});
+        } else if (category === "mode") {
+          await conn.agent
+            .request("session/set_mode", { sessionId, modeId: value })
+            .catch(() => {});
+        }
+      }
+    }
+  }
+
+  /**
+   * Stateless, tool-less ACP text completion running in an isolated empty directory with zero
+   * MCP servers and a short-TTL warm process pool. Designed for lightweight control-plane
+   * utilities (e.g. dynamic task titles, repo summaries) without touching task runs or workspaces.
+   */
+  async completeText(
+    input: NodeCompleteTextRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<NodeCompleteTextResult> {
+    if (options?.signal?.aborted) {
+      throw new VaelError("INTERNAL_ERROR", "Utility completion aborted before start");
+    }
+
+    const launch = await this.registry.resolveLaunchSpec(input.agentId, {
+      commandOverride: input.commandOverride,
+      argsOverride: input.argsOverride,
+    });
+    const poolKey = this.utilityPoolKey(
+      input.agentId,
+      launch.command,
+      launch.args,
+      launch.env,
+      input.hostEnv,
+    );
+    const timeoutMs = Math.max(2_000, input.timeoutMs ?? DEFAULT_UTILITY_TIMEOUT_MS);
+    const maxOutputChars = Math.max(64, input.maxOutputChars ?? DEFAULT_UTILITY_MAX_OUTPUT_CHARS);
+    const effectiveModel = input.model?.trim() || "default";
+
+    return this.utilityLock.withLock(poolKey, async () => {
+      if (options?.signal?.aborted) {
+        throw new VaelError("INTERNAL_ERROR", "Utility completion aborted");
+      }
+
+      mkdirSync(this.utilityCwd, { recursive: true });
+
+      let entry = this.utilityPool.get(poolKey);
+      if (entry && (entry.acp.child.exitCode !== null || entry.acp.child.killed)) {
+        await this.evictUtilityConnection(poolKey);
+        entry = undefined;
+      }
+
+      if (entry?.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+
+      if (!entry) {
+        const createdEntry: PooledUtilityConnection = {
+          acp: undefined as unknown as AcpConnection,
+          idleTimer: null,
+          onUpdate: null,
+        };
+        const acp = await createAcpConnection({
+          command: launch.command,
+          args: launch.args,
+          cwd: this.utilityCwd,
+          envOverrides: [launch.env, input.hostEnv],
+          clientInfo: {
+            name: BRAND.nodeBin,
+            version: "0.1.0",
+          },
+          initializeTimeoutMs: Math.min(timeoutMs, 30_000),
+          initializeResetOnStderr: true,
+          initializeTimeoutMessage: `Utility ACP initialization timed out for '${input.agentId}'`,
+          clientCapabilities: {},
+          spawnErrorMessage: `Failed to spawn ACP agent '${input.agentId}' for utility completion`,
+          disposeGraceMs: 1_500,
+          signal: options?.signal,
+          onSessionUpdate: ({ update }) => {
+            createdEntry.onUpdate?.(update);
+          },
+          configureClient: (clientApp) => {
+            // Hard-block all tool execution in stateless utility completions.
+            clientApp.onRequest("session/request_permission", async (reqCtx) => {
+              const opts = Array.isArray(reqCtx.params.options) ? reqCtx.params.options : [];
+              const reject =
+                opts.find((o) => o.kind === "reject_once") ??
+                opts.find((o) => o.kind === "reject_always");
+              if (reject?.optionId) {
+                return { outcome: { outcome: "selected", optionId: reject.optionId } };
+              }
+              return { outcome: { outcome: "cancelled" } };
+            });
+          },
+        });
+        createdEntry.acp = acp;
+        this.utilityPool.set(poolKey, createdEntry);
+        entry = createdEntry;
+      }
+
+      const normalizer = new SessionUpdateNormalizer();
+      let collected = "";
+      let sessionId: string | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+
+      entry.onUpdate = (update) => {
+        if (collected.length >= maxOutputChars) return;
+        const normalized = normalizer.normalize(update);
+        for (const ev of normalized) {
+          if (ev.kind === "delta" && ev.channel === "assistant") {
+            const remaining = maxOutputChars - collected.length;
+            if (remaining > 0) {
+              collected += ev.text.slice(0, remaining);
+            }
+          }
+        }
+      };
+
+      try {
+        const work = async (): Promise<void> => {
+          const created = await entry.acp.connection.agent.request("session/new", {
+            cwd: this.utilityCwd,
+            mcpServers: [],
+          });
+          sessionId = String(created.sessionId);
+          const initialCaps = extractSessionCapabilities(created, { inferDefaults: false });
+          await this.applyUtilityConfigOptions(
+            entry.acp.connection,
+            sessionId,
+            effectiveModel,
+            input.providerOptions,
+            initialCaps.configOptions,
+          );
+          await entry.acp.connection.agent.request("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: input.prompt }],
+          });
+        };
+
+        const guard = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new VaelError(
+                "INTERNAL_ERROR",
+                `Utility completion timed out after ${timeoutMs}ms for '${input.agentId}'`,
+              ),
+            );
+          }, timeoutMs);
+          timer.unref();
+          if (options?.signal) {
+            onAbort = () => reject(new VaelError("INTERNAL_ERROR", "Utility completion aborted"));
+            if (options.signal.aborted) {
+              onAbort();
+            } else {
+              options.signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }
+        });
+
+        await Promise.race([work(), guard]);
+        entry.onUpdate = null;
+        this.armUtilityIdleTimer(poolKey, entry);
+        return {
+          text: collected.trim(),
+          agentId: input.agentId,
+          model: effectiveModel,
+        };
+      } catch (err) {
+        entry.onUpdate = null;
+        if (sessionId) {
+          await entry.acp.connection.agent.notify("session/cancel", { sessionId }).catch(() => {});
+        }
+        // Evict tainted/timed-out connections rather than reusing unknown protocol state.
+        await this.evictUtilityConnection(poolKey);
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (options?.signal && onAbort) {
+          options.signal.removeEventListener("abort", onAbort);
+        }
+      }
+    });
+  }
+
+  /** Tears down all warm utility ACP child processes (called on node shutdown). */
+  async disposeUtilityPool(): Promise<void> {
+    const keys = [...this.utilityPool.keys()];
+    await Promise.all(keys.map((key) => this.evictUtilityConnection(key)));
   }
 }

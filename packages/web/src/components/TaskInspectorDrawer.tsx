@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover";
 import { mcpToolName, type TaskDetail, type TaskRepoDiff } from "@vael/shared";
 import {
   Activity,
@@ -24,6 +23,7 @@ import {
   shouldCloseInspectorAfterTabClose,
 } from "../lib/inspector-tabs.js";
 import { getMachineBeaconState } from "../lib/machines.js";
+import { useViewport } from "../lib/viewport.js";
 import {
   type InspectorPreviewPayload,
   type InspectorTabInstance,
@@ -34,6 +34,7 @@ import styles from "../styles/diff-inspector.module.css";
 import previewStyles from "../styles/file-preview.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
+import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
 import { FilePreviewPane } from "./FilePreviewPane.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
@@ -101,6 +102,7 @@ export function TaskInspectorDrawer({
   onToggleTerminalDock: () => void;
   onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
+  const { isCompact } = useViewport();
   const events = useVaelStore((s) => s.events);
   const nodes = useVaelStore((s) => s.nodes);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
@@ -348,50 +350,52 @@ export function TaskInspectorDrawer({
             })
           )}
 
-          {/* Add / Switch Side Tool Popover */}
-          <Popover.Root open={addMenuOpen} onOpenChange={setAddMenuOpen}>
-            <Popover.Trigger
+          {/* Add / Switch Side Tool Adaptive Overlay */}
+          <AdaptiveOverlay.Root open={addMenuOpen} onOpenChange={setAddMenuOpen}>
+            <AdaptiveOverlay.Trigger
               className={styles.addTabBtn}
               title="Open tool tab"
               aria-label="Open tool tab"
             >
               <Plus size={14} />
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                <Popover.Popup className={prim.menuPopup} style={{ minWidth: 220 }}>
-                  {TOOL_CATALOG.map((tool) => {
-                    const alreadyOpen = inspectorTabs.some((t) => t.tool === tool.id);
-                    return (
-                      <button
-                        key={tool.id}
-                        type="button"
-                        className={prim.menuItem}
-                        onClick={() => {
-                          const narrow = typeof window !== "undefined" && window.innerWidth <= 900;
-                          if (tool.id === "terminal" && (terminalDock === "bottom" || narrow)) {
-                            onToggleTerminalDock();
-                          } else {
-                            openInspectorTab(tool.id);
-                          }
-                          setAddMenuOpen(false);
-                        }}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          {tool.icon()}
-                          <span>{tool.label}</span>
-                        </span>
-                        <span className={ui.row} style={{ gap: 6 }}>
-                          {renderToolBadge(tool.id)}
-                          {alreadyOpen && <Check size={12} color="var(--accent-interactive)" />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </Popover.Popup>
-              </Popover.Positioner>
-            </Popover.Portal>
-          </Popover.Root>
+            </AdaptiveOverlay.Trigger>
+            <AdaptiveOverlay.Content
+              title="Open tool"
+              side="bottom"
+              align="start"
+              sideOffset={6}
+              className={prim.menuPopup}
+              style={{ minWidth: 220 }}
+            >
+              {TOOL_CATALOG.map((tool) => {
+                const alreadyOpen = inspectorTabs.some((t) => t.tool === tool.id);
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    className={prim.menuItem}
+                    onClick={() => {
+                      if (tool.id === "terminal" && (terminalDock === "bottom" || isCompact)) {
+                        onToggleTerminalDock();
+                      } else {
+                        openInspectorTab(tool.id);
+                      }
+                      setAddMenuOpen(false);
+                    }}
+                  >
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      {tool.icon()}
+                      <span>{tool.label}</span>
+                    </span>
+                    <span className={ui.row} style={{ gap: 6 }}>
+                      {renderToolBadge(tool.id)}
+                      {alreadyOpen && <Check size={12} color="var(--accent-interactive)" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </AdaptiveOverlay.Content>
+          </AdaptiveOverlay.Root>
         </div>
 
         <div className={styles.tabBarRight}>
@@ -427,8 +431,7 @@ export function TaskInspectorDrawer({
                   type="button"
                   className={styles.toolCard}
                   onClick={() => {
-                    const narrow = typeof window !== "undefined" && window.innerWidth <= 900;
-                    if (tool.id === "terminal" && (terminalDock === "bottom" || narrow)) {
+                    if (tool.id === "terminal" && (terminalDock === "bottom" || isCompact)) {
                       onToggleTerminalDock();
                     } else {
                       openInspectorTab(tool.id);

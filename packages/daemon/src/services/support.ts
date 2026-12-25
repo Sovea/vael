@@ -216,14 +216,7 @@ export function parseAuthMethods(raw: string): AgentAuthMethod[] {
   }
 }
 
-export function deriveTaskTitleFromPrompt(prompt: string): string {
-  const firstLine = prompt
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^#+\s*/, "").trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return "";
-  return firstLine.length > 72 ? `${firstLine.slice(0, 69).trimEnd()}...` : firstLine;
-}
+export { deriveTaskTitleFromPrompt } from "@vael/shared";
 
 /** Upper bound for a persisted `run.tool_use` / `run.tool_result` event payload. */
 export const MAX_TOOL_EVENT_PAYLOAD_CHARS = 4_096;

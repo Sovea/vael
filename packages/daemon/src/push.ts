@@ -5,6 +5,7 @@ import {
   type PushSubscribeInput,
   type PushSubscriptionSummary,
   type PushTestResult,
+  readBrandEnv,
 } from "@vael/shared";
 import type Database from "better-sqlite3";
 import { desc, eq } from "drizzle-orm";
@@ -18,6 +19,86 @@ const webpush =
   webpushNamespace;
 
 const VAPID_SETTINGS_KEY = "web_push_vapid";
+
+const DISALLOWED_VAPID_TLDS = new Set(["localhost", "local", "internal", "invalid", "lan", "home"]);
+
+function isPublicFqdn(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized || normalized === "localhost" || !normalized.includes(".")) return false;
+  if (/^[0-9.]+$/.test(normalized) || normalized.includes(":")) return false;
+  const labels = normalized.split(".");
+  if (labels.some((label) => !label || !/^[a-z0-9-]+$/.test(label))) return false;
+  const tld = labels[labels.length - 1] ?? "";
+  return tld.length >= 2 && !DISALLOWED_VAPID_TLDS.has(tld);
+}
+
+/**
+ * Validates a VAPID `sub` claim per RFC 8292 and Apple Web Push rules.
+ * Apple's push service (`web.push.apple.com`) rejects `mailto:...@localhost` and
+ * `https://localhost` subjects with `403 BadJwtToken`.
+ */
+export function isValidVapidSubject(subject: string): boolean {
+  const trimmed = subject.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("mailto:")) {
+    const address = trimmed.slice("mailto:".length);
+    const atIndex = address.indexOf("@");
+    if (atIndex <= 0 || atIndex !== address.lastIndexOf("@")) return false;
+    return isPublicFqdn(address.slice(atIndex + 1));
+  }
+  if (trimmed.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && isPublicFqdn(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function defaultVapidSubject(): string {
+  const envSubject = readBrandEnv("PUSH_SUBJECT")?.trim();
+  if (envSubject && isValidVapidSubject(envSubject)) {
+    return envSubject;
+  }
+  const parts = BRAND.reverseDomain
+    .split(".")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const candidateDomain = parts.length >= 2 ? parts.reverse().join(".") : `${BRAND.cli}.app`;
+  const domain = isPublicFqdn(candidateDomain) ? candidateDomain : "vael.io";
+  return `mailto:${BRAND.cli}@${domain}`;
+}
+
+function summarizePushError(err: unknown, statusCode: number | null): string {
+  if (statusCode !== null) {
+    const body =
+      err &&
+      typeof err === "object" &&
+      "body" in err &&
+      typeof (err as { body?: unknown }).body === "string"
+        ? (err as { body: string }).body.trim()
+        : "";
+    if (body) {
+      try {
+        const parsed = JSON.parse(body) as { reason?: unknown; message?: unknown };
+        const reason =
+          typeof parsed.reason === "string"
+            ? parsed.reason
+            : typeof parsed.message === "string"
+              ? parsed.message
+              : "";
+        if (reason) return `HTTP ${statusCode} (${reason})`;
+      } catch {
+        // Fall through to plain body snippet
+      }
+      return `HTTP ${statusCode}: ${body.slice(0, 120)}`;
+    }
+    return `HTTP ${statusCode}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 export interface VapidKeyPair {
   publicKey: string;
@@ -74,6 +155,9 @@ export class VaelPushService {
   getOrCreateVapidKeys(): VapidKeyPair {
     if (this.cachedVapid) return this.cachedVapid;
 
+    const envSubject = readBrandEnv("PUSH_SUBJECT")?.trim();
+    const overrideSubject = envSubject && isValidVapidSubject(envSubject) ? envSubject : null;
+
     const row = this.db
       .select()
       .from(vaelSettings)
@@ -89,15 +173,31 @@ export class VaelPushService {
           typeof parsed.privateKey === "string" &&
           parsed.privateKey.length > 0
         ) {
-          this.cachedVapid = {
+          const storedSubject = typeof parsed.subject === "string" ? parsed.subject.trim() : "";
+          const resolvedSubject =
+            overrideSubject ??
+            (isValidVapidSubject(storedSubject) ? storedSubject : defaultVapidSubject());
+          const pair: VapidKeyPair = {
             publicKey: parsed.publicKey,
             privateKey: parsed.privateKey,
-            subject:
-              typeof parsed.subject === "string" && parsed.subject.length > 0
-                ? parsed.subject
-                : `mailto:${BRAND.cli}@localhost`,
+            subject: resolvedSubject,
           };
-          return this.cachedVapid;
+          if (resolvedSubject !== parsed.subject) {
+            const now = Date.now();
+            this.sqlite.transaction(() => {
+              this.db
+                .update(vaelSettings)
+                .set({ valueJson: JSON.stringify(pair), updatedAt: now })
+                .where(eq(vaelSettings.key, VAPID_SETTINGS_KEY))
+                .run();
+            })();
+            this.logger.info(
+              { previousSubject: storedSubject || null, subject: resolvedSubject },
+              "Upgraded persisted VAPID subject to a push-service-compliant address",
+            );
+          }
+          this.cachedVapid = pair;
+          return pair;
         }
       } catch {
         // Fall through and regenerate corrupt record
@@ -108,7 +208,7 @@ export class VaelPushService {
     const pair: VapidKeyPair = {
       publicKey: generated.publicKey,
       privateKey: generated.privateKey,
-      subject: `mailto:${BRAND.cli}@localhost`,
+      subject: overrideSubject ?? defaultVapidSubject(),
     };
     const now = Date.now();
     this.sqlite.transaction(() => {
@@ -263,6 +363,7 @@ export class VaelPushService {
     let removed = 0;
     const sentIds: string[] = [];
     const staleIds: string[] = [];
+    const errors = new Set<string>();
 
     await Promise.all(
       rows.map(async (row) => {
@@ -287,6 +388,7 @@ export class VaelPushService {
             removed += 1;
           } else {
             failed += 1;
+            errors.add(summarizePushError(err, statusCode));
             this.logger.warn(
               { err, subscriptionId: row.id, statusCode },
               "Failed to deliver Web Push notification",
@@ -312,7 +414,9 @@ export class VaelPushService {
       })();
     }
 
-    return { sent, failed, removed };
+    return errors.size > 0
+      ? { sent, failed, removed, errors: [...errors] }
+      : { sent, failed, removed };
   }
 }
 

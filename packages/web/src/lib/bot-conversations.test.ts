@@ -30,6 +30,8 @@ function task(id: string, time: number, patch: Partial<TaskDetail> = {}): TaskDe
   return {
     id,
     title: id,
+    titleSource: "heuristic",
+    titleVersion: 0,
     status: "active",
     createdAt: time,
     updatedAt: time,

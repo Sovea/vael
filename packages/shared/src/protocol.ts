@@ -1092,6 +1092,24 @@ export interface NodeTerminalEventListener {
   onExit: (event: NodeTerminalExitEvent) => void;
 }
 
+export interface NodeCompleteTextRequest {
+  agentId: string;
+  model?: string | null;
+  prompt: string;
+  providerOptions?: Record<string, string>;
+  commandOverride?: string | null;
+  argsOverride?: string[] | null;
+  hostEnv?: Record<string, string>;
+  timeoutMs?: number;
+  maxOutputChars?: number;
+}
+
+export interface NodeCompleteTextResult {
+  text: string;
+  agentId: string;
+  model: string;
+}
+
 export interface NodeExecutor {
   readonly descriptor: NodeDescriptor;
   inspectLocalRepo(localPath: string): Promise<InspectedLocalRepo>;
@@ -1120,6 +1138,11 @@ export interface NodeExecutor {
     onProgress?: (progress: AgentSetupProgress) => void,
     options?: { signal?: AbortSignal },
   ): Promise<AgentProbeResult>;
+  completeText?(
+    input: NodeCompleteTextRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<NodeCompleteTextResult>;
+  dispose?(): Promise<void> | void;
   startAgentAuth?(
     input: {
       sessionId: string;

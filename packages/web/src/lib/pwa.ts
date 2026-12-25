@@ -234,6 +234,7 @@ export function installMobileViewportSync(): () => void {
     const zoomed = vv.scale > 1.05;
     const heightDrop = baselineHeight - vv.height;
     const isKeyboardOpen = !zoomed && heightDrop > 120;
+    const prevKeyboardOpen = docEl.dataset.keyboardOpen === "true";
 
     if (isKeyboardOpen) {
       wasKeyboardOpen = true;
@@ -250,6 +251,10 @@ export function installMobileViewportSync(): () => void {
           window.scrollTo(0, 0);
         }
       }
+    }
+
+    if (prevKeyboardOpen !== isKeyboardOpen) {
+      window.dispatchEvent(new Event("vael:viewport-sync"));
     }
   };
 

@@ -6,6 +6,7 @@ import "./styles/global.css";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
+  document.getElementById("vael-boot-style")?.remove();
   createRoot(rootEl).render(
     <StrictMode>
       <App />

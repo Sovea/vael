@@ -725,6 +725,8 @@ export class RewindService extends ControlPlaneService {
         .where(eq(taskRewinds.id, rewindId))
         .get();
 
+      this.services.titles.scheduleRefinementCheck(task.id, "rewind");
+
       return {
         rewind: updatedRewind
           ? this.mapTaskRewindRow(updatedRewind)
@@ -897,6 +899,7 @@ export class RewindService extends ControlPlaneService {
         .from(taskRewinds)
         .where(eq(taskRewinds.id, rewindId))
         .get();
+      this.services.titles.scheduleRefinementCheck(row.taskId, "rewind");
       return {
         rewind: updated
           ? this.mapTaskRewindRow(updated)

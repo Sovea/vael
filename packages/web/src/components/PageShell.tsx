@@ -1,0 +1,80 @@
+import { PanelLeft } from "lucide-react";
+import type { ReactNode } from "react";
+import layout from "../styles/layout.module.css";
+import styles from "../styles/page-shell.module.css";
+
+export function StageTopBar({
+  sidebarCollapsed = false,
+  hasSidebarAlert = false,
+  onToggleSidebar,
+  leading,
+  trailing,
+  bordered = false,
+  className,
+}: {
+  sidebarCollapsed?: boolean;
+  hasSidebarAlert?: boolean;
+  onToggleSidebar?: () => void;
+  leading?: ReactNode;
+  trailing?: ReactNode;
+  bordered?: boolean;
+  className?: string;
+}) {
+  const showToggle = sidebarCollapsed && Boolean(onToggleSidebar);
+  if (!showToggle && !leading && !trailing) return null;
+
+  return (
+    <header
+      className={className ? `${styles.stageTopBar} ${className}` : styles.stageTopBar}
+      data-bordered={bordered ? "true" : undefined}
+    >
+      <div className={styles.stageTopBarLeft}>
+        {showToggle && onToggleSidebar && (
+          <button
+            type="button"
+            className={layout.sidebarToggleBtn}
+            title="Show sidebar (⌘B)"
+            aria-label="Show sidebar"
+            onClick={onToggleSidebar}
+          >
+            <PanelLeft size={15} />
+            {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+          </button>
+        )}
+        {leading}
+      </div>
+      {trailing && <div className={styles.stageTopBarRight}>{trailing}</div>}
+    </header>
+  );
+}
+
+/**
+ * Shared bottom dock container for docked composers across both Task Detail and
+ * compact Draft Task views. Owns safe-area bottom spacing and gradient fade.
+ */
+export function ComposerDock({
+  editing = false,
+  className,
+  innerClassName,
+  children,
+}: {
+  editing?: boolean;
+  className?: string;
+  innerClassName?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={className ? `${styles.composerDock} ${className}` : styles.composerDock}>
+      <div
+        className={
+          innerClassName
+            ? `${styles.composerDockInner} ${innerClassName}`
+            : styles.composerDockInner
+        }
+        data-editing={editing ? "true" : undefined}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}

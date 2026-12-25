@@ -270,6 +270,7 @@ export class VaelControlPlane {
       this.outboxTimer = null;
     }
     this.services.bots.stop();
+    this.services.titles.dispose();
     this.services.nodes.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();
@@ -598,12 +599,17 @@ export class VaelControlPlane {
     return this.services.tasks.updateTask(taskId, input);
   }
 
+  regenerateTaskTitle(taskId: string): Promise<{ task: TaskDetail; updated: boolean }> {
+    return this.services.titles.regenerateTaskTitle(taskId);
+  }
+
   getTask(
     taskId: string,
     options?: {
       runLimit?: number;
       includeRunIndex?: boolean;
       summary?: boolean;
+      targetRunId?: string;
     },
   ): TaskDetail {
     return this.services.tasks.getTask(taskId, options);

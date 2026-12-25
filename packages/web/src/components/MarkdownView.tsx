@@ -3,7 +3,12 @@ import { everforestDark, githubLight } from "@pierre/highlights/themes";
 import { createHighlightsPlugin } from "@pierre/words/highlights";
 import { type Components, Markdown } from "@pierre/words/react";
 import { useEffect, useMemo, useRef } from "react";
-import { fetchTaskImage, getCachedTaskImage } from "../api/client.js";
+import {
+  fetchTaskImage,
+  getCachedTaskImage,
+  getCachedTaskImageDimensions,
+  recordTaskImageDimensions,
+} from "../api/client.js";
 import {
   isExternalHref,
   isVaelTaskId,
@@ -147,8 +152,17 @@ export function MarkdownView({
           baseDir,
           lookupCached: (candidates) => {
             const hit = getCachedTaskImage(effectiveTaskId, candidates);
-            return hit ? { src: hit.blobUrl, resolvedPath: hit.resolvedPath } : null;
+            return hit
+              ? {
+                  src: hit.blobUrl,
+                  resolvedPath: hit.resolvedPath,
+                  width: hit.width,
+                  height: hit.height,
+                }
+              : null;
           },
+          lookupDimensions: (candidates) =>
+            getCachedTaskImageDimensions(effectiveTaskId, candidates),
         }),
     };
   }, [hasMarkdownImage, effectiveTaskId, baseDir]);
@@ -232,7 +246,27 @@ export function MarkdownView({
     }
 
     // 3. Enhance already-hydrated workspace images (from sync cache hits)
-    const wireLoadedImage = (img: HTMLImageElement, resolvedPath: string, alt: string) => {
+    const wireImageDimensions = (img: HTMLImageElement, keys: readonly string[]) => {
+      if (!effectiveTaskId) return;
+      const capture = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          recordTaskImageDimensions(effectiveTaskId, keys, img.naturalWidth, img.naturalHeight);
+        }
+      };
+      if (img.complete && img.naturalWidth > 0) {
+        capture();
+      } else {
+        img.addEventListener("load", capture, { once: true });
+      }
+    };
+
+    const wireLoadedImage = (
+      img: HTMLImageElement,
+      resolvedPath: string,
+      alt: string,
+      candidateKeys: readonly string[] = [resolvedPath],
+    ) => {
+      wireImageDimensions(img, candidateKeys);
       const clickable = canOpenFile && !img.closest("a");
       if (clickable) {
         img.setAttribute("data-vael-image-clickable", "true");
@@ -258,7 +292,7 @@ export function MarkdownView({
     for (const img of hydratedImgs) {
       const resolvedPath = img.getAttribute("data-vael-image-path") ?? "";
       if (resolvedPath) {
-        wireLoadedImage(img, resolvedPath, img.getAttribute("alt") ?? "");
+        wireLoadedImage(img, resolvedPath, img.getAttribute("alt") ?? "", [resolvedPath]);
       }
     }
 
@@ -282,14 +316,27 @@ export function MarkdownView({
             if (customTitle) {
               img.setAttribute("title", customTitle);
             }
+            const knownDims =
+              entry.width && entry.height
+                ? { width: entry.width, height: entry.height }
+                : getCachedTaskImageDimensions(effectiveTaskId, [
+                    ...candidates,
+                    entry.resolvedPath,
+                  ]);
+            if (knownDims && knownDims.width > 0 && knownDims.height > 0) {
+              img.setAttribute("width", String(knownDims.width));
+              img.setAttribute("height", String(knownDims.height));
+            }
             img.setAttribute("data-vael-image-path", entry.resolvedPath);
             img.setAttribute("data-vael-image-state", "loaded");
             img.setAttribute("loading", "lazy");
+            const dimKeys = [candidates.join("|"), ...candidates, entry.resolvedPath];
             const parentLink = slot.closest("a");
             slot.replaceWith(img);
             if (!parentLink) {
-              wireLoadedImage(img, entry.resolvedPath, alt);
+              wireLoadedImage(img, entry.resolvedPath, alt, dimKeys);
             } else {
+              wireImageDimensions(img, dimKeys);
               img.onerror = () => {
                 if (!img.isConnected) return;
                 img.replaceWith(

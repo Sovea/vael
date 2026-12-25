@@ -335,4 +335,39 @@ describe("markdown file link encoding and @pierre/words compatibility", () => {
       renderer.dispose();
     }
   });
+
+  it("reserves known image dimensions on cached imgs and uncached loading slots", () => {
+    const renderer = createHtmlRenderer({
+      urlTransform: (url, key) => safeMarkdownUrlTransform(url, key, true),
+      components: {
+        img: (imgHtml) =>
+          transformMarkdownImageTag(imgHtml, {
+            baseDir: "shots",
+            lookupCached: (candidates) =>
+              candidates.includes("shots/cached.png")
+                ? {
+                    src: "blob:https://vael.local/sized",
+                    resolvedPath: "shots/cached.png",
+                    width: 1200,
+                    height: 800,
+                  }
+                : null,
+            lookupDimensions: (candidates) =>
+              candidates.includes("shots/evicted.png") ? { width: 640, height: 360 } : null,
+          }),
+      },
+    });
+    try {
+      const { html } = renderer.render(
+        "![Cached](cached.png)\n\n![Evicted](evicted.png)",
+        false,
+        false,
+      );
+      expect(html).toContain('width="1200" height="800"');
+      expect(html).toContain('data-vael-image-sized="true"');
+      expect(html).toContain("aspect-ratio: 640 / 360");
+    } finally {
+      renderer.dispose();
+    }
+  });
 });

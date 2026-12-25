@@ -1,8 +1,8 @@
-import { Popover } from "@base-ui/react/popover";
 import { BRAND, type PermissionMode } from "@vael/shared";
 import { Check, ChevronDown, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import styles from "../styles/primitives.module.css";
+import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 
 export interface SelectOption {
   value: string;
@@ -36,8 +36,8 @@ export function VaelSelect({
   const selected = options.find((o) => o.value === value);
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger
+    <AdaptiveOverlay.Root open={open} onOpenChange={setOpen}>
+      <AdaptiveOverlay.Trigger
         className={variant === "pill" ? styles.pillTrigger : styles.fieldTrigger}
         disabled={disabled}
         aria-label={ariaLabel}
@@ -49,45 +49,47 @@ export function VaelSelect({
           </span>
         </span>
         <ChevronDown size={12} className={styles.chevron} />
-      </Popover.Trigger>
+      </AdaptiveOverlay.Trigger>
 
-      <Popover.Portal>
-        <Popover.Positioner sideOffset={6} align={align}>
-          <Popover.Popup className={styles.menuPopup}>
-            {options.length === 0 ? (
-              <div className={styles.emptyMenu}>No options available</div>
-            ) : (
-              options.map((opt) => {
-                const isSelected = opt.value === value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    className={styles.menuItem}
-                    data-selected={isSelected}
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                    }}
-                  >
-                    <div className={styles.menuItemBody}>
-                      <span className={styles.menuItemLabel}>{opt.label}</span>
-                      {opt.description && (
-                        <span className={styles.menuItemDesc}>{opt.description}</span>
-                      )}
-                    </div>
-                    <div className={styles.menuItemRight}>
-                      {opt.badge && <span className={styles.menuBadge}>{opt.badge}</span>}
-                      {isSelected && <Check size={13} color="var(--accent-interactive)" />}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+      <AdaptiveOverlay.Content
+        title={ariaLabel || placeholder}
+        side="bottom"
+        align={align}
+        sideOffset={6}
+        className={styles.menuPopup}
+      >
+        {options.length === 0 ? (
+          <div className={styles.emptyMenu}>No options available</div>
+        ) : (
+          options.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                className={styles.menuItem}
+                data-selected={isSelected}
+                onClick={() => {
+                  onChange(opt.value);
+                  setOpen(false);
+                }}
+              >
+                <div className={styles.menuItemBody}>
+                  <span className={styles.menuItemLabel}>{opt.label}</span>
+                  {opt.description && (
+                    <span className={styles.menuItemDesc}>{opt.description}</span>
+                  )}
+                </div>
+                <div className={styles.menuItemRight}>
+                  {opt.badge && <span className={styles.menuBadge}>{opt.badge}</span>}
+                  {isSelected && <Check size={13} color="var(--accent-interactive)" />}
+                </div>
+              </button>
+            );
+          })
+        )}
+      </AdaptiveOverlay.Content>
+    </AdaptiveOverlay.Root>
   );
 }
 

@@ -4,7 +4,11 @@ import {
   defaultHubUrl,
   isNewerVersion,
   type MountMode,
+  type OrchestratorReadyAgent,
   type PushStatus,
+  selectUtilityModelCandidate,
+  type UtilityModelConfig,
+  type UtilityModelMode,
 } from "@vael/shared";
 import {
   ArrowRight,
@@ -27,6 +31,7 @@ import {
   Scale,
   Send,
   Server,
+  Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
@@ -47,6 +52,29 @@ import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
+
+const UTILITY_MODEL_MODE_OPTIONS: Array<{
+  value: UtilityModelMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto",
+    description:
+      "Automatically pick the fastest ready model across online machines with minimal reasoning.",
+  },
+  {
+    value: "custom",
+    label: "Custom",
+    description: "Pin a specific ready provider and model for lightweight background summaries.",
+  },
+  {
+    value: "off",
+    label: "Off",
+    description: "Disable background utility inference and keep prompt-derived heuristic titles.",
+  },
+];
 
 const EXPAND_OPTIONS: Array<{
   value: DiffDefaultExpand;
@@ -159,6 +187,8 @@ export function GeneralView() {
   const resetInspectorTabs = useVaelStore((s) => s.resetInspectorTabs);
   const settings = useVaelStore((s) => s.settings);
   const nodes = useVaelStore((s) => s.nodes);
+  const agents = useVaelStore((s) => s.agents);
+  const agentsByNode = useVaelStore((s) => s.agentsByNode);
   const openSettings = useVaelStore((s) => s.openSettings);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
   const serverVersion = useVaelStore((s) => s.serverVersion);
@@ -187,6 +217,7 @@ export function GeneralView() {
 
   // Server settings state
   const [savingResilience, setSavingResilience] = useState(false);
+  const [savingUtilityModel, setSavingUtilityModel] = useState(false);
   const [savingGitDefaults, setSavingGitDefaults] = useState(false);
   const [savingExperimental, setSavingExperimental] = useState(false);
 
@@ -355,11 +386,13 @@ export function GeneralView() {
           text: `Delivered test notification to ${result.sent} device${result.sent === 1 ? "" : "s"}.`,
         });
       } else {
+        const detail =
+          result.errors && result.errors.length > 0 ? ` (${result.errors.join("; ")})` : "";
         setPushNotice({
           kind: "error",
           text:
             result.failed > 0
-              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}. Re-enable push on this device and try again.`
+              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}${detail}. Check daemon logs or re-enable push on this device.`
               : "No active push subscriptions found. Enable push notifications first.",
         });
       }
@@ -372,6 +405,68 @@ export function GeneralView() {
     } finally {
       setPushTesting(false);
     }
+  }
+
+  const readyUtilityAgents = useMemo<OrchestratorReadyAgent[]>(() => {
+    const out: OrchestratorReadyAgent[] = [];
+    const onlineNodes = nodes.filter((n) => n.status === "online");
+    const nodeList = onlineNodes.length > 0 ? onlineNodes : nodes;
+    for (const node of nodeList) {
+      const catalog = agentsByNode[node.id] ?? (node.transport === "in_process" ? agents : []);
+      for (const a of catalog) {
+        if (!a.configured || !a.enabled) continue;
+        out.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          nodeTags: node.tags,
+          agentId: a.id,
+          name: a.name,
+          defaultModel: a.defaultModel ?? null,
+          models: [...new Set([...a.models, ...a.customModels])],
+          permissionMode: a.permissionMode,
+          status: a.lastProbeStatus ?? null,
+          configOptions: a.configOptions.filter(
+            (opt) => opt.category !== "model" && opt.id.toLowerCase() !== "model",
+          ),
+        });
+      }
+    }
+    return out;
+  }, [nodes, agentsByNode, agents]);
+
+  const resolvedAutoUtility = useMemo(
+    () =>
+      selectUtilityModelCandidate(readyUtilityAgents, { ...settings.utilityModel, mode: "auto" }),
+    [readyUtilityAgents, settings.utilityModel],
+  );
+
+  async function updateUtilityModel(next: UtilityModelConfig) {
+    setSavingUtilityModel(true);
+    try {
+      const res = await vaelApi.updateSettings({ utilityModel: next });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingUtilityModel(false);
+    }
+  }
+
+  async function selectUtilityMode(mode: UtilityModelMode) {
+    if (settings.utilityModel.mode === mode) return;
+    if (mode === "custom") {
+      const fallback = resolvedAutoUtility ?? {
+        nodeId: readyUtilityAgents[0]?.nodeId ?? null,
+        agentId: readyUtilityAgents[0]?.agentId ?? null,
+        model: readyUtilityAgents[0]?.defaultModel ?? "default",
+      };
+      await updateUtilityModel({
+        mode: "custom",
+        nodeId: settings.utilityModel.nodeId ?? fallback.nodeId,
+        agentId: settings.utilityModel.agentId ?? fallback.agentId,
+        model: settings.utilityModel.model ?? fallback.model,
+      });
+      return;
+    }
+    await updateUtilityModel({ ...settings.utilityModel, mode });
   }
 
   async function toggleAutoResume() {
@@ -816,6 +911,138 @@ export function GeneralView() {
                 >
                   {settings.autoResumeInterruptedRuns ? "Enabled" : "Disabled"}
                 </button>
+              </div>
+
+              {/* Utility Model (Dynamic Task Titles & Background Summaries) */}
+              <div className={styles.rowStack}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <Sparkles size={14} color="var(--text-muted)" />
+                    <strong className={styles.rowTitle}>Utility model &amp; dynamic titles</strong>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    Lightweight stateless ACP inference used for automatic task naming and subtle
+                    topic refinements. Runs in an empty directory with tools disabled and minimal
+                    reasoning, never polluting task timelines or workspaces.
+                  </span>
+                </div>
+
+                <div className={styles.optionGrid}>
+                  {UTILITY_MODEL_MODE_OPTIONS.map((opt) => {
+                    const selected = settings.utilityModel.mode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={ui.optionBtn}
+                        data-selected={selected}
+                        disabled={savingUtilityModel}
+                        onClick={() => void selectUtilityMode(opt.value)}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                        <span
+                          style={{
+                            fontSize: 12,
+                            color: "var(--text-secondary)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {opt.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {settings.utilityModel.mode === "auto" && (
+                  <span className={styles.noticeLine} data-kind="info">
+                    {resolvedAutoUtility
+                      ? `Currently routing to ${resolvedAutoUtility.agentId} (${resolvedAutoUtility.model}) on ${nodes.find((n) => n.id === resolvedAutoUtility.nodeId)?.name ?? resolvedAutoUtility.nodeId}.`
+                      : "No ready provider detected yet. Titles fall back to prompt heuristics until a provider is ready."}
+                  </span>
+                )}
+
+                {settings.utilityModel.mode === "custom" && (
+                  <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
+                    <select
+                      aria-label="Utility provider"
+                      className={ui.select}
+                      style={{ minWidth: 200 }}
+                      disabled={savingUtilityModel || readyUtilityAgents.length === 0}
+                      value={
+                        settings.utilityModel.agentId
+                          ? `${settings.utilityModel.nodeId ?? ""}\0${settings.utilityModel.agentId}`
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const [nodeId, agentId] = e.target.value.split("\0");
+                        if (!agentId) return;
+                        const match = readyUtilityAgents.find(
+                          (a) => a.agentId === agentId && (!nodeId || a.nodeId === nodeId),
+                        );
+                        void updateUtilityModel({
+                          mode: "custom",
+                          nodeId: match?.nodeId ?? nodeId ?? null,
+                          agentId,
+                          model: match?.defaultModel ?? match?.models[0] ?? "default",
+                        });
+                      }}
+                    >
+                      {readyUtilityAgents.length === 0 && (
+                        <option value="">No ready providers</option>
+                      )}
+                      {readyUtilityAgents.map((a) => (
+                        <option
+                          key={`${a.nodeId}:${a.agentId}`}
+                          value={`${a.nodeId}\0${a.agentId}`}
+                        >
+                          {a.name} ({a.nodeName})
+                        </option>
+                      ))}
+                    </select>
+
+                    {(() => {
+                      const activeAgent = readyUtilityAgents.find(
+                        (a) =>
+                          a.agentId === settings.utilityModel.agentId &&
+                          (!settings.utilityModel.nodeId ||
+                            a.nodeId === settings.utilityModel.nodeId),
+                      );
+                      const modelChoices = Array.from(
+                        new Set([
+                          ...(activeAgent?.models ?? []),
+                          ...(activeAgent?.defaultModel ? [activeAgent.defaultModel] : []),
+                          ...(settings.utilityModel.model ? [settings.utilityModel.model] : []),
+                          "default",
+                        ]),
+                      );
+                      return (
+                        <select
+                          aria-label="Utility model"
+                          className={ui.select}
+                          style={{ minWidth: 190 }}
+                          disabled={savingUtilityModel || !activeAgent}
+                          value={
+                            settings.utilityModel.model ?? activeAgent?.defaultModel ?? "default"
+                          }
+                          onChange={(e) =>
+                            void updateUtilityModel({
+                              ...settings.utilityModel,
+                              mode: "custom",
+                              model: e.target.value,
+                            })
+                          }
+                        >
+                          {modelChoices.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
+                  </div>
+                )}
               </div>
             </div>
           </section>

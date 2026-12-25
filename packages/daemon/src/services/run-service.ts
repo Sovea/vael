@@ -1854,10 +1854,16 @@ export class RunService extends ControlPlaneService {
             } else if (!fresh.parentRunId) {
               this.services.counsel.recordWeighingInTx(runId, finalTranscript, now);
               dispatchQueueTaskId = fresh.taskId;
+              tx.afterCommit(() => {
+                this.services.titles.scheduleRefinementCheck(fresh.taskId, "turn_settled");
+              });
             }
           } else if (!fresh.parentRunId && !isSideRunTrigger(fresh.triggerKind)) {
             if (nextStatus === "waiting_decision") {
               this.pauseQueueIfNonEmptyInTx(fresh.taskId, "waiting_decision", now);
+              tx.afterCommit(() => {
+                this.services.titles.scheduleRefinementCheck(fresh.taskId, "turn_settled");
+              });
             } else if (nextStatus === "waiting_children") {
               this.pauseQueueIfNonEmptyInTx(fresh.taskId, "waiting_children", now);
             } else if (nextStatus === "failed") {

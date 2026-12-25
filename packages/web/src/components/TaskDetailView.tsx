@@ -60,16 +60,21 @@ import {
   Scale,
   Search,
   Shield,
+  Sparkles,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Virtualizer, type VirtualizerHandle } from "virtua";
 import { ApiError, vaelApi } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
-import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
+import {
+  dismissVirtualKeyboard,
+  isCoarsePointerDevice,
+  isVirtualKeyboardOpen,
+  skipTouchInitialFocus,
+} from "../lib/input-device.js";
 import { deriveRunLiveState, fileBasename, isUserStoppedRun } from "../lib/live-activity.js";
 import {
   classifyRepoForMachine,
@@ -85,10 +90,16 @@ import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
 import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
 import {
+  buildStableTimelineChunks,
+  findChunkIdForItemKey,
+  type TimelineChunk,
+} from "../lib/timeline-chunks.js";
+import {
   chainContainsRunId,
   type GroupedRunChain,
   groupRunsIntoTimelineTree,
 } from "../lib/timeline-grouping.js";
+import { useViewport } from "../lib/viewport.js";
 import { isOptimisticRunId, OPTIMISTIC_RUN_ID_PREFIX } from "../store/event-snapshots.js";
 import {
   type InspectorPreviewPayload,
@@ -101,6 +112,7 @@ import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
   BranchFetchSwitch,
@@ -109,10 +121,12 @@ import {
   isNonDefaultBaseRef,
 } from "./BranchPickerPanel.js";
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
+import { ChunkedTimeline } from "./ChunkedTimeline.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
 import { DecisionCard } from "./DecisionCard.js";
 import { LiveElapsedClock, LiveFrontierPill, LiveWorkSpine } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
+import { ComposerDock } from "./PageShell.js";
 import { PERMISSION_MODE_META } from "./Primitives.js";
 import { PromptRichText } from "./PromptRichText.js";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
@@ -1981,6 +1995,7 @@ export function TaskDetailView({
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
+  const { isCompact } = useViewport();
   const repos = useVaelStore((s) => s.repos);
   const tasks = useVaelStore((s) => s.tasks);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
@@ -1997,6 +2012,7 @@ export function TaskDetailView({
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
   const addOptimisticRun = useVaelStore((s) => s.addOptimisticRun);
   const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
   const removeOptimisticRun = useVaelStore((s) => s.removeOptimisticRun);
@@ -2005,7 +2021,10 @@ export function TaskDetailView({
   const clearTimelineFocusTarget = useVaelStore((s) => s.clearTimelineFocusTarget);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
+  const hydrateTask = useVaelStore((s) => s.hydrateTask);
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
+  const detailLoaded = useVaelStore((s) => Boolean(s.loadedTaskDetails[task.id]));
+  const detailError = useVaelStore((s) => s.taskDetailErrors[task.id] ?? null);
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -2055,6 +2074,7 @@ export function TaskDetailView({
     }
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
+  const [regeneratingTitle, setRegeneratingTitle] = useState(false);
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2088,7 +2108,7 @@ export function TaskDetailView({
   const [visibleRunIds, setVisibleRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
-  const [timelineStartMargin, setTimelineStartMargin] = useState(24);
+  const [pinnedJumpChunkId, setPinnedJumpChunkId] = useState<string | null>(null);
   const [editingTurn, setEditingTurn] = useState<{
     run: RunRecord;
     preview: RunRewindPreview | null;
@@ -2113,27 +2133,35 @@ export function TaskDetailView({
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineInnerRef = useRef<HTMLDivElement | null>(null);
-  const timelineTopRef = useRef<HTMLDivElement | null>(null);
-  const virtualizerRef = useRef<VirtualizerHandle | null>(null);
-  const prevTimelineTaskIdRef = useRef<string | null>(null);
   const prevTimelineCountRef = useRef<number>(0);
   const prevFirstItemKeyRef = useRef<string | null>(null);
   const prevLastItemKeyRef = useRef<string | null>(null);
-  const prependSettlingUntilRef = useRef(0);
-  const isFollowingBottomRef = useRef(true);
+  const lastScrollHeightRef = useRef<number>(0);
+  const suppressUnreadOnPrependRef = useRef<boolean>(false);
+  const scrollModeRef = useRef<"following_bottom" | "user_reading" | "pending_target_run">(
+    (() => {
+      const st = useVaelStore.getState();
+      const hasDeepLink = Boolean(
+        (st.targetRunId && st.selectedTaskId === task.id) ||
+          (st.timelineFocusTarget && st.timelineFocusTarget.taskId === task.id),
+      );
+      return hasDeepLink ? "pending_target_run" : "following_bottom";
+    })(),
+  );
   const prevScrollTopRef = useRef(0);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const lastUserDownwardGestureAtRef = useRef(0);
   const followRafRef = useRef<number | null>(null);
-  const followSecondRafRef = useRef<number | null>(null);
-  const scrollToBottomRef = useRef<(options?: { twoPass?: boolean }) => void>(() => {});
+  const visibleSyncRafRef = useRef<number | null>(null);
+  const scrollToBottomRef = useRef<() => void>(() => {});
   const detailsToggleSuppressedUntilRef = useRef(0);
   const activeRunRef = useRef<boolean>(false);
   const pendingJumpRunIdRef = useRef<string | null>(null);
+  const pendingDomJumpRef = useRef<{ itemKey: string; highlightId: string } | null>(null);
+  const pinnedJumpClearTimerRef = useRef<number | null>(null);
   const prevLastRunIdRef = useRef<string | null>(null);
   const prevDecisionCountRef = useRef<number>(0);
-  const prevTaskIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
@@ -2146,11 +2174,14 @@ export function TaskDetailView({
       if (programmaticScrollTimerRef.current !== null) {
         window.clearTimeout(programmaticScrollTimerRef.current);
       }
+      if (pinnedJumpClearTimerRef.current !== null) {
+        window.clearTimeout(pinnedJumpClearTimerRef.current);
+      }
       if (followRafRef.current !== null) {
         window.cancelAnimationFrame(followRafRef.current);
       }
-      if (followSecondRafRef.current !== null) {
-        window.cancelAnimationFrame(followSecondRafRef.current);
+      if (visibleSyncRafRef.current !== null) {
+        window.cancelAnimationFrame(visibleSyncRafRef.current);
       }
     };
   }, []);
@@ -2169,10 +2200,18 @@ export function TaskDetailView({
     });
   }, []);
 
+  const lastTitleTaskIdRef = useRef(task.id);
   useEffect(() => {
-    setTitleDraft(task.title);
-    setEditingTitle(false);
-  }, [task.title]);
+    if (lastTitleTaskIdRef.current !== task.id) {
+      lastTitleTaskIdRef.current = task.id;
+      setEditingTitle(false);
+      setTitleDraft(task.title);
+      return;
+    }
+    if (!editingTitle) {
+      setTitleDraft(task.title);
+    }
+  }, [task.id, task.title, editingTitle]);
 
   useEffect(() => {
     if (editingTitle) {
@@ -2617,7 +2656,7 @@ export function TaskDetailView({
 
   const handleRetryRun = useCallback(
     async (runId: string) => {
-      isFollowingBottomRef.current = true;
+      scrollModeRef.current = "following_bottom";
       setShowScrollToBottom(false);
       setHasUnreadBelow(false);
       await vaelApi.retryRun(runId);
@@ -2635,6 +2674,21 @@ export function TaskDetailView({
     }
     await vaelApi.updateTask(task.id, { title: trimmed });
     await refreshTasks();
+  }
+
+  async function handleRegenerateTitle() {
+    if (regeneratingTitle) return;
+    setRegeneratingTitle(true);
+    try {
+      const res = await vaelApi.regenerateTaskTitle(task.id);
+      upsertTaskDetail(res.task);
+      setTitleDraft(res.task.title);
+      setEditingTitle(false);
+    } catch {
+      // Keep current title if utility completion is disabled or unavailable
+    } finally {
+      setRegeneratingTitle(false);
+    }
   }
 
   const rewindByReplacementRunId = useMemo(() => {
@@ -2717,7 +2771,7 @@ export function TaskDetailView({
       setRewindBusy(true);
       setRewindError(null);
       try {
-        isFollowingBottomRef.current = true;
+        scrollModeRef.current = "following_bottom";
         setShowScrollToBottom(false);
         setHasUnreadBelow(false);
         await vaelApi.rewindFromRun(targetRun.id, {
@@ -2822,7 +2876,7 @@ export function TaskDetailView({
       return false;
     }
 
-    isFollowingBottomRef.current = true;
+    scrollModeRef.current = "following_bottom";
     setShowScrollToBottom(false);
     setHasUnreadBelow(false);
 
@@ -2865,8 +2919,11 @@ export function TaskDetailView({
       endedAt: null,
     };
 
+    scrollModeRef.current = "following_bottom";
+    setShowScrollToBottom(false);
+    setHasUnreadBelow(false);
     addOptimisticRun(task.id, optimisticRun);
-    scrollToBottomRef.current({ twoPass: true });
+    scrollToBottomRef.current();
 
     try {
       const { run } = await vaelApi.startRun(task.id, {
@@ -2959,8 +3016,11 @@ export function TaskDetailView({
       endedAt: null,
     };
 
+    scrollModeRef.current = "following_bottom";
+    setShowScrollToBottom(false);
+    setHasUnreadBelow(false);
     addOptimisticRun(task.id, optimisticRun);
-    scrollToBottomRef.current({ twoPass: true });
+    scrollToBottomRef.current();
 
     try {
       const { run } = await vaelApi.steerTask(task.id, {
@@ -2988,7 +3048,7 @@ export function TaskDetailView({
     const res = await vaelApi.steerFromQueuedMessage(task.id, itemId);
     applyTaskSnapshot(res.task);
     void refreshTasks();
-    scrollToBottomRef.current({ twoPass: true });
+    scrollToBottomRef.current();
   }
 
   async function handleEditQueuedMessage(item: QueuedMessageRecord) {
@@ -3015,7 +3075,7 @@ export function TaskDetailView({
     applyTaskSnapshot(res.task);
     if (res.run) {
       void refreshTasks();
-      scrollToBottomRef.current({ twoPass: true });
+      scrollToBottomRef.current();
     }
   }
 
@@ -3126,77 +3186,54 @@ export function TaskDetailView({
     return { timelineItems: items, mountEventsByRunId: byRun };
   }, [task.runs, mountEvents]);
 
-  // Deterministically detect a true head-prepend render so Virtua receives shift={true}
-  // ONLY on the exact commit where older turns are inserted at index 0 (never during fetch/loading).
+  type TimelineItem = (typeof timelineItems)[number];
+
+  const getTimelineItemKey = useCallback(
+    (item: TimelineItem): string =>
+      item.kind === "run" ? `run:${item.rootRunId}` : `ev:${item.event.seq}`,
+    [],
+  );
+
+  const prevChunksRef = useRef<TimelineChunk<TimelineItem>[]>([]);
+  const timelineChunks = useMemo(() => {
+    const next = buildStableTimelineChunks(
+      timelineItems,
+      getTimelineItemKey,
+      prevChunksRef.current,
+    );
+    prevChunksRef.current = next;
+    return next;
+  }, [timelineItems, getTimelineItemKey]);
+
+  // Deterministically detect a true head-prepend render (older turns inserted at index 0)
+  // so `useLayoutEffect` can preserve the exact viewport scroll position before paint.
   const firstTimelineItem = timelineItems[0];
   const lastTimelineItem =
     timelineItems.length > 0 ? timelineItems[timelineItems.length - 1] : undefined;
-  const firstItemKey =
-    firstTimelineItem?.kind === "run"
-      ? `run:${firstTimelineItem.rootRunId}`
-      : firstTimelineItem?.kind === "mount_event"
-        ? `ev:${firstTimelineItem.event.seq}`
-        : null;
-  const lastItemKey =
-    lastTimelineItem?.kind === "run"
-      ? `run:${lastTimelineItem.rootRunId}`
-      : lastTimelineItem?.kind === "mount_event"
-        ? `ev:${lastTimelineItem.event.seq}`
-        : null;
+  const firstItemKey = firstTimelineItem ? getTimelineItemKey(firstTimelineItem) : null;
+  const lastItemKey = lastTimelineItem ? getTimelineItemKey(lastTimelineItem) : null;
   const isPrependRender =
-    prevTimelineTaskIdRef.current === task.id &&
+    prevTimelineCountRef.current > 0 &&
     timelineItems.length > prevTimelineCountRef.current &&
     firstItemKey !== null &&
     firstItemKey !== prevFirstItemKeyRef.current &&
     lastItemKey !== null &&
     lastItemKey === prevLastItemKeyRef.current;
 
-  useLayoutEffect(() => {
-    if (isPrependRender) {
-      prependSettlingUntilRef.current = performance.now() + 360;
-    }
-    prevTimelineTaskIdRef.current = task.id;
-    prevTimelineCountRef.current = timelineItems.length;
-    prevFirstItemKeyRef.current = firstItemKey;
-    prevLastItemKeyRef.current = lastItemKey;
-  }, [isPrependRender, task.id, timelineItems.length, firstItemKey, lastItemKey]);
-
-  // Measure exact top chrome height (24px top spacing + optional Load earlier button)
-  // so Virtua's startMargin matches DOM scrollTop to the pixel.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure when hasMoreRuns toggles top button
-  useLayoutEffect(() => {
-    const topEl = timelineTopRef.current;
-    if (!topEl) return;
-    const measure = () => {
-      const h = Math.round(topEl.getBoundingClientRect().height);
-      setTimelineStartMargin((prev) => (prev === h ? prev : h));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(topEl);
-    return () => ro.disconnect();
-  }, [hasMoreRuns]);
-
   const syncVisibleRunIds = useCallback(() => {
-    const v = virtualizerRef.current;
-    if (!v || timelineItems.length === 0) {
+    const scrollEl = timelineScrollRef.current;
+    if (!scrollEl || timelineItems.length === 0) {
       setVisibleRunIds((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
-    const startIdx = Math.max(
-      0,
-      Math.min(timelineItems.length - 1, v.findItemIndex(v.scrollOffset)),
-    );
-    const endIdx = Math.max(
-      startIdx,
-      Math.min(timelineItems.length - 1, v.findItemIndex(v.scrollOffset + v.viewportSize)),
-    );
+    const containerRect = scrollEl.getBoundingClientRect();
+    const nodes = scrollEl.querySelectorAll<HTMLElement>("[data-timeline-run-id]");
     const next = new Set<string>();
-    for (let i = startIdx; i <= endIdx; i += 1) {
-      const item = timelineItems[i];
-      if (item?.kind === "run" && !item.run.parentRunId) {
-        next.add(item.run.id);
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom >= containerRect.top && rect.top <= containerRect.bottom) {
+        const id = node.dataset.timelineRunId;
+        if (id) next.add(id);
       }
     }
     setVisibleRunIds((prev) => {
@@ -3212,11 +3249,23 @@ export function TaskDetailView({
       }
       return next;
     });
-  }, [timelineItems]);
+  }, [timelineItems.length]);
+
+  const scheduleSyncVisibleRunIds = useCallback(() => {
+    if (visibleSyncRafRef.current !== null) return;
+    visibleSyncRafRef.current = window.requestAnimationFrame(() => {
+      visibleSyncRafRef.current = null;
+      syncVisibleRunIds();
+    });
+  }, [syncVisibleRunIds]);
 
   const handleLoadOlder = useCallback(
     async (upToRunId?: string) => {
       if (loadingOlderRuns) return 0;
+      const scrollEl = timelineScrollRef.current;
+      if (scrollEl) {
+        lastScrollHeightRef.current = scrollEl.scrollHeight;
+      }
       return await loadOlderRuns(task.id, upToRunId ? { upToRunId } : undefined);
     },
     [loadingOlderRuns, loadOlderRuns, task.id],
@@ -3240,10 +3289,6 @@ export function TaskDetailView({
       window.cancelAnimationFrame(followRafRef.current);
       followRafRef.current = null;
     }
-    if (followSecondRafRef.current !== null) {
-      window.cancelAnimationFrame(followSecondRafRef.current);
-      followSecondRafRef.current = null;
-    }
   }, []);
 
   const markProgrammaticScroll = useCallback(() => {
@@ -3257,73 +3302,113 @@ export function TaskDetailView({
     }, 120);
   }, []);
 
-  const scrollToBottomImmediate = useCallback(
-    (options?: { twoPass?: boolean }) => {
-      cancelPendingFollowFrames();
+  const snapToBottomSync = useCallback(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    markProgrammaticScroll();
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    prevScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
+  }, [markProgrammaticScroll]);
 
-      const twoPass = options?.twoPass ?? false;
-      followRafRef.current = window.requestAnimationFrame(() => {
-        followRafRef.current = null;
-        if (!isFollowingBottomRef.current) return;
-        const el = timelineScrollRef.current;
+  const scrollToBottomImmediate = useCallback(() => {
+    cancelPendingFollowFrames();
+    followRafRef.current = window.requestAnimationFrame(() => {
+      followRafRef.current = null;
+      if (scrollModeRef.current !== "following_bottom") return;
+      if (timelineScrollRef.current) {
+        snapToBottomSync();
+      } else {
         markProgrammaticScroll();
-        // Only invoke Virtua's scrollToIndex when jumping from far above so its internal
-        // 150ms resize-retry watcher does not interfere with normal tail streaming or manual scroll.
-        const distBefore = el ? Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight)) : 0;
-        if (
-          twoPass &&
-          el &&
-          distBefore > el.clientHeight * 1.5 &&
-          timelineItems.length > 0 &&
-          virtualizerRef.current
-        ) {
-          virtualizerRef.current.scrollToIndex(timelineItems.length - 1, {
-            align: "end",
-            smooth: false,
-          });
-        }
-        if (el) {
-          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          el.scrollTop = targetTop;
-          prevScrollTopRef.current = el.scrollTop;
-        } else {
-          bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-        }
-        syncVisibleRunIds();
-
-        // Second pass settles flush to the real bottom after Virtua finishes measuring newly mounted tail items
-        if (twoPass) {
-          followSecondRafRef.current = window.requestAnimationFrame(() => {
-            followSecondRafRef.current = null;
-            if (!isFollowingBottomRef.current) return;
-            const el2 = timelineScrollRef.current;
-            if (el2) {
-              markProgrammaticScroll();
-              el2.scrollTop = Math.max(0, el2.scrollHeight - el2.clientHeight);
-              prevScrollTopRef.current = el2.scrollTop;
-            }
-            syncVisibleRunIds();
-          });
-        }
-      });
-    },
-    [timelineItems.length, cancelPendingFollowFrames, markProgrammaticScroll, syncVisibleRunIds],
-  );
+        bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      }
+      syncVisibleRunIds();
+    });
+  }, [cancelPendingFollowFrames, markProgrammaticScroll, snapToBottomSync, syncVisibleRunIds]);
 
   scrollToBottomRef.current = scrollToBottomImmediate;
 
-  const enterFollowing = useCallback(
-    (options?: { twoPass?: boolean }) => {
-      isFollowingBottomRef.current = true;
-      setShowScrollToBottom(false);
-      setHasUnreadBelow(false);
-      scrollToBottomImmediate({ twoPass: options?.twoPass ?? true });
-    },
-    [scrollToBottomImmediate],
-  );
+  // Pre-paint layout invariant:
+  // 1. While `!detailLoaded`, never anchor or record heights on the loading placeholder.
+  // 2. On head prepend (`Load earlier turns`), shift `scrollTop` by the exact height delta
+  //    synchronously before paint so the viewport never jumps by even a pixel.
+  // 3. Whenever in `following_bottom` mode (and not awaiting a deep-link jump), snap
+  //    synchronously to the bottom before paint so initial load, hydration, new turns,
+  //    decisions, and late layout updates are absorbed in the same frame.
+  useLayoutEffect(() => {
+    const el = timelineScrollRef.current;
+    if (!detailLoaded) {
+      prevTimelineCountRef.current = 0;
+      prevFirstItemKeyRef.current = null;
+      prevLastItemKeyRef.current = null;
+      lastScrollHeightRef.current = 0;
+      return;
+    }
+
+    prevTimelineCountRef.current = timelineItems.length;
+    prevFirstItemKeyRef.current = firstItemKey;
+    prevLastItemKeyRef.current = lastItemKey;
+
+    if (!el) return;
+
+    if (isPrependRender) {
+      const delta = el.scrollHeight - lastScrollHeightRef.current;
+      if (delta > 0) {
+        suppressUnreadOnPrependRef.current = true;
+        markProgrammaticScroll();
+        el.scrollTop += delta;
+        prevScrollTopRef.current = el.scrollTop;
+      }
+      lastScrollHeightRef.current = el.scrollHeight;
+      syncVisibleRunIds();
+      return;
+    }
+
+    const hasPendingDeepLink = Boolean(
+      scrollModeRef.current === "pending_target_run" ||
+        (targetRunId && selectedTaskId === task.id) ||
+        (timelineFocusTarget && timelineFocusTarget.taskId === task.id),
+    );
+    if (
+      !hasPendingDeepLink &&
+      scrollModeRef.current === "following_bottom" &&
+      performance.now() >= detailsToggleSuppressedUntilRef.current
+    ) {
+      snapToBottomSync();
+    } else {
+      lastScrollHeightRef.current = el.scrollHeight;
+    }
+
+    syncVisibleRunIds();
+  }, [
+    detailLoaded,
+    task.id,
+    selectedTaskId,
+    targetRunId,
+    timelineFocusTarget,
+    timelineItems,
+    firstItemKey,
+    lastItemKey,
+    isPrependRender,
+    markProgrammaticScroll,
+    snapToBottomSync,
+    syncVisibleRunIds,
+  ]);
+
+  const enterFollowing = useCallback(() => {
+    scrollModeRef.current = "following_bottom";
+    setShowScrollToBottom(false);
+    setHasUnreadBelow(false);
+    if (timelineScrollRef.current) {
+      snapToBottomSync();
+      syncVisibleRunIds();
+    } else {
+      scrollToBottomImmediate();
+    }
+  }, [snapToBottomSync, syncVisibleRunIds, scrollToBottomImmediate]);
 
   const detachFromBottom = useCallback(() => {
-    isFollowingBottomRef.current = false;
+    scrollModeRef.current = "user_reading";
     cancelPendingFollowFrames();
     const dist = getDistanceFromBottom();
     setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
@@ -3335,9 +3420,10 @@ export function TaskDetailView({
     if (!scrollEl) return;
 
     let touchStartY: number | null = null;
+    let dismissedKeyboardThisTouch = false;
 
     const detachImmediately = () => {
-      isFollowingBottomRef.current = false;
+      scrollModeRef.current = "user_reading";
       isProgrammaticScrollRef.current = false;
       cancelPendingFollowFrames();
     };
@@ -3352,21 +3438,28 @@ export function TaskDetailView({
 
     const onTouchStart = (e: TouchEvent) => {
       touchStartY = e.touches[0]?.clientY ?? null;
+      dismissedKeyboardThisTouch = false;
     };
 
     const onTouchMove = (e: TouchEvent) => {
       if (touchStartY === null) return;
       const currentY = e.touches[0]?.clientY ?? touchStartY;
+      const deltaY = currentY - touchStartY;
       // Finger dragging down scrolls viewport upward toward earlier messages
-      if (currentY - touchStartY > 6) {
+      if (deltaY > 6) {
         detachImmediately();
-      } else if (touchStartY - currentY > 6) {
+      } else if (-deltaY > 6) {
         lastUserDownwardGestureAtRef.current = performance.now();
+      }
+      if (!dismissedKeyboardThisTouch && Math.abs(deltaY) > 12 && isVirtualKeyboardOpen()) {
+        dismissedKeyboardThisTouch = true;
+        dismissVirtualKeyboard();
       }
     };
 
     const onTouchEnd = () => {
       touchStartY = null;
+      dismissedKeyboardThisTouch = false;
     };
 
     const onPointerDown = () => {
@@ -3418,7 +3511,8 @@ export function TaskDetailView({
     };
   }, [cancelPendingFollowFrames]);
 
-  // Single persistent ResizeObserver (never torn down/re-attached on task updates)
+  // Single persistent ResizeObserver keeps bottom anchored synchronously before paint
+  // during streaming growth, image decodes, webfont swaps, or viewport resizes.
   useEffect(() => {
     const scrollEl = timelineScrollRef.current;
     const innerEl = timelineInnerRef.current;
@@ -3429,15 +3523,22 @@ export function TaskDetailView({
       const nextInnerHeight = innerEl.offsetHeight;
       const contentGrew = nextInnerHeight > prevInnerHeight + 1;
       prevInnerHeight = nextInnerHeight;
+      lastScrollHeightRef.current = scrollEl.scrollHeight;
 
       const now = performance.now();
-      if (now < prependSettlingUntilRef.current) return;
       if (now < detailsToggleSuppressedUntilRef.current) return;
 
       const dist = getDistanceFromBottom();
-      if (isFollowingBottomRef.current) {
+      if (suppressUnreadOnPrependRef.current) {
+        suppressUnreadOnPrependRef.current = false;
+        setShowScrollToBottom(
+          scrollModeRef.current !== "following_bottom" && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX,
+        );
+        return;
+      }
+      if (scrollModeRef.current === "following_bottom") {
         if (dist > 1) {
-          scrollToBottomRef.current({ twoPass: false });
+          snapToBottomSync();
         }
       } else {
         setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
@@ -3450,58 +3551,102 @@ export function TaskDetailView({
     ro.observe(innerEl);
     ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [getDistanceFromBottom]);
+  }, [getDistanceFromBottom, snapToBottomSync]);
 
-  const handleTimelineScroll = useCallback(
-    (offset: number) => {
-      const el = timelineScrollRef.current;
-      const currentTop = el ? el.scrollTop : offset;
-      const dist = getDistanceFromBottom();
-      const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
-      prevScrollTopRef.current = currentTop;
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    const currentTop = el.scrollTop;
+    const dist = getDistanceFromBottom();
+    const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
+    prevScrollTopRef.current = currentTop;
 
-      const now = performance.now();
-      const isSettlingPrepend = now < prependSettlingUntilRef.current;
+    const now = performance.now();
 
-      if (!isProgrammaticScrollRef.current && !isSettlingPrepend) {
-        if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
-          isFollowingBottomRef.current = false;
-        } else if (
-          !wasScrollingUp &&
-          dist <= REATTACH_BOTTOM_THRESHOLD_PX &&
-          now - lastUserDownwardGestureAtRef.current < USER_GESTURE_REATTACH_WINDOW_MS
-        ) {
-          isFollowingBottomRef.current = true;
-          setHasUnreadBelow(false);
+    if (!isProgrammaticScrollRef.current) {
+      if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
+        scrollModeRef.current = "user_reading";
+      } else if (
+        !wasScrollingUp &&
+        dist <= REATTACH_BOTTOM_THRESHOLD_PX &&
+        now - lastUserDownwardGestureAtRef.current < USER_GESTURE_REATTACH_WINDOW_MS
+      ) {
+        scrollModeRef.current = "following_bottom";
+        setHasUnreadBelow(false);
+      }
+    }
+
+    setShowScrollToBottom(
+      scrollModeRef.current !== "following_bottom" && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX,
+    );
+    scheduleSyncVisibleRunIds();
+    if (
+      currentTop <= 48 &&
+      wasScrollingUp &&
+      scrollModeRef.current !== "following_bottom" &&
+      !isProgrammaticScrollRef.current &&
+      detailLoaded &&
+      hasMoreRuns &&
+      !loadingOlderRuns
+    ) {
+      void handleLoadOlder();
+    }
+  }, [
+    getDistanceFromBottom,
+    scheduleSyncVisibleRunIds,
+    detailLoaded,
+    hasMoreRuns,
+    loadingOlderRuns,
+    handleLoadOlder,
+  ]);
+
+  const scrollDomItemIntoView = useCallback(
+    (itemKey: string, highlightId: string): boolean => {
+      const scrollEl = timelineScrollRef.current;
+      if (!scrollEl) return false;
+      const candidates = scrollEl.querySelectorAll<HTMLElement>("[data-timeline-item-key]");
+      let targetEl: HTMLElement | null = null;
+      for (const el of candidates) {
+        if (el.dataset.timelineItemKey === itemKey) {
+          targetEl = el;
+          break;
         }
       }
-
-      setShowScrollToBottom(!isFollowingBottomRef.current && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+      if (!targetEl) return false;
+      detachFromBottom();
+      markProgrammaticScroll();
+      targetEl.scrollIntoView({ behavior: "auto", block: "start" });
+      prevScrollTopRef.current = scrollEl.scrollTop;
+      setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
       syncVisibleRunIds();
-      if (
-        currentTop <= 48 &&
-        wasScrollingUp &&
-        !isFollowingBottomRef.current &&
-        !isProgrammaticScrollRef.current &&
-        !isSettlingPrepend &&
-        hasMoreRuns &&
-        !loadingOlderRuns
-      ) {
-        void handleLoadOlder();
-      }
+      triggerRunHighlight(highlightId);
+      return true;
     },
-    [getDistanceFromBottom, syncVisibleRunIds, hasMoreRuns, loadingOlderRuns, handleLoadOlder],
+    [
+      detachFromBottom,
+      markProgrammaticScroll,
+      getDistanceFromBottom,
+      syncVisibleRunIds,
+      triggerRunHighlight,
+    ],
   );
 
-  const handleVirtualizerResize = useCallback(() => {
-    syncVisibleRunIds();
-    const now = performance.now();
-    if (now < prependSettlingUntilRef.current) return;
-    if (now < detailsToggleSuppressedUntilRef.current) return;
-    if (isFollowingBottomRef.current && getDistanceFromBottom() > 1) {
-      scrollToBottomImmediate({ twoPass: false });
+  // Fulfill a jump whose target chunk was collapsed offscreen and just got force-mounted.
+  useLayoutEffect(() => {
+    if (!pinnedJumpChunkId) return;
+    const pending = pendingDomJumpRef.current;
+    if (!pending) return;
+    if (scrollDomItemIntoView(pending.itemKey, pending.highlightId)) {
+      pendingDomJumpRef.current = null;
+      if (pinnedJumpClearTimerRef.current !== null) {
+        window.clearTimeout(pinnedJumpClearTimerRef.current);
+      }
+      pinnedJumpClearTimerRef.current = window.setTimeout(() => {
+        pinnedJumpClearTimerRef.current = null;
+        setPinnedJumpChunkId(null);
+      }, 300);
     }
-  }, [syncVisibleRunIds, getDistanceFromBottom, scrollToBottomImmediate]);
+  }, [pinnedJumpChunkId, scrollDomItemIntoView]);
 
   const scrollToTimelineRun = useCallback(
     (requestedRunId: string) => {
@@ -3510,34 +3655,33 @@ export function TaskDetailView({
         requested?.triggerKind === "counsel"
           ? (requested.parentRunId ?? requestedRunId)
           : requestedRunId;
-      const idx = timelineItems.findIndex(
+      const matched = timelineItems.find(
         (it) => it.kind === "run" && chainContainsRunId(it, runId),
       );
-      if (idx === -1) return false;
-      const matched = timelineItems[idx];
-      const highlightTarget = matched?.kind === "run" ? matched.run.id : runId;
-      const v = virtualizerRef.current;
-      if (!v) return false;
+      if (!matched) return false;
+      const itemKey = getTimelineItemKey(matched);
+      const highlightTarget = matched.kind === "run" ? matched.run.id : runId;
+
+      if (scrollDomItemIntoView(itemKey, highlightTarget)) {
+        return true;
+      }
+
+      // Target lives inside an offscreen collapsed chunk — pin that chunk so it mounts
+      // on the next commit and `useLayoutEffect` scrolls directly to it.
+      const chunkId = findChunkIdForItemKey(timelineChunks, itemKey);
+      if (!chunkId) return false;
       detachFromBottom();
-      markProgrammaticScroll();
-      v.scrollToIndex(idx, { align: "start", smooth: false });
-      window.requestAnimationFrame(() => {
-        const el = timelineScrollRef.current;
-        if (el) prevScrollTopRef.current = el.scrollTop;
-        setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
-        syncVisibleRunIds();
-      });
-      triggerRunHighlight(highlightTarget);
+      pendingDomJumpRef.current = { itemKey, highlightId: highlightTarget };
+      setPinnedJumpChunkId(chunkId);
       return true;
     },
     [
       timelineItems,
+      timelineChunks,
       loadedRunsById,
+      getTimelineItemKey,
+      scrollDomItemIntoView,
       detachFromBottom,
-      markProgrammaticScroll,
-      getDistanceFromBottom,
-      syncVisibleRunIds,
-      triggerRunHighlight,
     ],
   );
 
@@ -3551,80 +3695,97 @@ export function TaskDetailView({
     [scrollToTimelineRun, detachFromBottom, handleLoadOlder],
   );
 
-  // Jump requests from outside the timeline, such as "Reviewing…" in the diff panel.
-  useEffect(() => {
-    if (!timelineFocusTarget || timelineFocusTarget.taskId !== task.id) return;
-    clearTimelineFocusTarget();
-    handleJumpToRun(timelineFocusTarget.runId);
-  }, [timelineFocusTarget, task.id, clearTimelineFocusTarget, handleJumpToRun]);
+  // Synchronously fulfill deep-links (?task=<id>&run=<runId>), external focus jumps,
+  // and pending scrubber jumps before paint once detail is hydrated.
+  useLayoutEffect(() => {
+    if (!detailLoaded) return;
 
-  // Fulfill pending scrubber jump after older runs finish loading
-  useEffect(() => {
-    const pendingId = pendingJumpRunIdRef.current;
-    if (!pendingId) return;
-    if (scrollToTimelineRun(pendingId)) {
-      pendingJumpRunIdRef.current = null;
-    }
-  }, [scrollToTimelineRun]);
-
-  // Keep viewport anchored to latest turn on task switch or newly appended turns/decisions (never on prepend)
-  useEffect(() => {
-    const taskChanged = prevTaskIdRef.current !== task.id;
-    const latestRunId = task.runs[task.runs.length - 1]?.id ?? null;
-    const appendedNewRun =
-      !taskChanged && latestRunId !== null && latestRunId !== prevLastRunIdRef.current;
-    const appendedNewDecision =
-      !taskChanged && task.decisions.length > prevDecisionCountRef.current;
-
-    prevTaskIdRef.current = task.id;
-    prevLastRunIdRef.current = latestRunId;
-    prevDecisionCountRef.current = task.decisions.length;
-
-    if (taskChanged) {
-      pendingJumpRunIdRef.current = null;
-      setKillConfirmOpen(false);
-      setDeleteConfirmOpen(false);
-      setDeleteError(null);
-      setCloseWarning(null);
-      setReopenNotice(null);
-      if (!useVaelStore.getState().targetRunId) {
-        enterFollowing({ twoPass: true });
+    if (timelineFocusTarget && timelineFocusTarget.taskId === task.id) {
+      const requestedId = timelineFocusTarget.runId;
+      scrollModeRef.current = "pending_target_run";
+      clearTimelineFocusTarget();
+      if (!scrollToTimelineRun(requestedId)) {
+        if (hasMoreRuns) {
+          pendingJumpRunIdRef.current = requestedId;
+          void handleLoadOlder(requestedId);
+        } else {
+          scrollModeRef.current = "following_bottom";
+          snapToBottomSync();
+        }
       }
       return;
     }
 
-    if ((appendedNewRun || appendedNewDecision) && !isPrependRender) {
-      if (isFollowingBottomRef.current) {
-        scrollToBottomImmediate({ twoPass: true });
+    if (targetRunId && selectedTaskId === task.id && targetRunNonce >= 0) {
+      scrollModeRef.current = "pending_target_run";
+      if (scrollToTimelineRun(targetRunId)) {
+        clearTargetRunId();
+      } else if (hasMoreRuns) {
+        pendingJumpRunIdRef.current = targetRunId;
+        clearTargetRunId();
+        void handleLoadOlder(targetRunId);
       } else {
-        setHasUnreadBelow(true);
-        setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
-        window.requestAnimationFrame(syncVisibleRunIds);
+        clearTargetRunId();
+        scrollModeRef.current = "following_bottom";
+        snapToBottomSync();
       }
-    } else {
-      window.requestAnimationFrame(syncVisibleRunIds);
+      return;
+    }
+
+    const pendingId = pendingJumpRunIdRef.current;
+    if (pendingId && scrollToTimelineRun(pendingId)) {
+      pendingJumpRunIdRef.current = null;
     }
   }, [
+    detailLoaded,
     task.id,
+    selectedTaskId,
+    targetRunId,
+    targetRunNonce,
+    timelineFocusTarget,
+    hasMoreRuns,
+    clearTimelineFocusTarget,
+    clearTargetRunId,
+    scrollToTimelineRun,
+    handleLoadOlder,
+    snapToBottomSync,
+  ]);
+
+  // Track unread-below indicator when new turns/decisions append while user is reading earlier history
+  useEffect(() => {
+    if (!detailLoaded) {
+      prevLastRunIdRef.current = null;
+      prevDecisionCountRef.current = 0;
+      return;
+    }
+    const latestRunId = task.runs[task.runs.length - 1]?.id ?? null;
+    const isInitialHydrated =
+      prevLastRunIdRef.current === null && prevDecisionCountRef.current === 0;
+    const appendedNewRun =
+      !isInitialHydrated && latestRunId !== null && latestRunId !== prevLastRunIdRef.current;
+    const appendedNewDecision =
+      !isInitialHydrated && task.decisions.length > prevDecisionCountRef.current;
+
+    prevLastRunIdRef.current = latestRunId;
+    prevDecisionCountRef.current = task.decisions.length;
+
+    if (
+      (appendedNewRun || appendedNewDecision) &&
+      !isPrependRender &&
+      scrollModeRef.current !== "following_bottom"
+    ) {
+      setHasUnreadBelow(true);
+      setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+    }
+    scheduleSyncVisibleRunIds();
+  }, [
+    detailLoaded,
     task.runs,
     task.decisions.length,
     isPrependRender,
-    enterFollowing,
-    scrollToBottomImmediate,
     getDistanceFromBottom,
-    syncVisibleRunIds,
+    scheduleSyncVisibleRunIds,
   ]);
-
-  // Deep-link run jump (?task=<id>&run=<runId>)
-  useEffect(() => {
-    if (!targetRunId || selectedTaskId !== task.id) return;
-    if (targetRunNonce < 0) return;
-    const raf = window.requestAnimationFrame(() => {
-      handleJumpToRun(targetRunId);
-      clearTargetRunId();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [task.id, selectedTaskId, targetRunId, targetRunNonce, handleJumpToRun, clearTargetRunId]);
 
   const handleCopyTaskLink = useCallback(() => {
     if (!navigator.clipboard) return;
@@ -3673,10 +3834,8 @@ export function TaskDetailView({
       skillPathByNamespacedName,
     ],
   );
-  // An open request form holds an edited question, so it must survive being scrolled away.
-  const seekingIdx = timelineItems.findIndex(
-    (it) => it.kind === "run" && it.run.id === seekingOnRunId,
-  );
+  // Pin chunks holding interactive state (open Counsel form, edited turn, or active jump target)
+  // so they are never collapsed while offscreen in very long histories.
   const editingRunId = editingTurn?.run.id ?? null;
   const editingTimelineIndex = useMemo(() => {
     if (!editingRunId) return -1;
@@ -3687,6 +3846,35 @@ export function TaskDetailView({
     );
   }, [editingRunId, timelineItems]);
 
+  const pinnedChunkIds = useMemo(() => {
+    const pinned = new Set<string>();
+    if (pinnedJumpChunkId) pinned.add(pinnedJumpChunkId);
+    if (seekingOnRunId) {
+      const seekingItem = timelineItems.find(
+        (it) => it.kind === "run" && it.run.id === seekingOnRunId,
+      );
+      if (seekingItem) {
+        const cid = findChunkIdForItemKey(timelineChunks, getTimelineItemKey(seekingItem));
+        if (cid) pinned.add(cid);
+      }
+    }
+    if (editingTimelineIndex >= 0) {
+      const editingItem = timelineItems[editingTimelineIndex];
+      if (editingItem) {
+        const cid = findChunkIdForItemKey(timelineChunks, getTimelineItemKey(editingItem));
+        if (cid) pinned.add(cid);
+      }
+    }
+    return pinned;
+  }, [
+    pinnedJumpChunkId,
+    seekingOnRunId,
+    editingTimelineIndex,
+    timelineItems,
+    timelineChunks,
+    getTimelineItemKey,
+  ]);
+
   const renderTimelineItem = useCallback(
     (item: (typeof timelineItems)[number], index: number) => {
       const isEditingThisTurn = editingTimelineIndex !== -1 && index === editingTimelineIndex;
@@ -3695,10 +3883,12 @@ export function TaskDetailView({
         editingTimelineIndex !== -1 && index === editingTimelineIndex + 1;
 
       if (item.kind === "mount_event") {
+        const itemKey = getTimelineItemKey(item);
         return (
           <div
-            key={`ev-${item.event.seq}`}
+            key={itemKey}
             className={styles.virtualItem}
+            data-timeline-item-key={itemKey}
             data-superseded-preview={isSupersededByEdit ? "true" : undefined}
           >
             {showEditRewindBoundary && (
@@ -3728,10 +3918,12 @@ export function TaskDetailView({
           latestTopLevelRunId !== null &&
           item.attempts.some((attempt) => attempt.id === latestTopLevelRunId),
       );
+      const itemKey = getTimelineItemKey(item);
       return (
         <div
-          key={item.rootRunId}
+          key={itemKey}
           className={`${styles.virtualItem} ${styles.turnAnchor}`}
+          data-timeline-item-key={itemKey}
           data-timeline-run-id={!run.parentRunId ? run.id : undefined}
           data-highlighted={highlightedRunId === run.id ? "true" : "false"}
           data-superseded-preview={isSupersededByEdit ? "true" : undefined}
@@ -3824,6 +4016,7 @@ export function TaskDetailView({
       );
     },
     [
+      getTimelineItemKey,
       highlightedRunId,
       reviewsByRunId,
       reviewsByHandedRunId,
@@ -4040,45 +4233,76 @@ export function TaskDetailView({
             )}
 
             {editingTitle ? (
-              <input
-                ref={titleInputRef}
-                className={ui.input}
-                style={{ maxWidth: 460, padding: "3px 8px", fontSize: 15, fontWeight: 600 }}
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={() => void commitTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitTitle();
-                  if (e.key === "Escape") {
-                    setTitleDraft(task.title);
-                    setEditingTitle(false);
-                  }
-                }}
-              />
+              <div className={styles.titleGroup}>
+                <input
+                  ref={titleInputRef}
+                  className={ui.input}
+                  style={{ maxWidth: 460, padding: "3px 8px", fontSize: 15, fontWeight: 600 }}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void commitTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitTitle();
+                    if (e.key === "Escape") {
+                      setTitleDraft(task.title);
+                      setEditingTitle(false);
+                    }
+                  }}
+                />
+                {settings.utilityModel.mode !== "off" && (
+                  <button
+                    type="button"
+                    className={styles.titleActionBtn}
+                    data-visible="true"
+                    disabled={regeneratingTitle}
+                    title="Regenerate task title automatically"
+                    aria-label="Regenerate task title"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleRegenerateTitle()}
+                  >
+                    <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
+                  </button>
+                )}
+              </div>
             ) : (
-              <button
-                type="button"
-                className={styles.titleButton}
-                title="Click to rename task"
-                onClick={() => {
-                  if (!isCoarsePointerDevice()) {
-                    setEditingTitle(true);
-                  }
-                }}
-              >
-                {task.title}
-              </button>
+              <div className={styles.titleGroup}>
+                <button
+                  type="button"
+                  className={styles.titleButton}
+                  title="Click to rename task"
+                  onClick={() => {
+                    if (!isCoarsePointerDevice()) {
+                      setEditingTitle(true);
+                    }
+                  }}
+                >
+                  {task.title}
+                </button>
+                {settings.utilityModel.mode !== "off" && (
+                  <button
+                    type="button"
+                    className={styles.titleActionBtn}
+                    data-visible={regeneratingTitle ? "true" : undefined}
+                    disabled={regeneratingTitle}
+                    title="Regenerate task title automatically"
+                    aria-label="Regenerate task title"
+                    onClick={() => void handleRegenerateTitle()}
+                  >
+                    <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
+                  </button>
+                )}
+              </div>
             )}
 
             {showHeaderHost && (
-              <Popover.Root
+              <AdaptiveOverlay.Root
                 open={hostPopoverOpen}
                 onOpenChange={(open) => {
                   setHostPopoverOpen(open);
                   if (open) setHostActionError(null);
                 }}
               >
-                <Popover.Trigger
+                <AdaptiveOverlay.Trigger
                   className={styles.headerHostBtn}
                   data-state={getMachineBeaconState(primaryNode)}
                   title={
@@ -4095,89 +4319,89 @@ export function TaskDetailView({
                     {primaryNode ? primaryNode.name : "Unlinked machine"}
                   </span>
                   <ChevronDown size={11} className={styles.headerHostChevron} />
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                    <Popover.Popup
-                      className={styles.hostStatusPopup}
-                      initialFocus={skipTouchInitialFocus}
-                    >
-                      <div className={styles.hostStatusHead}>
-                        <span className={styles.hostStatusTitle}>
-                          <span
-                            className={styles.machineDot}
-                            data-state={getMachineBeaconState(primaryNode)}
-                          />
-                          <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
-                        </span>
-                        <span className={styles.hostStatusLabel}>
-                          {primaryNode
-                            ? primaryNode.status === "online"
-                              ? "Online"
-                              : primaryNode.status === "draining"
-                                ? "Draining"
-                                : "Offline"
-                            : "Unlinked"}
-                        </span>
-                      </div>
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title={primaryNode ? primaryNode.name : "Task machine"}
+                  side="bottom"
+                  align="start"
+                  sideOffset={6}
+                  className={styles.hostStatusPopup}
+                  initialFocus={skipTouchInitialFocus}
+                >
+                  <div className={styles.hostStatusHead}>
+                    <span className={styles.hostStatusTitle}>
+                      <span
+                        className={styles.machineDot}
+                        data-state={getMachineBeaconState(primaryNode)}
+                      />
+                      <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
+                    </span>
+                    <span className={styles.hostStatusLabel}>
+                      {primaryNode
+                        ? primaryNode.status === "online"
+                          ? "Online"
+                          : primaryNode.status === "draining"
+                            ? "Draining"
+                            : "Offline"
+                        : "Unlinked"}
+                    </span>
+                  </div>
 
-                      {primaryNode ? (
-                        <div className={styles.hostStatusMeta}>
-                          <span>{getMachineTopologyLabel(primaryNode)}</span>
-                          <span className="mono">
-                            {primaryNode.os} {primaryNode.arch}
-                          </span>
-                        </div>
-                      ) : (
-                        <div className={styles.hostStatusNote}>
-                          The machine originally assigned to this task is no longer paired with this
-                          hub.
-                        </div>
-                      )}
+                  {primaryNode ? (
+                    <div className={styles.hostStatusMeta}>
+                      <span>{getMachineTopologyLabel(primaryNode)}</span>
+                      <span className="mono">
+                        {primaryNode.os} {primaryNode.arch}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className={styles.hostStatusNote}>
+                      The machine originally assigned to this task is no longer paired with this
+                      hub.
+                    </div>
+                  )}
 
-                      {primaryNode?.endpointUrl && (
-                        <div className={`${styles.hostStatusEndpoint} mono`}>
-                          {primaryNode.endpointUrl}
-                        </div>
-                      )}
+                  {primaryNode?.endpointUrl && (
+                    <div className={`${styles.hostStatusEndpoint} mono`}>
+                      {primaryNode.endpointUrl}
+                    </div>
+                  )}
 
-                      {(hostActionError || primaryNode?.lastError) && (
-                        <div className={styles.hostStatusError}>
-                          {hostActionError ?? primaryNode?.lastError}
-                        </div>
-                      )}
+                  {(hostActionError || primaryNode?.lastError) && (
+                    <div className={styles.hostStatusError}>
+                      {hostActionError ?? primaryNode?.lastError}
+                    </div>
+                  )}
 
-                      <div className={styles.hostStatusActions}>
-                        {primaryNode &&
-                          primaryNode.status === "offline" &&
-                          primaryNode.connectionMode === "hub_outbound" && (
-                            <button
-                              type="button"
-                              className={ui.btn}
-                              style={{ padding: "4px 10px", fontSize: 12 }}
-                              disabled={reconnectingHost}
-                              onClick={() => void handleReconnectPrimaryHost()}
-                            >
-                              <RefreshCw size={12} />
-                              <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
-                            </button>
-                          )}
+                  <div className={styles.hostStatusActions}>
+                    {primaryNode &&
+                      primaryNode.status === "offline" &&
+                      primaryNode.connectionMode === "hub_outbound" && (
                         <button
                           type="button"
-                          className={`${ui.btn} ${ui.btnGhost}`}
-                          style={{ padding: "4px 8px", fontSize: 12 }}
-                          onClick={() => {
-                            setHostPopoverOpen(false);
-                            openSettings("nodes");
-                          }}
+                          className={ui.btn}
+                          style={{ padding: "4px 10px", fontSize: 12 }}
+                          disabled={reconnectingHost}
+                          onClick={() => void handleReconnectPrimaryHost()}
                         >
-                          Open in Machines
+                          <RefreshCw size={12} />
+                          <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
                         </button>
-                      </div>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+                      )}
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnGhost}`}
+                      style={{ padding: "4px 8px", fontSize: 12 }}
+                      onClick={() => {
+                        setHostPopoverOpen(false);
+                        openSettings("nodes");
+                      }}
+                    >
+                      Open in Machines
+                    </button>
+                  </div>
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             )}
           </div>
 
@@ -4316,83 +4540,83 @@ export function TaskDetailView({
               )}
             </button>
 
-            <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-              <Popover.Trigger
+            <AdaptiveOverlay.Root open={menuOpen} onOpenChange={setMenuOpen}>
+              <AdaptiveOverlay.Trigger
                 className={`${ui.btn} ${ui.btnGhost}`}
                 style={{ padding: "6px 7px" }}
                 aria-label="More task actions"
               >
                 <MoreHorizontal size={15} />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner sideOffset={6} align="end">
-                  <Popover.Popup
-                    className={prim.menuPopup}
-                    style={{ minWidth: 184 }}
-                    initialFocus={skipTouchInitialFocus}
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Task actions"
+                side="bottom"
+                align="end"
+                sideOffset={6}
+                className={prim.menuPopup}
+                style={{ minWidth: 184 }}
+                initialFocus={skipTouchInitialFocus}
+              >
+                <button
+                  type="button"
+                  className={prim.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setEditingTitle(true);
+                  }}
+                >
+                  <span className={ui.row} style={{ gap: 8 }}>
+                    <Pencil size={13} /> Rename task
+                  </span>
+                </button>
+                {!isClosed ? (
+                  <button
+                    type="button"
+                    className={prim.menuItem}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setMountOpen(true);
+                    }}
                   >
-                    <button
-                      type="button"
-                      className={prim.menuItem}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        setEditingTitle(true);
-                      }}
-                    >
-                      <span className={ui.row} style={{ gap: 8 }}>
-                        <Pencil size={13} /> Rename task
-                      </span>
-                    </button>
-                    {!isClosed ? (
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setMountOpen(true);
-                        }}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <Plus size={13} /> Mount repository
-                        </span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        disabled={reopening}
-                        onClick={() => void handleReopen()}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <RotateCcw size={13} /> {reopening ? "Reopening..." : "Reopen task"}
-                        </span>
-                      </button>
-                    )}
-                    <div
-                      style={{
-                        height: 1,
-                        background: "var(--border-hairline)",
-                        margin: "4px 6px",
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className={prim.menuItem}
-                      style={{ color: "var(--status-failed)" }}
-                      onClick={() => {
-                        setMenuOpen(false);
-                        setDeleteError(null);
-                        setDeleteConfirmOpen(true);
-                      }}
-                    >
-                      <span className={ui.row} style={{ gap: 8 }}>
-                        <Trash2 size={13} /> Delete task
-                      </span>
-                    </button>
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      <Plus size={13} /> Mount repository
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={prim.menuItem}
+                    disabled={reopening}
+                    onClick={() => void handleReopen()}
+                  >
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      <RotateCcw size={13} /> {reopening ? "Reopening..." : "Reopen task"}
+                    </span>
+                  </button>
+                )}
+                <div
+                  style={{
+                    height: 1,
+                    background: "var(--border-hairline)",
+                    margin: "4px 6px",
+                  }}
+                />
+                <button
+                  type="button"
+                  className={prim.menuItem}
+                  style={{ color: "var(--status-failed)" }}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setDeleteError(null);
+                    setDeleteConfirmOpen(true);
+                  }}
+                >
+                  <span className={ui.row} style={{ gap: 8 }}>
+                    <Trash2 size={13} /> Delete task
+                  </span>
+                </button>
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
           </div>
         </div>
 
@@ -4492,9 +4716,9 @@ export function TaskDetailView({
                 );
               })}
 
-            {/* Quick + Mount Popover */}
+            {/* Quick + Mount Adaptive Overlay */}
             {!isClosed && (
-              <Popover.Root
+              <AdaptiveOverlay.Root
                 open={quickMountOpen}
                 onOpenChange={(open) => {
                   setQuickMountOpen(open);
@@ -4506,327 +4730,325 @@ export function TaskDetailView({
                   }
                 }}
               >
-                <Popover.Trigger className={ws.stripActionBtn}>
+                <AdaptiveOverlay.Trigger className={ws.stripActionBtn}>
                   <Plus size={12} />
                   <span>{activeMounts.length === 0 ? "Mount repo" : "Mount"}</span>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                    <Popover.Popup
-                      className={ws.repoPickerPopup}
-                      initialFocus={skipTouchInitialFocus}
-                      style={
-                        quickMountBranchRepo ? { width: "auto", maxHeight: "none" } : undefined
-                      }
-                    >
-                      {quickMountBranchRepo ? (
-                        <BranchPickerPanel
-                          repoRef={quickMountBranchRepo.id}
-                          repoLabel={quickMountBranchRepo.slug}
-                          nodeId={primaryNodeId ?? undefined}
-                          excludeTaskId={task.id}
-                          fetchRemote={quickMountFetchRemote}
-                          onFetchRemoteChange={setQuickMountFetchRemote}
-                          busy={Boolean(mountingSlug)}
-                          backLabel="Repositories"
-                          onBack={() => setQuickMountBranchRepo(null)}
-                          onSelect={(ref, opts) => {
-                            const slug = quickMountBranchRepo.slug;
-                            setQuickMountOpen(false);
-                            setQuickMountBranchRepo(null);
-                            void handleQuickMountRepo(slug, {
-                              mountMode: "worktree",
-                              baseRef: ref,
-                              fetchRemote: opts.fetchRemote,
-                            });
-                          }}
-                          onClose={() => setQuickMountOpen(false)}
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title={
+                    quickMountBranchRepo
+                      ? `Base branch · ${quickMountBranchRepo.slug}`
+                      : "Mount repository"
+                  }
+                  side="bottom"
+                  align="start"
+                  sideOffset={6}
+                  className={ws.repoPickerPopup}
+                  initialFocus={skipTouchInitialFocus}
+                  style={quickMountBranchRepo ? { width: "auto", maxHeight: "none" } : undefined}
+                >
+                  {quickMountBranchRepo ? (
+                    <BranchPickerPanel
+                      repoRef={quickMountBranchRepo.id}
+                      repoLabel={quickMountBranchRepo.slug}
+                      nodeId={primaryNodeId ?? undefined}
+                      excludeTaskId={task.id}
+                      fetchRemote={quickMountFetchRemote}
+                      onFetchRemoteChange={setQuickMountFetchRemote}
+                      busy={Boolean(mountingSlug)}
+                      backLabel="Repositories"
+                      onBack={() => setQuickMountBranchRepo(null)}
+                      onSelect={(ref, opts) => {
+                        const slug = quickMountBranchRepo.slug;
+                        setQuickMountOpen(false);
+                        setQuickMountBranchRepo(null);
+                        void handleQuickMountRepo(slug, {
+                          mountMode: "worktree",
+                          baseRef: ref,
+                          fetchRemote: opts.fetchRemote,
+                        });
+                      }}
+                      onClose={() => setQuickMountOpen(false)}
+                    />
+                  ) : (
+                    <>
+                      <div className={ws.repoPickerSearch}>
+                        <Search size={12} color="var(--text-muted)" />
+                        <input
+                          type="text"
+                          className={ws.repoPickerSearchInput}
+                          placeholder="Search repos to mount..."
+                          value={quickMountSearch}
+                          onChange={(e) => setQuickMountSearch(e.target.value)}
                         />
-                      ) : (
-                        <>
-                          <div className={ws.repoPickerSearch}>
-                            <Search size={12} color="var(--text-muted)" />
-                            <input
-                              type="text"
-                              className={ws.repoPickerSearchInput}
-                              placeholder="Search repos to mount..."
-                              value={quickMountSearch}
-                              onChange={(e) => setQuickMountSearch(e.target.value)}
-                            />
-                            {quickMountSearch && (
-                              <button
-                                type="button"
-                                className={styles.pickerSearchClear}
-                                aria-label="Clear search"
-                                onClick={() => setQuickMountSearch("")}
-                              >
-                                <X size={11} />
-                              </button>
-                            )}
-                          </div>
-                          <div className={ws.repoPickerScroll}>
-                            {filteredQuickMountRepos.length === 0 ? (
-                              <div className={ws.repoPickerEmpty}>No matching repositories.</div>
-                            ) : nodes.length >= 2 && primaryNode ? (
+                        {quickMountSearch && (
+                          <button
+                            type="button"
+                            className={styles.pickerSearchClear}
+                            aria-label="Clear search"
+                            onClick={() => setQuickMountSearch("")}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                      <div className={ws.repoPickerScroll}>
+                        {filteredQuickMountRepos.length === 0 ? (
+                          <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+                        ) : nodes.length >= 2 && primaryNode ? (
+                          <>
+                            {groupedQuickMountRepos.local.length > 0 && (
                               <>
-                                {groupedQuickMountRepos.local.length > 0 && (
-                                  <>
-                                    <div className={ws.repoPickerSection}>
-                                      <span>On {primaryNode.name}</span>
-                                      <span className="mono">
-                                        {groupedQuickMountRepos.local.length}
-                                      </span>
-                                    </div>
-                                    {groupedQuickMountRepos.local.map((r) => {
-                                      const isMounted = activeMountSlugs.includes(r.slug);
-                                      return (
-                                        <div key={r.id} className={ws.repoPickerRowWrap}>
-                                          <button
-                                            type="button"
-                                            className={ws.repoPickerItem}
-                                            style={{ flex: 1, minWidth: 0 }}
-                                            data-selected={isMounted ? "true" : "false"}
-                                            disabled={isMounted || Boolean(mountingSlug)}
-                                            onClick={() => {
-                                              setQuickMountOpen(false);
-                                              void handleQuickMountRepo(r.slug);
-                                            }}
-                                          >
-                                            <span className={ws.repoPickerItemLeading}>
-                                              <span
-                                                className={ws.repoAvailDot}
-                                                data-kind="local"
-                                                aria-hidden="true"
-                                              />
-                                              <span className={ws.repoPickerItemText}>
-                                                <span className={`${ws.repoPickerItemName} mono`}>
-                                                  {r.slug}
-                                                </span>
-                                                {r.summary && (
-                                                  <span className={ws.repoPickerItemSub}>
-                                                    {r.summary}
-                                                  </span>
-                                                )}
-                                              </span>
-                                            </span>
-                                            {isMounted ? (
-                                              <Check size={12} color="var(--status-review)" />
-                                            ) : (
-                                              <Plus size={12} color="var(--text-muted)" />
-                                            )}
-                                          </button>
-                                          {!isMounted && (
-                                            <button
-                                              type="button"
-                                              className={ws.repoPickerBranchBtn}
-                                              disabled={Boolean(mountingSlug)}
-                                              title={`Choose base branch for ${r.slug}`}
-                                              aria-label={`Choose base branch for ${r.slug}`}
-                                              onClick={() =>
-                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                              }
-                                            >
-                                              <GitBranch size={12} />
-                                            </button>
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </>
-                                )}
-
-                                {groupedQuickMountRepos.remoteClone.length > 0 && (
-                                  <>
-                                    <div className={ws.repoPickerSection}>
-                                      <span>Remote clone on {primaryNode.name}</span>
-                                      <span className="mono">
-                                        {groupedQuickMountRepos.remoteClone.length}
-                                      </span>
-                                    </div>
-                                    {groupedQuickMountRepos.remoteClone.map((r) => {
-                                      const isMounted = activeMountSlugs.includes(r.slug);
-                                      return (
-                                        <div key={r.id} className={ws.repoPickerRowWrap}>
-                                          <button
-                                            type="button"
-                                            className={ws.repoPickerItem}
-                                            style={{ flex: 1, minWidth: 0 }}
-                                            data-selected={isMounted ? "true" : "false"}
-                                            disabled={isMounted || Boolean(mountingSlug)}
-                                            onClick={() => {
-                                              setQuickMountOpen(false);
-                                              void handleQuickMountRepo(r.slug);
-                                            }}
-                                          >
-                                            <span className={ws.repoPickerItemLeading}>
-                                              <span
-                                                className={ws.repoAvailDot}
-                                                data-kind="remote"
-                                                aria-hidden="true"
-                                              />
-                                              <span className={ws.repoPickerItemText}>
-                                                <span className={`${ws.repoPickerItemName} mono`}>
-                                                  {r.slug}
-                                                </span>
-                                                {r.summary && (
-                                                  <span className={ws.repoPickerItemSub}>
-                                                    {r.summary}
-                                                  </span>
-                                                )}
-                                              </span>
-                                            </span>
-                                            <span className={ws.repoPickerRight}>
-                                              {!isMounted && (
-                                                <span className={ws.repoAvailHint}>
-                                                  Clone remote
-                                                </span>
-                                              )}
-                                              {isMounted ? (
-                                                <Check size={12} color="var(--status-review)" />
-                                              ) : (
-                                                <Plus size={12} color="var(--text-muted)" />
-                                              )}
-                                            </span>
-                                          </button>
-                                          {!isMounted && (
-                                            <button
-                                              type="button"
-                                              className={ws.repoPickerBranchBtn}
-                                              disabled={Boolean(mountingSlug)}
-                                              title={`Choose base branch for ${r.slug}`}
-                                              aria-label={`Choose base branch for ${r.slug}`}
-                                              onClick={() =>
-                                                setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                              }
-                                            >
-                                              <GitBranch size={12} />
-                                            </button>
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </>
-                                )}
-
-                                {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
-                                  <>
-                                    <div className={ws.repoPickerSection}>
-                                      <span>Only on other machines</span>
-                                      <span className="mono">
-                                        {groupedQuickMountRepos.otherLocalOnly.length}
-                                      </span>
-                                    </div>
-                                    <div className={ws.repoPickerNote}>
-                                      No remote URL — start a task on that machine to use them.
-                                    </div>
-                                    {groupedQuickMountRepos.otherLocalOnly.map(
-                                      ({ repo: r, ownerNodeName }) => {
-                                        const isMounted = activeMountSlugs.includes(r.slug);
-                                        return (
-                                          <div key={r.id} className={ws.repoPickerItemMuted}>
-                                            <span className={ws.repoPickerItemLeading}>
-                                              <span
-                                                className={ws.repoAvailDot}
-                                                data-kind="other"
-                                                aria-hidden="true"
-                                              />
-                                              <span className={ws.repoPickerItemText}>
-                                                <span className={`${ws.repoPickerItemName} mono`}>
-                                                  {r.slug}
-                                                </span>
-                                                {r.summary && (
-                                                  <span className={ws.repoPickerItemSub}>
-                                                    {r.summary}
-                                                  </span>
-                                                )}
-                                              </span>
-                                            </span>
-                                            <span className={ws.repoPickerRight}>
-                                              <span className={ws.repoAvailHint}>
-                                                {ownerNodeName}
-                                              </span>
-                                              {isMounted && (
-                                                <Check size={12} color="var(--status-review)" />
-                                              )}
-                                            </span>
-                                          </div>
-                                        );
-                                      },
-                                    )}
-                                  </>
-                                )}
-                              </>
-                            ) : (
-                              filteredQuickMountRepos.map((r) => {
-                                const isMounted = activeMountSlugs.includes(r.slug);
-                                return (
-                                  <div key={r.id} className={ws.repoPickerRowWrap}>
-                                    <button
-                                      type="button"
-                                      className={ws.repoPickerItem}
-                                      style={{ flex: 1, minWidth: 0 }}
-                                      data-selected={isMounted ? "true" : "false"}
-                                      disabled={isMounted || Boolean(mountingSlug)}
-                                      onClick={() => {
-                                        setQuickMountOpen(false);
-                                        void handleQuickMountRepo(r.slug);
-                                      }}
-                                    >
-                                      <span className={ws.repoPickerItemText}>
-                                        <span className={`${ws.repoPickerItemName} mono`}>
-                                          {r.slug}
-                                        </span>
-                                        {r.summary && (
-                                          <span className={ws.repoPickerItemSub}>{r.summary}</span>
-                                        )}
-                                      </span>
-                                      {isMounted ? (
-                                        <Check size={12} color="var(--status-review)" />
-                                      ) : (
-                                        <Plus size={12} color="var(--text-muted)" />
-                                      )}
-                                    </button>
-                                    {!isMounted && (
+                                <div className={ws.repoPickerSection}>
+                                  <span>On {primaryNode.name}</span>
+                                  <span className="mono">
+                                    {groupedQuickMountRepos.local.length}
+                                  </span>
+                                </div>
+                                {groupedQuickMountRepos.local.map((r) => {
+                                  const isMounted = activeMountSlugs.includes(r.slug);
+                                  return (
+                                    <div key={r.id} className={ws.repoPickerRowWrap}>
                                       <button
                                         type="button"
-                                        className={ws.repoPickerBranchBtn}
-                                        disabled={Boolean(mountingSlug)}
-                                        title={`Choose base branch for ${r.slug}`}
-                                        aria-label={`Choose base branch for ${r.slug}`}
-                                        onClick={() =>
-                                          setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                        }
+                                        className={ws.repoPickerItem}
+                                        style={{ flex: 1, minWidth: 0 }}
+                                        data-selected={isMounted ? "true" : "false"}
+                                        disabled={isMounted || Boolean(mountingSlug)}
+                                        onClick={() => {
+                                          setQuickMountOpen(false);
+                                          void handleQuickMountRepo(r.slug);
+                                        }}
                                       >
-                                        <GitBranch size={12} />
+                                        <span className={ws.repoPickerItemLeading}>
+                                          <span
+                                            className={ws.repoAvailDot}
+                                            data-kind="local"
+                                            aria-hidden="true"
+                                          />
+                                          <span className={ws.repoPickerItemText}>
+                                            <span className={`${ws.repoPickerItemName} mono`}>
+                                              {r.slug}
+                                            </span>
+                                            {r.summary && (
+                                              <span className={ws.repoPickerItemSub}>
+                                                {r.summary}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </span>
+                                        {isMounted ? (
+                                          <Check size={12} color="var(--status-review)" />
+                                        ) : (
+                                          <Plus size={12} color="var(--text-muted)" />
+                                        )}
                                       </button>
-                                    )}
-                                  </div>
-                                );
-                              })
+                                      {!isMounted && (
+                                        <button
+                                          type="button"
+                                          className={ws.repoPickerBranchBtn}
+                                          disabled={Boolean(mountingSlug)}
+                                          title={`Choose base branch for ${r.slug}`}
+                                          aria-label={`Choose base branch for ${r.slug}`}
+                                          onClick={() =>
+                                            setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                          }
+                                        >
+                                          <GitBranch size={12} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </>
                             )}
-                          </div>
 
-                          <div className={ws.repoPickerFooter}>
-                            <button
-                              type="button"
-                              className={ws.repoPickerItem}
-                              style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
-                              onClick={() => {
-                                setQuickMountOpen(false);
-                                setMountFetchRemote(settings.fetchRemoteOnMount);
-                                setMountDialogError(null);
-                                setMountOpen(true);
-                              }}
-                            >
-                              Mount by Git URL or custom ref...
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+                            {groupedQuickMountRepos.remoteClone.length > 0 && (
+                              <>
+                                <div className={ws.repoPickerSection}>
+                                  <span>Remote clone on {primaryNode.name}</span>
+                                  <span className="mono">
+                                    {groupedQuickMountRepos.remoteClone.length}
+                                  </span>
+                                </div>
+                                {groupedQuickMountRepos.remoteClone.map((r) => {
+                                  const isMounted = activeMountSlugs.includes(r.slug);
+                                  return (
+                                    <div key={r.id} className={ws.repoPickerRowWrap}>
+                                      <button
+                                        type="button"
+                                        className={ws.repoPickerItem}
+                                        style={{ flex: 1, minWidth: 0 }}
+                                        data-selected={isMounted ? "true" : "false"}
+                                        disabled={isMounted || Boolean(mountingSlug)}
+                                        onClick={() => {
+                                          setQuickMountOpen(false);
+                                          void handleQuickMountRepo(r.slug);
+                                        }}
+                                      >
+                                        <span className={ws.repoPickerItemLeading}>
+                                          <span
+                                            className={ws.repoAvailDot}
+                                            data-kind="remote"
+                                            aria-hidden="true"
+                                          />
+                                          <span className={ws.repoPickerItemText}>
+                                            <span className={`${ws.repoPickerItemName} mono`}>
+                                              {r.slug}
+                                            </span>
+                                            {r.summary && (
+                                              <span className={ws.repoPickerItemSub}>
+                                                {r.summary}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </span>
+                                        <span className={ws.repoPickerRight}>
+                                          {!isMounted && (
+                                            <span className={ws.repoAvailHint}>Clone remote</span>
+                                          )}
+                                          {isMounted ? (
+                                            <Check size={12} color="var(--status-review)" />
+                                          ) : (
+                                            <Plus size={12} color="var(--text-muted)" />
+                                          )}
+                                        </span>
+                                      </button>
+                                      {!isMounted && (
+                                        <button
+                                          type="button"
+                                          className={ws.repoPickerBranchBtn}
+                                          disabled={Boolean(mountingSlug)}
+                                          title={`Choose base branch for ${r.slug}`}
+                                          aria-label={`Choose base branch for ${r.slug}`}
+                                          onClick={() =>
+                                            setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                          }
+                                        >
+                                          <GitBranch size={12} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </>
+                            )}
+
+                            {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
+                              <>
+                                <div className={ws.repoPickerSection}>
+                                  <span>Only on other machines</span>
+                                  <span className="mono">
+                                    {groupedQuickMountRepos.otherLocalOnly.length}
+                                  </span>
+                                </div>
+                                <div className={ws.repoPickerNote}>
+                                  No remote URL — start a task on that machine to use them.
+                                </div>
+                                {groupedQuickMountRepos.otherLocalOnly.map(
+                                  ({ repo: r, ownerNodeName }) => {
+                                    const isMounted = activeMountSlugs.includes(r.slug);
+                                    return (
+                                      <div key={r.id} className={ws.repoPickerItemMuted}>
+                                        <span className={ws.repoPickerItemLeading}>
+                                          <span
+                                            className={ws.repoAvailDot}
+                                            data-kind="other"
+                                            aria-hidden="true"
+                                          />
+                                          <span className={ws.repoPickerItemText}>
+                                            <span className={`${ws.repoPickerItemName} mono`}>
+                                              {r.slug}
+                                            </span>
+                                            {r.summary && (
+                                              <span className={ws.repoPickerItemSub}>
+                                                {r.summary}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </span>
+                                        <span className={ws.repoPickerRight}>
+                                          <span className={ws.repoAvailHint}>{ownerNodeName}</span>
+                                          {isMounted && (
+                                            <Check size={12} color="var(--status-review)" />
+                                          )}
+                                        </span>
+                                      </div>
+                                    );
+                                  },
+                                )}
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          filteredQuickMountRepos.map((r) => {
+                            const isMounted = activeMountSlugs.includes(r.slug);
+                            return (
+                              <div key={r.id} className={ws.repoPickerRowWrap}>
+                                <button
+                                  type="button"
+                                  className={ws.repoPickerItem}
+                                  style={{ flex: 1, minWidth: 0 }}
+                                  data-selected={isMounted ? "true" : "false"}
+                                  disabled={isMounted || Boolean(mountingSlug)}
+                                  onClick={() => {
+                                    setQuickMountOpen(false);
+                                    void handleQuickMountRepo(r.slug);
+                                  }}
+                                >
+                                  <span className={ws.repoPickerItemText}>
+                                    <span className={`${ws.repoPickerItemName} mono`}>
+                                      {r.slug}
+                                    </span>
+                                    {r.summary && (
+                                      <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                    )}
+                                  </span>
+                                  {isMounted ? (
+                                    <Check size={12} color="var(--status-review)" />
+                                  ) : (
+                                    <Plus size={12} color="var(--text-muted)" />
+                                  )}
+                                </button>
+                                {!isMounted && (
+                                  <button
+                                    type="button"
+                                    className={ws.repoPickerBranchBtn}
+                                    disabled={Boolean(mountingSlug)}
+                                    title={`Choose base branch for ${r.slug}`}
+                                    aria-label={`Choose base branch for ${r.slug}`}
+                                    onClick={() =>
+                                      setQuickMountBranchRepo({ id: r.id, slug: r.slug })
+                                    }
+                                  >
+                                    <GitBranch size={12} />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      <div className={ws.repoPickerFooter}>
+                        <button
+                          type="button"
+                          className={ws.repoPickerItem}
+                          style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
+                          onClick={() => {
+                            setQuickMountOpen(false);
+                            setMountFetchRemote(settings.fetchRemoteOnMount);
+                            setMountDialogError(null);
+                            setMountOpen(true);
+                          }}
+                        >
+                          Mount by Git URL or custom ref...
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             )}
           </div>
         )}
@@ -4835,21 +5057,25 @@ export function TaskDetailView({
       {/* Editorial Conversation Timeline */}
       <div ref={timelineViewportRef} className={styles.timelineViewport}>
         <TimelineScrubber
-          items={scrubberItems}
+          items={detailLoaded ? scrubberItems : []}
           viewportRef={timelineViewportRef}
           visibleRunIds={visibleRunIds}
           onSelectRun={handleJumpToRun}
-          hasMoreEarlier={hasMoreRuns}
+          hasMoreEarlier={detailLoaded && hasMoreRuns}
           earlierCount={earlierTopLevelCount}
           loadingEarlier={loadingOlderRuns}
           onLoadEarlier={() => {
             void handleLoadOlder();
           }}
         />
-        <div ref={timelineScrollRef} className={styles.timelineScroll}>
+        <div
+          ref={timelineScrollRef}
+          className={styles.timelineScroll}
+          onScroll={handleTimelineScroll}
+        >
           <div ref={timelineInnerRef} className={styles.timelineInner}>
-            <div ref={timelineTopRef} className={styles.timelineTop}>
-              {hasMoreRuns && (
+            <div className={styles.timelineTop}>
+              {detailLoaded && hasMoreRuns && (
                 <div className={styles.loadEarlierRow}>
                   <button
                     type="button"
@@ -4868,7 +5094,27 @@ export function TaskDetailView({
               )}
             </div>
 
-            {timelineItems.length === 0 ? (
+            {!detailLoaded ? (
+              detailError ? (
+                <div className={styles.timelineLoadingPlaceholder} role="alert">
+                  <AlertCircle size={13} color="var(--status-failed)" />
+                  <span>Failed to load conversation.</span>
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    style={{ fontSize: 11.5, padding: "2px 9px" }}
+                    onClick={() => void hydrateTask(task.id, { force: true })}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : (
+                <div className={styles.timelineLoadingPlaceholder} role="status" aria-live="polite">
+                  <span className={styles.timelineLoadingDot} aria-hidden="true" />
+                  <span>Loading conversation…</span>
+                </div>
+              )
+            ) : timelineItems.length === 0 ? (
               <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
                 {task.specMd ? (
                   <MarkdownView
@@ -4883,21 +5129,12 @@ export function TaskDetailView({
                 )}
               </div>
             ) : (
-              <Virtualizer
-                key={task.id}
-                ref={virtualizerRef}
+              <ChunkedTimeline
+                chunks={timelineChunks}
                 scrollRef={timelineScrollRef}
-                data={timelineItems}
-                itemSize={280}
-                shift={isPrependRender}
-                keepMounted={seekingIdx >= 0 ? [seekingIdx] : undefined}
-                bufferSize={900}
-                startMargin={timelineStartMargin}
-                onScroll={handleTimelineScroll}
-                onResize={handleVirtualizerResize}
-              >
-                {renderTimelineItem}
-              </Virtualizer>
+                pinnedChunkIds={pinnedChunkIds}
+                renderItem={renderTimelineItem}
+              />
             )}
 
             <div className={styles.timelineTail}>
@@ -4983,7 +5220,7 @@ export function TaskDetailView({
               startedAt={activeRun.startedAt}
               createdAt={activeRun.createdAt}
               paused={activeRunFrontier.tone === "blocked"}
-              onClick={() => enterFollowing({ twoPass: true })}
+              onClick={() => enterFollowing()}
             />
           ) : (
             <button
@@ -4992,7 +5229,7 @@ export function TaskDetailView({
               data-unread={hasUnreadBelow ? "true" : "false"}
               aria-label="Scroll to latest message"
               title="Scroll to latest message"
-              onClick={() => enterFollowing({ twoPass: true })}
+              onClick={() => enterFollowing()}
             >
               {hasUnreadBelow && <span className={styles.scrollToBottomDot} aria-hidden="true" />}
               <ArrowDown size={14} />
@@ -5001,107 +5238,110 @@ export function TaskDetailView({
       </div>
 
       {/* Pinned Bottom Composer */}
-      <div className={styles.composerDock}>
-        <div className={styles.composerDockInner} data-editing={editingTurn ? "true" : undefined}>
-          {isClosed ? (
-            <div className={styles.closedBanner}>
-              <span>{closedBannerText}</span>
-              <button
-                type="button"
-                className={ui.btn}
-                style={{ flexShrink: 0 }}
-                disabled={reopening}
-                onClick={() => void handleReopen()}
-              >
-                <RotateCcw size={13} />
-                <span>{reopening ? "Reopening..." : "Reopen"}</span>
-              </button>
-            </div>
-          ) : (
-            <>
-              {editingTurn && (
-                <div className={styles.editingBanner}>
-                  <div className={styles.editingBannerLeft}>
-                    <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                    <span className={styles.editingBannerTitle}>
-                      {editingTurn.preview
-                        ? `Editing from turn #${editingTurn.preview.turnNumber}`
-                        : "Editing earlier turn"}
-                    </span>
-                    <span className={styles.editingBannerHint}>
-                      {editingTurn.loadingPreview
-                        ? "Checking workspace snapshot…"
-                        : editingTurn.preview?.hasCodeChanges
-                          ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
-                          : editingTurn.preview
-                            ? "No code changes since this turn"
-                            : "Press Esc to cancel"}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    style={{ fontSize: 11.5, padding: "2px 8px" }}
-                    onClick={() => {
-                      setEditingTurn(null);
-                      setRewindError(null);
-                    }}
-                  >
-                    <X size={12} /> Cancel
-                  </button>
+      <ComposerDock
+        editing={Boolean(editingTurn)}
+        className={styles.composerDock}
+        innerClassName={styles.composerDockInner}
+      >
+        {isClosed ? (
+          <div className={styles.closedBanner}>
+            <span>{closedBannerText}</span>
+            <button
+              type="button"
+              className={ui.btn}
+              style={{ flexShrink: 0 }}
+              disabled={reopening}
+              onClick={() => void handleReopen()}
+            >
+              <RotateCcw size={13} />
+              <span>{reopening ? "Reopening..." : "Reopen"}</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {editingTurn && (
+              <div className={styles.editingBanner}>
+                <div className={styles.editingBannerLeft}>
+                  <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                  <span className={styles.editingBannerTitle}>
+                    {editingTurn.preview
+                      ? `Editing from turn #${editingTurn.preview.turnNumber}`
+                      : "Editing earlier turn"}
+                  </span>
+                  <span className={styles.editingBannerHint}>
+                    {editingTurn.loadingPreview
+                      ? "Checking workspace snapshot…"
+                      : editingTurn.preview?.hasCodeChanges
+                        ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
+                        : editingTurn.preview
+                          ? "No code changes since this turn"
+                          : "Press Esc to cancel"}
+                  </span>
                 </div>
-              )}
-              {rewindError && (
-                <div
-                  className={styles.rewindWarningBox}
-                  style={{ marginBottom: 8, color: "var(--status-failed)" }}
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ fontSize: 11.5, padding: "2px 8px" }}
+                  onClick={() => {
+                    setEditingTurn(null);
+                    setRewindError(null);
+                  }}
                 >
-                  {rewindError}
-                </div>
-              )}
-              <ChatComposer
-                key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
-                draftKey={editingTurn ? null : task.id}
-                optimisticClear={!editingTurn}
-                mode="reply"
-                initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
-                initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
-                initialPermissionMode={
-                  editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
-                }
-                initialProviderOptions={
-                  editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
-                }
-                mountedRepos={activeMounts}
-                preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
-                targetNodeId={primaryNodeId}
-                taskMachineMissing={taskMachineMissing}
-                activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
-                activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
-                queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
-                queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
-                busy={rewindBusy}
-                prefillPrompt={prefillPrompt}
-                prefillAttachments={prefillAttachments}
-                onPrefillConsumed={() => setPrefillPrompt(null)}
-                onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
-                onRequestMountRepo={handleQuickMountRepo}
-                onOpenMountPicker={() => setQuickMountOpen(true)}
-                onToggleInspector={onToggleInspector}
-                onSubmit={handleSendMessage}
-                onQueueMessage={editingTurn ? undefined : handleQueueMessage}
-                onSteerMessage={editingTurn ? undefined : handleSteerMessage}
-                onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
-                onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
-                onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
-                onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
-                onResumeQueue={editingTurn ? undefined : handleResumeQueue}
-                onCancelRun={handleCancelRun}
-              />
-            </>
-          )}
-        </div>
-      </div>
+                  <X size={12} /> Cancel
+                </button>
+              </div>
+            )}
+            {rewindError && (
+              <div
+                className={styles.rewindWarningBox}
+                style={{ marginBottom: 8, color: "var(--status-failed)" }}
+              >
+                {rewindError}
+              </div>
+            )}
+            <ChatComposer
+              key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
+              draftKey={editingTurn ? null : task.id}
+              optimisticClear={!editingTurn}
+              mode="reply"
+              docked={isCompact}
+              initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
+              initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
+              initialPermissionMode={
+                editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+              }
+              initialProviderOptions={
+                editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
+              }
+              mountedRepos={activeMounts}
+              preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
+              targetNodeId={primaryNodeId}
+              taskMachineMissing={taskMachineMissing}
+              activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+              activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
+              queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
+              queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
+              busy={rewindBusy}
+              prefillPrompt={prefillPrompt}
+              prefillAttachments={prefillAttachments}
+              onPrefillConsumed={() => setPrefillPrompt(null)}
+              onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
+              onRequestMountRepo={handleQuickMountRepo}
+              onOpenMountPicker={() => setQuickMountOpen(true)}
+              onToggleInspector={onToggleInspector}
+              onSubmit={handleSendMessage}
+              onQueueMessage={editingTurn ? undefined : handleQueueMessage}
+              onSteerMessage={editingTurn ? undefined : handleSteerMessage}
+              onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
+              onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
+              onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
+              onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
+              onResumeQueue={editingTurn ? undefined : handleResumeQueue}
+              onCancelRun={handleCancelRun}
+            />
+          </>
+        )}
+      </ComposerDock>
 
       {/* Delete Task Confirmation Dialog */}
       <Dialog.Root
@@ -5698,7 +5938,7 @@ function MountedRepoChip({
   }
 
   return (
-    <Popover.Root
+    <AdaptiveOverlay.Root
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
@@ -5711,7 +5951,7 @@ function MountedRepoChip({
         }
       }}
     >
-      <Popover.Trigger
+      <AdaptiveOverlay.Trigger
         className={ws.mountChip}
         data-custom-base={isCustomBase ? "true" : "false"}
         title={
@@ -5739,176 +5979,172 @@ function MountedRepoChip({
           )
         )}
         {runningWorkerAlias && <span className={ws.mountWorkerTag}>{runningWorkerAlias}</span>}
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-          <Popover.Popup
-            className={view === "retarget" ? ws.repoPickerPopup : prim.menuPopup}
-            initialFocus={skipTouchInitialFocus}
-            style={
-              view === "retarget"
-                ? { width: "auto", maxHeight: "none" }
-                : { minWidth: 268, maxWidth: 340 }
-            }
-          >
-            {view === "retarget" ? (
-              <BranchPickerPanel
-                repoRef={mount.repoId}
-                repoLabel={mount.mountSlug}
-                selectedRef={mount.baseRef}
-                excludeTaskId={taskId}
-                fetchRemote={fetchOnSwitch}
-                onFetchRemoteChange={setFetchOnSwitch}
-                fetchToggleLabel="Fetch latest on switch"
-                busy={busy}
-                externalError={statusError}
-                backLabel="Back"
-                onBack={() => {
-                  setStatusError(null);
-                  setView("actions");
-                }}
-                onSelect={(ref, opts) => void handleRetarget(ref, opts.fetchRemote)}
-                onClose={() => setOpen(false)}
-              />
-            ) : (
-              <>
-                <div className={ws.mountMetaBlock}>
-                  <div className={ws.mountMetaHeading}>
-                    <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                      repos/{mount.mountSlug}
-                    </span>
-                    {mount.discoveredSkills.length > 0 && (
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {mount.discoveredSkills.length} skill
-                        {mount.discoveredSkills.length > 1 ? "s" : ""}
-                      </span>
-                    )}
-                  </div>
-                  <div className={ws.mountMetaGrid}>
-                    <span className={ws.mountMetaKey}>Mode</span>
-                    <span className={ws.mountMetaVal}>
-                      {isDirect ? "Local directory" : "Isolated worktree"}
-                    </span>
-                    <span className={ws.mountMetaKey}>Branch</span>
-                    <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
-                      {mount.branchName}
-                    </span>
-                    {isDirect ? (
-                      <>
-                        <span className={ws.mountMetaKey}>Path</span>
-                        <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
-                          {mount.worktreePath}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className={ws.mountMetaKey}>Based on</span>
-                        <span
-                          className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
-                          title={mount.baseRef}
-                        >
-                          {mount.baseRef}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {statusError && (
-                  <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
-                    {statusError}
-                  </div>
+      </AdaptiveOverlay.Trigger>
+      <AdaptiveOverlay.Content
+        title={view === "retarget" ? `Switch branch · ${mount.mountSlug}` : mount.mountSlug}
+        side="bottom"
+        align="start"
+        sideOffset={6}
+        className={view === "retarget" ? ws.repoPickerPopup : prim.menuPopup}
+        initialFocus={skipTouchInitialFocus}
+        style={
+          view === "retarget"
+            ? { width: "auto", maxHeight: "none" }
+            : { minWidth: 268, maxWidth: 340 }
+        }
+      >
+        {view === "retarget" ? (
+          <BranchPickerPanel
+            repoRef={mount.repoId}
+            repoLabel={mount.mountSlug}
+            selectedRef={mount.baseRef}
+            excludeTaskId={taskId}
+            fetchRemote={fetchOnSwitch}
+            onFetchRemoteChange={setFetchOnSwitch}
+            fetchToggleLabel="Fetch latest on switch"
+            busy={busy}
+            externalError={statusError}
+            backLabel="Back"
+            onBack={() => {
+              setStatusError(null);
+              setView("actions");
+            }}
+            onSelect={(ref, opts) => void handleRetarget(ref, opts.fetchRemote)}
+            onClose={() => setOpen(false)}
+          />
+        ) : (
+          <>
+            <div className={ws.mountMetaBlock}>
+              <div className={ws.mountMetaHeading}>
+                <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                  repos/{mount.mountSlug}
+                </span>
+                {mount.discoveredSkills.length > 0 && (
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {mount.discoveredSkills.length} skill
+                    {mount.discoveredSkills.length > 1 ? "s" : ""}
+                  </span>
                 )}
-                {statusInfo && !statusError && (
-                  <div className={`${ws.mountInlineStatus} ${ws.mountInlineInfo}`}>
-                    {statusInfo}
-                  </div>
-                )}
-
-                {!isClosed && !isDirect && (
+              </div>
+              <div className={ws.mountMetaGrid}>
+                <span className={ws.mountMetaKey}>Mode</span>
+                <span className={ws.mountMetaVal}>
+                  {isDirect ? "Local directory" : "Isolated worktree"}
+                </span>
+                <span className={ws.mountMetaKey}>Branch</span>
+                <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
+                  {mount.branchName}
+                </span>
+                {isDirect ? (
                   <>
-                    <button
-                      type="button"
-                      className={prim.menuItem}
-                      disabled={busy}
-                      onClick={() => {
-                        setStatusError(null);
-                        setStatusInfo(null);
-                        setView("retarget");
-                      }}
+                    <span className={ws.mountMetaKey}>Path</span>
+                    <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
+                      {mount.worktreePath}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className={ws.mountMetaKey}>Based on</span>
+                    <span
+                      className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
+                      title={mount.baseRef}
                     >
-                      <span className={ui.row} style={{ gap: 8 }}>
-                        <ArrowRightLeft size={12} /> Switch base branch…
-                      </span>
-                    </button>
-                    {mount.baseRef && (
-                      <button
-                        type="button"
-                        className={prim.menuItem}
-                        disabled={busy}
-                        onClick={() => void handleRetarget(mount.baseRef, true)}
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <RefreshCw size={12} />
-                          {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
-                        </span>
-                      </button>
-                    )}
+                      {mount.baseRef}
+                    </span>
                   </>
                 )}
+              </div>
+            </div>
 
-                {!isClosed && (
-                  <button
-                    type="button"
-                    className={prim.menuItem}
-                    onClick={() => {
-                      onFocusScope();
-                      setOpen(false);
-                    }}
-                  >
-                    <span className={ui.row} style={{ gap: 8 }}>
-                      <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
-                    </span>
-                  </button>
-                )}
+            {statusError && (
+              <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>{statusError}</div>
+            )}
+            {statusInfo && !statusError && (
+              <div className={`${ws.mountInlineStatus} ${ws.mountInlineInfo}`}>{statusInfo}</div>
+            )}
+
+            {!isClosed && !isDirect && (
+              <>
                 <button
                   type="button"
                   className={prim.menuItem}
+                  disabled={busy}
                   onClick={() => {
-                    onInspectDiff();
-                    setOpen(false);
+                    setStatusError(null);
+                    setStatusInfo(null);
+                    setView("retarget");
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
-                    <PanelRight size={12} /> Inspect diff
+                    <ArrowRightLeft size={12} /> Switch base branch…
                   </span>
                 </button>
-                {!isClosed && (
+                {mount.baseRef && (
                   <button
                     type="button"
                     className={prim.menuItem}
-                    style={{ color: "var(--status-failed)" }}
-                    disabled={unmounting || busy}
-                    onClick={() => {
-                      setOpen(false);
-                      onUnmount();
-                    }}
+                    disabled={busy}
+                    onClick={() => void handleRetarget(mount.baseRef, true)}
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
-                      <Trash2 size={12} />
-                      {unmounting
-                        ? "Unmounting..."
-                        : isDirect
-                          ? "Detach local repo"
-                          : "Unmount worktree"}
+                      <RefreshCw size={12} />
+                      {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
                     </span>
                   </button>
                 )}
               </>
             )}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+
+            {!isClosed && (
+              <button
+                type="button"
+                className={prim.menuItem}
+                onClick={() => {
+                  onFocusScope();
+                  setOpen(false);
+                }}
+              >
+                <span className={ui.row} style={{ gap: 8 }}>
+                  <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={prim.menuItem}
+              onClick={() => {
+                onInspectDiff();
+                setOpen(false);
+              }}
+            >
+              <span className={ui.row} style={{ gap: 8 }}>
+                <PanelRight size={12} /> Inspect diff
+              </span>
+            </button>
+            {!isClosed && (
+              <button
+                type="button"
+                className={prim.menuItem}
+                style={{ color: "var(--status-failed)" }}
+                disabled={unmounting || busy}
+                onClick={() => {
+                  setOpen(false);
+                  onUnmount();
+                }}
+              >
+                <span className={ui.row} style={{ gap: 8 }}>
+                  <Trash2 size={12} />
+                  {unmounting
+                    ? "Unmounting..."
+                    : isDirect
+                      ? "Detach local repo"
+                      : "Unmount worktree"}
+                </span>
+              </button>
+            )}
+          </>
+        )}
+      </AdaptiveOverlay.Content>
+    </AdaptiveOverlay.Root>
   );
 }

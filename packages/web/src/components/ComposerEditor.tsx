@@ -13,6 +13,7 @@ import {
   $getSelection,
   $isRangeSelection,
   $isTextNode,
+  $setSelection,
   COMMAND_PRIORITY_HIGH,
   DecoratorNode,
   KEY_ARROW_DOWN_COMMAND,
@@ -30,7 +31,7 @@ import {
   TextNode,
 } from "lexical";
 import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef } from "react";
-import { isCoarsePointerDevice } from "../lib/input-device.js";
+import { dismissVirtualKeyboard, isCoarsePointerDevice } from "../lib/input-device.js";
 import {
   type PromptReferenceCatalog,
   type PromptReferenceKind,
@@ -62,8 +63,9 @@ export const LONG_PASTE_LINE_THRESHOLD = 150;
 
 export interface ComposerEditorHandle {
   focus: () => void;
-  clear: () => void;
-  setText: (text: string) => void;
+  blur: () => void;
+  clear: (options?: { preserveFocus?: boolean }) => void;
+  setText: (text: string, options?: { selectEnd?: boolean }) => void;
   insertText: (text: string) => void;
   removeTrigger: (match: ComposerTriggerMatch) => void;
   insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
@@ -287,7 +289,29 @@ function ComposerBridgePlugin({
       focus: () => {
         editor.focus();
       },
-      clear: () => {
+      blur: () => {
+        dismissVirtualKeyboard(editor.getRootElement());
+        editor.blur();
+      },
+      clear: (options?: { preserveFocus?: boolean }) => {
+        const preserveFocus = options?.preserveFocus ?? true;
+        if (!preserveFocus) {
+          // Dismiss focus and collapse selection synchronously BEFORE clearing so active
+          // mobile IME compositions terminate cleanly and Lexical never re-focuses on commit.
+          dismissVirtualKeyboard(editor.getRootElement());
+          editor.blur();
+          editor.update(
+            () => {
+              const root = $getRoot();
+              root.clear();
+              const p = $createParagraphNode();
+              root.append(p);
+              $setSelection(null);
+            },
+            { discrete: true },
+          );
+          return;
+        }
         editor.update(() => {
           const root = $getRoot();
           root.clear();
@@ -296,9 +320,10 @@ function ComposerBridgePlugin({
           p.selectStart();
         });
       },
-      setText: (text: string) => {
+      setText: (text: string, options?: { selectEnd?: boolean }) => {
+        const selectEnd = options?.selectEnd ?? !isCoarsePointerDevice();
         editor.update(() => {
-          hydrateRootFromPrompt(text, catalogRef.current);
+          hydrateRootFromPrompt(text, catalogRef.current, { selectEnd });
         });
       },
       insertText: (text: string) => {
@@ -653,8 +678,10 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       ref,
       () => ({
         focus: () => editorHandleRef.current?.focus(),
-        clear: () => editorHandleRef.current?.clear(),
-        setText: (text: string) => editorHandleRef.current?.setText(text),
+        blur: () => editorHandleRef.current?.blur(),
+        clear: (options?: { preserveFocus?: boolean }) => editorHandleRef.current?.clear(options),
+        setText: (text: string, options?: { selectEnd?: boolean }) =>
+          editorHandleRef.current?.setText(text, options),
         insertText: (text: string) => editorHandleRef.current?.insertText(text),
         removeTrigger: (match: ComposerTriggerMatch) =>
           editorHandleRef.current?.removeTrigger(match),

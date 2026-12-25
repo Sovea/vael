@@ -41,7 +41,7 @@ function renderBrandedManifest(raw: string, brand: BrandConfig): string {
 
 function renderBrandedServiceWorker(raw: string, brand: BrandConfig): string {
   return raw
-    .replace(/"vael-shell-v5"/g, JSON.stringify(`${brand.cli}-shell-v5`))
+    .replace(/"vael-shell-v(\d+)"/g, (_m, v: string) => JSON.stringify(`${brand.cli}-shell-v${v}`))
     .replace(/"vael-general"/g, JSON.stringify(`${brand.cli}-general`))
     .replace(
       /"You have an update waiting in Vael\."/g,
@@ -65,6 +65,8 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
       const safeName = escapeHtml(brand.name);
       return html
         .replace(/<title>[^<]*<\/title>/, `<title>${safeName}</title>`)
+        .replace(/aria-label="Loading Vael"/, `aria-label="Loading ${safeName}"`)
+        .replace(/>Starting Vael…</, `>Starting ${safeName}…<`)
         .replace(
           /(<meta\s+name="apple-mobile-web-app-title"\s+content=")[^"]*("\s*\/>)/,
           `$1${safeName}$2`,

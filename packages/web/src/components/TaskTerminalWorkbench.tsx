@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover";
 import type { TaskDetail } from "@vael/shared";
 import {
   Folder,
@@ -11,10 +10,12 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isCompactViewportNow } from "../lib/viewport.js";
 import { type TerminalDockMode, useVaelStore } from "../store/vael-store.js";
 import prim from "../styles/primitives.module.css";
 import styles from "../styles/terminal.module.css";
 import ui from "../styles/ui.module.css";
+import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { TerminalSurface } from "./TerminalSurface.js";
 
 const EMPTY_TERMINALS: never[] = [];
@@ -51,7 +52,7 @@ export function TaskTerminalWorkbench({
 
   const estimateInitialGrid = useCallback((): { cols: number; rows: number } => {
     const el = bodyRef.current;
-    const isNarrow = typeof window !== "undefined" && window.innerWidth <= 900;
+    const isNarrow = isCompactViewportNow();
     const padX = isNarrow ? 20 : 28;
     const padY = isNarrow ? 16 : 20;
     const charW = isNarrow ? 6.95 : 7.55;
@@ -203,55 +204,54 @@ export function TaskTerminalWorkbench({
           })}
 
           {activeMounts.length > 0 ? (
-            <Popover.Root open={scopeMenuOpen} onOpenChange={setScopeMenuOpen}>
-              <Popover.Trigger
+            <AdaptiveOverlay.Root open={scopeMenuOpen} onOpenChange={setScopeMenuOpen}>
+              <AdaptiveOverlay.Trigger
                 className={styles.iconBtn}
                 title="New terminal…"
                 aria-label="New terminal"
               >
                 <Plus size={13} />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner
-                  side={dock === "bottom" ? "top" : "bottom"}
-                  align="start"
-                  sideOffset={6}
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Open terminal in"
+                side={dock === "bottom" ? "top" : "bottom"}
+                align="start"
+                sideOffset={6}
+                className={prim.menuPopup}
+                style={{ minWidth: 210 }}
+              >
+                <div className={styles.scopeHeader}>Open terminal in</div>
+                <button
+                  type="button"
+                  className={prim.menuItem}
+                  onClick={() => void handleSpawnTerminal(".", "workspace")}
                 >
-                  <Popover.Popup className={prim.menuPopup} style={{ minWidth: 210 }}>
-                    <div className={styles.scopeHeader}>Open terminal in</div>
-                    <button
-                      type="button"
-                      className={prim.menuItem}
-                      onClick={() => void handleSpawnTerminal(".", "workspace")}
-                    >
-                      <span className={ui.row} style={{ gap: 8 }}>
-                        <Folder size={13} color="var(--text-secondary)" />
-                        <span className="mono" style={{ fontSize: 12 }}>
-                          workspace/
-                        </span>
+                  <span className={ui.row} style={{ gap: 8 }}>
+                    <Folder size={13} color="var(--text-secondary)" />
+                    <span className="mono" style={{ fontSize: 12 }}>
+                      workspace/
+                    </span>
+                  </span>
+                </button>
+                {activeMounts.map((mount) => (
+                  <button
+                    key={mount.id}
+                    type="button"
+                    className={prim.menuItem}
+                    onClick={() =>
+                      void handleSpawnTerminal(`repos/${mount.mountSlug}`, mount.mountSlug)
+                    }
+                  >
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      <FolderGit2 size={13} color="var(--ref-repo-fg)" />
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {mount.mountSlug}
                       </span>
-                    </button>
-                    {activeMounts.map((mount) => (
-                      <button
-                        key={mount.id}
-                        type="button"
-                        className={prim.menuItem}
-                        onClick={() =>
-                          void handleSpawnTerminal(`repos/${mount.mountSlug}`, mount.mountSlug)
-                        }
-                      >
-                        <span className={ui.row} style={{ gap: 8 }}>
-                          <FolderGit2 size={13} color="var(--ref-repo-fg)" />
-                          <span className="mono" style={{ fontSize: 12 }}>
-                            {mount.mountSlug}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
+                    </span>
+                  </button>
+                ))}
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
           ) : (
             <button
               type="button"

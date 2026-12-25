@@ -1,0 +1,181 @@
+/* AdaptiveOverlay: desktop Popover <-> mobile Bottom Sheet */
+
+.sheetBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(8, 9, 14, 0.52);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  opacity: 1;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.sheetBackdrop[data-starting-style],
+.sheetBackdrop[data-ending-style] {
+  opacity: 0;
+}
+
+.sheetPopup {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 81;
+  width: 100%;
+  max-height: min(84dvh, calc(var(--app-height) - var(--safe-top) - 24px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 20px 20px 0 0;
+  box-shadow:
+    0 -12px 38px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 6%, transparent);
+  padding-bottom: var(--sheet-pad-bottom);
+  overflow: hidden;
+  outline: none;
+  transform: translate3d(0, var(--sheet-drag-y, 0px), 0);
+  transition:
+    transform 260ms var(--ease-out),
+    opacity 200ms var(--ease-out);
+  will-change: transform;
+}
+
+.sheetPopup[data-dragging="true"] {
+  transition: none;
+}
+
+.sheetPopup[data-starting-style],
+.sheetPopup[data-ending-style] {
+  transform: translate3d(0, 100%, 0);
+}
+
+.sheetHandleArea {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+
+.sheetHandleArea:active {
+  cursor: grabbing;
+}
+
+.sheetGrabberWrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 9px 0 5px;
+}
+
+.sheetGrabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 42%, transparent);
+}
+
+.sheetHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 14px 10px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sheetTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheetHeaderRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sheetCloseBtn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.sheetCloseBtn:hover {
+  background: color-mix(in srgb, var(--text-primary) 11%, transparent);
+  color: var(--text-primary);
+}
+
+.sheetCloseBtn:active {
+  transform: scale(0.95);
+}
+
+.sheetBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Strip desktop popover box chrome when rendered inside the compact Bottom Sheet */
+.sheetPopup .sheetInner {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  position: static;
+  z-index: auto;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .sheetBackdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgba(8, 9, 14, 0.68);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sheetBackdrop {
+    transition: opacity 160ms ease;
+  }
+
+  .sheetPopup {
+    transition: opacity 160ms ease;
+  }
+
+  .sheetPopup[data-starting-style],
+  .sheetPopup[data-ending-style] {
+    transform: none;
+    opacity: 0;
+  }
+}

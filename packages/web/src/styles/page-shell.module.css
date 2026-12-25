@@ -1,0 +1,84 @@
+/* Unified Stage TopBar and Bottom Composer Dock Shell Primitives */
+
+.stageRoot {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.stageTopBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 24px 0;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.stageTopBar[data-bordered="true"] {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.stageTopBarLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stageTopBarRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stageBrand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.composerDock {
+  padding: 10px 28px 18px;
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.composerDockInner {
+  width: min(740px, 100%);
+  margin: 0 auto;
+}
+
+@media (max-width: 900px) {
+  .stageTopBar {
+    padding: 8px 16px 0;
+  }
+
+  /* Optical alignment: pull the 36px touch target left so the 15px glyph aligns with the 16px page column */
+  .stageTopBarLeft > button:first-child {
+    margin-left: -10px;
+  }
+
+  .composerDock {
+    position: relative;
+    padding: 6px 12px var(--dock-pad-bottom);
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-canvas) 0%, transparent) 0%,
+      var(--bg-canvas) 28%
+    );
+  }
+}

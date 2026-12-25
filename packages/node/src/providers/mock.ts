@@ -1,4 +1,8 @@
-import { createPrefixedId } from "@vael/shared";
+import {
+  createPrefixedId,
+  type NodeCompleteTextRequest,
+  type NodeCompleteTextResult,
+} from "@vael/shared";
 import { formatAttachedFilesPromptBlock } from "../attachments.js";
 import type {
   AgentRunExecutionContext,
@@ -7,6 +11,16 @@ import type {
 } from "./types.js";
 
 export type MockRunHandler = (ctx: AgentRunExecutionContext) => Promise<void>;
+export type MockCompleteTextHandler = (
+  input: NodeCompleteTextRequest,
+) => Promise<string | NodeCompleteTextResult>;
+
+export interface MockCompleteTextTrace {
+  agentId: string;
+  model: string;
+  prompt: string;
+  providerOptions: Record<string, string>;
+}
 
 export interface MockSessionTrace {
   providerSessionId: string;
@@ -29,11 +43,35 @@ export interface MockSessionTrace {
 export class MockProviderAdapter implements AgentRuntimeAdapter {
   readonly id = "mock";
   readonly traces: MockSessionTrace[] = [];
+  readonly completeTextTraces: MockCompleteTextTrace[] = [];
   private handler: MockRunHandler | null = null;
+  private completeTextHandler: MockCompleteTextHandler | null = null;
   private readonly cancelled = new Set<string>();
 
   setHandler(handler: MockRunHandler | null): void {
     this.handler = handler;
+  }
+
+  setCompleteTextHandler(handler: MockCompleteTextHandler | null): void {
+    this.completeTextHandler = handler;
+  }
+
+  async completeText(input: NodeCompleteTextRequest): Promise<NodeCompleteTextResult> {
+    const model = input.model?.trim() || "default";
+    this.completeTextTraces.push({
+      agentId: input.agentId,
+      model,
+      prompt: input.prompt,
+      providerOptions: { ...(input.providerOptions ?? {}) },
+    });
+    if (!this.completeTextHandler) {
+      return { text: "", agentId: input.agentId, model };
+    }
+    const raw = await this.completeTextHandler(input);
+    if (typeof raw === "string") {
+      return { text: raw, agentId: input.agentId, model };
+    }
+    return raw;
   }
 
   canHandle(agentId: string): boolean {

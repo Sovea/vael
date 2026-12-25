@@ -781,9 +781,11 @@ export class VaelServer {
           ? parsedLimit
           : undefined;
       const includeRunIndex = c.req.query("includeRunIndex") === "true" || runLimit !== undefined;
+      const targetRunId = (c.req.query("targetRunId") ?? "").trim() || undefined;
       const task = this.controlPlane.getTask(c.req.param("id"), {
         runLimit,
         includeRunIndex,
+        targetRunId,
       });
       return c.json({ task });
     });
@@ -792,6 +794,11 @@ export class VaelServer {
       const body = UpdateTaskInputSchema.parse(await c.req.json());
       const task = this.controlPlane.updateTask(c.req.param("id"), body);
       return c.json({ task });
+    });
+
+    app.post("/api/tasks/:id/regenerate-title", async (c) => {
+      const result = await this.controlPlane.regenerateTaskTitle(c.req.param("id"));
+      return c.json(result);
     });
 
     app.get("/api/tasks/:id/diff", async (c) => {

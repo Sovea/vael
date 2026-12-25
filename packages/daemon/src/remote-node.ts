@@ -14,6 +14,8 @@ import {
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeCloneRepoRequest,
+  type NodeCompleteTextRequest,
+  type NodeCompleteTextResult,
   type NodeCreateRepoRequest,
   type NodeDescriptor,
   type NodeDrainRequest,
@@ -367,6 +369,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
         this.agentProgressListeners.delete(agentId);
       }
     }
+  }
+
+  async completeText(
+    input: NodeCompleteTextRequest,
+    _options?: { signal?: AbortSignal },
+  ): Promise<NodeCompleteTextResult> {
+    const rpcTimeoutMs = Math.max(15_000, (input.timeoutMs ?? 25_000) + 10_000);
+    return await this.call<NodeCompleteTextResult>("node.completeText", input, rpcTimeoutMs);
   }
 
   async startAgentAuth(

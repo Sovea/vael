@@ -504,6 +504,7 @@ const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
 
 const inFlightRunEventLoads = new Set<string>();
+const inFlightTaskHydrations = new Map<string, Promise<void>>();
 
 const RUN_SETTLED_EVENT_TYPES = new Set([
   "run.completed",
@@ -618,6 +619,7 @@ interface VaelStoreState {
   /** Transcripts of live runs (snapshot + stream), keyed by run id. */
   liveTranscripts: Record<string, RunTranscript>;
   loadedTaskDetails: TaskDetailCache;
+  taskDetailErrors: Record<string, string>;
   loadingOlderRuns: Record<string, boolean>;
   targetRunId: string | null;
   targetRunNonce: number;
@@ -674,7 +676,15 @@ interface VaelStoreState {
   verifyAndSaveHubToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
   clearSavedHubToken: () => void;
   signOutHub: () => void;
-  loadTaskDetail: (taskId: string, options?: { force?: boolean }) => Promise<void>;
+  hydrateTask: (
+    taskId: string,
+    options?: { force?: boolean; targetRunId?: string | null },
+  ) => Promise<void>;
+  prefetchTask: (taskId: string) => void;
+  loadTaskDetail: (
+    taskId: string,
+    options?: { force?: boolean; targetRunId?: string | null },
+  ) => Promise<void>;
   loadOlderRuns: (taskId: string, options?: { upToRunId?: string }) => Promise<number>;
   loadTaskEvents: (taskId: string) => Promise<void>;
   loadRunEvents: (taskId: string, runId: string, options?: { force?: boolean }) => Promise<void>;
@@ -818,6 +828,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     defaultBaseStrategy: "remote_default",
     fetchRemoteOnMount: true,
     counselEnabled: false,
+    utilityModel: {
+      mode: "auto",
+      nodeId: null,
+      agentId: null,
+      model: null,
+    },
   },
   systemUpdate: null,
   serverVersion: null,
@@ -841,6 +857,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   loadedRunEvents: {},
   liveTranscripts: {},
   loadedTaskDetails: {},
+  taskDetailErrors: {},
   loadingOlderRuns: {},
   targetRunId: initialRoute.runId ?? null,
   targetRunNonce: initialRoute.runId ? 1 : 0,
@@ -1111,8 +1128,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       targetRunNonce: runId ? s.targetRunNonce + 1 : s.targetRunNonce,
     }));
     if (taskId) {
-      void get().loadTaskDetail(taskId);
-      void get().loadTaskEvents(taskId);
+      void get().hydrateTask(taskId, { targetRunId: runId });
     }
   },
 
@@ -1141,8 +1157,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       targetRunNonce: parsed.runId ? s.targetRunNonce + 1 : s.targetRunNonce,
     }));
     if (parsed.nav === "tasks" && parsed.selectedTaskId) {
-      void get().loadTaskDetail(parsed.selectedTaskId);
-      void get().loadTaskEvents(parsed.selectedTaskId);
+      void get().hydrateTask(parsed.selectedTaskId, { targetRunId: parsed.runId ?? null });
     }
   },
 
@@ -1304,21 +1319,43 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }
 
       const requestedTaskId = get().selectedTaskId;
+      const requestedTargetRunId = get().targetRunId ?? undefined;
       const requestedDraft = get().draftMode;
       const requestedNav = get().nav;
       const requestedSettingsTab = get().settingsTab;
 
-      // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump)
-      const [tasksRes, agentsRes, nodesRes, preloadedDetailRes] = await Promise.all([
+      // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump),
+      // including fast SQLite layout metadata so header/counsel/profile labels never shift after paint.
+      const [
+        tasksRes,
+        agentsRes,
+        nodesRes,
+        settingsRes,
+        reposRes,
+        edgesRes,
+        profilesRes,
+        preloadedDetailRes,
+        preloadedEventsRes,
+      ] = await Promise.all([
         vaelApi.listTasks({ summary: true }),
         vaelApi.listAgents(false),
         vaelApi.listNodes(),
+        vaelApi.getSettings().catch(() => null),
+        vaelApi.listRepos().catch(() => null),
+        vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
+        vaelApi.listProfiles(false).catch(() => null),
         requestedTaskId
           ? vaelApi
               .getTask(requestedTaskId, {
                 runLimit: INITIAL_RUN_PAGE_SIZE,
                 includeRunIndex: true,
+                ...(requestedTargetRunId ? { targetRunId: requestedTargetRunId } : {}),
               })
+              .catch(() => null)
+          : Promise.resolve(null),
+        requestedTaskId
+          ? vaelApi
+              .listEvents(0, requestedTaskId, TASK_TAIL_EVENTS_LIMIT, { tail: true })
               .catch(() => null)
           : Promise.resolve(null),
       ]);
@@ -1341,7 +1378,44 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           : (priorityTask?.id ?? null);
       const nextDraftMode = requestedNav === "tasks" && nextSelected === null;
 
-      const preloadedTask = preloadedDetailRes?.task ?? null;
+      let preloadedTask =
+        preloadedDetailRes?.task && preloadedDetailRes.task.id === nextSelected
+          ? preloadedDetailRes.task
+          : null;
+      let preloadedEvents =
+        preloadedEventsRes && requestedTaskId === nextSelected ? preloadedEventsRes.events : null;
+
+      // Ensure the initial active conversation lands with full detail and tail events atomically
+      // before bootstrapped flips true, eliminating summary-to-detail flashes on first render.
+      if (nextSelected && requestedNav !== "settings" && (!preloadedTask || !preloadedEvents)) {
+        const fallbackTargetRunId =
+          requestedStillExists && nextSelected === requestedTaskId
+            ? requestedTargetRunId
+            : undefined;
+        const [fallbackDetailRes, fallbackEventsRes] = await Promise.all([
+          preloadedTask
+            ? Promise.resolve(null)
+            : vaelApi
+                .getTask(nextSelected, {
+                  runLimit: INITIAL_RUN_PAGE_SIZE,
+                  includeRunIndex: true,
+                  ...(fallbackTargetRunId ? { targetRunId: fallbackTargetRunId } : {}),
+                })
+                .catch(() => null),
+          preloadedEvents
+            ? Promise.resolve(null)
+            : vaelApi
+                .listEvents(0, nextSelected, TASK_TAIL_EVENTS_LIMIT, { tail: true })
+                .catch(() => null),
+        ]);
+        if (!preloadedTask && fallbackDetailRes?.task) {
+          preloadedTask = fallbackDetailRes.task;
+        }
+        if (!preloadedEvents && fallbackEventsRes) {
+          preloadedEvents = fallbackEventsRes.events;
+        }
+      }
+
       const loadedTaskDetails: TaskDetailCache = {};
       const mergedTasks = summaryTasks.map((t) => {
         if (preloadedTask && t.id === preloadedTask.id) {
@@ -1374,16 +1448,34 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         ? { [defaultOnlineNodeId]: agentsRes.agents }
         : {};
 
+      const prevState = get();
+      const mergedInitialEvents = preloadedEvents
+        ? mergeEventsBySeq(prevState.events, preloadedEvents)
+        : prevState.events;
+      const maxPreloadedSeq = preloadedEvents?.[preloadedEvents.length - 1]?.seq ?? 0;
+      const loadedTaskEvents: Record<string, boolean> =
+        nextSelected && preloadedEvents
+          ? { ...prevState.loadedTaskEvents, [nextSelected]: true }
+          : prevState.loadedTaskEvents;
+
       set({
         tasks: mergedTasks,
         hasBotConnections: !!tasksRes.hasBotConnections,
         agents: agentsRes.agents,
         agentsByNode: initialAgentsByNode,
         nodes: nodesRes.nodes,
+        settings: settingsRes?.settings ?? prevState.settings,
+        repos: reposRes?.repos ?? prevState.repos,
+        repoEdges: edgesRes.edges,
+        profiles: profilesRes?.profiles ?? prevState.profiles,
         selectedTaskId: nextSelected,
         draftMode: nextDraftMode,
         targetRunId: requestedRunId,
         loadedTaskDetails,
+        loadedTaskEvents,
+        taskDetailErrors: {},
+        events: mergedInitialEvents,
+        lastSeq: Math.max(prevState.lastSeq, maxPreloadedSeq),
         bootstrapped: true,
         errorBanner: null,
       });
@@ -1396,63 +1488,63 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       }
 
-      // Load active task detail if not already preloaded in critical batch, plus active task events
+      // Hydrate live runs missing persisted transcripts, plus fallback hydration if preload failed
       if (nextSelected) {
-        if (!loadedTaskDetails[nextSelected]) {
-          void get().loadTaskDetail(nextSelected, { force: true });
+        const activeTask = mergedTasks.find((t) => t.id === nextSelected);
+        if (activeTask && loadedTaskDetails[nextSelected]) {
+          for (const run of activeTask.runs) {
+            if (!run.transcript) {
+              get().loadRunDetail(nextSelected, run);
+            }
+          }
         }
-        void get().loadTaskEvents(nextSelected);
+        if (!loadedTaskDetails[nextSelected] || !loadedTaskEvents[nextSelected]) {
+          void get().hydrateTask(nextSelected, {
+            force: !loadedTaskDetails[nextSelected],
+            targetRunId: requestedRunId,
+          });
+        }
       }
 
       if (get().connection !== "connected") void get().refreshPendingPermissions();
       // Secondary workspace metadata hydrates silently in the background without blocking first paint
       void Promise.all([
-        vaelApi.getSettings().catch(() => null),
-        vaelApi.listRepos().catch(() => null),
-        vaelApi.listRepoEdges().catch(() => ({ edges: [] })),
         vaelApi.listSkills().catch(() => ({ skills: [] })),
-        vaelApi.listProfiles(false).catch(() => null),
         vaelApi.getAgentSetupProgress().catch(() => ({ progress: [] })),
         vaelApi.getSystemUpdate().catch(() => null),
-      ]).then(
-        ([settingsRes, reposRes, edgesRes, skillsRes, profilesRes, progressRes, updateRes]) => {
-          set((s) => {
-            const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
-            const fallbackNodeId = resolveDefaultOnlineNodeId(s.nodes);
-            for (const prog of progressRes.progress) {
-              const resolvedNode = prog.nodeId ?? fallbackNodeId;
-              const key = agentProgressKey(resolvedNode, prog.agentId);
-              hydratedProgress[key] = {
-                ...prog,
-                ...(resolvedNode ? { nodeId: resolvedNode } : {}),
-              };
-            }
-            const nextUpdate = updateRes?.update ?? s.systemUpdate;
-            const nextBuildHash = nextUpdate?.webBuildHash ?? null;
-            const initialHash = s.initialWebBuildHash ?? nextBuildHash;
-            const stale =
-              Boolean(
-                s.initialWebBuildHash &&
-                  nextBuildHash &&
-                  s.initialWebBuildHash !== "dev" &&
-                  nextBuildHash !== "dev" &&
-                  s.initialWebBuildHash !== nextBuildHash,
-              ) || s.staleWebUi;
-            return {
-              settings: settingsRes?.settings ?? s.settings,
-              systemUpdate: nextUpdate,
-              serverVersion: nextUpdate?.currentVersion ?? s.serverVersion,
-              initialWebBuildHash: initialHash,
-              staleWebUi: stale,
-              repos: reposRes?.repos ?? s.repos,
-              repoEdges: edgesRes.edges,
-              globalSkills: skillsRes.skills,
-              profiles: profilesRes?.profiles ?? s.profiles,
-              agentProgress: hydratedProgress,
+      ]).then(([skillsRes, progressRes, updateRes]) => {
+        set((s) => {
+          const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
+          const fallbackNodeId = resolveDefaultOnlineNodeId(s.nodes);
+          for (const prog of progressRes.progress) {
+            const resolvedNode = prog.nodeId ?? fallbackNodeId;
+            const key = agentProgressKey(resolvedNode, prog.agentId);
+            hydratedProgress[key] = {
+              ...prog,
+              ...(resolvedNode ? { nodeId: resolvedNode } : {}),
             };
-          });
-        },
-      );
+          }
+          const nextUpdate = updateRes?.update ?? s.systemUpdate;
+          const nextBuildHash = nextUpdate?.webBuildHash ?? null;
+          const initialHash = s.initialWebBuildHash ?? nextBuildHash;
+          const stale =
+            Boolean(
+              s.initialWebBuildHash &&
+                nextBuildHash &&
+                s.initialWebBuildHash !== "dev" &&
+                nextBuildHash !== "dev" &&
+                s.initialWebBuildHash !== nextBuildHash,
+            ) || s.staleWebUi;
+          return {
+            systemUpdate: nextUpdate,
+            serverVersion: nextUpdate?.currentVersion ?? s.serverVersion,
+            initialWebBuildHash: initialHash,
+            staleWebUi: stale,
+            globalSkills: skillsRes.skills,
+            agentProgress: hydratedProgress,
+          };
+        });
+      });
     } catch (err) {
       if (isUnauthorizedError(err)) {
         set({
@@ -1471,50 +1563,114 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     }
   },
 
-  async loadTaskDetail(taskId, options) {
-    if (!options?.force && get().loadedTaskDetails[taskId] === true) return;
-    try {
-      const existing = get().tasks.find((t) => t.id === taskId);
+  async hydrateTask(taskId, options) {
+    const targetRunId = options?.targetRunId?.trim() || undefined;
+    const state = get();
+    const existing = state.tasks.find((t) => t.id === taskId);
+    const hasTargetRun = !targetRunId || Boolean(existing?.runs.some((r) => r.id === targetRunId));
+    const needDetail = Boolean(
+      options?.force || state.loadedTaskDetails[taskId] !== true || !hasTargetRun,
+    );
+    const needEvents = Boolean(!state.loadedTaskEvents[taskId]);
+    if (!needDetail && !needEvents) return;
+
+    const inflightKey = `${taskId}::${targetRunId ?? ""}`;
+    const existingInflight = !options?.force ? inFlightTaskHydrations.get(inflightKey) : undefined;
+    if (existingInflight) return existingInflight;
+
+    if (options?.force && state.taskDetailErrors[taskId]) {
+      set((s) => {
+        if (!(taskId in s.taskDetailErrors)) return s;
+        const nextErrors = { ...s.taskDetailErrors };
+        delete nextErrors[taskId];
+        return { taskDetailErrors: nextErrors };
+      });
+    }
+
+    const job = (async () => {
+      const latestState = get();
+      const currentTask = latestState.tasks.find((t) => t.id === taskId);
       const runLimit = Math.max(
         INITIAL_RUN_PAGE_SIZE,
-        get().loadedTaskDetails[taskId] ? (existing?.runs.length ?? 0) : INITIAL_RUN_PAGE_SIZE,
+        latestState.loadedTaskDetails[taskId]
+          ? (currentTask?.runs.length ?? 0)
+          : INITIAL_RUN_PAGE_SIZE,
       );
-      const { task: detailed } = await vaelApi.getTask(taskId, {
-        runLimit,
-        includeRunIndex: true,
-      });
+
+      const [detailRes, eventsRes] = await Promise.all([
+        needDetail
+          ? vaelApi
+              .getTask(taskId, {
+                runLimit,
+                includeRunIndex: true,
+                ...(targetRunId ? { targetRunId } : {}),
+              })
+              .then((res) => ({ ok: true as const, task: res.task }))
+              .catch((err: unknown) => ({
+                ok: false as const,
+                error: err instanceof Error ? err.message : String(err),
+              }))
+          : Promise.resolve(null),
+        needEvents
+          ? vaelApi.listEvents(0, taskId, TASK_TAIL_EVENTS_LIMIT, { tail: true }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      // Commit detail and tail events in a single atomic state update so the timeline
+      // never flashes summary-only runs or intermediate event-less renders.
       set((s) => {
-        const idx = s.tasks.findIndex((t) => t.id === taskId);
-        const prev = idx >= 0 ? s.tasks[idx] : undefined;
-        const activeIds = detailed.runIndex ? new Set(detailed.runIndex.map((r) => r.id)) : null;
-        const retainedPrevRuns =
-          prev && s.loadedTaskDetails[taskId]
-            ? activeIds
-              ? prev.runs.filter((r) => activeIds.has(r.id))
-              : prev.runs
-            : null;
-        const mergedRuns = preserveOptimisticRuns(
-          prev?.runs,
-          retainedPrevRuns
-            ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
-            : detailed.runs,
-        );
-        const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
-        const nextTask: TaskDetail = {
-          ...detailed,
-          runs: mergedRuns,
-          totalRuns,
-          hasMoreRuns: totalRuns > mergedRuns.length,
-        };
-        const nextTasks =
-          idx >= 0 ? s.tasks.map((t) => (t.id === taskId ? nextTask : t)) : [nextTask, ...s.tasks];
-        return {
-          tasks: nextTasks,
-          loadedTaskDetails: { ...s.loadedTaskDetails, [taskId]: true },
-        };
+        const patch: Partial<VaelStoreState> = {};
+
+        if (detailRes?.ok) {
+          const detailed = detailRes.task;
+          const idx = s.tasks.findIndex((t) => t.id === taskId);
+          const prev = idx >= 0 ? s.tasks[idx] : undefined;
+          const activeIds = detailed.runIndex ? new Set(detailed.runIndex.map((r) => r.id)) : null;
+          const retainedPrevRuns =
+            prev && s.loadedTaskDetails[taskId]
+              ? activeIds
+                ? prev.runs.filter((r) => activeIds.has(r.id))
+                : prev.runs
+              : null;
+          const mergedRuns = preserveOptimisticRuns(
+            prev?.runs,
+            retainedPrevRuns
+              ? mergeTaskRunsAscending(retainedPrevRuns, detailed.runs)
+              : detailed.runs,
+          );
+          const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
+          const nextTask: TaskDetail = {
+            ...detailed,
+            runs: mergedRuns,
+            totalRuns,
+            hasMoreRuns: totalRuns > mergedRuns.length,
+          };
+          patch.tasks =
+            idx >= 0
+              ? s.tasks.map((t) => (t.id === taskId ? nextTask : t))
+              : [nextTask, ...s.tasks];
+          patch.loadedTaskDetails = { ...s.loadedTaskDetails, [taskId]: true };
+          if (taskId in s.taskDetailErrors) {
+            const nextErrors = { ...s.taskDetailErrors };
+            delete nextErrors[taskId];
+            patch.taskDetailErrors = nextErrors;
+          }
+        } else if (detailRes && !detailRes.ok && !s.loadedTaskDetails[taskId]) {
+          patch.taskDetailErrors = { ...s.taskDetailErrors, [taskId]: detailRes.error };
+        }
+
+        if (eventsRes) {
+          const maxTaskSeq = eventsRes.events[eventsRes.events.length - 1]?.seq ?? 0;
+          patch.events = mergeEventsBySeq(s.events, eventsRes.events);
+          patch.lastSeq = Math.max(s.lastSeq, maxTaskSeq);
+          patch.loadedTaskEvents = { ...s.loadedTaskEvents, [taskId]: true };
+        }
+
+        return Object.keys(patch).length > 0 ? patch : s;
       });
+
       const updatedTask = get().tasks.find((t) => t.id === taskId);
-      if (updatedTask) {
+      if (updatedTask && get().loadedTaskDetails[taskId]) {
         pruneLiveTranscripts([updatedTask], get().liveTranscripts);
         for (const run of updatedTask.runs) {
           if (!run.transcript) {
@@ -1522,9 +1678,29 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
         }
       }
-    } catch {
-      // Non-fatal: keep summary task state if detail fetch fails transiently
+    })();
+
+    inFlightTaskHydrations.set(inflightKey, job);
+    try {
+      await job;
+    } finally {
+      if (inFlightTaskHydrations.get(inflightKey) === job) {
+        inFlightTaskHydrations.delete(inflightKey);
+      }
     }
+  },
+
+  prefetchTask(taskId) {
+    if (!taskId) return;
+    const state = get();
+    if (state.loadedTaskDetails[taskId] === true && state.loadedTaskEvents[taskId] === true) {
+      return;
+    }
+    void state.hydrateTask(taskId);
+  },
+
+  async loadTaskDetail(taskId, options) {
+    await get().hydrateTask(taskId, options);
   },
 
   async loadOlderRuns(taskId, options) {
@@ -1604,9 +1780,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const idx = s.tasks.findIndex((t) => t.id === task.id);
       const nextTasks =
         idx >= 0 ? s.tasks.map((t) => (t.id === task.id ? task : t)) : [task, ...s.tasks];
+      const nextErrors =
+        task.id in s.taskDetailErrors
+          ? (() => {
+              const copy = { ...s.taskDetailErrors };
+              delete copy[task.id];
+              return copy;
+            })()
+          : s.taskDetailErrors;
       return {
         tasks: nextTasks,
         loadedTaskDetails: { ...s.loadedTaskDetails, [task.id]: true },
+        taskDetailErrors: nextErrors,
       };
     });
     for (const run of task.runs) {
@@ -1659,7 +1844,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async loadTaskEvents(taskId) {
     const task = get().tasks.find((t) => t.id === taskId);
-    if (task) {
+    // Only request per-run fallback events when full detail is hydrated; summary stubs intentionally omit transcripts.
+    if (task && get().loadedTaskDetails[taskId]) {
       for (const run of task.runs) {
         if (!run.transcript) {
           get().loadRunDetail(taskId, run);
@@ -1842,8 +2028,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           ) {
             return prev;
           }
-          // Mark stale so selecting this task later fetches fresh full detail
-          delete nextLoadedDetails[summaryTask.id];
+          // Keep cached full detail visible (SWR) while marking it stale so re-selecting
+          // refreshes in the background without ever downgrading back to a 1-run summary.
+          nextLoadedDetails[summaryTask.id] = "stale";
+          return mergeTaskSnapshot([prev], summaryTask, true)[0] ?? prev;
         }
         return summaryTask;
       });
@@ -2550,6 +2738,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   const nextTasks = s.tasks.filter((t) => t.id !== deletedId);
                   const nextLoaded = { ...s.loadedTaskDetails };
                   delete nextLoaded[deletedId];
+                  const nextLoadedEvents = { ...s.loadedTaskEvents };
+                  delete nextLoadedEvents[deletedId];
+                  const nextDetailErrors = { ...s.taskDetailErrors };
+                  delete nextDetailErrors[deletedId];
                   const nextTerminals = { ...s.terminalsByTask };
                   delete nextTerminals[deletedId];
                   const nextActiveTerm = { ...s.activeTerminalIdByTask };
@@ -2558,6 +2750,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   return {
                     tasks: nextTasks,
                     loadedTaskDetails: nextLoaded,
+                    loadedTaskEvents: nextLoadedEvents,
+                    taskDetailErrors: nextDetailErrors,
                     terminalsByTask: nextTerminals,
                     activeTerminalIdByTask: nextActiveTerm,
                     ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),

@@ -1455,7 +1455,7 @@
   }
 
   .detailCol {
-    padding: 14px 14px calc(18px + var(--safe-bottom));
+    padding: 14px 14px var(--page-pad-bottom);
   }
 
   .shell[data-mobile-detail="false"] .listCol {

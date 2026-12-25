@@ -10,6 +10,8 @@ export * from "./model-family.js";
 export * from "./pairing.js";
 export * from "./protocol.js";
 export * from "./proxy.js";
+export * from "./task-title.js";
 export * from "./text.js";
 export * from "./transcript.js";
+export * from "./utility-model.js";
 export * from "./version.js";

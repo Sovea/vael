@@ -248,10 +248,19 @@ export interface CachedTaskImageEntry {
   resolvedPath: string;
   mimeType: string;
   sizeBytes: number;
+  width?: number;
+  height?: number;
+}
+
+export interface TaskImageDimensions {
+  width: number;
+  height: number;
 }
 
 const MAX_CACHED_TASK_IMAGES = 80;
+const MAX_CACHED_IMAGE_DIMENSIONS = 320;
 const taskImageCache = new Map<string, CachedTaskImageEntry>();
+const taskImageDimensionsCache = new Map<string, TaskImageDimensions>();
 const taskImageInflight = new Map<string, Promise<CachedTaskImageEntry>>();
 
 function taskImageKey(taskId: string, keyPath: string): string {
@@ -326,6 +335,47 @@ export function getCachedTaskImage(
     if (hit) return hit;
   }
   return null;
+}
+
+export function getCachedTaskImageDimensions(
+  taskId: string,
+  candidates: readonly string[],
+): TaskImageDimensions | null {
+  const cached = getCachedTaskImage(taskId, candidates);
+  if (cached?.width && cached?.height) {
+    return { width: cached.width, height: cached.height };
+  }
+  for (const candidate of candidates) {
+    const hit = taskImageDimensionsCache.get(taskImageKey(taskId, candidate));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function recordTaskImageDimensions(
+  taskId: string,
+  paths: readonly string[],
+  width: number,
+  height: number,
+): void {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+  const dims: TaskImageDimensions = { width: Math.round(width), height: Math.round(height) };
+  for (const path of paths) {
+    if (!path) continue;
+    const fullKey = taskImageKey(taskId, path);
+    const cached = taskImageCache.get(fullKey);
+    if (cached) {
+      cached.width = dims.width;
+      cached.height = dims.height;
+    }
+    taskImageDimensionsCache.delete(fullKey);
+    taskImageDimensionsCache.set(fullKey, dims);
+  }
+  while (taskImageDimensionsCache.size > MAX_CACHED_IMAGE_DIMENSIONS) {
+    const oldestKey = taskImageDimensionsCache.keys().next().value;
+    if (!oldestKey) break;
+    taskImageDimensionsCache.delete(oldestKey);
+  }
 }
 
 export function invalidateTaskImageCache(taskId?: string, filePath?: string): void {
@@ -783,10 +833,14 @@ export const vaelApi = {
       "GET",
       `/api/tasks${options?.summary ? "?summary=true" : ""}`,
     ),
-  getTask: (taskId: string, options?: { runLimit?: number; includeRunIndex?: boolean }) => {
+  getTask: (
+    taskId: string,
+    options?: { runLimit?: number; includeRunIndex?: boolean; targetRunId?: string },
+  ) => {
     const params = new URLSearchParams();
     if (options?.runLimit !== undefined) params.set("runLimit", String(options.runLimit));
     if (options?.includeRunIndex) params.set("includeRunIndex", "true");
+    if (options?.targetRunId) params.set("targetRunId", options.targetRunId);
     const qs = params.toString();
     return apiFetch<{ task: TaskDetail }>(
       "GET",
@@ -879,6 +933,11 @@ export const vaelApi = {
     taskId: string,
     input: { title?: string; defaultAgentId?: string; defaultModel?: string },
   ) => apiFetch<{ task: TaskDetail }>("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, input),
+  regenerateTaskTitle: (taskId: string) =>
+    apiFetch<{ task: TaskDetail; updated: boolean }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/regenerate-title`,
+    ),
   mountRepo: (
     taskId: string,
     input: {

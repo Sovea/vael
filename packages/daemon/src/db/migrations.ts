@@ -832,6 +832,15 @@ CREATE INDEX IF NOT EXISTS idx_task_queued_messages_task_pos
   ON task_queued_messages(task_id, position);
 `,
   },
+  {
+    version: 39,
+    name: "task_title_lifecycle",
+    sql: `
+ALTER TABLE tasks ADD COLUMN title_source TEXT NOT NULL DEFAULT 'heuristic';
+ALTER TABLE tasks ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN title_context_hash TEXT;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;
@@ -881,16 +890,21 @@ export function runMigrations(
     .prepare<[], { version: number; name: string }>("SELECT version, name FROM _vael_migrations")
     .all();
   const applied = new Map(history.map(({ version, name }) => [version, name]));
-  // Main and the bot preview shipped different migration 034s. Keep the original
-  // record and install the missing feature as 038. Integrations must still run
-  // before 035, which references integration_clients.
+  // Main and the bot preview shipped different migrations at 034 and 035.
+  // Keep the recorded steps and use 038/039 for the missing features in each
+  // history. Run integrations before connections, then backfill bot origins.
   const queueAt34 = applied.get(34) === "034_task_queue_and_steer";
+  const titlesAt35 = applied.get(35) === "task_title_lifecycle";
   const pending = MIGRATIONS.flatMap((migration) => {
     if (queueAt34 && migration.version === 38) return [];
-    const step =
-      queueAt34 && migration.version === 34
-        ? { ...migration, version: 38, name: "038_integration_clients" }
-        : migration;
+    if (titlesAt35 && migration.version === 39) return [];
+    let step = migration;
+    if (queueAt34 && migration.version === 34) {
+      step = { ...migration, version: 38, name: "038_integration_clients" };
+    }
+    if (titlesAt35 && migration.version === 35) {
+      step = { ...migration, version: 39, name: "039_bot_connections" };
+    }
     return applied.has(step.version) ? [] : [step];
   });
   if (pending.length === 0) {

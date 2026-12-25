@@ -1,4 +1,3 @@
-import { Popover } from "@base-ui/react/popover";
 import {
   type AgentCatalogEntry,
   type AgentProfile,
@@ -59,7 +58,12 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
-import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
+import {
+  focusIfFinePointer,
+  type SubmitTriggerSource,
+  shouldDismissKeyboardOnSubmit,
+  skipTouchInitialFocus,
+} from "../lib/input-device.js";
 import {
   classifyRepoForMachine,
   formatDraftRepoTriggerLabel,
@@ -75,12 +79,14 @@ import {
 } from "../lib/machines.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
+import { useViewport } from "../lib/viewport.js";
 import { isOptimisticRunId } from "../store/event-snapshots.js";
 import { useVaelStore } from "../store/vael-store.js";
 import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { type ComposerAttachmentItem, ComposerAttachmentStrip } from "./AttachmentGallery.js";
@@ -172,6 +178,7 @@ interface TriggerCandidate {
 
 export function ChatComposer({
   mode,
+  docked = false,
   draftKey = null,
   optimisticClear = true,
   initialAgentId,
@@ -209,6 +216,7 @@ export function ChatComposer({
   onCancelRun,
 }: {
   mode: "draft" | "reply";
+  docked?: boolean;
   draftKey?: string | null;
   optimisticClear?: boolean;
   initialAgentId?: string | null;
@@ -249,6 +257,7 @@ export function ChatComposer({
   onResumeQueue?: () => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
 }) {
+  const { isCompact } = useViewport();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const globalAgents = useVaelStore((s) => s.agents);
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
@@ -1578,7 +1587,10 @@ export function ChatComposer({
     }
   }
 
-  async function submitMessage(intent: "default" | "queue" | "steer" = "default") {
+  async function submitMessage(
+    intent: "default" | "queue" | "steer" = "default",
+    source: SubmitTriggerSource = "pointer",
+  ) {
     const trimmed = prompt.trim();
     const hasUploading = attachments.some((a) => a.status === "uploading");
     const hasFailed = attachments.some((a) => a.status === "error");
@@ -1658,6 +1670,8 @@ export function ChatComposer({
       }),
     };
 
+    const dismissKeyboard = shouldDismissKeyboardOnSubmit(source);
+    const clearOptions = { preserveFocus: !dismissKeyboard };
     setTriggerState(null);
 
     if (optimisticClear && draftKey) {
@@ -1665,7 +1679,7 @@ export function ChatComposer({
       const snapshot = beginOptimisticComposerSubmit(targetDraftKey, {
         clearRepos: mode === "draft",
       });
-      editorRef.current?.clear();
+      editorRef.current?.clear(clearOptions);
       if (mode === "draft") {
         setOpenBranchPickerSlug(null);
       }
@@ -1691,7 +1705,7 @@ export function ChatComposer({
       const snapshotRepoBases = selectedRepoBases;
       setLocalSubmitting(true);
       setLocalError(null);
-      editorRef.current?.clear();
+      editorRef.current?.clear(clearOptions);
       setLocalPrompt("");
       setLocalAttachments([]);
       if (mode === "draft") {
@@ -1728,12 +1742,15 @@ export function ChatComposer({
       return;
     }
 
+    if (dismissKeyboard) {
+      editorRef.current?.blur();
+    }
     setSubmitting(true);
     setError(null);
     try {
       const outcome = await targetSubmitHandler(payload);
       if (outcome !== false && mountedRef.current) {
-        editorRef.current?.clear();
+        editorRef.current?.clear(clearOptions);
         setPrompt("");
         revokeComposerAttachmentResources(attachments);
         setAttachments([]);
@@ -1793,7 +1810,7 @@ export function ChatComposer({
   }, []);
 
   const handleEditorSubmit = useCallback((intent?: "default" | "steer") => {
-    void latestNavHandlersRef.current.submitMessage(intent ?? "default");
+    void latestNavHandlersRef.current.submitMessage(intent ?? "default", "keyboard");
   }, []);
 
   const handleEditorBlur = useCallback(() => {
@@ -1905,7 +1922,10 @@ export function ChatComposer({
             : null;
 
   return (
-    <div className={ws.composerAnchor}>
+    <div
+      className={`${ws.composerAnchor} ${styles.composerContainer}`}
+      data-docked={docked ? "true" : undefined}
+    >
       {triggerState && (
         <div
           className={ws.mentionPopup}
@@ -2224,8 +2244,8 @@ export function ChatComposer({
           >
             <div className={styles.dispatchLeft}>
               <span className={styles.dispatchLabel}>Run on</span>
-              <Popover.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
-                <Popover.Trigger
+              <AdaptiveOverlay.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
+                <AdaptiveOverlay.Trigger
                   className={styles.dispatchTrigger}
                   aria-label="Choose target machine"
                 >
@@ -2235,89 +2255,86 @@ export function ChatComposer({
                   />
                   <span className={styles.dispatchMachineName}>{effectiveNode.name}</span>
                   <ChevronDown size={11} className={styles.dispatchChevron} />
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="bottom" align="start" sideOffset={6}>
-                    <Popover.Popup
-                      className={styles.dispatchPopup}
-                      initialFocus={skipTouchInitialFocus}
-                    >
-                      <div className={styles.dispatchList}>
-                        {sortedNodesForPicker.map((node) => {
-                          const isSelected = node.id === effectiveNode.id;
-                          const isDefault = node.id === defaultOnlineNodeId;
-                          const localCount = getNodeLocalRepoCount(node.id, repos);
-                          const cachedNodeAgents = agentsByNode[node.id];
-                          const configuredCount = cachedNodeAgents
-                            ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
-                            : null;
-                          return (
-                            <button
-                              key={node.id}
-                              type="button"
-                              className={styles.dispatchOption}
-                              data-selected={isSelected ? "true" : "false"}
-                              data-offline={node.status === "offline" ? "true" : "false"}
-                              onClick={() => {
-                                handleSelectTargetNode(node.id);
-                                setNodePickerOpen(false);
-                              }}
-                            >
-                              <div className={styles.dispatchOptionTop}>
-                                <span className={styles.dispatchOptionIdentity}>
-                                  <span
-                                    className={styles.machineDot}
-                                    data-state={getMachineBeaconState(node)}
-                                  />
-                                  <span className={styles.dispatchOptionName}>{node.name}</span>
-                                </span>
-                                <span className={styles.dispatchOptionRight}>
-                                  {node.status === "offline" ? (
-                                    <span className={styles.dispatchStatusMuted}>Offline</span>
-                                  ) : node.status === "draining" ? (
-                                    <span className={styles.dispatchStatusWarn}>Draining</span>
-                                  ) : isDefault ? (
-                                    <span className={styles.dispatchStatusMuted}>Default</span>
-                                  ) : null}
-                                  {isSelected && (
-                                    <Check size={13} color="var(--accent-interactive)" />
-                                  )}
-                                </span>
-                              </div>
-                              <div className={styles.dispatchOptionMeta}>
-                                <span>{getMachineTopologyLabel(node)}</span>
-                                <span>
-                                  {localCount === 0
-                                    ? "No local repos"
-                                    : `${localCount} ${localCount === 1 ? "repo" : "repos"}`}
-                                </span>
-                                {configuredCount !== null && (
-                                  <span>
-                                    {configuredCount}{" "}
-                                    {configuredCount === 1 ? "provider" : "providers"}
-                                  </span>
-                                )}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className={styles.dispatchFooter}>
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title="Run on machine"
+                  side="bottom"
+                  align="start"
+                  sideOffset={6}
+                  className={styles.dispatchPopup}
+                  initialFocus={skipTouchInitialFocus}
+                >
+                  <div className={styles.dispatchList}>
+                    {sortedNodesForPicker.map((node) => {
+                      const isSelected = node.id === effectiveNode.id;
+                      const isDefault = node.id === defaultOnlineNodeId;
+                      const localCount = getNodeLocalRepoCount(node.id, repos);
+                      const cachedNodeAgents = agentsByNode[node.id];
+                      const configuredCount = cachedNodeAgents
+                        ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
+                        : null;
+                      return (
                         <button
+                          key={node.id}
                           type="button"
-                          className={styles.dispatchManageBtn}
+                          className={styles.dispatchOption}
+                          data-selected={isSelected ? "true" : "false"}
+                          data-offline={node.status === "offline" ? "true" : "false"}
                           onClick={() => {
+                            handleSelectTargetNode(node.id);
                             setNodePickerOpen(false);
-                            openSettings("nodes");
                           }}
                         >
-                          Manage machines
+                          <div className={styles.dispatchOptionTop}>
+                            <span className={styles.dispatchOptionIdentity}>
+                              <span
+                                className={styles.machineDot}
+                                data-state={getMachineBeaconState(node)}
+                              />
+                              <span className={styles.dispatchOptionName}>{node.name}</span>
+                            </span>
+                            <span className={styles.dispatchOptionRight}>
+                              {node.status === "offline" ? (
+                                <span className={styles.dispatchStatusMuted}>Offline</span>
+                              ) : node.status === "draining" ? (
+                                <span className={styles.dispatchStatusWarn}>Draining</span>
+                              ) : isDefault ? (
+                                <span className={styles.dispatchStatusMuted}>Default</span>
+                              ) : null}
+                              {isSelected && <Check size={13} color="var(--accent-interactive)" />}
+                            </span>
+                          </div>
+                          <div className={styles.dispatchOptionMeta}>
+                            <span>{getMachineTopologyLabel(node)}</span>
+                            <span>
+                              {localCount === 0
+                                ? "No local repos"
+                                : `${localCount} ${localCount === 1 ? "repo" : "repos"}`}
+                            </span>
+                            {configuredCount !== null && (
+                              <span>
+                                {configuredCount} {configuredCount === 1 ? "provider" : "providers"}
+                              </span>
+                            )}
+                          </div>
                         </button>
-                      </div>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+                      );
+                    })}
+                  </div>
+                  <div className={styles.dispatchFooter}>
+                    <button
+                      type="button"
+                      className={styles.dispatchManageBtn}
+                      onClick={() => {
+                        setNodePickerOpen(false);
+                        openSettings("nodes");
+                      }}
+                    >
+                      Manage machines
+                    </button>
+                  </div>
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             </div>
 
             <div className={styles.dispatchReadout}>
@@ -2503,7 +2520,7 @@ export function ChatComposer({
         <ComposerEditor
           ref={editorRef}
           initialText={prompt}
-          minRows={mode === "draft" ? 3 : 2}
+          minRows={mode === "draft" && !isCompact ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
           onChange={setPrompt}
@@ -2515,10 +2532,16 @@ export function ChatComposer({
           onPasteLongText={handlePasteLongText}
           placeholder={
             mode === "draft"
-              ? "Describe what to ship — paste images/files, @ repos, / commands, $ skills"
+              ? isCompact
+                ? "Describe what to ship..."
+                : "Describe what to ship — paste images/files, @ repos, / commands, $ skills"
               : isLiveRemoteRun && supportsQueueAndSteer
-                ? `Queue a follow-up (↵), or press ${steerShortcutLabel} to steer…`
-                : "Follow up or paste images/files — @ repos, / commands, $ skills"
+                ? isCompact
+                  ? "Queue a follow-up..."
+                  : `Queue a follow-up (↵), or press ${steerShortcutLabel} to steer…`
+                : isCompact
+                  ? "Follow up..."
+                  : "Follow up or paste images/files — @ repos, / commands, $ skills"
           }
         />
 
@@ -2634,11 +2657,11 @@ export function ChatComposer({
                           <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
                         </button>
                       )}
-                      <Popover.Root
+                      <AdaptiveOverlay.Root
                         open={openBranchPickerSlug === slug}
                         onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
                       >
-                        <Popover.Trigger
+                        <AdaptiveOverlay.Trigger
                           className={ws.stagedChipBranchBtn}
                           data-custom-base={isCustomBase ? "true" : "false"}
                           title={
@@ -2653,62 +2676,62 @@ export function ChatComposer({
                             {effectiveBaseLabel}
                           </span>
                           <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
-                        </Popover.Trigger>
-                        <Popover.Portal>
-                          <Popover.Positioner side="top" align="start" sideOffset={8}>
-                            <Popover.Popup
-                              className={ws.repoPickerPopup}
-                              style={{ width: "auto", maxHeight: "none" }}
-                              initialFocus={skipTouchInitialFocus}
-                            >
-                              <BranchPickerPanel
-                                repoRef={repo?.id ?? slug}
-                                repoLabel={slug}
-                                selectedRef={override?.baseRef}
-                                nodeId={effectiveNodeId || undefined}
-                                fetchRemote={effectiveFetch}
-                                onFetchRemoteChange={(next) =>
-                                  setSelectedRepoBases((prev) => ({
-                                    ...prev,
-                                    [slug]: {
-                                      ...prev[slug],
-                                      mountMode: "worktree",
-                                      fetchRemote: next,
-                                    },
-                                  }))
+                        </AdaptiveOverlay.Trigger>
+                        <AdaptiveOverlay.Content
+                          title={`Base branch · ${slug}`}
+                          side="top"
+                          align="start"
+                          sideOffset={8}
+                          className={ws.repoPickerPopup}
+                          style={{ width: "auto", maxHeight: "none" }}
+                          initialFocus={skipTouchInitialFocus}
+                        >
+                          <BranchPickerPanel
+                            repoRef={repo?.id ?? slug}
+                            repoLabel={slug}
+                            selectedRef={override?.baseRef}
+                            nodeId={effectiveNodeId || undefined}
+                            fetchRemote={effectiveFetch}
+                            onFetchRemoteChange={(next) =>
+                              setSelectedRepoBases((prev) => ({
+                                ...prev,
+                                [slug]: {
+                                  ...prev[slug],
+                                  mountMode: "worktree",
+                                  fetchRemote: next,
+                                },
+                              }))
+                            }
+                            onResetToDefault={() => {
+                              setSelectedRepoBases((prev) => {
+                                const current = prev[slug];
+                                if (!current?.mountMode) {
+                                  const next = { ...prev };
+                                  delete next[slug];
+                                  return next;
                                 }
-                                onResetToDefault={() => {
-                                  setSelectedRepoBases((prev) => {
-                                    const current = prev[slug];
-                                    if (!current?.mountMode) {
-                                      const next = { ...prev };
-                                      delete next[slug];
-                                      return next;
-                                    }
-                                    return {
-                                      ...prev,
-                                      [slug]: { mountMode: current.mountMode },
-                                    };
-                                  });
-                                  setOpenBranchPickerSlug(null);
-                                }}
-                                onSelect={(ref, opts) => {
-                                  setSelectedRepoBases((prev) => ({
-                                    ...prev,
-                                    [slug]: {
-                                      mountMode: "worktree",
-                                      baseRef: ref,
-                                      fetchRemote: opts.fetchRemote,
-                                    },
-                                  }));
-                                  setOpenBranchPickerSlug(null);
-                                }}
-                                onClose={() => setOpenBranchPickerSlug(null)}
-                              />
-                            </Popover.Popup>
-                          </Popover.Positioner>
-                        </Popover.Portal>
-                      </Popover.Root>
+                                return {
+                                  ...prev,
+                                  [slug]: { mountMode: current.mountMode },
+                                };
+                              });
+                              setOpenBranchPickerSlug(null);
+                            }}
+                            onSelect={(ref, opts) => {
+                              setSelectedRepoBases((prev) => ({
+                                ...prev,
+                                [slug]: {
+                                  mountMode: "worktree",
+                                  baseRef: ref,
+                                  fetchRemote: opts.fetchRemote,
+                                },
+                              }));
+                              setOpenBranchPickerSlug(null);
+                            }}
+                            onClose={() => setOpenBranchPickerSlug(null)}
+                          />
+                        </AdaptiveOverlay.Content>
+                      </AdaptiveOverlay.Root>
                     </>
                   )}
 
@@ -2756,9 +2779,9 @@ export function ChatComposer({
 
         <div className={styles.composerFooter}>
           <div className={styles.composerControls}>
-            {/* Unified Capsule Trigger + Multi-Column Picker Popover */}
-            <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
-              <Popover.Trigger
+            {/* Unified Capsule Trigger + Adaptive Model Picker */}
+            <AdaptiveOverlay.Root open={pickerOpen} onOpenChange={setPickerOpen}>
+              <AdaptiveOverlay.Trigger
                 className={styles.agentCapsule}
                 disabled={enabledProviders.length === 0}
                 aria-label="Configure provider, model, thinking level, and mode"
@@ -2789,476 +2812,466 @@ export function ChatComposer({
                 )}
 
                 <ChevronDown size={12} className={styles.capsuleChevron} />
-              </Popover.Trigger>
+              </AdaptiveOverlay.Trigger>
 
-              <Popover.Portal>
-                <Popover.Positioner side="top" align="start" sideOffset={8}>
-                  <Popover.Popup
-                    className={styles.pickerPopup}
-                    data-columns={hasInspectorPane ? "3" : "2"}
-                    initialFocus={skipTouchInitialFocus}
-                    onKeyDown={handlePickerKeyDown}
-                  >
-                    <div className={styles.pickerBody}>
-                      {/* Left Vertical Provider Icon Rail */}
-                      <div className={styles.providerRail} role="tablist" aria-label="Providers">
-                        {enabledProfiles.length > 0 && (
-                          <>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={activeRailTab === "profiles"}
-                              className={styles.railBtn}
-                              data-active={activeRailTab === "profiles" ? "true" : "false"}
-                              title="Execution Presets"
-                              onClick={() => {
-                                setActiveRailTab("profiles");
-                                setModelSearch("");
-                                setHighlightedIdx(0);
-                                focusIfFinePointer(searchInputRef.current);
-                              }}
-                            >
-                              <Layers size={16} />
-                            </button>
-                            <div className={styles.railSeparator} aria-hidden="true" />
-                          </>
-                        )}
-
-                        <div className={styles.railProviders}>
-                          {enabledProviders.map((agent) => {
-                            const isTabActive = activeRailTab === agent.id;
-                            return (
-                              <button
-                                key={agent.id}
-                                type="button"
-                                role="tab"
-                                aria-selected={isTabActive}
-                                className={styles.railBtn}
-                                data-active={isTabActive ? "true" : "false"}
-                                title={agent.name}
-                                onClick={() => handleRailProviderClick(agent)}
-                              >
-                                <AgentIcon agent={agent} size={18} showDegradedBadge />
-                              </button>
-                            );
-                          })}
-                        </div>
-
+              <AdaptiveOverlay.Content
+                title="Model & configuration"
+                side="top"
+                align="start"
+                sideOffset={8}
+                className={styles.pickerPopup}
+                data-columns={hasInspectorPane ? "3" : "2"}
+                initialFocus={skipTouchInitialFocus}
+                onKeyDown={handlePickerKeyDown}
+              >
+                <div className={styles.pickerBody}>
+                  {/* Left Vertical Provider Icon Rail */}
+                  <div className={styles.providerRail} role="tablist" aria-label="Providers">
+                    {enabledProfiles.length > 0 && (
+                      <>
                         <button
                           type="button"
-                          className={`${styles.railBtn} ${styles.railSettingsBtn}`}
-                          title="Manage providers"
+                          role="tab"
+                          aria-selected={activeRailTab === "profiles"}
+                          className={styles.railBtn}
+                          data-active={activeRailTab === "profiles" ? "true" : "false"}
+                          title="Execution Presets"
                           onClick={() => {
-                            setPickerOpen(false);
-                            openSettings("providers", {
-                              providerNodeId: effectiveNode?.id ?? null,
-                            });
+                            setActiveRailTab("profiles");
+                            setModelSearch("");
+                            setHighlightedIdx(0);
+                            focusIfFinePointer(searchInputRef.current);
                           }}
                         >
-                          <Settings2 size={15} />
+                          <Layers size={16} />
                         </button>
-                      </div>
+                        <div className={styles.railSeparator} aria-hidden="true" />
+                      </>
+                    )}
 
-                      {/* Center Column: Searchable Models or Profiles */}
-                      <div className={styles.modelColumn}>
-                        <div className={styles.pickerSearchRow}>
-                          <Search size={13} className={styles.pickerSearchIcon} />
-                          <input
-                            ref={searchInputRef}
-                            type="text"
-                            className={styles.pickerSearchInput}
-                            placeholder={
-                              activeRailTab === "profiles"
-                                ? "Search presets..."
-                                : `Search ${railProvider?.name ?? "models"}...`
-                            }
-                            value={modelSearch}
-                            onChange={(e) => {
-                              setModelSearch(e.target.value);
-                              setHighlightedIdx(0);
-                            }}
-                          />
-                          {modelSearch && (
-                            <button
-                              type="button"
-                              className={styles.pickerSearchClear}
-                              aria-label="Clear search"
-                              onClick={() => {
-                                setModelSearch("");
-                                focusIfFinePointer(searchInputRef.current);
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
-                          )}
-                        </div>
+                    <div className={styles.railProviders}>
+                      {enabledProviders.map((agent) => {
+                        const isTabActive = activeRailTab === agent.id;
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isTabActive}
+                            className={styles.railBtn}
+                            data-active={isTabActive ? "true" : "false"}
+                            title={agent.name}
+                            onClick={() => handleRailProviderClick(agent)}
+                          >
+                            <AgentIcon agent={agent} size={18} showDegradedBadge />
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                        <div className={styles.modelList} role="listbox">
-                          {activeRailTab === "profiles" ? (
-                            filteredProfiles.length === 0 ? (
-                              <div className={styles.modelEmpty}>No matching presets</div>
-                            ) : (
-                              filteredProfiles.map((profile, idx) => {
-                                const prov = enabledProviders.find((a) => a.id === profile.agentId);
-                                const isSelected = selectedProfileId === profile.id;
-                                const isHighlighted = idx === highlightedIdx;
-                                const optLabels = Object.values(profile.providerOptions).filter(
-                                  Boolean,
-                                );
-                                const specLine = [
-                                  resolveModelDisplayName(prov, profile.model),
-                                  ...optLabels,
-                                  profile.readOnly ? "Read-only" : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ");
-                                return (
-                                  <button
-                                    key={profile.id}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={isSelected}
-                                    className={styles.modelRow}
-                                    data-selected={isSelected ? "true" : "false"}
-                                    data-highlighted={isHighlighted ? "true" : "false"}
-                                    title={profile.description || specLine}
-                                    onMouseEnter={() => setHighlightedIdx(idx)}
-                                    onClick={() => handleSelectProfile(profile)}
-                                  >
-                                    <span className={styles.modelRowMain}>
-                                      <AgentIcon agent={prov} size={15} />
-                                      <span className={styles.modelRowText}>
-                                        <span className={styles.modelRowName}>{profile.name}</span>
-                                        <span className={styles.modelRowSub}>{specLine}</span>
-                                      </span>
-                                    </span>
-                                    <span className={styles.modelRowMeta}>
-                                      {isSelected && (
-                                        <Check size={13} className={styles.modelCheck} />
-                                      )}
-                                      {idx < 9 && (
-                                        <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
-                                      )}
-                                    </span>
-                                  </button>
-                                );
-                              })
-                            )
-                          ) : (
-                            <>
-                              {filteredModels.length === 0 && !canOfferCustomModel ? (
-                                <div className={styles.modelEmpty}>No matching models</div>
-                              ) : (
-                                filteredModels.map((item, idx) => {
-                                  const isSelected =
-                                    !selectedProfileId &&
-                                    railProvider?.id === selectedAgentId &&
-                                    selectedModel === item.value;
-                                  const isHighlighted = idx === highlightedIdx;
-                                  return (
-                                    <button
-                                      key={item.value}
-                                      type="button"
-                                      role="option"
-                                      aria-selected={isSelected}
-                                      className={styles.modelRow}
-                                      data-selected={isSelected ? "true" : "false"}
-                                      data-highlighted={isHighlighted ? "true" : "false"}
-                                      title={item.description ?? item.value}
-                                      onMouseEnter={() => setHighlightedIdx(idx)}
-                                      onClick={() => {
-                                        if (!railProvider) return;
-                                        const shouldClose = isSelected || !hasInspectorPane;
-                                        handleSelectProviderModel(
-                                          railProvider,
-                                          item.value,
-                                          shouldClose,
-                                        );
-                                      }}
-                                    >
-                                      <span className={styles.modelRowMain}>
-                                        <span className={styles.modelRowText}>
-                                          <span className={styles.modelRowName}>{item.label}</span>
-                                          {item.showSlug && (
-                                            <span className={`${styles.modelRowSub} mono`}>
-                                              {item.value}
-                                            </span>
-                                          )}
-                                        </span>
-                                      </span>
-                                      <span className={styles.modelRowMeta}>
-                                        {isSelected && (
-                                          <Check size={13} className={styles.modelCheck} />
-                                        )}
-                                        {idx < 9 && (
-                                          <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
-                                        )}
-                                      </span>
-                                    </button>
-                                  );
-                                })
-                              )}
+                    <button
+                      type="button"
+                      className={`${styles.railBtn} ${styles.railSettingsBtn}`}
+                      title="Manage providers"
+                      onClick={() => {
+                        setPickerOpen(false);
+                        openSettings("providers", {
+                          providerNodeId: effectiveNode?.id ?? null,
+                        });
+                      }}
+                    >
+                      <Settings2 size={15} />
+                    </button>
+                  </div>
 
-                              {canOfferCustomModel && railProvider && (
-                                <button
-                                  type="button"
-                                  className={`${styles.modelRow} ${styles.customModelRow}`}
-                                  data-highlighted={
-                                    highlightedIdx === filteredModels.length ? "true" : "false"
-                                  }
-                                  onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
-                                  onClick={() => {
-                                    handleSelectProviderModel(railProvider, trimmedQuery, true);
-                                  }}
-                                >
-                                  <span className={styles.modelRowMain}>
-                                    <Plus size={13} color="var(--accent-interactive)" />
-                                    <span className={styles.modelRowName}>
-                                      Use custom model <span className="mono">{trimmedQuery}</span>
-                                    </span>
-                                  </span>
-                                </button>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Right Column: Thinking Level Detent Slider & ACP Session Mode */}
-                      {hasInspectorPane && (
-                        <div className={styles.inspectorColumn}>
-                          {thinkingOption && (
-                            <div className={styles.inspectorSection}>
-                              <ThinkingEffortSlider
-                                option={thinkingOption}
-                                value={
-                                  optionValues[thinkingOption.id] ?? thinkingOption.currentValue
-                                }
-                                onChange={(val) => handleOptionChange(thinkingOption.id, val)}
-                              />
-                            </div>
-                          )}
-
-                          {modeOption && (
-                            <div className={styles.inspectorSection}>
-                              <div className={styles.inspectorHeader}>
-                                <span className={styles.inspectorTitle}>{modeOption.name}</span>
-                                <span className={styles.inspectorTag}>ACP</span>
-                              </div>
-                              {modeOption.options.length <= 3 ? (
-                                <div className={styles.modeSegmented}>
-                                  {modeOption.options.map((ch) => {
-                                    const active =
-                                      (optionValues[modeOption.id] ?? modeOption.currentValue) ===
-                                      ch.value;
-                                    return (
-                                      <button
-                                        key={ch.value}
-                                        type="button"
-                                        aria-pressed={active}
-                                        className={styles.modeSegmentBtn}
-                                        data-active={active ? "true" : "false"}
-                                        title={ch.description ?? ch.name}
-                                        onClick={() => handleOptionChange(modeOption.id, ch.value)}
-                                      >
-                                        {ch.name || ch.value}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className={styles.modeList}>
-                                  {modeOption.options.map((ch) => {
-                                    const active =
-                                      (optionValues[modeOption.id] ?? modeOption.currentValue) ===
-                                      ch.value;
-                                    return (
-                                      <button
-                                        key={ch.value}
-                                        type="button"
-                                        className={styles.modeListRow}
-                                        data-active={active ? "true" : "false"}
-                                        title={ch.description ?? ch.name}
-                                        onClick={() => handleOptionChange(modeOption.id, ch.value)}
-                                      >
-                                        <span>{ch.name || ch.value}</span>
-                                        {active && (
-                                          <Check size={12} className={styles.modelCheck} />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {otherConfigOptions.map((opt) => (
-                            <div key={opt.id} className={styles.inspectorSection}>
-                              <div className={styles.inspectorHeader}>
-                                <span className={styles.inspectorTitle}>{opt.name}</span>
-                                {opt.category && (
-                                  <span className={styles.inspectorTag}>{opt.category}</span>
-                                )}
-                              </div>
-                              {opt.options.length <= 3 ? (
-                                <div className={styles.modeSegmented}>
-                                  {opt.options.map((ch) => {
-                                    const active =
-                                      (optionValues[opt.id] ?? opt.currentValue) === ch.value;
-                                    return (
-                                      <button
-                                        key={ch.value}
-                                        type="button"
-                                        aria-pressed={active}
-                                        className={styles.modeSegmentBtn}
-                                        data-active={active ? "true" : "false"}
-                                        title={ch.description ?? ch.name}
-                                        onClick={() => handleOptionChange(opt.id, ch.value)}
-                                      >
-                                        {ch.name || ch.value}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className={styles.modeList}>
-                                  {opt.options.map((ch) => {
-                                    const active =
-                                      (optionValues[opt.id] ?? opt.currentValue) === ch.value;
-                                    return (
-                                      <button
-                                        key={ch.value}
-                                        type="button"
-                                        className={styles.modeListRow}
-                                        data-active={active ? "true" : "false"}
-                                        onClick={() => handleOptionChange(opt.id, ch.value)}
-                                      >
-                                        <span>{ch.name || ch.value}</span>
-                                        {active && (
-                                          <Check size={12} className={styles.modelCheck} />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
+                  {/* Center Column: Searchable Models or Profiles */}
+                  <div className={styles.modelColumn}>
+                    <div className={styles.pickerSearchRow}>
+                      <Search size={13} className={styles.pickerSearchIcon} />
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        className={styles.pickerSearchInput}
+                        placeholder={
+                          activeRailTab === "profiles"
+                            ? "Search presets..."
+                            : `Search ${railProvider?.name ?? "models"}...`
+                        }
+                        value={modelSearch}
+                        onChange={(e) => {
+                          setModelSearch(e.target.value);
+                          setHighlightedIdx(0);
+                        }}
+                      />
+                      {modelSearch && (
+                        <button
+                          type="button"
+                          className={styles.pickerSearchClear}
+                          aria-label="Clear search"
+                          onClick={() => {
+                            setModelSearch("");
+                            focusIfFinePointer(searchInputRef.current);
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
                       )}
                     </div>
 
-                    {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
-                    <div className={styles.pickerFooter}>
-                      <div className={styles.approvalGroup}>
-                        <span className={styles.approvalLabel}>
-                          <Shield size={12} />
-                          Approval
-                        </span>
-                        <div className={styles.approvalPills}>
-                          <button
-                            type="button"
-                            aria-pressed={readOnlyMode}
-                            className={styles.approvalBtn}
-                            data-active={readOnlyMode ? "true" : "false"}
-                            title="Hard read-only mode — blocks file edits and mutating tool calls"
-                            onClick={() => {
-                              setReadOnlyMode(true);
-                              setPermissionMode("ask");
-                            }}
-                          >
-                            <Lock size={10} /> Read-only
-                          </button>
-                          {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
-                            const active = !readOnlyMode && permissionMode === m;
+                    <div className={styles.modelList} role="listbox">
+                      {activeRailTab === "profiles" ? (
+                        filteredProfiles.length === 0 ? (
+                          <div className={styles.modelEmpty}>No matching presets</div>
+                        ) : (
+                          filteredProfiles.map((profile, idx) => {
+                            const prov = enabledProviders.find((a) => a.id === profile.agentId);
+                            const isSelected = selectedProfileId === profile.id;
+                            const isHighlighted = idx === highlightedIdx;
+                            const optLabels = Object.values(profile.providerOptions).filter(
+                              Boolean,
+                            );
+                            const specLine = [
+                              resolveModelDisplayName(prov, profile.model),
+                              ...optLabels,
+                              profile.readOnly ? "Read-only" : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ");
                             return (
                               <button
-                                key={m}
+                                key={profile.id}
                                 type="button"
-                                aria-pressed={active}
-                                className={styles.approvalBtn}
-                                data-active={active ? "true" : "false"}
-                                title={PERMISSION_MODE_META[m].description}
-                                onClick={() => handlePermissionChange(m)}
+                                role="option"
+                                aria-selected={isSelected}
+                                className={styles.modelRow}
+                                data-selected={isSelected ? "true" : "false"}
+                                data-highlighted={isHighlighted ? "true" : "false"}
+                                title={profile.description || specLine}
+                                onMouseEnter={() => setHighlightedIdx(idx)}
+                                onClick={() => handleSelectProfile(profile)}
                               >
-                                {PERMISSION_MODE_META[m].shortLabel}
+                                <span className={styles.modelRowMain}>
+                                  <AgentIcon agent={prov} size={15} />
+                                  <span className={styles.modelRowText}>
+                                    <span className={styles.modelRowName}>{profile.name}</span>
+                                    <span className={styles.modelRowSub}>{specLine}</span>
+                                  </span>
+                                </span>
+                                <span className={styles.modelRowMeta}>
+                                  {isSelected && <Check size={13} className={styles.modelCheck} />}
+                                  {idx < 9 && <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>}
+                                </span>
                               </button>
                             );
-                          })}
-                        </div>
-                      </div>
+                          })
+                        )
+                      ) : (
+                        <>
+                          {filteredModels.length === 0 && !canOfferCustomModel ? (
+                            <div className={styles.modelEmpty}>No matching models</div>
+                          ) : (
+                            filteredModels.map((item, idx) => {
+                              const isSelected =
+                                !selectedProfileId &&
+                                railProvider?.id === selectedAgentId &&
+                                selectedModel === item.value;
+                              const isHighlighted = idx === highlightedIdx;
+                              return (
+                                <button
+                                  key={item.value}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  className={styles.modelRow}
+                                  data-selected={isSelected ? "true" : "false"}
+                                  data-highlighted={isHighlighted ? "true" : "false"}
+                                  title={item.description ?? item.value}
+                                  onMouseEnter={() => setHighlightedIdx(idx)}
+                                  onClick={() => {
+                                    if (!railProvider) return;
+                                    const shouldClose = isSelected || !hasInspectorPane;
+                                    handleSelectProviderModel(
+                                      railProvider,
+                                      item.value,
+                                      shouldClose,
+                                    );
+                                  }}
+                                >
+                                  <span className={styles.modelRowMain}>
+                                    <span className={styles.modelRowText}>
+                                      <span className={styles.modelRowName}>{item.label}</span>
+                                      {item.showSlug && (
+                                        <span className={`${styles.modelRowSub} mono`}>
+                                          {item.value}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </span>
+                                  <span className={styles.modelRowMeta}>
+                                    {isSelected && (
+                                      <Check size={13} className={styles.modelCheck} />
+                                    )}
+                                    {idx < 9 && (
+                                      <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
 
-                      <div className={styles.pickerFooterRight}>
-                        {activeProvider && (
-                          <button
-                            type="button"
-                            className={styles.savePresetTrigger}
-                            title="Save current model, effort, and permissions as an Orchestrator preset"
-                            onClick={() => {
-                              setSavePresetOpen((v) => !v);
-                              if (!savePresetName) {
-                                setSavePresetName(
-                                  `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
-                                );
+                          {canOfferCustomModel && railProvider && (
+                            <button
+                              type="button"
+                              className={`${styles.modelRow} ${styles.customModelRow}`}
+                              data-highlighted={
+                                highlightedIdx === filteredModels.length ? "true" : "false"
                               }
-                            }}
-                          >
-                            <Plus size={11} /> Save preset
-                          </button>
-                        )}
-                      </div>
+                              onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                              onClick={() => {
+                                handleSelectProviderModel(railProvider, trimmedQuery, true);
+                              }}
+                            >
+                              <span className={styles.modelRowMain}>
+                                <Plus size={13} color="var(--accent-interactive)" />
+                                <span className={styles.modelRowName}>
+                                  Use custom model <span className="mono">{trimmedQuery}</span>
+                                </span>
+                              </span>
+                            </button>
+                          )}
+                        </>
+                      )}
                     </div>
+                  </div>
 
-                    {savePresetOpen && activeProvider && (
-                      <div className={styles.savePresetBar}>
-                        <input
-                          type="text"
-                          className={styles.savePresetInput}
-                          placeholder="Preset name (e.g. Fast Scan)"
-                          value={savePresetName}
-                          onChange={(e) => setSavePresetName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void handleSaveCurrentAsPreset();
-                            } else if (e.key === "Escape") {
-                              e.stopPropagation();
-                              setSavePresetOpen(false);
-                            }
-                          }}
-                        />
-                        <input
-                          type="text"
-                          className={styles.savePresetInput}
-                          placeholder="Use for (optional routing hint for lead)"
-                          value={savePresetUseFor}
-                          onChange={(e) => setSavePresetUseFor(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void handleSaveCurrentAsPreset();
-                            } else if (e.key === "Escape") {
-                              e.stopPropagation();
-                              setSavePresetOpen(false);
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className={`${ui.btn} ${ui.btnPrimary}`}
-                          style={{ padding: "4px 10px", fontSize: 11.5 }}
-                          disabled={savingPreset || !savePresetName.trim()}
-                          onClick={() => void handleSaveCurrentAsPreset()}
-                        >
-                          {savingPreset ? "Saving…" : "Save"}
-                        </button>
-                      </div>
+                  {/* Right Column: Thinking Level Detent Slider & ACP Session Mode */}
+                  {hasInspectorPane && (
+                    <div className={styles.inspectorColumn}>
+                      {thinkingOption && (
+                        <div className={styles.inspectorSection}>
+                          <ThinkingEffortSlider
+                            option={thinkingOption}
+                            value={optionValues[thinkingOption.id] ?? thinkingOption.currentValue}
+                            onChange={(val) => handleOptionChange(thinkingOption.id, val)}
+                          />
+                        </div>
+                      )}
+
+                      {modeOption && (
+                        <div className={styles.inspectorSection}>
+                          <div className={styles.inspectorHeader}>
+                            <span className={styles.inspectorTitle}>{modeOption.name}</span>
+                            <span className={styles.inspectorTag}>ACP</span>
+                          </div>
+                          {modeOption.options.length <= 3 ? (
+                            <div className={styles.modeSegmented}>
+                              {modeOption.options.map((ch) => {
+                                const active =
+                                  (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                  ch.value;
+                                return (
+                                  <button
+                                    key={ch.value}
+                                    type="button"
+                                    aria-pressed={active}
+                                    className={styles.modeSegmentBtn}
+                                    data-active={active ? "true" : "false"}
+                                    title={ch.description ?? ch.name}
+                                    onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                  >
+                                    {ch.name || ch.value}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className={styles.modeList}>
+                              {modeOption.options.map((ch) => {
+                                const active =
+                                  (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                  ch.value;
+                                return (
+                                  <button
+                                    key={ch.value}
+                                    type="button"
+                                    className={styles.modeListRow}
+                                    data-active={active ? "true" : "false"}
+                                    title={ch.description ?? ch.name}
+                                    onClick={() => handleOptionChange(modeOption.id, ch.value)}
+                                  >
+                                    <span>{ch.name || ch.value}</span>
+                                    {active && <Check size={12} className={styles.modelCheck} />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {otherConfigOptions.map((opt) => (
+                        <div key={opt.id} className={styles.inspectorSection}>
+                          <div className={styles.inspectorHeader}>
+                            <span className={styles.inspectorTitle}>{opt.name}</span>
+                            {opt.category && (
+                              <span className={styles.inspectorTag}>{opt.category}</span>
+                            )}
+                          </div>
+                          {opt.options.length <= 3 ? (
+                            <div className={styles.modeSegmented}>
+                              {opt.options.map((ch) => {
+                                const active =
+                                  (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                return (
+                                  <button
+                                    key={ch.value}
+                                    type="button"
+                                    aria-pressed={active}
+                                    className={styles.modeSegmentBtn}
+                                    data-active={active ? "true" : "false"}
+                                    title={ch.description ?? ch.name}
+                                    onClick={() => handleOptionChange(opt.id, ch.value)}
+                                  >
+                                    {ch.name || ch.value}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className={styles.modeList}>
+                              {opt.options.map((ch) => {
+                                const active =
+                                  (optionValues[opt.id] ?? opt.currentValue) === ch.value;
+                                return (
+                                  <button
+                                    key={ch.value}
+                                    type="button"
+                                    className={styles.modeListRow}
+                                    data-active={active ? "true" : "false"}
+                                    onClick={() => handleOptionChange(opt.id, ch.value)}
+                                  >
+                                    <span>{ch.name || ch.value}</span>
+                                    {active && <Check size={12} className={styles.modelCheck} />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
+                <div className={styles.pickerFooter}>
+                  <div className={styles.approvalGroup}>
+                    <span className={styles.approvalLabel}>
+                      <Shield size={12} />
+                      Approval
+                    </span>
+                    <div className={styles.approvalPills}>
+                      <button
+                        type="button"
+                        aria-pressed={readOnlyMode}
+                        className={styles.approvalBtn}
+                        data-active={readOnlyMode ? "true" : "false"}
+                        title="Hard read-only mode — blocks file edits and mutating tool calls"
+                        onClick={() => {
+                          setReadOnlyMode(true);
+                          setPermissionMode("ask");
+                        }}
+                      >
+                        <Lock size={10} /> Read-only
+                      </button>
+                      {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
+                        const active = !readOnlyMode && permissionMode === m;
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            aria-pressed={active}
+                            className={styles.approvalBtn}
+                            data-active={active ? "true" : "false"}
+                            title={PERMISSION_MODE_META[m].description}
+                            onClick={() => handlePermissionChange(m)}
+                          >
+                            {PERMISSION_MODE_META[m].shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className={styles.pickerFooterRight}>
+                    {activeProvider && (
+                      <button
+                        type="button"
+                        className={styles.savePresetTrigger}
+                        title="Save current model, effort, and permissions as an Orchestrator preset"
+                        onClick={() => {
+                          setSavePresetOpen((v) => !v);
+                          if (!savePresetName) {
+                            setSavePresetName(
+                              `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
+                            );
+                          }
+                        }}
+                      >
+                        <Plus size={11} /> Save preset
+                      </button>
                     )}
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
+                  </div>
+                </div>
+
+                {savePresetOpen && activeProvider && (
+                  <div className={styles.savePresetBar}>
+                    <input
+                      type="text"
+                      className={styles.savePresetInput}
+                      placeholder="Preset name (e.g. Fast Scan)"
+                      value={savePresetName}
+                      onChange={(e) => setSavePresetName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveCurrentAsPreset();
+                        } else if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setSavePresetOpen(false);
+                        }
+                      }}
+                    />
+                    <input
+                      type="text"
+                      className={styles.savePresetInput}
+                      placeholder="Use for (optional routing hint for lead)"
+                      value={savePresetUseFor}
+                      onChange={(e) => setSavePresetUseFor(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveCurrentAsPreset();
+                        } else if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setSavePresetOpen(false);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      style={{ padding: "4px 10px", fontSize: 11.5 }}
+                      disabled={savingPreset || !savePresetName.trim()}
+                      onClick={() => void handleSaveCurrentAsPreset()}
+                    >
+                      {savingPreset ? "Saving…" : "Save"}
+                    </button>
+                  </div>
+                )}
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
 
             {/* Quiet Task Context Trigger: Auto repos (draft) or CWD scope (reply) */}
             {mode === "draft" && repos.length === 0 && (
@@ -3273,7 +3286,7 @@ export function ChatComposer({
             )}
 
             {mode === "draft" && repos.length > 0 && (
-              <Popover.Root
+              <AdaptiveOverlay.Root
                 open={repoPickerOpen}
                 onOpenChange={(open) => {
                   setRepoPickerOpen(open);
@@ -3283,7 +3296,7 @@ export function ChatComposer({
                   }
                 }}
               >
-                <Popover.Trigger
+                <AdaptiveOverlay.Trigger
                   className={styles.contextTrigger}
                   title={formatDraftRepoTriggerTitle(
                     repoSummaryForNode,
@@ -3307,236 +3320,81 @@ export function ChatComposer({
                     )}
                   </span>
                   <ChevronDown size={11} style={{ opacity: 0.65 }} />
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Positioner side="top" align="start" sideOffset={8}>
-                    <Popover.Popup
-                      className={ws.repoPickerPopup}
-                      initialFocus={skipTouchInitialFocus}
-                    >
-                      <div className={ws.repoPickerSearch}>
-                        <Search size={12} color="var(--text-muted)" />
-                        <input
-                          type="text"
-                          className={ws.repoPickerSearchInput}
-                          placeholder="Filter repos..."
-                          value={repoSearch}
-                          onChange={(e) => setRepoSearch(e.target.value)}
-                        />
-                        {repoSearch && (
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title="Workspace repositories"
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className={ws.repoPickerPopup}
+                  initialFocus={skipTouchInitialFocus}
+                >
+                  <div className={ws.repoPickerSearch}>
+                    <Search size={12} color="var(--text-muted)" />
+                    <input
+                      type="text"
+                      className={ws.repoPickerSearchInput}
+                      placeholder="Filter repos..."
+                      value={repoSearch}
+                      onChange={(e) => setRepoSearch(e.target.value)}
+                    />
+                    {repoSearch && (
+                      <button
+                        type="button"
+                        className={styles.pickerSearchClear}
+                        aria-label="Clear filter"
+                        onClick={() => setRepoSearch("")}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className={ws.repoPickerScroll}>
+                    {draftRelatedSuggestions.length > 0 && !normalizedRepoSearch && (
+                      <>
+                        <div className={ws.repoPickerSection}>
+                          <span>Related to selection</span>
+                        </div>
+                        {draftRelatedSuggestions.map((sug) => (
                           <button
+                            key={`rel:${sug.repo.id}`}
                             type="button"
-                            className={styles.pickerSearchClear}
-                            aria-label="Clear filter"
-                            onClick={() => setRepoSearch("")}
+                            className={ws.repoPickerItem}
+                            onClick={() => addInitialRepos([sug.repo.slug])}
                           >
-                            <X size={11} />
+                            <span className={ws.repoPickerItemText}>
+                              <span className={`${ws.repoPickerItemName} mono`}>
+                                + {sug.repo.slug}
+                              </span>
+                              <span className={ws.repoPickerItemSub}>{sug.badgeText}</span>
+                            </span>
+                            <Plus size={12} color="var(--accent-interactive)" />
                           </button>
-                        )}
-                      </div>
+                        ))}
+                      </>
+                    )}
 
-                      <div className={ws.repoPickerScroll}>
-                        {draftRelatedSuggestions.length > 0 && !normalizedRepoSearch && (
+                    {filteredReposForPicker.length === 0 ? (
+                      <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+                    ) : nodes.length >= 2 && effectiveNode ? (
+                      <>
+                        {!normalizedRepoSearch &&
+                          groupedReposForPicker.local.length === 0 &&
+                          groupedReposForPicker.remoteClone.length === 0 && (
+                            <div className={ws.repoPickerNote}>
+                              No repositories are available on <strong>{effectiveNode.name}</strong>{" "}
+                              yet. Add one below or pick a repository from another machine to
+                              switch.
+                            </div>
+                          )}
+                        {groupedReposForPicker.local.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>Related to selection</span>
+                              <span>On {effectiveNode.name}</span>
+                              <span className="mono">{groupedReposForPicker.local.length}</span>
                             </div>
-                            {draftRelatedSuggestions.map((sug) => (
-                              <button
-                                key={`rel:${sug.repo.id}`}
-                                type="button"
-                                className={ws.repoPickerItem}
-                                onClick={() => addInitialRepos([sug.repo.slug])}
-                              >
-                                <span className={ws.repoPickerItemText}>
-                                  <span className={`${ws.repoPickerItemName} mono`}>
-                                    + {sug.repo.slug}
-                                  </span>
-                                  <span className={ws.repoPickerItemSub}>{sug.badgeText}</span>
-                                </span>
-                                <Plus size={12} color="var(--accent-interactive)" />
-                              </button>
-                            ))}
-                          </>
-                        )}
-
-                        {filteredReposForPicker.length === 0 ? (
-                          <div className={ws.repoPickerEmpty}>No matching repositories.</div>
-                        ) : nodes.length >= 2 && effectiveNode ? (
-                          <>
-                            {!normalizedRepoSearch &&
-                              groupedReposForPicker.local.length === 0 &&
-                              groupedReposForPicker.remoteClone.length === 0 && (
-                                <div className={ws.repoPickerNote}>
-                                  No repositories are available on{" "}
-                                  <strong>{effectiveNode.name}</strong> yet. Add one below or pick a
-                                  repository from another machine to switch.
-                                </div>
-                              )}
-                            {groupedReposForPicker.local.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>On {effectiveNode.name}</span>
-                                  <span className="mono">{groupedReposForPicker.local.length}</span>
-                                </div>
-                                {groupedReposForPicker.local.map((r) => {
-                                  const checked = selectedRepos.includes(r.slug);
-                                  return (
-                                    <button
-                                      key={r.id}
-                                      type="button"
-                                      className={ws.repoPickerItem}
-                                      data-selected={checked ? "true" : "false"}
-                                      onClick={() => {
-                                        setPendingSwitchRepo(null);
-                                        toggleInitialRepo(r.slug);
-                                      }}
-                                    >
-                                      <span className={ws.repoPickerItemLeading}>
-                                        <span
-                                          className={ws.repoAvailDot}
-                                          data-kind="local"
-                                          aria-hidden="true"
-                                        />
-                                        <span className={ws.repoPickerItemText}>
-                                          <span className={`${ws.repoPickerItemName} mono`}>
-                                            {r.slug}
-                                          </span>
-                                          {r.summary && (
-                                            <span className={ws.repoPickerItemSub}>
-                                              {r.summary}
-                                            </span>
-                                          )}
-                                        </span>
-                                      </span>
-                                      {checked && (
-                                        <Check size={13} color="var(--accent-interactive)" />
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </>
-                            )}
-
-                            {groupedReposForPicker.remoteClone.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>Remote clone on {effectiveNode.name}</span>
-                                  <span className="mono">
-                                    {groupedReposForPicker.remoteClone.length}
-                                  </span>
-                                </div>
-                                {groupedReposForPicker.remoteClone.map((r) => {
-                                  const checked = selectedRepos.includes(r.slug);
-                                  return (
-                                    <button
-                                      key={r.id}
-                                      type="button"
-                                      className={ws.repoPickerItem}
-                                      data-selected={checked ? "true" : "false"}
-                                      onClick={() => {
-                                        setPendingSwitchRepo(null);
-                                        toggleInitialRepo(r.slug);
-                                      }}
-                                    >
-                                      <span className={ws.repoPickerItemLeading}>
-                                        <span
-                                          className={ws.repoAvailDot}
-                                          data-kind="remote"
-                                          aria-hidden="true"
-                                        />
-                                        <span className={ws.repoPickerItemText}>
-                                          <span className={`${ws.repoPickerItemName} mono`}>
-                                            {r.slug}
-                                          </span>
-                                          {r.summary && (
-                                            <span className={ws.repoPickerItemSub}>
-                                              {r.summary}
-                                            </span>
-                                          )}
-                                        </span>
-                                      </span>
-                                      <span className={ws.repoPickerRight}>
-                                        {!checked && (
-                                          <span className={ws.repoAvailHint}>Clone remote</span>
-                                        )}
-                                        {checked && (
-                                          <Check size={13} color="var(--accent-interactive)" />
-                                        )}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                              </>
-                            )}
-
-                            {groupedReposForPicker.otherLocalOnly.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>Only on other machines</span>
-                                  <span className="mono">
-                                    {groupedReposForPicker.otherLocalOnly.length}
-                                  </span>
-                                </div>
-                                {groupedReposForPicker.otherLocalOnly.map(
-                                  ({ repo: r, ownerNodeId, ownerNodeName }) => {
-                                    const checked = selectedRepos.includes(r.slug);
-                                    return (
-                                      <button
-                                        key={r.id}
-                                        type="button"
-                                        className={ws.repoPickerItem}
-                                        data-selected={checked ? "true" : "false"}
-                                        onClick={() => {
-                                          if (checked) {
-                                            toggleInitialRepo(r.slug);
-                                            setPendingSwitchRepo(null);
-                                          } else {
-                                            setPendingSwitchRepo({
-                                              repoSlug: r.slug,
-                                              ownerNodeId,
-                                              ownerNodeName,
-                                            });
-                                          }
-                                        }}
-                                      >
-                                        <span className={ws.repoPickerItemLeading}>
-                                          <span
-                                            className={ws.repoAvailDot}
-                                            data-kind="other"
-                                            aria-hidden="true"
-                                          />
-                                          <span className={ws.repoPickerItemText}>
-                                            <span className={`${ws.repoPickerItemName} mono`}>
-                                              {r.slug}
-                                            </span>
-                                            {r.summary && (
-                                              <span className={ws.repoPickerItemSub}>
-                                                {r.summary}
-                                              </span>
-                                            )}
-                                          </span>
-                                        </span>
-                                        <span className={ws.repoPickerRight}>
-                                          <span className={ws.repoAvailHint}>{ownerNodeName}</span>
-                                          {checked && (
-                                            <Check size={13} color="var(--accent-interactive)" />
-                                          )}
-                                        </span>
-                                      </button>
-                                    );
-                                  },
-                                )}
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            <div className={ws.repoPickerSection}>
-                              <span>Repositories</span>
-                              <span className="mono">{filteredReposForPicker.length}</span>
-                            </div>
-                            {filteredReposForPicker.map((r) => {
+                            {groupedReposForPicker.local.map((r) => {
                               const checked = selectedRepos.includes(r.slug);
                               return (
                                 <button
@@ -3544,15 +3402,25 @@ export function ChatComposer({
                                   type="button"
                                   className={ws.repoPickerItem}
                                   data-selected={checked ? "true" : "false"}
-                                  onClick={() => toggleInitialRepo(r.slug)}
+                                  onClick={() => {
+                                    setPendingSwitchRepo(null);
+                                    toggleInitialRepo(r.slug);
+                                  }}
                                 >
-                                  <span className={ws.repoPickerItemText}>
-                                    <span className={`${ws.repoPickerItemName} mono`}>
-                                      {r.slug}
+                                  <span className={ws.repoPickerItemLeading}>
+                                    <span
+                                      className={ws.repoAvailDot}
+                                      data-kind="local"
+                                      aria-hidden="true"
+                                    />
+                                    <span className={ws.repoPickerItemText}>
+                                      <span className={`${ws.repoPickerItemName} mono`}>
+                                        {r.slug}
+                                      </span>
+                                      {r.summary && (
+                                        <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                      )}
                                     </span>
-                                    {r.summary && (
-                                      <span className={ws.repoPickerItemSub}>{r.summary}</span>
-                                    )}
                                   </span>
                                   {checked && <Check size={13} color="var(--accent-interactive)" />}
                                 </button>
@@ -3561,73 +3429,208 @@ export function ChatComposer({
                           </>
                         )}
 
-                        {pendingSwitchRepo && (
-                          <div className={ws.repoSwitchConfirm}>
-                            <div className={ws.repoSwitchConfirmText}>
-                              <span className="mono">{pendingSwitchRepo.repoSlug}</span> is only
-                              available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>.
-                              Switch machine to attach it?
+                        {groupedReposForPicker.remoteClone.length > 0 && (
+                          <>
+                            <div className={ws.repoPickerSection}>
+                              <span>Remote clone on {effectiveNode.name}</span>
+                              <span className="mono">
+                                {groupedReposForPicker.remoteClone.length}
+                              </span>
                             </div>
-                            <div className={ws.repoSwitchConfirmActions}>
-                              <button
-                                type="button"
-                                className={`${ui.btn} ${ui.btnGhost}`}
-                                style={{ padding: "3px 8px", fontSize: 11.5 }}
-                                onClick={() => setPendingSwitchRepo(null)}
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                className={`${ui.btn} ${ui.btnPrimary}`}
-                                style={{ padding: "3px 9px", fontSize: 11.5 }}
-                                onClick={() => {
-                                  handleSelectTargetNode(pendingSwitchRepo.ownerNodeId);
-                                  addInitialRepos([pendingSwitchRepo.repoSlug]);
-                                }}
-                              >
-                                Switch &amp; attach
-                              </button>
-                            </div>
-                          </div>
+                            {groupedReposForPicker.remoteClone.map((r) => {
+                              const checked = selectedRepos.includes(r.slug);
+                              return (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  className={ws.repoPickerItem}
+                                  data-selected={checked ? "true" : "false"}
+                                  onClick={() => {
+                                    setPendingSwitchRepo(null);
+                                    toggleInitialRepo(r.slug);
+                                  }}
+                                >
+                                  <span className={ws.repoPickerItemLeading}>
+                                    <span
+                                      className={ws.repoAvailDot}
+                                      data-kind="remote"
+                                      aria-hidden="true"
+                                    />
+                                    <span className={ws.repoPickerItemText}>
+                                      <span className={`${ws.repoPickerItemName} mono`}>
+                                        {r.slug}
+                                      </span>
+                                      {r.summary && (
+                                        <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                      )}
+                                    </span>
+                                  </span>
+                                  <span className={ws.repoPickerRight}>
+                                    {!checked && (
+                                      <span className={ws.repoAvailHint}>Clone remote</span>
+                                    )}
+                                    {checked && (
+                                      <Check size={13} color="var(--accent-interactive)" />
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </>
                         )}
-                      </div>
 
-                      <div className={ws.repoPickerFooter}>
-                        {selectedRepos.length > 0 && (
+                        {groupedReposForPicker.otherLocalOnly.length > 0 && (
+                          <>
+                            <div className={ws.repoPickerSection}>
+                              <span>Only on other machines</span>
+                              <span className="mono">
+                                {groupedReposForPicker.otherLocalOnly.length}
+                              </span>
+                            </div>
+                            {groupedReposForPicker.otherLocalOnly.map(
+                              ({ repo: r, ownerNodeId, ownerNodeName }) => {
+                                const checked = selectedRepos.includes(r.slug);
+                                return (
+                                  <button
+                                    key={r.id}
+                                    type="button"
+                                    className={ws.repoPickerItem}
+                                    data-selected={checked ? "true" : "false"}
+                                    onClick={() => {
+                                      if (checked) {
+                                        toggleInitialRepo(r.slug);
+                                        setPendingSwitchRepo(null);
+                                      } else {
+                                        setPendingSwitchRepo({
+                                          repoSlug: r.slug,
+                                          ownerNodeId,
+                                          ownerNodeName,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    <span className={ws.repoPickerItemLeading}>
+                                      <span
+                                        className={ws.repoAvailDot}
+                                        data-kind="other"
+                                        aria-hidden="true"
+                                      />
+                                      <span className={ws.repoPickerItemText}>
+                                        <span className={`${ws.repoPickerItemName} mono`}>
+                                          {r.slug}
+                                        </span>
+                                        {r.summary && (
+                                          <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                        )}
+                                      </span>
+                                    </span>
+                                    <span className={ws.repoPickerRight}>
+                                      <span className={ws.repoAvailHint}>{ownerNodeName}</span>
+                                      {checked && (
+                                        <Check size={13} color="var(--accent-interactive)" />
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              },
+                            )}
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <div className={ws.repoPickerSection}>
+                          <span>Repositories</span>
+                          <span className="mono">{filteredReposForPicker.length}</span>
+                        </div>
+                        {filteredReposForPicker.map((r) => {
+                          const checked = selectedRepos.includes(r.slug);
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              className={ws.repoPickerItem}
+                              data-selected={checked ? "true" : "false"}
+                              onClick={() => toggleInitialRepo(r.slug)}
+                            >
+                              <span className={ws.repoPickerItemText}>
+                                <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                                {r.summary && (
+                                  <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                                )}
+                              </span>
+                              {checked && <Check size={13} color="var(--accent-interactive)" />}
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+
+                    {pendingSwitchRepo && (
+                      <div className={ws.repoSwitchConfirm}>
+                        <div className={ws.repoSwitchConfirmText}>
+                          <span className="mono">{pendingSwitchRepo.repoSlug}</span> is only
+                          available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>. Switch
+                          machine to attach it?
+                        </div>
+                        <div className={ws.repoSwitchConfirmActions}>
                           <button
                             type="button"
-                            className={ws.repoPickerItem}
-                            style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
-                            onClick={() => setSelectedRepos([])}
+                            className={`${ui.btn} ${ui.btnGhost}`}
+                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                            onClick={() => setPendingSwitchRepo(null)}
                           >
-                            Reset to Auto (mount on demand)
+                            Cancel
                           </button>
-                        )}
-
-                        <button
-                          type="button"
-                          className={ws.repoPickerItem}
-                          style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
-                          onClick={() => {
-                            setRepoPickerOpen(false);
-                            setAddRepoDialogOpen(true);
-                          }}
-                        >
-                          <span className={ui.row} style={{ gap: 6 }}>
-                            <FolderPlus size={12} />
-                            <span>
-                              {nodes.length >= 2 && effectiveNode
-                                ? `Add repository on ${effectiveNode.name}...`
-                                : "Add repository..."}
-                            </span>
-                          </span>
-                        </button>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnPrimary}`}
+                            style={{ padding: "3px 9px", fontSize: 11.5 }}
+                            onClick={() => {
+                              handleSelectTargetNode(pendingSwitchRepo.ownerNodeId);
+                              addInitialRepos([pendingSwitchRepo.repoSlug]);
+                            }}
+                          >
+                            Switch &amp; attach
+                          </button>
+                        </div>
                       </div>
-                    </Popover.Popup>
-                  </Popover.Positioner>
-                </Popover.Portal>
-              </Popover.Root>
+                    )}
+                  </div>
+
+                  <div className={ws.repoPickerFooter}>
+                    {selectedRepos.length > 0 && (
+                      <button
+                        type="button"
+                        className={ws.repoPickerItem}
+                        style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
+                        onClick={() => setSelectedRepos([])}
+                      >
+                        Reset to Auto (mount on demand)
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className={ws.repoPickerItem}
+                      style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
+                      onClick={() => {
+                        setRepoPickerOpen(false);
+                        setAddRepoDialogOpen(true);
+                      }}
+                    >
+                      <span className={ui.row} style={{ gap: 6 }}>
+                        <FolderPlus size={12} />
+                        <span>
+                          {nodes.length >= 2 && effectiveNode
+                            ? `Add repository on ${effectiveNode.name}...`
+                            : "Add repository..."}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             )}
 
             {mode === "reply" && mountedRepos.length > 0 && (
@@ -3706,7 +3709,7 @@ export function ChatComposer({
                   aria-label="Steer current run immediately"
                   title={`Redirect current turn now (${steerShortcutLabel})`}
                   disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("steer")}
+                  onClick={() => void submitMessage("steer", "pointer")}
                 >
                   <CornerDownRight size={13} />
                   <span>Steer</span>
@@ -3718,7 +3721,7 @@ export function ChatComposer({
                   aria-label="Queue follow-up message"
                   title="Send automatically when the current turn finishes (Enter)"
                   disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("queue")}
+                  onClick={() => void submitMessage("queue", "pointer")}
                 >
                   <ArrowUp size={15} />
                   <span className={styles.sendBtnLabel}>Queue</span>
@@ -3754,7 +3757,7 @@ export function ChatComposer({
                 aria-label={mode === "draft" ? "Start task" : "Send message"}
                 title={mode === "draft" ? "Start task" : "Send message"}
                 disabled={!canSend}
-                onClick={() => void submitMessage("default")}
+                onClick={() => void submitMessage("default", "pointer")}
               >
                 <ArrowUp size={15} />
                 <span className={styles.sendBtnLabel}>
