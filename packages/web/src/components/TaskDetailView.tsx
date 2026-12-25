@@ -1849,7 +1849,7 @@ const RunTurn = memo(function RunTurn({
                 </HandedPrompt>
               ) : (
                 run.prompt.trim().length > 0 && (
-                  <div style={{ whiteSpace: "pre-wrap", fontSize: 14, lineHeight: 1.6 }}>
+                  <div className={styles.userTurnText}>
                     <PromptRichText
                       text={run.prompt}
                       catalog={promptCatalog}

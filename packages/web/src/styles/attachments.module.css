@@ -367,6 +367,8 @@
   flex-wrap: wrap;
   align-items: stretch;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .turnShelf[data-has-prompt="true"] {
@@ -381,8 +383,8 @@
   align-items: center;
   gap: 10px;
   height: 52px;
-  min-width: 196px;
-  max-width: 280px;
+  min-width: min(196px, 100%);
+  max-width: min(280px, 100%);
   padding: 5px 11px 5px 5px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
@@ -397,7 +399,7 @@
 
 .turnSpecimenCard[data-kind="file"] {
   padding-left: 7px;
-  min-width: 176px;
+  min-width: min(176px, 100%);
 }
 
 .turnSpecimenCard[data-error="true"] {

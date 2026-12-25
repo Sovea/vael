@@ -70,12 +70,12 @@ export function ReferenceToken({
     kind === "command" ? (
       <>
         <span className={styles.vrefSlash}>/</span>
-        <span>{name}</span>
+        <span className={styles.vrefLabel}>{name}</span>
       </>
     ) : (
       <>
         <ReferenceGlyph kind={kind} />
-        <span>{name}</span>
+        <span className={styles.vrefLabel}>{name}</span>
       </>
     );
 
