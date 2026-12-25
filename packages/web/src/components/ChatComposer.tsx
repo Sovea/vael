@@ -64,6 +64,8 @@ import {
 } from "../lib/composer-drafts.js";
 import {
   focusIfFinePointer,
+  getSendShortcutLabels,
+  isApplePlatformDevice,
   type SubmitTriggerSource,
   shouldDismissKeyboardOnSubmit,
   skipTouchInitialFocus,
@@ -594,6 +596,7 @@ export function ChatComposer({
 }) {
   const { isCompact } = useViewport();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
+  const sendShortcut = useVaelStore((s) => s.uiPreferences.sendShortcut);
   const globalAgents = useVaelStore((s) => s.agents);
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
   const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
@@ -2277,9 +2280,8 @@ export function ChatComposer({
   const isOptimisticActiveRun = Boolean(activeRunId && isOptimisticRunId(activeRunId));
   const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticActiveRun);
   const supportsQueueAndSteer = Boolean(mode === "reply" && onQueueMessage && onSteerMessage);
-  const isApplePlatform =
-    typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? "");
-  const steerShortcutLabel = isApplePlatform ? "⌘↵" : "Ctrl↵";
+  const isApplePlatform = isApplePlatformDevice();
+  const shortcutLabels = getSendShortcutLabels(sendShortcut, isApplePlatform);
   const canSend = Boolean(
     hasDraftContent &&
       !hasUploadingAttachments &&
@@ -2933,6 +2935,7 @@ export function ChatComposer({
           minRows={mode === "draft" && !isCompact ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
+          sendShortcut={sendShortcut}
           onChange={setPrompt}
           onTriggerChange={handleTriggerChange}
           onTriggerNav={handleTriggerNav}
@@ -2948,7 +2951,7 @@ export function ChatComposer({
               : isLiveRemoteRun && supportsQueueAndSteer
                 ? isCompact
                   ? "Queue a follow-up..."
-                  : `Queue a follow-up (↵), or press ${steerShortcutLabel} to steer…`
+                  : `Queue a follow-up (${shortcutLabels.sendKey}), or press ${shortcutLabels.steerKey} to steer…`
                 : isCompact
                   ? "Follow up..."
                   : "Follow up or paste images/files — @ repos, / commands, $ skills"
@@ -3975,19 +3978,19 @@ export function ChatComposer({
                   type="button"
                   className={styles.steerBtn}
                   aria-label="Steer current run immediately"
-                  title={`Redirect current turn now (${steerShortcutLabel})`}
+                  title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("steer", "pointer")}
                 >
                   <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
                   <span>Steer</span>
-                  <span className={styles.actionKbd}>{steerShortcutLabel}</span>
+                  <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
                 </button>
                 <button
                   type="button"
                   className={styles.sendBtn}
                   aria-label="Queue follow-up message"
-                  title="Send automatically when the current turn finishes (Enter)"
+                  title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("queue", "pointer")}
                 >
@@ -3998,7 +4001,7 @@ export function ChatComposer({
                     aria-hidden="true"
                   />
                   <span className={styles.sendBtnLabel}>Queue</span>
-                  <span className={styles.actionKbd}>↵</span>
+                  <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
                 </button>
               </>
             ) : activeRunId && onCancelRun ? (
@@ -4034,7 +4037,7 @@ export function ChatComposer({
                 type="button"
                 className={styles.sendBtn}
                 aria-label={mode === "draft" ? "Start task" : "Send message"}
-                title={mode === "draft" ? "Start task" : "Send message"}
+                title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
                 disabled={!canSend}
                 onClick={() => void submitMessage("default", "pointer")}
               >
@@ -4047,6 +4050,7 @@ export function ChatComposer({
                 <span className={styles.sendBtnLabel}>
                   {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
                 </span>
+                {!submitting && <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>}
               </button>
             )}
           </div>

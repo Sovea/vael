@@ -104,9 +104,9 @@
 
 .composerSurface:focus-within {
   box-shadow:
-    var(--shadow-composer),
-    0 0 0 1px color-mix(in srgb, var(--accent-theme) 32%, var(--border-subtle)),
-    0 0 0 3px color-mix(in srgb, var(--accent-theme) 8%, transparent);
+    0 2px 6px rgba(22, 18, 42, 0.04),
+    0 12px 30px rgba(22, 18, 42, 0.075),
+    0 0 0 1px rgba(22, 18, 42, 0.22);
 }
 
 .composerSurface[data-has-tray="true"] {
@@ -1891,11 +1891,11 @@
   height: 32px;
   padding: 0 11px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--status-failed) 28%, var(--border-subtle));
-  background: color-mix(in srgb, var(--status-failed) 9%, var(--bg-surface-hover));
-  color: var(--status-failed);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-surface));
+  color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 580;
+  font-weight: 560;
   letter-spacing: -0.01em;
   line-height: 1;
   white-space: nowrap;
@@ -1907,11 +1907,21 @@
     transform 90ms var(--ease-out);
 }
 
+.stopBtn .stopGlyph,
+.stopIconBtn .stopGlyph {
+  color: var(--text-secondary);
+  transition: color 110ms var(--ease-out);
+}
+
 .stopBtn:disabled {
-  border-color: var(--border-subtle);
+  border-color: var(--border-hairline);
   background: var(--bg-surface-hover);
   color: var(--text-muted);
   cursor: not-allowed;
+}
+
+.stopBtn:disabled .stopGlyph {
+  color: var(--text-muted);
 }
 
 .stopBtn:active:not(:disabled) {
@@ -1920,8 +1930,12 @@
 
 @media (hover: hover) {
   .stopBtn:hover:not(:disabled) {
-    border-color: color-mix(in srgb, var(--status-failed) 54%, var(--border-subtle));
-    background: color-mix(in srgb, var(--status-failed) 16%, var(--bg-surface-hover));
+    border-color: color-mix(in srgb, var(--status-failed) 38%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-failed) 9%, var(--bg-surface-hover));
+    color: var(--status-failed);
+  }
+
+  .stopBtn:hover:not(:disabled) .stopGlyph {
     color: var(--status-failed);
   }
 }
@@ -1936,7 +1950,7 @@
   padding: 0;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-hover);
+  background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-surface));
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 560;
@@ -1952,11 +1966,6 @@
     transform 90ms var(--ease-out);
 }
 
-.stopIconBtn .stopGlyph {
-  color: color-mix(in srgb, var(--status-failed) 78%, var(--text-secondary));
-  transition: color 110ms var(--ease-out);
-}
-
 .stopIconBtn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -1968,8 +1977,8 @@
 
 @media (hover: hover) {
   .stopIconBtn:hover:not(:disabled) {
-    border-color: color-mix(in srgb, var(--status-failed) 48%, var(--border-subtle));
-    background: color-mix(in srgb, var(--status-failed) 12%, var(--bg-surface-hover));
+    border-color: color-mix(in srgb, var(--status-failed) 38%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-failed) 9%, var(--bg-surface-hover));
     color: var(--status-failed);
   }
 
@@ -3757,20 +3766,26 @@
     inset 0 1px 0 color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
+:global([data-theme="dark"]) .composerSurface:focus-within {
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.48),
+    0 0 0 1px rgba(242, 240, 255, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
 .composerContainer[data-docked="true"] .composerSurface:focus-within {
   box-shadow:
-    0 6px 24px color-mix(in srgb, var(--accent-theme) 10%, rgba(18, 16, 40, 0.08)),
-    0 0 0 1px color-mix(in srgb, var(--accent-theme) 34%, var(--border-subtle)),
-    0 0 0 3.5px color-mix(in srgb, var(--accent-theme) 9%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 7%, transparent);
+    0 3px 10px rgba(22, 18, 42, 0.045),
+    0 12px 30px rgba(22, 18, 42, 0.08),
+    0 0 0 1px rgba(22, 18, 42, 0.22),
+    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
 :global([data-theme="dark"]) .composerContainer[data-docked="true"] .composerSurface:focus-within {
   box-shadow:
-    var(--shadow-composer),
-    0 0 0 1px color-mix(in srgb, var(--accent-theme) 38%, var(--border-subtle)),
-    0 0 0 3px color-mix(in srgb, var(--accent-theme) 12%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 7%, transparent);
+    0 14px 36px rgba(0, 0, 0, 0.5),
+    0 0 0 1px rgba(242, 240, 255, 0.23),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .composerContainer[data-docked="true"] .composerEditable {

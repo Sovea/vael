@@ -32,7 +32,12 @@ import {
   TextNode,
 } from "lexical";
 import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef } from "react";
-import { dismissVirtualKeyboard, isCoarsePointerDevice } from "../lib/input-device.js";
+import {
+  dismissVirtualKeyboard,
+  isCoarsePointerDevice,
+  resolveComposerEnterAction,
+  type SendShortcutMode,
+} from "../lib/input-device.js";
 import {
   type PromptReferenceCatalog,
   type PromptReferenceKind,
@@ -284,6 +289,7 @@ interface BridgePluginProps {
   editorHandleRef: React.MutableRefObject<ComposerEditorHandle | null>;
   catalogRef: React.MutableRefObject<PromptReferenceCatalog>;
   triggerOpenRef: React.MutableRefObject<boolean>;
+  sendShortcutRef: React.MutableRefObject<SendShortcutMode>;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
   onSubmit: (intent?: "default" | "steer") => void;
@@ -296,6 +302,7 @@ function ComposerBridgePlugin({
   editorHandleRef,
   catalogRef,
   triggerOpenRef,
+  sendShortcutRef,
   onTriggerChange,
   onTriggerNav,
   onSubmit,
@@ -612,16 +619,17 @@ function ComposerBridgePlugin({
           onTriggerNav("confirm");
           return true;
         }
-        if (event && !event.shiftKey) {
-          // On coarse-pointer touch devices (phones/tablets without Shift+Enter),
-          // let Enter insert a newline so users can author multi-line prompts comfortably
-          // and tap the explicit Send button when ready.
-          if (isCoarsePointerDevice()) {
+        if (event) {
+          const action = resolveComposerEnterAction(
+            event,
+            sendShortcutRef.current,
+            isCoarsePointerDevice(),
+          );
+          if (action === "newline") {
             return false;
           }
           event.preventDefault();
-          const isSteerShortcut = event.metaKey || event.ctrlKey;
-          onSubmit(isSteerShortcut ? "steer" : "default");
+          onSubmit(action);
           return true;
         }
         return false;
@@ -688,7 +696,7 @@ function ComposerBridgePlugin({
       unregisterPaste();
       rootEl?.removeEventListener("blur", handleBlur);
     };
-  }, [editor, triggerOpenRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
+  }, [editor, triggerOpenRef, sendShortcutRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
 
   return null;
 }
@@ -699,6 +707,7 @@ export interface ComposerEditorProps {
   minRows?: 2 | 3;
   catalog: PromptReferenceCatalog;
   triggerOpen: boolean;
+  sendShortcut?: SendShortcutMode;
   onChange: (plainText: string) => void;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
@@ -716,6 +725,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       minRows = 2,
       catalog,
       triggerOpen,
+      sendShortcut = "mod_enter",
       onChange,
       onTriggerChange,
       onTriggerNav,
@@ -731,6 +741,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     catalogRef.current = catalog;
     const triggerOpenRef = useRef(triggerOpen);
     triggerOpenRef.current = triggerOpen;
+    const sendShortcutRef = useRef<SendShortcutMode>(sendShortcut);
+    sendShortcutRef.current = sendShortcut;
     const initialTextRef = useRef(initialText);
 
     useImperativeHandle(
@@ -804,6 +816,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             editorHandleRef={editorHandleRef}
             catalogRef={catalogRef}
             triggerOpenRef={triggerOpenRef}
+            sendShortcutRef={sendShortcutRef}
             onTriggerChange={onTriggerChange}
             onTriggerNav={onTriggerNav}
             onSubmit={onSubmit}

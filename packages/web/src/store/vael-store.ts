@@ -33,6 +33,7 @@ import {
   vaelApi,
 } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
+import type { SendShortcutMode } from "../lib/input-device.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   applyPaletteToDocument,
@@ -93,10 +94,12 @@ export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
 export type SidebarGroupBy = "status" | "repo" | "machine";
 export type TerminalDockMode = "right" | "bottom";
+export type { SendShortcutMode };
 
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
   diffDefaultStyle: DiffDefaultStyle;
+  sendShortcut: SendShortcutMode;
   sidebarGroupBy: SidebarGroupBy;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
@@ -178,6 +181,7 @@ function loadUiPreferences(): UiPreferences {
   const defaults: UiPreferences = {
     diffDefaultExpand: "auto",
     diffDefaultStyle: "unified",
+    sendShortcut: "mod_enter",
     sidebarGroupBy: "status",
     sidebarCollapsed: false,
     sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
@@ -206,6 +210,10 @@ function loadUiPreferences(): UiPreferences {
         parsed.diffDefaultStyle === "split" || parsed.diffDefaultStyle === "unified"
           ? parsed.diffDefaultStyle
           : defaults.diffDefaultStyle,
+      sendShortcut:
+        parsed.sendShortcut === "enter" || parsed.sendShortcut === "mod_enter"
+          ? parsed.sendShortcut
+          : defaults.sendShortcut,
       sidebarGroupBy:
         parsed.sidebarGroupBy === "repo" ||
         parsed.sidebarGroupBy === "status" ||

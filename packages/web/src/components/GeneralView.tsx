@@ -22,6 +22,7 @@ import {
   FileDiff,
   FolderOpen,
   GitBranch,
+  Keyboard,
   KeyRound,
   LogOut,
   PanelRight,
@@ -35,6 +36,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
+import { isApplePlatformDevice, type SendShortcutMode } from "../lib/input-device.js";
 import { CURATED_PALETTE_PRESETS } from "../lib/palette.js";
 import {
   getExistingPushSubscription,
@@ -1190,6 +1192,58 @@ export function GeneralView() {
                   resolvedTheme={theme}
                   onChange={setPalettePreference}
                 />
+              </div>
+
+              {/* Send Message Shortcut */}
+              <div className={styles.rowStack}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <Keyboard size={14} color="var(--text-muted)" />
+                    <strong className={styles.rowTitle}>Send message shortcut</strong>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    Choose how the Enter key behaves in the desktop composer. Touch keyboards always
+                    insert a new line on Enter.
+                  </span>
+                </div>
+                <div className={styles.optionGrid}>
+                  {(
+                    [
+                      {
+                        value: "mod_enter",
+                        label: isApplePlatformDevice() ? "⌘ + Enter" : "Ctrl + Enter",
+                        description: isApplePlatformDevice()
+                          ? "Press ⌘+Enter to send, Enter for a new line, and ⌘+Shift+Enter to steer."
+                          : "Press Ctrl+Enter to send, Enter for a new line, and Ctrl+Shift+Enter to steer.",
+                      },
+                      {
+                        value: "enter",
+                        label: "Enter",
+                        description: isApplePlatformDevice()
+                          ? "Press Enter to send, Shift+Enter for a new line, and ⌘+Enter to steer."
+                          : "Press Enter to send, Shift+Enter for a new line, and Ctrl+Enter to steer.",
+                      },
+                    ] as Array<{ value: SendShortcutMode; label: string; description: string }>
+                  ).map((opt) => {
+                    const selected = uiPreferences.sendShortcut === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={ui.optionBtn}
+                        data-selected={selected}
+                        onClick={() => setUiPreferences({ sendShortcut: opt.value })}
+                      >
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
+                        <span
+                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
+                        >
+                          {opt.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Diff Default Expansion */}

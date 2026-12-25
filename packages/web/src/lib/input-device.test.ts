@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   dismissVirtualKeyboard,
+  getSendShortcutLabels,
   isVirtualKeyboardOpen,
+  resolveComposerEnterAction,
   shouldDismissKeyboardOnSubmit,
 } from "./input-device.js";
 
@@ -140,5 +142,99 @@ describe("input-device virtual keyboard helpers", () => {
     dismissVirtualKeyboard();
     expect(removeAllRanges).not.toHaveBeenCalled();
     expect(buttonBlur).not.toHaveBeenCalled();
+  });
+
+  it("resolves composer Enter shortcuts for both mod_enter and enter modes", () => {
+    // mod_enter mode (default): Enter inserts newline; Ctrl/Cmd+Enter sends; Ctrl/Cmd+Shift+Enter steers
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: false },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("newline");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: true, metaKey: false, ctrlKey: false },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("newline");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: true },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("default");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: true, ctrlKey: false },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("default");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: true, metaKey: false, ctrlKey: true },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("steer");
+
+    // enter mode: Enter sends; Shift+Enter inserts newline; Ctrl/Cmd+Enter steers
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: false },
+        "enter",
+        false,
+      ),
+    ).toBe("default");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: true, metaKey: false, ctrlKey: false },
+        "enter",
+        false,
+      ),
+    ).toBe("newline");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: true },
+        "enter",
+        false,
+      ),
+    ).toBe("steer");
+
+    // IME composition, Alt+Enter, and touch/coarse-pointer devices always insert a newline
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: true, isComposing: true },
+        "mod_enter",
+        false,
+      ),
+    ).toBe("newline");
+    expect(
+      resolveComposerEnterAction(
+        { shiftKey: false, metaKey: false, ctrlKey: false },
+        "enter",
+        true,
+      ),
+    ).toBe("newline");
+
+    expect(getSendShortcutLabels("mod_enter", true)).toMatchObject({
+      sendKey: "⌘↵",
+      steerKey: "⌘⇧↵",
+      sendTitle: "⌘+Enter",
+    });
+    expect(getSendShortcutLabels("mod_enter", false)).toMatchObject({
+      sendKey: "Ctrl↵",
+      steerKey: "Ctrl⇧↵",
+      sendTitle: "Ctrl+Enter",
+    });
+    expect(getSendShortcutLabels("enter", false)).toMatchObject({
+      sendKey: "↵",
+      steerKey: "Ctrl↵",
+      sendTitle: "Enter",
+    });
   });
 });
