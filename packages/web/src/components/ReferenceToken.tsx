@@ -9,7 +9,7 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.5"
+        strokeWidth="1.6"
         strokeLinejoin="round"
         aria-hidden="true"
       >
@@ -24,7 +24,7 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.5"
+        strokeWidth="1.6"
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden="true"
@@ -43,7 +43,7 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
         viewBox="0 0 16 16"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.5"
+        strokeWidth="1.6"
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden="true"
@@ -59,11 +59,13 @@ export function ReferenceToken({
   kind,
   name,
   tooltip,
+  selected = false,
   onClick,
 }: {
   kind: PromptReferenceKind;
   name: string;
   tooltip?: string;
+  selected?: boolean;
   onClick?: () => void;
 }) {
   const content =
@@ -85,6 +87,7 @@ export function ReferenceToken({
         type="button"
         className={`${styles.vref} ${styles.vrefClickable}`}
         data-kind={kind}
+        data-selected={selected ? "true" : undefined}
         title={tooltip}
         onClick={onClick}
       >
@@ -94,7 +97,12 @@ export function ReferenceToken({
   }
 
   return (
-    <span className={styles.vref} data-kind={kind} title={tooltip}>
+    <span
+      className={styles.vref}
+      data-kind={kind}
+      data-selected={selected ? "true" : undefined}
+      title={tooltip}
+    >
       {content}
     </span>
   );

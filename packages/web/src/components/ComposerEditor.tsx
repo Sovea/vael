@@ -5,6 +5,7 @@ import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
+import { useLexicalNodeSelection } from "@lexical/react/useLexicalNodeSelection";
 import {
   $createParagraphNode,
   $createTextNode,
@@ -81,6 +82,21 @@ type SerializedReferenceNode = Spread<
   },
   SerializedLexicalNode
 >;
+
+function EditorReferenceToken({
+  nodeKey,
+  kind,
+  name,
+  tooltip,
+}: {
+  nodeKey: NodeKey;
+  kind: PromptReferenceKind;
+  name: string;
+  tooltip?: string;
+}) {
+  const [isSelected] = useLexicalNodeSelection(nodeKey);
+  return <ReferenceToken kind={kind} name={name} tooltip={tooltip} selected={isSelected} />;
+}
 
 export class ReferenceNode extends DecoratorNode<ReactNode> {
   __refKind: PromptReferenceKind;
@@ -165,7 +181,14 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
   }
 
   decorate(): ReactNode {
-    return <ReferenceToken kind={this.__refKind} name={this.__name} tooltip={this.__tooltip} />;
+    return (
+      <EditorReferenceToken
+        nodeKey={this.__key}
+        kind={this.__refKind}
+        name={this.__name}
+        tooltip={this.__tooltip}
+      />
+    );
   }
 }
 
