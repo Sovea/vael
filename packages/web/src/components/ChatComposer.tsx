@@ -59,7 +59,12 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
-import { focusIfFinePointer, skipTouchInitialFocus } from "../lib/input-device.js";
+import {
+  focusIfFinePointer,
+  type SubmitTriggerSource,
+  shouldDismissKeyboardOnSubmit,
+  skipTouchInitialFocus,
+} from "../lib/input-device.js";
 import {
   classifyRepoForMachine,
   formatDraftRepoTriggerLabel,
@@ -1578,7 +1583,10 @@ export function ChatComposer({
     }
   }
 
-  async function submitMessage(intent: "default" | "queue" | "steer" = "default") {
+  async function submitMessage(
+    intent: "default" | "queue" | "steer" = "default",
+    source: SubmitTriggerSource = "pointer",
+  ) {
     const trimmed = prompt.trim();
     const hasUploading = attachments.some((a) => a.status === "uploading");
     const hasFailed = attachments.some((a) => a.status === "error");
@@ -1658,6 +1666,8 @@ export function ChatComposer({
       }),
     };
 
+    const dismissKeyboard = shouldDismissKeyboardOnSubmit(source);
+    const clearOptions = { preserveFocus: !dismissKeyboard };
     setTriggerState(null);
 
     if (optimisticClear && draftKey) {
@@ -1665,7 +1675,7 @@ export function ChatComposer({
       const snapshot = beginOptimisticComposerSubmit(targetDraftKey, {
         clearRepos: mode === "draft",
       });
-      editorRef.current?.clear();
+      editorRef.current?.clear(clearOptions);
       if (mode === "draft") {
         setOpenBranchPickerSlug(null);
       }
@@ -1691,7 +1701,7 @@ export function ChatComposer({
       const snapshotRepoBases = selectedRepoBases;
       setLocalSubmitting(true);
       setLocalError(null);
-      editorRef.current?.clear();
+      editorRef.current?.clear(clearOptions);
       setLocalPrompt("");
       setLocalAttachments([]);
       if (mode === "draft") {
@@ -1728,12 +1738,15 @@ export function ChatComposer({
       return;
     }
 
+    if (dismissKeyboard) {
+      editorRef.current?.blur();
+    }
     setSubmitting(true);
     setError(null);
     try {
       const outcome = await targetSubmitHandler(payload);
       if (outcome !== false && mountedRef.current) {
-        editorRef.current?.clear();
+        editorRef.current?.clear(clearOptions);
         setPrompt("");
         revokeComposerAttachmentResources(attachments);
         setAttachments([]);
@@ -1793,7 +1806,7 @@ export function ChatComposer({
   }, []);
 
   const handleEditorSubmit = useCallback((intent?: "default" | "steer") => {
-    void latestNavHandlersRef.current.submitMessage(intent ?? "default");
+    void latestNavHandlersRef.current.submitMessage(intent ?? "default", "keyboard");
   }, []);
 
   const handleEditorBlur = useCallback(() => {
@@ -3706,7 +3719,7 @@ export function ChatComposer({
                   aria-label="Steer current run immediately"
                   title={`Redirect current turn now (${steerShortcutLabel})`}
                   disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("steer")}
+                  onClick={() => void submitMessage("steer", "pointer")}
                 >
                   <CornerDownRight size={13} />
                   <span>Steer</span>
@@ -3718,7 +3731,7 @@ export function ChatComposer({
                   aria-label="Queue follow-up message"
                   title="Send automatically when the current turn finishes (Enter)"
                   disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("queue")}
+                  onClick={() => void submitMessage("queue", "pointer")}
                 >
                   <ArrowUp size={15} />
                   <span className={styles.sendBtnLabel}>Queue</span>
@@ -3754,7 +3767,7 @@ export function ChatComposer({
                 aria-label={mode === "draft" ? "Start task" : "Send message"}
                 title={mode === "draft" ? "Start task" : "Send message"}
                 disabled={!canSend}
-                onClick={() => void submitMessage("default")}
+                onClick={() => void submitMessage("default", "pointer")}
               >
                 <ArrowUp size={15} />
                 <span className={styles.sendBtnLabel}>
