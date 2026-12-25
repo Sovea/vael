@@ -32,6 +32,27 @@ describe("parametric OKLCH palette engine", () => {
     }
   });
 
+  it("maintains clear light-mode hover and raised surface separation across presets and custom OKLCH", () => {
+    for (const id of PALETTE_PRESET_ORDER) {
+      const light = CURATED_PALETTE_PRESETS[id].light;
+      expect(
+        contrastRatio(light.bgSurfaceHover, light.bgSurface),
+        `${id} light hover step`,
+      ).toBeGreaterThanOrEqual(1.18);
+      expect(
+        contrastRatio(light.bgSurfaceRaised, light.bgSurfaceHover),
+        `${id} light raised step`,
+      ).toBeGreaterThanOrEqual(1.08);
+    }
+    const customLight = deriveCustomPaletteColors(DEFAULT_CUSTOM_SEED, "light");
+    expect(contrastRatio(customLight.bgSurfaceHover, customLight.bgSurface)).toBeGreaterThanOrEqual(
+      1.18,
+    );
+    expect(
+      contrastRatio(customLight.bgSurfaceRaised, customLight.bgSurfaceHover),
+    ).toBeGreaterThanOrEqual(1.08);
+  });
+
   it("guarantees WCAG AA contrast across all 360° hues, chromas, harmonies, and tints", () => {
     const chromas: PaletteChroma[] = ["muted", "balanced", "vivid"];
     const harmonies: PaletteHarmony[] = ["analogous", "cool-split", "warm-gold", "monochrome"];

@@ -366,6 +366,30 @@
   border: 0;
 }
 
+button.monoChip {
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    box-shadow 110ms var(--ease-out);
+}
+
+button.monoChip:hover {
+  background: color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 15%, transparent);
+  color: color-mix(
+    in srgb,
+    var(--ref-skill-prefix, var(--accent-companion)) 72%,
+    var(--text-primary)
+  );
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 36%, transparent);
+}
+
+button.monoChip:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 1px;
+}
+
 .kbd {
   font-family: var(--font-mono);
   font-size: 10.5px;

@@ -2383,6 +2383,13 @@ export function ChatComposer({
                       role="option"
                       aria-selected={idx === triggerIdx}
                       className={ws.mentionRow}
+                      data-kind={
+                        cand.kind === "profile" ||
+                        cand.kind === "repo_skill" ||
+                        cand.kind === "global_skill"
+                          ? "skill"
+                          : cand.kind
+                      }
                       data-highlighted={idx === triggerIdx ? "true" : "false"}
                       onMouseEnter={() => setTriggerIdx(idx)}
                       onMouseDown={(e) => {
@@ -2398,7 +2405,7 @@ export function ChatComposer({
                         ) : cand.kind === "profile" ||
                           cand.kind === "repo_skill" ||
                           cand.kind === "global_skill" ? (
-                          <Sparkles size={14} color="var(--ref-skill-fg)" />
+                          <Sparkles size={14} color="var(--ref-skill-prefix)" />
                         ) : (
                           <Terminal size={13} color="var(--ref-cmd-fg)" />
                         )}

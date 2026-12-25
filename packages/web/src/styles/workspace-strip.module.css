@@ -98,12 +98,26 @@
   gap: 10px;
   text-align: left;
   cursor: pointer;
-  transition: background-color 90ms var(--ease-out);
+  transition:
+    background-color 90ms var(--ease-out),
+    box-shadow 90ms var(--ease-out);
 }
 
 .mentionRow:hover,
 .mentionRow[data-highlighted="true"] {
-  background: var(--bg-surface-hover);
+  background: color-mix(in srgb, var(--accent-theme) 8%, var(--bg-surface-hover));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 22%, transparent);
+}
+
+.mentionRow[data-kind="skill"]:hover,
+.mentionRow[data-kind="skill"][data-highlighted="true"] {
+  background: color-mix(
+    in srgb,
+    var(--ref-skill-prefix, var(--accent-companion)) 9%,
+    var(--bg-surface-hover)
+  );
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 24%, transparent);
 }
 
 .mentionRowMain {

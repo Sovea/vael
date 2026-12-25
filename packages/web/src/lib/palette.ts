@@ -140,8 +140,8 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       bgCanvas: "#FDFDFF",
       bgRail: "#F4F4FA",
       bgSurface: "#FFFFFF",
-      bgSurfaceHover: "#F5F4FC",
-      bgSurfaceRaised: "#EBE9F6",
+      bgSurfaceHover: "#EAE8F6",
+      bgSurfaceRaised: "#DFDCF0",
       bgInput: "#FFFFFF",
       bgCode: "#F7F6FC",
       bgUserTurn: "#F3F2FA",
@@ -205,8 +205,8 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       bgCanvas: "#FCFCFE",
       bgRail: "#F3F4F8",
       bgSurface: "#FFFFFF",
-      bgSurfaceHover: "#F4F6FA",
-      bgSurfaceRaised: "#E9ECF3",
+      bgSurfaceHover: "#E8ECF5",
+      bgSurfaceRaised: "#DCE2EE",
       bgInput: "#FFFFFF",
       bgCode: "#F5F7FB",
       bgUserTurn: "#F2F4F9",
@@ -270,8 +270,8 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       bgCanvas: "#FAF9FB",
       bgRail: "#F2F1F5",
       bgSurface: "#FFFFFF",
-      bgSurfaceHover: "#F4F3F7",
-      bgSurfaceRaised: "#EAE8F0",
+      bgSurfaceHover: "#EAE8F0",
+      bgSurfaceRaised: "#DFDCE7",
       bgInput: "#FFFFFF",
       bgCode: "#F6F5F9",
       bgUserTurn: "#F1F0F5",
@@ -335,8 +335,8 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       bgCanvas: "#FBFCFB",
       bgRail: "#F2F5F3",
       bgSurface: "#FFFFFF",
-      bgSurfaceHover: "#F3F7F5",
-      bgSurfaceRaised: "#E7EEEA",
+      bgSurfaceHover: "#E5EEE9",
+      bgSurfaceRaised: "#D9E5DF",
       bgInput: "#FFFFFF",
       bgCode: "#F4F7F5",
       bgUserTurn: "#F1F5F3",
@@ -400,8 +400,8 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       bgCanvas: "#FCFCFC",
       bgRail: "#F3F3F4",
       bgSurface: "#FFFFFF",
-      bgSurfaceHover: "#F4F4F5",
-      bgSurfaceRaised: "#EAEAEF",
+      bgSurfaceHover: "#EAEAEF",
+      bgSurfaceRaised: "#DFDFE6",
       bgInput: "#FFFFFF",
       bgCode: "#F5F5F6",
       bgUserTurn: "#F2F2F3",
@@ -595,8 +595,8 @@ export function deriveCustomPaletteColors(
   const bgCanvas = isDark ? oklchToHex(0.165, T, H) : oklchToHex(0.992, T * 0.45, H);
   const bgRail = isDark ? oklchToHex(0.195, T * 1.1, H) : oklchToHex(0.964, T * 0.9, H);
   const bgSurface = isDark ? oklchToHex(0.225, T * 1.15, H) : "#FFFFFF";
-  const bgSurfaceHover = isDark ? oklchToHex(0.258, T * 1.2, H) : oklchToHex(0.968, T * 0.8, H);
-  const bgSurfaceRaised = isDark ? oklchToHex(0.295, T * 1.25, H) : oklchToHex(0.938, T * 1.0, H);
+  const bgSurfaceHover = isDark ? oklchToHex(0.258, T * 1.2, H) : oklchToHex(0.936, T * 0.9, H);
+  const bgSurfaceRaised = isDark ? oklchToHex(0.295, T * 1.25, H) : oklchToHex(0.906, T * 1.05, H);
   const bgInput = isDark ? oklchToHex(0.18, T * 1.05, H) : "#FFFFFF";
   const bgCode = isDark ? bgInput : oklchToHex(0.972, T * 0.75, H);
   const bgUserTurn = isDark ? oklchToHex(0.21, T * 1.1, H) : oklchToHex(0.96, T * 0.9, H);

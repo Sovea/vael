@@ -882,11 +882,34 @@
 .vref[data-kind="skill"][data-selected="true"] {
   background: color-mix(
     in srgb,
-    var(--ref-skill-prefix, var(--accent-companion)) 15%,
+    var(--ref-skill-prefix, var(--accent-companion)) 17%,
     var(--bg-surface)
   );
   box-shadow: inset 0 0 0 1px
-    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 46%, transparent);
+    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 50%, transparent);
+}
+
+:global([data-theme="light"]) .vref[data-kind="skill"] {
+  color: color-mix(
+    in srgb,
+    var(--ref-skill-prefix, var(--accent-companion)) 58%,
+    var(--ref-skill-fg)
+  );
+  background: color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 11%, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 28%, transparent);
+}
+
+:global([data-theme="light"]) .vref[data-kind="skill"]:hover,
+:global([data-theme="light"]) .vref[data-kind="skill"][data-selected="true"] {
+  color: color-mix(
+    in srgb,
+    var(--ref-skill-prefix, var(--accent-companion)) 76%,
+    var(--ref-skill-fg)
+  );
+  background: color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 20%, transparent);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--ref-skill-prefix, var(--accent-companion)) 56%, transparent);
 }
 
 .vref[data-kind="repo"] {
@@ -3047,7 +3070,12 @@
   outline-offset: 1px;
 }
 
-.userTurnIconBtn:hover {
+.userTurnIconBtn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.userTurnIconBtn:hover:not(:disabled) {
   color: var(--text-primary);
   background: var(--bg-surface-hover);
 }

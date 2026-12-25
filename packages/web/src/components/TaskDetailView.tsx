@@ -1213,6 +1213,7 @@ const RunTurn = memo(function RunTurn({
   promptCatalog,
   canRetry,
   canEditFromHere,
+  editBlockedByActiveRun = false,
   isEditingThisTurn = false,
   canSeekCounsel,
   seekingCounsel,
@@ -1257,6 +1258,7 @@ const RunTurn = memo(function RunTurn({
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   canEditFromHere: boolean;
+  editBlockedByActiveRun?: boolean;
   isEditingThisTurn?: boolean;
   canSeekCounsel?: boolean;
   seekingCounsel?: boolean;
@@ -1901,17 +1903,26 @@ const RunTurn = memo(function RunTurn({
                   className={styles.userTurnActions}
                   data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
                 >
-                  {canEditFromHere && !isOptimisticRun && !isEditingThisTurn && (
-                    <button
-                      type="button"
-                      className={styles.userTurnIconBtn}
-                      title="Edit from here"
-                      aria-label="Edit from here"
-                      onClick={() => onEditFromHere(run)}
-                    >
-                      <Pencil size={13} />
-                    </button>
-                  )}
+                  {(canEditFromHere || editBlockedByActiveRun) &&
+                    !isOptimisticRun &&
+                    !isEditingThisTurn && (
+                      <button
+                        type="button"
+                        className={styles.userTurnIconBtn}
+                        disabled={!canEditFromHere}
+                        title={
+                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                        }
+                        aria-label={
+                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                        }
+                        onClick={() => {
+                          if (canEditFromHere) onEditFromHere(run);
+                        }}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                    )}
                   {!isOptimisticRun && (
                     <button
                       type="button"
@@ -2974,26 +2985,30 @@ export function TaskDetailView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editingTurn, pendingRewindConfirm]);
 
-  const handleStartEditFromHere = useCallback((run: RunRecord) => {
-    setRewindError(null);
-    setPendingRewindConfirm(null);
-    setEditingTurn({ run, preview: null, loadingPreview: true });
-    setPrefillPrompt(run.prompt);
-    setPrefillAttachments(run.attachments ?? []);
-    void vaelApi
-      .getRunRewindPreview(run.id)
-      .then(({ preview }) => {
-        setEditingTurn((curr) =>
-          curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
-        );
-      })
-      .catch((err) => {
-        setEditingTurn((curr) =>
-          curr && curr.run.id === run.id ? { ...curr, loadingPreview: false } : curr,
-        );
-        setRewindError(err instanceof Error ? err.message : String(err));
-      });
-  }, []);
+  const handleStartEditFromHere = useCallback(
+    (run: RunRecord) => {
+      if (activeRun) return;
+      setRewindError(null);
+      setPendingRewindConfirm(null);
+      setEditingTurn({ run, preview: null, loadingPreview: true });
+      setPrefillPrompt(run.prompt);
+      setPrefillAttachments(run.attachments ?? []);
+      void vaelApi
+        .getRunRewindPreview(run.id)
+        .then(({ preview }) => {
+          setEditingTurn((curr) =>
+            curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
+          );
+        })
+        .catch((err) => {
+          setEditingTurn((curr) =>
+            curr && curr.run.id === run.id ? { ...curr, loadingPreview: false } : curr,
+          );
+          setRewindError(err instanceof Error ? err.message : String(err));
+        });
+    },
+    [activeRun],
+  );
 
   const executeRewindSubmit = useCallback(
     async (targetRun: RunRecord, payload: ChatComposerSubmitPayload, restoreCode: boolean) => {
@@ -4196,7 +4211,8 @@ export function TaskDetailView({
             mountedSlugs={activeMountSlugs}
             promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
-            canEditFromHere={!isClosed}
+            canEditFromHere={!isClosed && !activeRun}
+            editBlockedByActiveRun={!isClosed && Boolean(activeRun)}
             isEditingThisTurn={isEditingThisTurn}
             canSeekCounsel={counselableRunId === run.id}
             seekingCounsel={seekingOnRunId === run.id}

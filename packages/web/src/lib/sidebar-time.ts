@@ -21,3 +21,24 @@ export function formatCompactRelativeTime(timestampMs: number, nowMs: number = D
   const diffYear = Math.floor(diffDay / 365);
   return `${diffYear}y`;
 }
+
+/**
+ * Formats an active run's elapsed duration for live sidebar clocks
+ * (e.g. "14s", "2m 08s", "1h 05m").
+ */
+export function formatCompactElapsedDuration(
+  startedAtMs: number,
+  nowMs: number = Date.now(),
+): string {
+  if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return "";
+  }
+  const totalSec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) return `${totalMin}m ${String(remSec).padStart(2, "0")}s`;
+  const hrs = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return `${hrs}h ${String(remMin).padStart(2, "0")}m`;
+}
