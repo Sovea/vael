@@ -4,10 +4,14 @@ import {
   computeWindowControlsOverlayMetrics,
   detectSafariPlatform,
   isPwaInstallDismissed,
+  isPwaWcoHintDismissed,
   PWA_INSTALL_DISMISS_COOLDOWN_MS,
   PWA_INSTALL_DISMISS_STORAGE_KEY,
+  PWA_WCO_HINT_DISMISS_STORAGE_KEY,
   resolvePwaInstallCapability,
   savePwaInstallDismissal,
+  savePwaWcoHintDismissal,
+  shouldShowPwaWcoHint,
 } from "./pwa.js";
 
 function createFakeRoot() {
@@ -296,5 +300,78 @@ describe("PWA install capability & dismissal cooldown", () => {
 
     map.set(PWA_INSTALL_DISMISS_STORAGE_KEY, "not-a-number");
     expect(isPwaInstallDismissed(t0, storage)).toBe(false);
+  });
+
+  it("shows the one-time WCO collapse hint only on desktop standalone PWAs before WCO is enabled", () => {
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: true,
+        supportsWindowControlsOverlay: true,
+        isWindowControlsOverlay: false,
+        isIos: false,
+        wcoHintDismissed: false,
+      }),
+    ).toBe(true);
+
+    // Hidden once WCO is active
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: true,
+        supportsWindowControlsOverlay: true,
+        isWindowControlsOverlay: true,
+        isIos: false,
+        wcoHintDismissed: false,
+      }),
+    ).toBe(false);
+
+    // Hidden in browser tabs, non-WCO browsers, iOS, or after dismissal
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: false,
+        supportsWindowControlsOverlay: true,
+        isWindowControlsOverlay: false,
+        isIos: false,
+        wcoHintDismissed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: true,
+        supportsWindowControlsOverlay: false,
+        isWindowControlsOverlay: false,
+        isIos: false,
+        wcoHintDismissed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: true,
+        supportsWindowControlsOverlay: true,
+        isWindowControlsOverlay: false,
+        isIos: true,
+        wcoHintDismissed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowPwaWcoHint({
+        isStandalone: true,
+        supportsWindowControlsOverlay: true,
+        isWindowControlsOverlay: false,
+        isIos: false,
+        wcoHintDismissed: true,
+      }),
+    ).toBe(false);
+
+    const map = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+    };
+    expect(isPwaWcoHintDismissed(storage)).toBe(false);
+    savePwaWcoHintDismissal(storage);
+    expect(map.get(PWA_WCO_HINT_DISMISS_STORAGE_KEY)).toBe("1");
+    expect(isPwaWcoHintDismissed(storage)).toBe(true);
   });
 });

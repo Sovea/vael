@@ -42,6 +42,7 @@ import {
   PwaInstallGuideDialog,
   PwaInstallMobileBanner,
   PwaInstallSidebarCard,
+  PwaWcoTitlebarHint,
 } from "./components/PwaInstallPrompt.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
@@ -2466,6 +2467,8 @@ export function App() {
           />
         </Suspense>
       )}
+
+      {!isCompactViewport && <PwaWcoTitlebarHint />}
 
       {pwaGuideTarget && (
         <PwaInstallGuideDialog

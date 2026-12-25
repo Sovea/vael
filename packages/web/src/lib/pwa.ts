@@ -24,16 +24,20 @@ export interface PwaInstallSnapshot {
   capability: PwaInstallCapability;
   isStandalone: boolean;
   isWindowControlsOverlay: boolean;
+  supportsWindowControlsOverlay: boolean;
   isSecureContext: boolean;
   isIos: boolean;
   isMacosSafari: boolean;
   dismissed: boolean;
   canShowProactivePrompt: boolean;
+  wcoHintDismissed: boolean;
+  canShowWcoHint: boolean;
   installing: boolean;
 }
 
 export const PWA_INSTALL_DISMISS_STORAGE_KEY = "vael.pwa.installDismissedUntil.v1";
 export const PWA_INSTALL_DISMISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
+export const PWA_WCO_HINT_DISMISS_STORAGE_KEY = "vael.pwa.wcoHintDismissed.v1";
 
 export interface WindowControlsOverlayRect {
   x: number;
@@ -634,15 +638,56 @@ export function savePwaInstallDismissal(
   return until;
 }
 
+export function isPwaWcoHintDismissed(
+  storage: StorageLike | null = getBrowserLocalStorage(),
+): boolean {
+  if (!storage) return false;
+  try {
+    return storage.getItem(PWA_WCO_HINT_DISMISS_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function savePwaWcoHintDismissal(
+  storage: StorageLike | null = getBrowserLocalStorage(),
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(PWA_WCO_HINT_DISMISS_STORAGE_KEY, "1");
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function shouldShowPwaWcoHint(input: {
+  isStandalone: boolean;
+  supportsWindowControlsOverlay: boolean;
+  isWindowControlsOverlay: boolean;
+  isIos: boolean;
+  wcoHintDismissed: boolean;
+}): boolean {
+  return (
+    input.isStandalone &&
+    input.supportsWindowControlsOverlay &&
+    !input.isWindowControlsOverlay &&
+    !input.isIos &&
+    !input.wcoHintDismissed
+  );
+}
+
 const SERVER_PWA_INSTALL_SNAPSHOT: PwaInstallSnapshot = {
   capability: "unsupported",
   isStandalone: false,
   isWindowControlsOverlay: false,
+  supportsWindowControlsOverlay: false,
   isSecureContext: false,
   isIos: false,
   isMacosSafari: false,
   dismissed: false,
   canShowProactivePrompt: false,
+  wcoHintDismissed: false,
+  canShowWcoHint: false,
   installing: false,
 };
 
@@ -659,6 +704,10 @@ function buildPwaInstallSnapshot(): PwaInstallSnapshot {
   }
 
   const env = getPwaEnvironment();
+  const nav = window.navigator as Navigator & {
+    windowControlsOverlay?: WindowControlsOverlayLike;
+  };
+  const supportsWindowControlsOverlay = Boolean(nav.windowControlsOverlay);
   const { isIos, isMacosSafari } = detectSafariPlatform({
     userAgent: window.navigator.userAgent ?? "",
     maxTouchPoints: window.navigator.maxTouchPoints ?? 0,
@@ -676,16 +725,28 @@ function buildPwaInstallSnapshot(): PwaInstallSnapshot {
   const canShowProactivePrompt =
     !dismissed &&
     (capability === "native" || capability === "safari-ios" || capability === "safari-macos");
+  const wcoHintDismissed = isPwaWcoHintDismissed();
+  const isStandalone = env.isStandalone || pwaInstalledInSession;
+  const canShowWcoHint = shouldShowPwaWcoHint({
+    isStandalone,
+    supportsWindowControlsOverlay,
+    isWindowControlsOverlay: env.isWindowControlsOverlay,
+    isIos,
+    wcoHintDismissed,
+  });
 
   return {
     capability,
-    isStandalone: env.isStandalone || pwaInstalledInSession,
+    isStandalone,
     isWindowControlsOverlay: env.isWindowControlsOverlay,
+    supportsWindowControlsOverlay,
     isSecureContext: env.isSecureContext,
     isIos,
     isMacosSafari,
     dismissed,
     canShowProactivePrompt,
+    wcoHintDismissed,
+    canShowWcoHint,
     installing: pwaInstalling,
   };
 }
@@ -695,11 +756,14 @@ function snapshotsEqual(a: PwaInstallSnapshot, b: PwaInstallSnapshot): boolean {
     a.capability === b.capability &&
     a.isStandalone === b.isStandalone &&
     a.isWindowControlsOverlay === b.isWindowControlsOverlay &&
+    a.supportsWindowControlsOverlay === b.supportsWindowControlsOverlay &&
     a.isSecureContext === b.isSecureContext &&
     a.isIos === b.isIos &&
     a.isMacosSafari === b.isMacosSafari &&
     a.dismissed === b.dismissed &&
     a.canShowProactivePrompt === b.canShowProactivePrompt &&
+    a.wcoHintDismissed === b.wcoHintDismissed &&
+    a.canShowWcoHint === b.canShowWcoHint &&
     a.installing === b.installing
   );
 }
@@ -738,10 +802,19 @@ export function initPwaInstallController(): void {
   });
 
   window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key === PWA_INSTALL_DISMISS_STORAGE_KEY) {
+    if (
+      event.key === null ||
+      event.key === PWA_INSTALL_DISMISS_STORAGE_KEY ||
+      event.key === PWA_WCO_HINT_DISMISS_STORAGE_KEY
+    ) {
       refreshPwaInstallSnapshot();
     }
   });
+
+  const nav = window.navigator as Navigator & {
+    windowControlsOverlay?: WindowControlsOverlayLike;
+  };
+  nav.windowControlsOverlay?.addEventListener?.("geometrychange", refreshPwaInstallSnapshot);
 
   const standaloneMq = window.matchMedia?.("(display-mode: standalone)");
   standaloneMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
@@ -770,6 +843,11 @@ export function getServerPwaInstallSnapshot(): PwaInstallSnapshot {
 
 export function dismissPwaInstallPrompt(): void {
   savePwaInstallDismissal();
+  refreshPwaInstallSnapshot();
+}
+
+export function dismissPwaWcoHint(): void {
+  savePwaWcoHintDismissal();
   refreshPwaInstallSnapshot();
 }
 

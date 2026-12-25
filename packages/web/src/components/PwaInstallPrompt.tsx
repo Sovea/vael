@@ -1,9 +1,10 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { BRAND } from "@vael/shared";
-import { Check, Download, MonitorDown, Share, Smartphone, X } from "lucide-react";
+import { Check, ChevronUp, Download, MonitorDown, Share, Smartphone, X } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import {
   dismissPwaInstallPrompt,
+  dismissPwaWcoHint,
   getPwaInstallSnapshot,
   getServerPwaInstallSnapshot,
   type PwaInstallCapability,
@@ -348,7 +349,9 @@ export function PwaInstallGeneralRow() {
         <span className={generalStyles.noticeLine} data-kind="ok">
           {pwa.isWindowControlsOverlay
             ? "Running as an installed standalone app with Window Controls Overlay enabled."
-            : "Running as an installed standalone app."}
+            : pwa.supportsWindowControlsOverlay && !pwa.isIos
+              ? "Running as an installed standalone app. Click the ⌃ arrow in the top-right titlebar once to hide the browser titlebar."
+              : "Running as an installed standalone app."}
         </span>
       )}
 
@@ -382,6 +385,37 @@ export function PwaInstallGeneralRow() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+/**
+ * Subtle one-time floating tip shown only in desktop Chromium standalone PWAs
+ * where Window Controls Overlay is supported but not yet collapsed via the
+ * browser's top-right `⌃` chevron. Automatically disappears once clicked.
+ */
+export function PwaWcoTitlebarHint() {
+  const pwa = usePwaInstall();
+
+  if (!pwa.canShowWcoHint) return null;
+
+  return (
+    <div className={styles.wcoHintPill} role="status" aria-live="polite">
+      <span className={styles.wcoHintBadge} aria-hidden="true">
+        <ChevronUp size={12.5} />
+      </span>
+      <span className={styles.wcoHintText}>
+        Click <strong>⌃</strong> in the titlebar above once to hide it
+      </span>
+      <button
+        type="button"
+        className={styles.dismissBtn}
+        title="Dismiss tip"
+        aria-label="Dismiss titlebar tip"
+        onClick={() => dismissPwaWcoHint()}
+      >
+        <X size={12} />
+      </button>
     </div>
   );
 }
