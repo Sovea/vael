@@ -41,7 +41,9 @@ This file defines engineering standards, architectural invariants, and workflow 
 - **Runtime & Types**: Node.js 24 LTS, pure ESM (`"type": "module"`), TypeScript `strict: true`, `noUncheckedIndexedAccess: true`.
 - **Lint & Format**: Biome (`biome.json`). Zero errors and zero warnings required. Avoid non-null assertions (`!`) and prefer explicit guards or optional chaining.
 - **UI System (`packages/web`)**:
-  - Use React 19 + `@base-ui/react` headless primitives + CSS Modules + semantic tokens in `packages/web/src/styles/tokens.css`.
+  - Use React 19 + `@base-ui/react` headless primitives + `motion` (`LazyMotion` + `motion/react-m`, respecting `reducedMotion="user"`) + CSS Modules + semantic tokens in `packages/web/src/styles/tokens.css`.
+  - Keep reusable UI primitives centralized under `packages/web/src/ui/` (`Select`, `OptionCardGroup`, `SegmentedControl`, `Tooltip`, etc.). Never use raw native `<select>` elements in `packages/web/src/components/**`; prefer extending `packages/web/src/ui/` over importing `@base-ui/react/*` ad hoc in business views.
+  - Use unified neutral interaction-state tokens (`--border-focus`, `--shadow-focus-field`, `--surface-selected-*`) rather than loud accent glows so controls render cleanly on both Windows non-Retina and macOS Retina displays.
   - Do not introduce Tailwind CSS or shadcn/ui templates.
   - Maintain Vael's brand palette: **Forged Iron (`#1C1E21`)**, **Parchment (`#F3EFE6`)**, **Deep Moss (`#233D32`)**, and **Amber Gold (`#D49A3A`)** across both `dark` (Forged Iron) and `light` (Parchment) themes.
 

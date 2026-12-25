@@ -107,6 +107,16 @@
   --shadow-composer: 0 12px 32px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--border-subtle);
   --shadow-popup: 0 20px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-subtle);
 
+  /* Unified interaction-state & elevation tokens (Windows LCD + macOS Retina calibrated) */
+  --border-focus: rgba(242, 240, 255, 0.24);
+  --shadow-focus-field: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(242, 240, 255, 0.22);
+  --surface-selected-bg: var(--bg-surface-hover);
+  --surface-selected-border: rgba(242, 240, 255, 0.22);
+  --surface-selected-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --backdrop-overlay: rgba(6, 7, 12, 0.58);
+  --motion-fast: 110ms;
+  --motion-normal: 160ms;
+
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
 
@@ -216,4 +226,14 @@
   --shadow-popup:
     0 4px 12px rgba(22, 18, 42, 0.06), 0 16px 40px rgba(22, 18, 42, 0.1),
     0 0 0 1px rgba(22, 18, 42, 0.09);
+
+  /* Unified interaction-state & elevation tokens (Windows LCD + macOS Retina calibrated) */
+  --border-focus: rgba(22, 18, 42, 0.26);
+  --shadow-focus-field: 0 1px 3px rgba(22, 18, 42, 0.06), 0 0 0 1px rgba(22, 18, 42, 0.22);
+  --surface-selected-bg: #ffffff;
+  --surface-selected-border: rgba(22, 18, 42, 0.22);
+  --surface-selected-shadow: 0 1px 3px rgba(22, 18, 42, 0.065), 0 0.5px 1px rgba(22, 18, 42, 0.035);
+  --backdrop-overlay: rgba(12, 11, 24, 0.42);
+  --motion-fast: 110ms;
+  --motion-normal: 160ms;
 }

@@ -173,8 +173,9 @@
 }
 
 .optionBtn[data-selected="true"] {
-  border-color: var(--accent-interactive);
-  background: var(--accent-interactive-soft);
+  border-color: var(--surface-selected-border);
+  background: var(--surface-selected-bg);
+  box-shadow: var(--surface-selected-shadow);
 }
 
 .input,

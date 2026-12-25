@@ -8,6 +8,7 @@ import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/folder-browser.module.css";
 import ui from "../styles/ui.module.css";
+import { Select } from "../ui/index.js";
 import { FolderBrowser } from "./FolderBrowser.js";
 
 const LAST_BROWSE_DIR_KEY = "vael.lastRepoBrowseDir";
@@ -292,16 +293,24 @@ export function AddRepoDialog({
           </div>
 
           {nodes.length > 1 && (
-            <label className={ui.field}>
+            <div className={ui.field}>
               <span className={ui.fieldLabel}>
                 <Server size={11} style={{ marginRight: 4, verticalAlign: "middle" }} />
                 Target machine
               </span>
-              <select
-                className={ui.select}
+              <Select
+                ariaLabel="Target machine"
+                placeholder="Select machine"
                 value={targetNodeId ?? ""}
-                onChange={(e) => {
-                  const nextId = e.target.value || undefined;
+                options={nodes.map((n) => ({
+                  value: n.id,
+                  label: n.name,
+                  badge: `${n.os}/${n.arch}`,
+                  description: n.status !== "online" ? `Status: ${n.status}` : undefined,
+                  disabled: n.status !== "online",
+                }))}
+                onChange={(nextVal) => {
+                  const nextId = nextVal || undefined;
                   const saved = getSavedBrowseDir(nextId, nextId === defaultOnlineNodeId);
                   setTargetNodeId(nextId);
                   setOfflineFallbackNotice(null);
@@ -310,14 +319,8 @@ export function AddRepoDialog({
                   setCloneParentDir(saved);
                   setCreateParentDir(saved);
                 }}
-              >
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id} disabled={n.status !== "online"}>
-                    {n.name} ({n.os}/{n.arch}){n.status !== "online" ? ` — ${n.status}` : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
           )}
 
           {offlineFallbackNotice && (

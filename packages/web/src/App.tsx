@@ -47,6 +47,11 @@ import {
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
+import { Tooltip } from "./ui/index.js";
+
+const UiKitShowcase = lazy(() =>
+  import("./components/UiKitShowcase.js").then((m) => ({ default: m.UiKitShowcase })),
+);
 
 const AddRepoDialog = lazy(() =>
   import("./components/AddRepoDialog.js").then((m) => ({ default: m.AddRepoDialog })),
@@ -500,6 +505,11 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addRepoOpen, setAddRepoOpen] = useState(false);
   const [pwaGuideTarget, setPwaGuideTarget] = useState<PwaGuideTarget | null>(null);
+  const [uiKitOpen, setUiKitOpen] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).has("ui-kit")
+      : false,
+  );
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [taskSearch, setTaskSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<SidebarScopeFilter>({ kind: "all" });
@@ -1436,6 +1446,23 @@ export function App() {
     [setUiPreferences],
   );
 
+  if (uiKitOpen) {
+    return (
+      <Suspense fallback={null}>
+        <UiKitShowcase
+          onExit={() => {
+            setUiKitOpen(false);
+            if (typeof window !== "undefined") {
+              const url = new URL(window.location.href);
+              url.searchParams.delete("ui-kit");
+              window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+            }
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   if (hubAuthStatus === "required" || hubAuthStatus === "mismatch") {
     return <HubAuthGate />;
   }
@@ -1492,24 +1519,26 @@ export function App() {
           <span className={layout.brandName}>{BRAND.name}</span>
         </div>
         <div className={layout.brandActions}>
-          <button
-            type="button"
-            className={layout.commandKeyBtn}
-            title="Command palette (⌘K)"
-            aria-label="Open command palette"
-            onClick={() => setPaletteOpen(true)}
-          >
-            ⌘K
-          </button>
-          <button
-            type="button"
-            className={layout.sidebarToggleBtn}
-            title="Hide sidebar (⌘B)"
-            aria-label="Hide sidebar"
-            onClick={toggleSidebar}
-          >
-            <PanelLeftClose size={14} />
-          </button>
+          <Tooltip content="Command palette" shortcut="⌘K">
+            <button
+              type="button"
+              className={layout.commandKeyBtn}
+              aria-label="Open command palette"
+              onClick={() => setPaletteOpen(true)}
+            >
+              ⌘K
+            </button>
+          </Tooltip>
+          <Tooltip content="Hide sidebar" shortcut="⌘B">
+            <button
+              type="button"
+              className={layout.sidebarToggleBtn}
+              aria-label="Hide sidebar"
+              onClick={toggleSidebar}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </Tooltip>
         </div>
       </div>
 
@@ -1538,15 +1567,16 @@ export function App() {
             <span className={layout.newTaskShortcut}>⌘N</span>
           </button>
 
-          <button
-            type="button"
-            className={layout.addRepoIconBtn}
-            title="Add repository"
-            aria-label="Add repository"
-            onClick={() => setAddRepoOpen(true)}
-          >
-            <FolderPlus size={14.5} />
-          </button>
+          <Tooltip content="Add repository">
+            <button
+              type="button"
+              className={layout.addRepoIconBtn}
+              aria-label="Add repository"
+              onClick={() => setAddRepoOpen(true)}
+            >
+              <FolderPlus size={14.5} />
+            </button>
+          </Tooltip>
         </div>
 
         <div className={layout.railSearchWell}>

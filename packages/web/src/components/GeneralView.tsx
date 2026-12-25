@@ -53,6 +53,7 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { OptionCardGroup, SegmentedControl, Select } from "../ui/index.js";
 import { PwaInstallGeneralRow } from "./PwaInstallPrompt.js";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
@@ -933,32 +934,13 @@ export function GeneralView() {
                   </span>
                 </div>
 
-                <div className={styles.optionGrid}>
-                  {UTILITY_MODEL_MODE_OPTIONS.map((opt) => {
-                    const selected = settings.utilityModel.mode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingUtilityModel}
-                        onClick={() => void selectUtilityMode(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{
-                            fontSize: 12,
-                            color: "var(--text-secondary)",
-                            lineHeight: 1.45,
-                          }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  value={settings.utilityModel.mode}
+                  options={UTILITY_MODEL_MODE_OPTIONS}
+                  disabled={savingUtilityModel}
+                  ariaLabel="Utility model mode"
+                  onChange={(mode) => void selectUtilityMode(mode)}
+                />
 
                 {settings.utilityModel.mode === "auto" && (
                   <span className={styles.noticeLine} data-kind="info">
@@ -969,19 +951,29 @@ export function GeneralView() {
                 )}
 
                 {settings.utilityModel.mode === "custom" && (
-                  <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
-                    <select
-                      aria-label="Utility provider"
-                      className={ui.select}
-                      style={{ minWidth: 200 }}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    <Select
+                      ariaLabel="Utility provider"
+                      placeholder="No ready providers"
                       disabled={savingUtilityModel || readyUtilityAgents.length === 0}
                       value={
                         settings.utilityModel.agentId
                           ? `${settings.utilityModel.nodeId ?? ""}\0${settings.utilityModel.agentId}`
                           : ""
                       }
-                      onChange={(e) => {
-                        const [nodeId, agentId] = e.target.value.split("\0");
+                      options={readyUtilityAgents.map((a) => ({
+                        value: `${a.nodeId}\0${a.agentId}`,
+                        label: a.name,
+                        badge: a.nodeName,
+                      }))}
+                      onChange={(nextVal) => {
+                        const [nodeId, agentId] = nextVal.split("\0");
                         if (!agentId) return;
                         const match = readyUtilityAgents.find(
                           (a) => a.agentId === agentId && (!nodeId || a.nodeId === nodeId),
@@ -993,19 +985,7 @@ export function GeneralView() {
                           model: match?.defaultModel ?? match?.models[0] ?? "default",
                         });
                       }}
-                    >
-                      {readyUtilityAgents.length === 0 && (
-                        <option value="">No ready providers</option>
-                      )}
-                      {readyUtilityAgents.map((a) => (
-                        <option
-                          key={`${a.nodeId}:${a.agentId}`}
-                          value={`${a.nodeId}\0${a.agentId}`}
-                        >
-                          {a.name} ({a.nodeName})
-                        </option>
-                      ))}
-                    </select>
+                    />
 
                     {(() => {
                       const activeAgent = readyUtilityAgents.find(
@@ -1023,28 +1003,30 @@ export function GeneralView() {
                         ]),
                       );
                       return (
-                        <select
-                          aria-label="Utility model"
-                          className={ui.select}
-                          style={{ minWidth: 190 }}
+                        <Select
+                          ariaLabel="Utility model"
+                          placeholder="Select model"
+                          searchable
+                          searchPlaceholder="Filter models…"
+                          mono
                           disabled={savingUtilityModel || !activeAgent}
                           value={
                             settings.utilityModel.model ?? activeAgent?.defaultModel ?? "default"
                           }
-                          onChange={(e) =>
+                          options={modelChoices.map((m) => ({
+                            value: m,
+                            label: m,
+                            badge: m === activeAgent?.defaultModel ? "default" : undefined,
+                            mono: true,
+                          }))}
+                          onChange={(nextModel) =>
                             void updateUtilityModel({
                               ...settings.utilityModel,
                               mode: "custom",
-                              model: e.target.value,
+                              model: nextModel,
                             })
                           }
-                        >
-                          {modelChoices.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
+                        />
                       );
                     })()}
                   </div>
@@ -1066,28 +1048,14 @@ export function GeneralView() {
                   <FolderOpen size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default repository mount mode</strong>
                 </div>
-                <div className={styles.optionGridWide}>
-                  {MOUNT_MODE_OPTIONS.map((opt) => {
-                    const selected = settings.defaultMountMode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingGitDefaults}
-                        onClick={() => void updateMountMode(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  className={styles.optionGridWide}
+                  value={settings.defaultMountMode}
+                  options={MOUNT_MODE_OPTIONS}
+                  disabled={savingGitDefaults}
+                  ariaLabel="Default repository mount mode"
+                  onChange={(mode) => void updateMountMode(mode)}
+                />
               </div>
 
               <div className={styles.rowStack}>
@@ -1095,28 +1063,14 @@ export function GeneralView() {
                   <GitBranch size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default base branch for new worktrees</strong>
                 </div>
-                <div className={styles.optionGridWide}>
-                  {BASE_STRATEGY_OPTIONS.map((opt) => {
-                    const selected = settings.defaultBaseStrategy === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingGitDefaults}
-                        onClick={() => void updateBaseStrategy(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  className={styles.optionGridWide}
+                  value={settings.defaultBaseStrategy}
+                  options={BASE_STRATEGY_OPTIONS}
+                  disabled={savingGitDefaults}
+                  ariaLabel="Default base branch for new worktrees"
+                  onChange={(strategy) => void updateBaseStrategy(strategy)}
+                />
               </div>
 
               <div className={styles.row}>
@@ -1206,44 +1160,27 @@ export function GeneralView() {
                     insert a new line on Enter.
                   </span>
                 </div>
-                <div className={styles.optionGrid}>
-                  {(
-                    [
-                      {
-                        value: "mod_enter",
-                        label: isApplePlatformDevice() ? "⌘ + Enter" : "Ctrl + Enter",
-                        description: isApplePlatformDevice()
-                          ? "Press ⌘+Enter to send, Enter for a new line, and ⌘+Shift+Enter to steer."
-                          : "Press Ctrl+Enter to send, Enter for a new line, and Ctrl+Shift+Enter to steer.",
-                      },
-                      {
-                        value: "enter",
-                        label: "Enter",
-                        description: isApplePlatformDevice()
-                          ? "Press Enter to send, Shift+Enter for a new line, and ⌘+Enter to steer."
-                          : "Press Enter to send, Shift+Enter for a new line, and Ctrl+Enter to steer.",
-                      },
-                    ] as Array<{ value: SendShortcutMode; label: string; description: string }>
-                  ).map((opt) => {
-                    const selected = uiPreferences.sendShortcut === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        onClick={() => setUiPreferences({ sendShortcut: opt.value })}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup<SendShortcutMode>
+                  value={uiPreferences.sendShortcut}
+                  ariaLabel="Send message shortcut"
+                  options={[
+                    {
+                      value: "mod_enter",
+                      label: isApplePlatformDevice() ? "⌘ + Enter" : "Ctrl + Enter",
+                      description: isApplePlatformDevice()
+                        ? "Press ⌘+Enter to send, Enter for a new line, and ⌘+Shift+Enter to steer."
+                        : "Press Ctrl+Enter to send, Enter for a new line, and Ctrl+Shift+Enter to steer.",
+                    },
+                    {
+                      value: "enter",
+                      label: "Enter",
+                      description: isApplePlatformDevice()
+                        ? "Press Enter to send, Shift+Enter for a new line, and ⌘+Enter to steer."
+                        : "Press Enter to send, Shift+Enter for a new line, and Ctrl+Enter to steer.",
+                    },
+                  ]}
+                  onChange={(shortcut) => setUiPreferences({ sendShortcut: shortcut })}
+                />
               </div>
 
               {/* Diff Default Expansion */}
@@ -1252,27 +1189,12 @@ export function GeneralView() {
                   <FileDiff size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Diff default file expansion</strong>
                 </div>
-                <div className={styles.optionGrid}>
-                  {EXPAND_OPTIONS.map((opt) => {
-                    const selected = uiPreferences.diffDefaultExpand === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        onClick={() => setUiPreferences({ diffDefaultExpand: opt.value })}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  value={uiPreferences.diffDefaultExpand}
+                  options={EXPAND_OPTIONS}
+                  ariaLabel="Diff default file expansion"
+                  onChange={(expand) => setUiPreferences({ diffDefaultExpand: expand })}
+                />
               </div>
 
               {/* Diff Default Layout */}
@@ -1283,22 +1205,15 @@ export function GeneralView() {
                     Choose unified or side-by-side patches when opening the Diff tool.
                   </span>
                 </div>
-                <div className={ui.row} style={{ gap: 6 }}>
-                  {STYLE_OPTIONS.map((opt) => {
-                    const active = uiPreferences.diffDefaultStyle === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={active ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                        onClick={() => setUiPreferences({ diffDefaultStyle: opt.value })}
-                      >
-                        {opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />}
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                <SegmentedControl
+                  value={uiPreferences.diffDefaultStyle}
+                  options={STYLE_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                    icon: opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />,
+                  }))}
+                  onChange={(style) => setUiPreferences({ diffDefaultStyle: style })}
+                />
               </div>
 
               {/* Side Panel Tabs */}
