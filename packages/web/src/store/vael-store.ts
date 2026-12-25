@@ -478,6 +478,10 @@ const MAX_STORED_EVENTS = 6000;
 const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
+const PING_RPC_ID_START = 1000;
+const FOREGROUND_RESYNC_MIN_AWAY_MS = 3_000;
+const WS_PROBE_TIMEOUT_MS = 2_200;
+const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
@@ -546,6 +550,10 @@ export type HubAuthStatusState = "checking" | "authenticated" | "required" | "mi
 
 interface VaelStoreState {
   connection: ConnectionState;
+  /** True while catching up state after foreground resume or WebSocket reconnect. */
+  syncing: boolean;
+  /** Timestamp (ms) when the current syncing/reconnecting episode began, for anti-flicker timing. */
+  syncStartedAt: number | null;
   hubAuthStatus: HubAuthStatusState;
   hubAuthRequired: boolean;
   bootstrapped: boolean;
@@ -727,6 +735,8 @@ interface VaelStoreState {
   logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   clearAuthSession: (agentId: string, nodeId?: string) => void;
   connectWebSocket: () => () => void;
+  /** Cancels any reconnect backoff and immediately revives WebSocket + resyncs live state. */
+  reconnectNow: () => void;
 }
 
 function maybeNotifyUser(ev: VaelEvent): void {
@@ -757,6 +767,8 @@ function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
+  syncing: false,
+  syncStartedAt: null,
   hubAuthStatus: "checking",
   hubAuthRequired: false,
   bootstrapped: false,
@@ -2372,6 +2384,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     let socket: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingPingId: number | null = null;
+    let nextPingId = PING_RPC_ID_START;
+    let hiddenAt: number | null = null;
+    let awaitingHello = false;
+    let inFlightResync: Promise<void> | null = null;
+    let lastResyncCompletedAt = 0;
 
     // Detail traffic (tool events, run streams) is scoped to the selected task.
     const desiredScope = (): string[] => {
@@ -2433,10 +2452,100 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return s === "required" || s === "mismatch";
     };
 
+    const clearProbe = () => {
+      if (probeTimer) {
+        clearTimeout(probeTimer);
+        probeTimer = null;
+      }
+      pendingPingId = null;
+    };
+
+    const maybeClearSyncing = () => {
+      if (inFlightResync || awaitingHello) return;
+      if (get().connection !== "connected") return;
+      if (get().syncing || get().syncStartedAt !== null) {
+        set({ syncing: false, syncStartedAt: null });
+      }
+    };
+
+    /**
+     * Coalesced catch-up refresh triggered on foreground resume, reconnect, or `resyncRequired`.
+     * Runs task list/detail refresh and live run snapshot resync in parallel so updated output
+     * arrives immediately without waiting for sequential handshakes.
+     */
+    const runResync = (options?: { force?: boolean }): Promise<void> => {
+      if (closedByCleanup || isAuthBlocked()) return Promise.resolve();
+      if (inFlightResync) return inFlightResync;
+      if (!options?.force && Date.now() - lastResyncCompletedAt < RESYNC_COALESCE_COOLDOWN_MS) {
+        return Promise.resolve();
+      }
+      set((s) => ({
+        syncing: true,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
+
+      const job = (async () => {
+        const resyncLivePromise = liveRuns.resyncAll().catch(() => {});
+        const tasksPromise = get()
+          .refreshTasks()
+          .then(async () => {
+            const activeId = get().selectedTaskId;
+            const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
+            if (!activeTask) return;
+            const extraLoads: Promise<void>[] = [];
+            for (const run of activeTask.runs) {
+              if (!run.transcript && isLiveRun(run) && !isOptimisticRunId(run.id)) {
+                void get().loadRunEvents(activeTask.id, run.id, { force: true });
+                if (!liveRuns.isTracking(run.id)) {
+                  extraLoads.push(liveRuns.load(activeTask.id, run.id, { force: true }));
+                }
+              }
+            }
+            if (extraLoads.length > 0) {
+              await Promise.allSettled(extraLoads);
+            }
+          })
+          .catch(() => {});
+        const nodesPromise = get()
+          .refreshNodes()
+          .catch(() => {});
+        const updatePromise = get()
+          .refreshSystemUpdate()
+          .catch(() => {});
+        const permsPromise = vaelApi
+          .listPendingPermissions()
+          .then((res) => set({ pendingPermissions: res.permissions }))
+          .catch(() => {});
+
+        await Promise.allSettled([
+          resyncLivePromise,
+          tasksPromise,
+          nodesPromise,
+          updatePromise,
+          permsPromise,
+        ]);
+      })().finally(() => {
+        inFlightResync = null;
+        lastResyncCompletedAt = Date.now();
+        maybeClearSyncing();
+      });
+
+      inFlightResync = job;
+      return job;
+    };
+
     const scheduleReconnect = (delayMs: number) => {
       if (closedByCleanup || isAuthBlocked()) return;
       if (retryTimer) clearTimeout(retryTimer);
-      set({ connection: "reconnecting" });
+      const isBrowserOffline =
+        typeof window !== "undefined" &&
+        typeof window.navigator !== "undefined" &&
+        window.navigator.onLine === false;
+      set((s) => ({
+        connection: isBrowserOffline ? "offline" : "reconnecting",
+        syncing: false,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
       retryTimer = setTimeout(() => {
         retryTimer = null;
         void connect();
@@ -2451,7 +2560,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       ) {
         return;
       }
-      set({ connection: get().lastSeq > 0 ? "reconnecting" : "connecting" });
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      clearProbe();
+      set((s) => ({
+        connection: s.lastSeq > 0 ? "reconnecting" : "connecting",
+        syncStartedAt: s.lastSeq > 0 ? (s.syncStartedAt ?? Date.now()) : s.syncStartedAt,
+      }));
       let authParams: Record<string, string>;
       try {
         authParams = await buildWsAuthParams();
@@ -2461,6 +2578,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             hubAuthRequired: true,
             hubAuthStatus: getSavedAuthToken() ? "mismatch" : "required",
             connection: "offline",
+            syncing: false,
+            syncStartedAt: null,
           });
           return;
         }
@@ -2472,14 +2591,23 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const qs = new URLSearchParams(authParams).toString();
       const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
 
-      socket = new WebSocket(wsUrl);
+      const currentSocket = new WebSocket(wsUrl);
+      socket = currentSocket;
 
-      socket.addEventListener("open", () => {
+      currentSocket.addEventListener("open", () => {
+        if (socket !== currentSocket) return;
         const wasReconnect = get().lastSeq > 0;
-        set({ connection: "connected", errorBanner: null });
+        awaitingHello = wasReconnect;
+        set((s) => ({
+          connection: "connected",
+          errorBanner: null,
+          ...(wasReconnect
+            ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
+            : { syncing: false, syncStartedAt: null }),
+        }));
         // Always handshake: the hub holds live events back until `hello` so they can never
         // overtake the replay of missed events. First connects just join the live stream.
-        socket?.send(
+        currentSocket.send(
           JSON.stringify({
             jsonrpc: "2.0",
             id: HELLO_RPC_ID,
@@ -2488,28 +2616,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }),
         );
         if (wasReconnect) {
-          void get().refreshNodes();
-          void get().refreshSystemUpdate();
-          void get()
-            .refreshTasks()
-            .then(() => {
-              const activeId = get().selectedTaskId;
-              const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
-              if (!activeTask) return;
-              for (const run of activeTask.runs) {
-                if (!run.transcript && isLiveRun(run)) {
-                  get().loadRunDetail(activeTask.id, run, { force: true });
-                }
-              }
-            });
-          void vaelApi
-            .listPendingPermissions()
-            .then((res) => set({ pendingPermissions: res.permissions }))
-            .catch(() => {});
+          void runResync({ force: true });
         }
       });
 
-      socket.addEventListener("message", (msgEv) => {
+      currentSocket.addEventListener("message", (msgEv) => {
+        if (socket !== currentSocket) return;
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2517,6 +2629,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params?: unknown;
             result?: unknown;
           };
+          if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
+            clearProbe();
+            return;
+          }
           if (parsed.id === SUBSCRIBE_RPC_ID && !parsed.method) {
             const pending = tasksAwaitingResync;
             tasksAwaitingResync = new Set();
@@ -2524,9 +2640,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             return;
           }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
+            awaitingHello = false;
             // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
             // the hub applies this connection's scope.
-            liveRuns.resyncAll();
+            if (!inFlightResync) {
+              void liveRuns.resyncAll();
+            }
             tasksAwaitingResync = new Set();
             const hello = parsed.result as
               | {
@@ -2567,21 +2686,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               }
             }
             if (hello?.resyncRequired) {
-              // Too far behind for an event replay: refetch state and live run streams.
-              void get().refreshNodes();
-              void get()
-                .refreshTasks()
-                .then(() => {
-                  const activeId = get().selectedTaskId;
-                  const activeTask = activeId
-                    ? get().tasks.find((t) => t.id === activeId)
-                    : undefined;
-                  for (const run of activeTask?.runs ?? []) {
-                    if (isLiveRun(run)) {
-                      get().loadRunDetail(activeTask?.id ?? "", run, { force: true });
-                    }
-                  }
-                });
+              // Too far behind for an event replay: coalesce with any active reconnect resync.
+              void runResync();
+            } else {
+              maybeClearSyncing();
             }
             return;
           }
@@ -2788,19 +2896,165 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       });
 
-      socket.addEventListener("close", (ev) => {
-        if (closedByCleanup) return;
+      currentSocket.addEventListener("close", (ev) => {
+        if (closedByCleanup || socket !== currentSocket) return;
+        socket = null;
+        awaitingHello = false;
+        clearProbe();
         if (isAuthBlocked()) {
-          set({ connection: "offline" });
+          set({ connection: "offline", syncing: false, syncStartedAt: null });
           return;
         }
         scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
       });
 
-      socket.addEventListener("error", () => {
-        socket?.close();
+      currentSocket.addEventListener("error", () => {
+        if (socket !== currentSocket) return;
+        currentSocket.close();
       });
     };
+
+    /**
+     * Sends an application-level JSON-RPC `ping` on an apparently-open WebSocket.
+     * Mobile OSes and proxies frequently leave half-open zombie sockets in `OPEN` state
+     * after backgrounding; if no pong arrives within `WS_PROBE_TIMEOUT_MS`, we drop the
+     * dead socket immediately instead of waiting for OS TCP timeout.
+     */
+    const probeSocket = () => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      clearProbe();
+      const probedSocket = socket;
+      const pingId = nextPingId++;
+      pendingPingId = pingId;
+      try {
+        probedSocket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: pingId,
+            method: "ping",
+            params: {},
+          }),
+        );
+      } catch {
+        clearProbe();
+        socket = null;
+        probedSocket.close();
+        void connect();
+        return;
+      }
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        if (closedByCleanup || socket !== probedSocket || pendingPingId !== pingId) return;
+        pendingPingId = null;
+        socket = null;
+        awaitingHello = false;
+        probedSocket.close();
+        void connect();
+      }, WS_PROBE_TIMEOUT_MS);
+    };
+
+    const resumeConnection = (options: {
+      reason: "visibility" | "pageshow" | "online" | "manual";
+      awayMs: number;
+    }) => {
+      if (closedByCleanup || isAuthBlocked()) return;
+      if (options.reason !== "manual" && !get().bootstrapped) return;
+      const isHealthyOpen =
+        socket?.readyState === WebSocket.OPEN && get().connection === "connected";
+      if (
+        options.reason === "visibility" &&
+        isHealthyOpen &&
+        options.awayMs < FOREGROUND_RESYNC_MIN_AWAY_MS
+      ) {
+        return;
+      }
+
+      // Immediately start parallel HTTP + live transcript catch-up without waiting for WS timeout.
+      void runResync({ force: true });
+
+      if (options.reason === "manual") {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        clearProbe();
+        if (socket && socket.readyState !== WebSocket.CLOSED) {
+          const oldSocket = socket;
+          socket = null;
+          awaitingHello = false;
+          oldSocket.close();
+        }
+        void connect();
+        return;
+      }
+
+      if (
+        !socket ||
+        socket.readyState === WebSocket.CLOSED ||
+        socket.readyState === WebSocket.CLOSING
+      ) {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        void connect();
+      } else if (socket.readyState === WebSocket.OPEN) {
+        probeSocket();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+        hiddenAt = null;
+        resumeConnection({ reason: "visibility", awayMs });
+      }
+    };
+
+    const handlePageShow = (ev: PageTransitionEvent) => {
+      if (!ev.persisted) return;
+      hiddenAt = null;
+      resumeConnection({ reason: "pageshow", awayMs: Number.POSITIVE_INFINITY });
+    };
+
+    const handleOnline = () => {
+      hiddenAt = null;
+      resumeConnection({ reason: "online", awayMs: Number.POSITIVE_INFINITY });
+    };
+
+    const handleOffline = () => {
+      if (closedByCleanup || isAuthBlocked()) return;
+      clearProbe();
+      set((s) => ({
+        connection: "offline",
+        syncing: false,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
+    };
+
+    const hasDocListener =
+      typeof document !== "undefined" && typeof document.addEventListener === "function";
+    const hasWinListener =
+      typeof window !== "undefined" && typeof window.addEventListener === "function";
+    if (hasDocListener) {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    if (hasWinListener) {
+      window.addEventListener("pageshow", handlePageShow);
+      window.addEventListener("online", handleOnline);
+      window.addEventListener("offline", handleOffline);
+    }
+
+    set({
+      reconnectNow: () => {
+        resumeConnection({ reason: "manual", awayMs: Number.POSITIVE_INFINITY });
+      },
+    });
 
     const unsubscribeAuth = useVaelStore.subscribe((state, prev) => {
       if (state.hubAuthStatus === prev.hubAuthStatus) return;
@@ -2811,6 +3065,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           clearTimeout(retryTimer);
           retryTimer = null;
         }
+        clearProbe();
+        awaitingHello = false;
         socket?.close();
         socket = null;
       }
@@ -2824,9 +3080,21 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
+      if (hasDocListener) {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (hasWinListener) {
+        window.removeEventListener("pageshow", handlePageShow);
+        window.removeEventListener("online", handleOnline);
+        window.removeEventListener("offline", handleOffline);
+      }
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
+      clearProbe();
+      set({ reconnectNow: () => {}, syncing: false, syncStartedAt: null });
       socket?.close();
     };
   },
+
+  reconnectNow() {},
 }));

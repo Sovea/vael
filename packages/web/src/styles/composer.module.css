@@ -1859,6 +1859,8 @@
 }
 
 .threadHeader {
+  position: relative;
+  z-index: 6;
   padding: 12px 22px;
   border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-canvas);

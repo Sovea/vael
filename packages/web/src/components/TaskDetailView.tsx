@@ -129,6 +129,7 @@ import {
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { ChunkedTimeline } from "./ChunkedTimeline.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
+import { FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
 import { LiveElapsedClock, LiveFrontierPill, LiveWorkSpine } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { ComposerDock } from "./PageShell.js";
@@ -5223,6 +5224,7 @@ export function TaskDetailView({
             )}
           </div>
         )}
+        <FrontierSyncIndicator context="conversation" />
       </header>
 
       {/* Editorial Conversation Timeline */}

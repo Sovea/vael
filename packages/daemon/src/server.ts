@@ -2059,6 +2059,8 @@ export class VaelServer {
         this.clientSync.subscribe(ws, taskIds);
         return { ok: true, taskIds };
       }
+      case "ping":
+        return { ok: true, serverTime: Date.now() };
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
       case "nodes.list":

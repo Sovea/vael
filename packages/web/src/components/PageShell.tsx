@@ -2,6 +2,7 @@ import { PanelLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import layout from "../styles/layout.module.css";
 import styles from "../styles/page-shell.module.css";
+import { type FrontierSyncContext, FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
 
 export function StageTopBar({
   sidebarCollapsed = false,
@@ -10,6 +11,7 @@ export function StageTopBar({
   leading,
   trailing,
   bordered = false,
+  syncContext = "workspace",
   className,
 }: {
   sidebarCollapsed?: boolean;
@@ -18,10 +20,17 @@ export function StageTopBar({
   leading?: ReactNode;
   trailing?: ReactNode;
   bordered?: boolean;
+  syncContext?: FrontierSyncContext;
   className?: string;
 }) {
   const showToggle = sidebarCollapsed && Boolean(onToggleSidebar);
-  if (!showToggle && !leading && !trailing) return null;
+  if (!showToggle && !leading && !trailing) {
+    return (
+      <div className={styles.stageTopBarAnchor}>
+        <FrontierSyncIndicator context={syncContext} />
+      </div>
+    );
+  }
 
   return (
     <header
@@ -44,6 +53,7 @@ export function StageTopBar({
         {leading}
       </div>
       {trailing && <div className={styles.stageTopBarRight}>{trailing}</div>}
+      <FrontierSyncIndicator context={syncContext} />
     </header>
   );
 }

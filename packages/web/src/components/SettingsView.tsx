@@ -12,6 +12,7 @@ import { countConfiguredProvidersAcrossNodes } from "../lib/providers.js";
 import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
 import { GeneralView } from "./GeneralView.js";
 import { NodesView } from "./NodesView.js";
 import { ProfilesView } from "./ProfilesView.js";
@@ -107,6 +108,8 @@ export function SettingsView({
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
       <header
         style={{
+          position: "relative",
+          zIndex: 6,
           padding: "10px 14px 0",
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
@@ -212,6 +215,7 @@ export function SettingsView({
             })}
           </nav>
         </div>
+        <FrontierSyncIndicator context="workspace" />
       </header>
 
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
