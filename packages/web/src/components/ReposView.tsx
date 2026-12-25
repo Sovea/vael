@@ -202,7 +202,7 @@ export function ReposView() {
                         className={layout.machineBeaconSm}
                         data-state={getMachineBeaconState(node)}
                       />
-                      <span>{node.name}</span>
+                      <span className={ws.machineFilterPillLabel}>{node.name}</span>
                       <span className={ui.countPill}>{localCount}</span>
                     </button>
                   );

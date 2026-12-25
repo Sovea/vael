@@ -394,6 +394,7 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .dispatchLabel {
@@ -630,8 +631,9 @@
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 520;
+  min-width: 0;
   max-width: 180px;
-  flex-shrink: 0;
+  flex: 0 2 auto;
   cursor: pointer;
   transition:
     background-color 120ms var(--ease-out),
@@ -652,6 +654,7 @@
 }
 
 .headerHostName {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1870,35 +1873,66 @@
   flex-shrink: 0;
 }
 
+.threadHeaderRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.threadHeaderLeft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.threadHeaderActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
 .headerLifecycleGroup {
   display: inline-flex;
   align-items: center;
   gap: 5px;
 }
 
-.headerApproveBtn {
+/* Scoped under .threadHeader to beat ui.module.css .btn regardless of bundle order */
+.threadHeader .headerApproveBtn {
   border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
 }
 
-.headerApproveBtn:hover:not(:disabled) {
+.threadHeader .headerApproveBtn:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--bg-surface-hover);
   color: var(--text-primary);
 }
 
-.headerKillBtn {
+.threadHeader .headerKillBtn {
   border-color: transparent;
   background: transparent;
   color: var(--text-muted);
 }
 
-.headerKillBtn:hover:not(:disabled),
-.headerKillBtn[data-popup-open] {
+.threadHeader .headerKillBtn:hover:not(:disabled),
+.threadHeader .headerKillBtn[data-popup-open] {
   border-color: color-mix(in srgb, var(--status-failed) 34%, var(--border-subtle));
   background: var(--status-failed-bg);
   color: var(--status-failed);
+}
+
+.threadHeader .headerIconBtn {
+  padding: 6px 7px;
 }
 
 .headerDivider {
@@ -2019,7 +2053,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 30px;
+    height: 32px;
     padding: 0 10px;
     border-radius: var(--radius-pill);
     border: 1px solid var(--border-subtle);
@@ -2029,12 +2063,33 @@
     font-weight: 540;
     white-space: nowrap;
     flex-shrink: 0;
+    transition:
+      background-color 110ms var(--ease-out),
+      border-color 110ms var(--ease-out),
+      color 110ms var(--ease-out);
+  }
+
+  .mobileQuickPill:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .mobileQuickPill[data-active="true"] {
     color: var(--text-primary);
     border-color: color-mix(in srgb, var(--accent-interactive) 55%, var(--border-subtle));
     background: var(--accent-interactive-soft);
+  }
+
+  .mobileHostPill {
+    max-width: 172px;
+    gap: 6px;
+    padding: 0 9px;
+  }
+
+  .mobileHostPill[data-state="offline"],
+  .mobileHostPill[data-state="error"] {
+    color: var(--status-failed);
+    border-color: color-mix(in srgb, var(--status-failed) 36%, var(--border-subtle));
   }
 }
 
@@ -2044,6 +2099,8 @@
   gap: 4px;
   min-width: 0;
   max-width: 100%;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .titleButton {
@@ -2058,6 +2115,8 @@
   letter-spacing: -0.02em;
   text-align: left;
   cursor: text;
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3263,8 +3322,8 @@
     gap: 6px;
   }
 
-  .headerDesktopViewBtn,
-  .headerDivider {
+  .threadHeader .headerDesktopViewBtn,
+  .threadHeader .headerDivider {
     display: none;
   }
 
@@ -3384,18 +3443,54 @@
 }
 
 @media (max-width: 640px) {
+  .threadHeaderRow {
+    gap: 6px;
+  }
+
+  .threadHeaderLeft {
+    gap: 6px;
+  }
+
+  .threadHeaderActions {
+    gap: 2px;
+  }
+
+  .titleGroup {
+    flex: 1 1 auto;
+  }
+
+  .titleButton {
+    margin: 0;
+    padding: 2px 2px;
+    font-size: 15px;
+  }
+
   .headerBtnLabel {
     display: none;
   }
 
-  .headerLifecycleGroup button {
-    padding: 6px 8px;
+  .threadHeader .headerApproveBtn,
+  .threadHeader .headerKillBtn,
+  .threadHeader .headerIconBtn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .headerLifecycleGroup {
+    gap: 2px;
   }
 }
 
 @media (hover: none), (pointer: coarse) {
   .queuedRowActions {
     opacity: 1;
+  }
+
+  .dispatchTrigger {
+    height: 32px;
   }
 
   .titleActionBtn {

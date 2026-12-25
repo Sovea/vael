@@ -572,6 +572,8 @@
   align-items: center;
   gap: 6px;
   height: 28px;
+  max-width: 100%;
+  min-width: 0;
   padding: 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
@@ -584,6 +586,13 @@
     background-color 110ms var(--ease-out),
     border-color 110ms var(--ease-out),
     color 110ms var(--ease-out);
+}
+
+.machineFilterPillLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .machineFilterPill:hover {

@@ -636,6 +636,12 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.filterScopeItemLabel > span:last-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -928,6 +934,7 @@
 .taskRowMachine {
   color: var(--text-muted);
   opacity: 0.78;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

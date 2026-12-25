@@ -2165,7 +2165,7 @@ export function TaskDetailView({
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
-  const { isCompact } = useViewport();
+  const { isCompact, isNarrow } = useViewport();
   const repos = useVaelStore((s) => s.repos);
   const tasks = useVaelStore((s) => s.tasks);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
@@ -4385,12 +4385,113 @@ export function TaskDetailView({
     return !knownRunIds.has(d.runId) && !task.hasMoreRuns;
   });
 
+  const hostStatusControl = showHeaderHost ? (
+    <AdaptiveOverlay.Root
+      open={hostPopoverOpen}
+      onOpenChange={(open) => {
+        setHostPopoverOpen(open);
+        if (open) setHostActionError(null);
+      }}
+    >
+      <AdaptiveOverlay.Trigger
+        className={
+          isNarrow ? `${styles.mobileQuickPill} ${styles.mobileHostPill}` : styles.headerHostBtn
+        }
+        data-state={getMachineBeaconState(primaryNode)}
+        title={
+          primaryNode
+            ? `Running on ${primaryNode.name} (${primaryNode.status})`
+            : "Task machine is no longer linked"
+        }
+      >
+        <span className={styles.machineDot} data-state={getMachineBeaconState(primaryNode)} />
+        <span className={styles.headerHostName}>
+          {primaryNode ? primaryNode.name : "Unlinked machine"}
+        </span>
+        <ChevronDown size={11} className={styles.headerHostChevron} />
+      </AdaptiveOverlay.Trigger>
+      <AdaptiveOverlay.Content
+        title={primaryNode ? primaryNode.name : "Task machine"}
+        side="bottom"
+        align="start"
+        sideOffset={6}
+        className={styles.hostStatusPopup}
+        initialFocus={skipTouchInitialFocus}
+      >
+        <div className={styles.hostStatusHead}>
+          <span className={styles.hostStatusTitle}>
+            <span className={styles.machineDot} data-state={getMachineBeaconState(primaryNode)} />
+            <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
+          </span>
+          <span className={styles.hostStatusLabel}>
+            {primaryNode
+              ? primaryNode.status === "online"
+                ? "Online"
+                : primaryNode.status === "draining"
+                  ? "Draining"
+                  : "Offline"
+              : "Unlinked"}
+          </span>
+        </div>
+
+        {primaryNode ? (
+          <div className={styles.hostStatusMeta}>
+            <span>{getMachineTopologyLabel(primaryNode)}</span>
+            <span className="mono">
+              {primaryNode.os} {primaryNode.arch}
+            </span>
+          </div>
+        ) : (
+          <div className={styles.hostStatusNote}>
+            The machine originally assigned to this task is no longer paired with this hub.
+          </div>
+        )}
+
+        {primaryNode?.endpointUrl && (
+          <div className={`${styles.hostStatusEndpoint} mono`}>{primaryNode.endpointUrl}</div>
+        )}
+
+        {(hostActionError || primaryNode?.lastError) && (
+          <div className={styles.hostStatusError}>{hostActionError ?? primaryNode?.lastError}</div>
+        )}
+
+        <div className={styles.hostStatusActions}>
+          {primaryNode &&
+            primaryNode.status === "offline" &&
+            primaryNode.connectionMode === "hub_outbound" && (
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reconnectingHost}
+                onClick={() => void handleReconnectPrimaryHost()}
+              >
+                <RefreshCw size={12} />
+                <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
+              </button>
+            )}
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.btnGhost}`}
+            style={{ padding: "4px 8px", fontSize: 12 }}
+            onClick={() => {
+              setHostPopoverOpen(false);
+              openSettings("nodes");
+            }}
+          >
+            Open in Machines
+          </button>
+        </div>
+      </AdaptiveOverlay.Content>
+    </AdaptiveOverlay.Root>
+  ) : null;
+
   return (
     <div className={styles.threadShell}>
       {/* Calm, Restrained Header */}
       <header className={styles.threadHeader}>
-        <div className={ui.rowBetween}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+        <div className={styles.threadHeaderRow}>
+          <div className={styles.threadHeaderLeft}>
             {sidebarCollapsed && (
               <button
                 type="button"
@@ -4441,7 +4542,7 @@ export function TaskDetailView({
                 <button
                   type="button"
                   className={styles.titleButton}
-                  title="Click to rename task"
+                  title={isNarrow ? task.title : "Click to rename task"}
                   onClick={() => {
                     if (!isCoarsePointerDevice()) {
                       setEditingTitle(true);
@@ -4450,7 +4551,7 @@ export function TaskDetailView({
                 >
                   {task.title}
                 </button>
-                {settings.utilityModel.mode !== "off" && (
+                {!isCompact && settings.utilityModel.mode !== "off" && (
                   <button
                     type="button"
                     className={styles.titleActionBtn}
@@ -4466,118 +4567,10 @@ export function TaskDetailView({
               </div>
             )}
 
-            {showHeaderHost && (
-              <AdaptiveOverlay.Root
-                open={hostPopoverOpen}
-                onOpenChange={(open) => {
-                  setHostPopoverOpen(open);
-                  if (open) setHostActionError(null);
-                }}
-              >
-                <AdaptiveOverlay.Trigger
-                  className={styles.headerHostBtn}
-                  data-state={getMachineBeaconState(primaryNode)}
-                  title={
-                    primaryNode
-                      ? `Running on ${primaryNode.name} (${primaryNode.status})`
-                      : "Task machine is no longer linked"
-                  }
-                >
-                  <span
-                    className={styles.machineDot}
-                    data-state={getMachineBeaconState(primaryNode)}
-                  />
-                  <span className={styles.headerHostName}>
-                    {primaryNode ? primaryNode.name : "Unlinked machine"}
-                  </span>
-                  <ChevronDown size={11} className={styles.headerHostChevron} />
-                </AdaptiveOverlay.Trigger>
-                <AdaptiveOverlay.Content
-                  title={primaryNode ? primaryNode.name : "Task machine"}
-                  side="bottom"
-                  align="start"
-                  sideOffset={6}
-                  className={styles.hostStatusPopup}
-                  initialFocus={skipTouchInitialFocus}
-                >
-                  <div className={styles.hostStatusHead}>
-                    <span className={styles.hostStatusTitle}>
-                      <span
-                        className={styles.machineDot}
-                        data-state={getMachineBeaconState(primaryNode)}
-                      />
-                      <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
-                    </span>
-                    <span className={styles.hostStatusLabel}>
-                      {primaryNode
-                        ? primaryNode.status === "online"
-                          ? "Online"
-                          : primaryNode.status === "draining"
-                            ? "Draining"
-                            : "Offline"
-                        : "Unlinked"}
-                    </span>
-                  </div>
-
-                  {primaryNode ? (
-                    <div className={styles.hostStatusMeta}>
-                      <span>{getMachineTopologyLabel(primaryNode)}</span>
-                      <span className="mono">
-                        {primaryNode.os} {primaryNode.arch}
-                      </span>
-                    </div>
-                  ) : (
-                    <div className={styles.hostStatusNote}>
-                      The machine originally assigned to this task is no longer paired with this
-                      hub.
-                    </div>
-                  )}
-
-                  {primaryNode?.endpointUrl && (
-                    <div className={`${styles.hostStatusEndpoint} mono`}>
-                      {primaryNode.endpointUrl}
-                    </div>
-                  )}
-
-                  {(hostActionError || primaryNode?.lastError) && (
-                    <div className={styles.hostStatusError}>
-                      {hostActionError ?? primaryNode?.lastError}
-                    </div>
-                  )}
-
-                  <div className={styles.hostStatusActions}>
-                    {primaryNode &&
-                      primaryNode.status === "offline" &&
-                      primaryNode.connectionMode === "hub_outbound" && (
-                        <button
-                          type="button"
-                          className={ui.btn}
-                          style={{ padding: "4px 10px", fontSize: 12 }}
-                          disabled={reconnectingHost}
-                          onClick={() => void handleReconnectPrimaryHost()}
-                        >
-                          <RefreshCw size={12} />
-                          <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
-                        </button>
-                      )}
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnGhost}`}
-                      style={{ padding: "4px 8px", fontSize: 12 }}
-                      onClick={() => {
-                        setHostPopoverOpen(false);
-                        openSettings("nodes");
-                      }}
-                    >
-                      Open in Machines
-                    </button>
-                  </div>
-                </AdaptiveOverlay.Content>
-              </AdaptiveOverlay.Root>
-            )}
+            {!isNarrow && hostStatusControl}
           </div>
 
-          <div className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+          <div className={styles.threadHeaderActions}>
             {!isClosed ? (
               <>
                 <div className={styles.headerLifecycleGroup}>
@@ -4645,7 +4638,7 @@ export function TaskDetailView({
                   )}
                 </div>
 
-                <span className={styles.headerDivider} aria-hidden="true" />
+                {!isCompact && <span className={styles.headerDivider} aria-hidden="true" />}
               </>
             ) : (
               <>
@@ -4662,14 +4655,13 @@ export function TaskDetailView({
                     {reopening ? "Reopening..." : "Reopen"}
                   </span>
                 </button>
-                <span className={styles.headerDivider} aria-hidden="true" />
+                {!isCompact && <span className={styles.headerDivider} aria-hidden="true" />}
               </>
             )}
 
             <button
               type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "6px 7px" }}
+              className={`${ui.btn} ${ui.btnGhost} ${styles.headerIconBtn}`}
               title={copiedTaskLink ? "Task link copied" : "Copy task link"}
               aria-label="Copy task link"
               onClick={handleCopyTaskLink}
@@ -4681,41 +4673,44 @@ export function TaskDetailView({
               )}
             </button>
 
-            <button
-              type="button"
-              className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
-              disabled={!terminalSupported}
-              title={
-                terminalSupported
-                  ? "Toggle terminal (Ctrl+`)"
-                  : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
-              }
-              onClick={onToggleTerminal}
-            >
-              <Terminal size={14} />
-              <span className={styles.headerBtnLabel}>Terminal</span>
-              {runningTerminalCount > 0 && (
-                <span className={ui.countPill}>{runningTerminalCount}</span>
-              )}
-            </button>
+            {!isCompact && (
+              <>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
+                  disabled={!terminalSupported}
+                  title={
+                    terminalSupported
+                      ? "Toggle terminal (Ctrl+`)"
+                      : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+                  }
+                  onClick={onToggleTerminal}
+                >
+                  <Terminal size={14} />
+                  <span className={styles.headerBtnLabel}>Terminal</span>
+                  {runningTerminalCount > 0 && (
+                    <span className={ui.countPill}>{runningTerminalCount}</span>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
-              title={inspectorOpen ? "Hide side panel" : "Show side panel"}
-              onClick={onToggleInspector}
-            >
-              <PanelRight size={14} />
-              <span className={styles.headerBtnLabel}>Panel</span>
-              {inspectorTabs.length > 0 && (
-                <span className={ui.countPill}>{inspectorTabs.length}</span>
-              )}
-            </button>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
+                  title={inspectorOpen ? "Hide side panel" : "Show side panel"}
+                  onClick={onToggleInspector}
+                >
+                  <PanelRight size={14} />
+                  <span className={styles.headerBtnLabel}>Panel</span>
+                  {inspectorTabs.length > 0 && (
+                    <span className={ui.countPill}>{inspectorTabs.length}</span>
+                  )}
+                </button>
+              </>
+            )}
 
             <AdaptiveOverlay.Root open={menuOpen} onOpenChange={setMenuOpen}>
               <AdaptiveOverlay.Trigger
-                className={`${ui.btn} ${ui.btnGhost}`}
-                style={{ padding: "6px 7px" }}
+                className={`${ui.btn} ${ui.btnGhost} ${styles.headerIconBtn}`}
                 aria-label="More task actions"
               >
                 <MoreHorizontal size={15} />
@@ -4741,6 +4736,22 @@ export function TaskDetailView({
                     <Pencil size={13} /> Rename task
                   </span>
                 </button>
+                {settings.utilityModel.mode !== "off" && (
+                  <button
+                    type="button"
+                    className={prim.menuItem}
+                    disabled={regeneratingTitle}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleRegenerateTitle();
+                    }}
+                  >
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
+                      {regeneratingTitle ? "Regenerating title..." : "Regenerate title"}
+                    </span>
+                  </button>
+                )}
                 {!isClosed ? (
                   <button
                     type="button"
@@ -4792,8 +4803,9 @@ export function TaskDetailView({
           </div>
         </div>
 
-        {/* Mobile one-thumb quick stage switcher (Chat / Diff / Files / Terminal / Turns) */}
+        {/* Mobile one-thumb quick stage switcher (Host / Diff / Files / Terminal / Turns) */}
         <nav className={styles.mobileQuickBar} aria-label="Task quick views">
+          {isNarrow && hostStatusControl}
           <button
             type="button"
             className={styles.mobileQuickPill}
@@ -4817,6 +4829,12 @@ export function TaskDetailView({
             type="button"
             className={styles.mobileQuickPill}
             data-active={terminalOpen ? "true" : "false"}
+            disabled={!terminalSupported}
+            title={
+              terminalSupported
+                ? "Toggle terminal"
+                : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+            }
             onClick={onToggleTerminal}
           >
             <Terminal size={12} />

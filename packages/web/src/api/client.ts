@@ -493,11 +493,26 @@ export const vaelApi = {
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    const res = await fetch("/api/auth/status", { method: "GET", headers });
-    if (!res.ok) {
-      throw new ApiError(`HTTP ${res.status}`, undefined, res.status);
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch("/api/auth/status", {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new ApiError(`HTTP ${res.status}`, undefined, res.status);
+      }
+      return (await res.json()) as HubAuthStatus;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new Error("Connection timed out after 15s.");
+      }
+      throw err;
+    } finally {
+      globalThis.clearTimeout(timer);
     }
-    return (await res.json()) as HubAuthStatus;
   },
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   updateSettings: (patch: Partial<GlobalSettings>) =>
