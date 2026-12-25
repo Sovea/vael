@@ -51,6 +51,7 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { PwaInstallGeneralRow } from "./PwaInstallPrompt.js";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
 const UTILITY_MODEL_MODE_OPTIONS: Array<{
@@ -806,6 +807,9 @@ export function GeneralView() {
                   </span>
                 )}
               </div>
+
+              {/* Desktop & Mobile App (PWA Install) */}
+              <PwaInstallGeneralRow />
 
               {/* Push Notifications & PWA */}
               <div className={styles.rowStack}>

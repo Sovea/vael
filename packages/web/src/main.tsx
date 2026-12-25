@@ -1,8 +1,11 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
+import { initPwaInstallController } from "./lib/pwa.js";
 import "./styles/tokens.css";
 import "./styles/global.css";
+
+initPwaInstallController();
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

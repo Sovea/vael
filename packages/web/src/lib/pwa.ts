@@ -2,8 +2,38 @@ import { BRAND } from "@vael/shared";
 
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
- * dynamic theme-color sync, Window Controls Overlay sync, and App Badging API.
+ * dynamic theme-color sync, Window Controls Overlay sync, install prompts,
+ * and App Badging API.
  */
+
+export interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
+  readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+  prompt(): Promise<void>;
+}
+
+export type PwaInstallCapability =
+  | "installed"
+  | "native"
+  | "safari-ios"
+  | "safari-macos"
+  | "insecure"
+  | "unsupported";
+
+export interface PwaInstallSnapshot {
+  capability: PwaInstallCapability;
+  isStandalone: boolean;
+  isWindowControlsOverlay: boolean;
+  isSecureContext: boolean;
+  isIos: boolean;
+  isMacosSafari: boolean;
+  dismissed: boolean;
+  canShowProactivePrompt: boolean;
+  installing: boolean;
+}
+
+export const PWA_INSTALL_DISMISS_STORAGE_KEY = "vael.pwa.installDismissedUntil.v1";
+export const PWA_INSTALL_DISMISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
 
 export interface WindowControlsOverlayRect {
   x: number;
@@ -520,4 +550,249 @@ export function installWindowControlsOverlaySync(): () => void {
     docEl.style.removeProperty("--wco-right");
     docEl.style.removeProperty("--wco-height");
   };
+}
+
+export interface PwaPlatformSignals {
+  userAgent: string;
+  maxTouchPoints?: number;
+  hasTouchEnd?: boolean;
+}
+
+export function detectSafariPlatform(signals: PwaPlatformSignals): {
+  isIos: boolean;
+  isMacosSafari: boolean;
+} {
+  const ua = signals.userAgent ?? "";
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (ua.includes("Macintosh") &&
+      (Boolean(signals.hasTouchEnd) || (signals.maxTouchPoints ?? 0) > 1));
+  const isSafariEngine =
+    ua.includes("Safari") && !/Chrome|Chromium|CriOS|Edg|EdgiOS|OPR|Firefox|FxiOS|Arc/i.test(ua);
+  const isMacosSafari = !isIos && ua.includes("Macintosh") && isSafariEngine;
+  return { isIos, isMacosSafari };
+}
+
+export function resolvePwaInstallCapability(input: {
+  isStandalone: boolean;
+  installedInSession: boolean;
+  isSecureContext: boolean;
+  hasDeferredPrompt: boolean;
+  isIos: boolean;
+  isMacosSafari: boolean;
+}): PwaInstallCapability {
+  if (input.isStandalone || input.installedInSession) return "installed";
+  if (!input.isSecureContext) return "insecure";
+  if (input.hasDeferredPrompt) return "native";
+  if (input.isIos) return "safari-ios";
+  if (input.isMacosSafari) return "safari-macos";
+  return "unsupported";
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+function getBrowserLocalStorage(): StorageLike | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPwaInstallDismissed(
+  nowMs = Date.now(),
+  storage: StorageLike | null = getBrowserLocalStorage(),
+): boolean {
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(PWA_INSTALL_DISMISS_STORAGE_KEY);
+    if (!raw) return false;
+    const until = Number(raw);
+    return Number.isFinite(until) && until > nowMs;
+  } catch {
+    return false;
+  }
+}
+
+export function savePwaInstallDismissal(
+  nowMs = Date.now(),
+  storage: StorageLike | null = getBrowserLocalStorage(),
+  cooldownMs = PWA_INSTALL_DISMISS_COOLDOWN_MS,
+): number {
+  const until = nowMs + cooldownMs;
+  if (storage) {
+    try {
+      storage.setItem(PWA_INSTALL_DISMISS_STORAGE_KEY, String(until));
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }
+  return until;
+}
+
+const SERVER_PWA_INSTALL_SNAPSHOT: PwaInstallSnapshot = {
+  capability: "unsupported",
+  isStandalone: false,
+  isWindowControlsOverlay: false,
+  isSecureContext: false,
+  isIos: false,
+  isMacosSafari: false,
+  dismissed: false,
+  canShowProactivePrompt: false,
+  installing: false,
+};
+
+let pwaInstallInitialized = false;
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+let pwaInstalledInSession = false;
+let pwaInstalling = false;
+let currentInstallSnapshot: PwaInstallSnapshot = SERVER_PWA_INSTALL_SNAPSHOT;
+const pwaInstallListeners = new Set<() => void>();
+
+function buildPwaInstallSnapshot(): PwaInstallSnapshot {
+  if (typeof window === "undefined") {
+    return SERVER_PWA_INSTALL_SNAPSHOT;
+  }
+
+  const env = getPwaEnvironment();
+  const { isIos, isMacosSafari } = detectSafariPlatform({
+    userAgent: window.navigator.userAgent ?? "",
+    maxTouchPoints: window.navigator.maxTouchPoints ?? 0,
+    hasTouchEnd: typeof document !== "undefined" && "ontouchend" in document,
+  });
+  const capability = resolvePwaInstallCapability({
+    isStandalone: env.isStandalone,
+    installedInSession: pwaInstalledInSession,
+    isSecureContext: env.isSecureContext,
+    hasDeferredPrompt: deferredInstallPrompt !== null,
+    isIos,
+    isMacosSafari,
+  });
+  const dismissed = isPwaInstallDismissed();
+  const canShowProactivePrompt =
+    !dismissed &&
+    (capability === "native" || capability === "safari-ios" || capability === "safari-macos");
+
+  return {
+    capability,
+    isStandalone: env.isStandalone || pwaInstalledInSession,
+    isWindowControlsOverlay: env.isWindowControlsOverlay,
+    isSecureContext: env.isSecureContext,
+    isIos,
+    isMacosSafari,
+    dismissed,
+    canShowProactivePrompt,
+    installing: pwaInstalling,
+  };
+}
+
+function snapshotsEqual(a: PwaInstallSnapshot, b: PwaInstallSnapshot): boolean {
+  return (
+    a.capability === b.capability &&
+    a.isStandalone === b.isStandalone &&
+    a.isWindowControlsOverlay === b.isWindowControlsOverlay &&
+    a.isSecureContext === b.isSecureContext &&
+    a.isIos === b.isIos &&
+    a.isMacosSafari === b.isMacosSafari &&
+    a.dismissed === b.dismissed &&
+    a.canShowProactivePrompt === b.canShowProactivePrompt &&
+    a.installing === b.installing
+  );
+}
+
+function refreshPwaInstallSnapshot(): void {
+  const next = buildPwaInstallSnapshot();
+  if (!snapshotsEqual(currentInstallSnapshot, next)) {
+    currentInstallSnapshot = next;
+    for (const listener of pwaInstallListeners) {
+      listener();
+    }
+  }
+}
+
+export function initPwaInstallController(): void {
+  if (typeof window === "undefined") return;
+  if (pwaInstallInitialized) {
+    refreshPwaInstallSnapshot();
+    return;
+  }
+  pwaInstallInitialized = true;
+
+  window.addEventListener("beforeinstallprompt", (event) => {
+    const promptEvent = event as BeforeInstallPromptEvent;
+    if (typeof promptEvent.prompt !== "function") return;
+    promptEvent.preventDefault();
+    deferredInstallPrompt = promptEvent;
+    refreshPwaInstallSnapshot();
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    pwaInstalledInSession = true;
+    pwaInstalling = false;
+    refreshPwaInstallSnapshot();
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key === PWA_INSTALL_DISMISS_STORAGE_KEY) {
+      refreshPwaInstallSnapshot();
+    }
+  });
+
+  const standaloneMq = window.matchMedia?.("(display-mode: standalone)");
+  standaloneMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
+  const wcoMq = window.matchMedia?.("(display-mode: window-controls-overlay)");
+  wcoMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
+
+  currentInstallSnapshot = buildPwaInstallSnapshot();
+}
+
+export function subscribePwaInstall(listener: () => void): () => void {
+  initPwaInstallController();
+  pwaInstallListeners.add(listener);
+  return () => {
+    pwaInstallListeners.delete(listener);
+  };
+}
+
+export function getPwaInstallSnapshot(): PwaInstallSnapshot {
+  initPwaInstallController();
+  return currentInstallSnapshot;
+}
+
+export function getServerPwaInstallSnapshot(): PwaInstallSnapshot {
+  return SERVER_PWA_INSTALL_SNAPSHOT;
+}
+
+export function dismissPwaInstallPrompt(): void {
+  savePwaInstallDismissal();
+  refreshPwaInstallSnapshot();
+}
+
+export async function triggerNativePwaInstall(): Promise<"accepted" | "dismissed" | "unavailable"> {
+  const promptEvent = deferredInstallPrompt;
+  if (!promptEvent || pwaInstalling) return "unavailable";
+
+  pwaInstalling = true;
+  refreshPwaInstallSnapshot();
+
+  try {
+    await promptEvent.prompt();
+    const choice = await promptEvent.userChoice;
+    deferredInstallPrompt = null;
+    if (choice.outcome === "accepted") {
+      pwaInstalledInSession = true;
+    }
+    return choice.outcome;
+  } catch {
+    deferredInstallPrompt = null;
+    return "dismissed";
+  } finally {
+    pwaInstalling = false;
+    refreshPwaInstallSnapshot();
+  }
 }

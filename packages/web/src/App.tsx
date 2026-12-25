@@ -37,6 +37,12 @@ import { AdaptiveOverlay } from "./components/AdaptiveOverlay.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
 import { StageTopBar } from "./components/PageShell.js";
+import {
+  type PwaGuideTarget,
+  PwaInstallGuideDialog,
+  PwaInstallMobileBanner,
+  PwaInstallSidebarCard,
+} from "./components/PwaInstallPrompt.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
@@ -492,6 +498,7 @@ export function App() {
   const [archiveLimit, setArchiveLimit] = useState(ARCHIVE_PAGE_SIZE);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addRepoOpen, setAddRepoOpen] = useState(false);
+  const [pwaGuideTarget, setPwaGuideTarget] = useState<PwaGuideTarget | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [taskSearch, setTaskSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<SidebarScopeFilter>({ kind: "all" });
@@ -2147,6 +2154,15 @@ export function App() {
         )}
       </div>
 
+      {/* Proactive PWA Install Card (Desktop Rail & Mobile Drawer) */}
+      <PwaInstallSidebarCard
+        isNarrowViewport={isCompactViewport}
+        onOpenGuide={(target) => {
+          setMobileDrawerOpen(false);
+          setPwaGuideTarget(target);
+        }}
+      />
+
       {/* Grounded Utility Footer: Machine Status Left + Settings & Theme Right */}
       <div className={layout.railFooter}>
         <button
@@ -2292,6 +2308,10 @@ export function App() {
             Review decision
           </button>
         </div>
+      )}
+
+      {isCompactViewport && !isSettingsView && (
+        <PwaInstallMobileBanner onOpenGuide={(target) => setPwaGuideTarget(target)} />
       )}
     </>
   );
@@ -2445,6 +2465,16 @@ export function App() {
             defaultNodeId={machineFilterId}
           />
         </Suspense>
+      )}
+
+      {pwaGuideTarget && (
+        <PwaInstallGuideDialog
+          open={pwaGuideTarget !== null}
+          target={pwaGuideTarget}
+          onOpenChange={(open) => {
+            if (!open) setPwaGuideTarget(null);
+          }}
+        />
       )}
 
       {taskContextMenu && activeMenuTask && (
