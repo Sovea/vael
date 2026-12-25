@@ -1231,19 +1231,25 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const requestedSettingsTab = get().settingsTab;
 
       // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump)
-      const [tasksRes, agentsRes, nodesRes, preloadedDetailRes] = await Promise.all([
-        vaelApi.listTasks({ summary: true }),
-        vaelApi.listAgents(false),
-        vaelApi.listNodes(),
-        requestedTaskId
-          ? vaelApi
-              .getTask(requestedTaskId, {
-                runLimit: INITIAL_RUN_PAGE_SIZE,
-                includeRunIndex: true,
-              })
-              .catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const [tasksRes, agentsRes, nodesRes, preloadedDetailRes, preloadedEventsRes] =
+        await Promise.all([
+          vaelApi.listTasks({ summary: true }),
+          vaelApi.listAgents(false),
+          vaelApi.listNodes(),
+          requestedTaskId
+            ? vaelApi
+                .getTask(requestedTaskId, {
+                  runLimit: INITIAL_RUN_PAGE_SIZE,
+                  includeRunIndex: true,
+                })
+                .catch(() => null)
+            : Promise.resolve(null),
+          requestedTaskId
+            ? vaelApi
+                .listEvents(0, requestedTaskId, TASK_TAIL_EVENTS_LIMIT, { tail: true })
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
 
       const summaryTasks = tasksRes.tasks;
       const priorityTask =
@@ -1262,7 +1268,39 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           : (priorityTask?.id ?? null);
       const nextDraftMode = requestedNav === "tasks" && nextSelected === null;
 
-      const preloadedTask = preloadedDetailRes?.task ?? null;
+      let preloadedTask =
+        preloadedDetailRes?.task && preloadedDetailRes.task.id === nextSelected
+          ? preloadedDetailRes.task
+          : null;
+      let preloadedEvents =
+        preloadedEventsRes && requestedTaskId === nextSelected ? preloadedEventsRes.events : null;
+
+      // Ensure the initial active conversation lands with full detail and tail events atomically
+      // before bootstrapped flips true, eliminating summary-to-detail flashes on first render.
+      if (nextSelected && requestedNav !== "settings" && (!preloadedTask || !preloadedEvents)) {
+        const [fallbackDetailRes, fallbackEventsRes] = await Promise.all([
+          preloadedTask
+            ? Promise.resolve(null)
+            : vaelApi
+                .getTask(nextSelected, {
+                  runLimit: INITIAL_RUN_PAGE_SIZE,
+                  includeRunIndex: true,
+                })
+                .catch(() => null),
+          preloadedEvents
+            ? Promise.resolve(null)
+            : vaelApi
+                .listEvents(0, nextSelected, TASK_TAIL_EVENTS_LIMIT, { tail: true })
+                .catch(() => null),
+        ]);
+        if (!preloadedTask && fallbackDetailRes?.task) {
+          preloadedTask = fallbackDetailRes.task;
+        }
+        if (!preloadedEvents && fallbackEventsRes) {
+          preloadedEvents = fallbackEventsRes.events;
+        }
+      }
+
       const loadedTaskDetails: TaskDetailCache = {};
       const mergedTasks = summaryTasks.map((t) => {
         if (preloadedTask && t.id === preloadedTask.id) {
@@ -1294,6 +1332,16 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         ? { [defaultOnlineNodeId]: agentsRes.agents }
         : {};
 
+      const prevState = get();
+      const mergedInitialEvents = preloadedEvents
+        ? mergeEventsBySeq(prevState.events, preloadedEvents)
+        : prevState.events;
+      const maxPreloadedSeq = preloadedEvents?.[preloadedEvents.length - 1]?.seq ?? 0;
+      const loadedTaskEvents: Record<string, boolean> =
+        nextSelected && preloadedEvents
+          ? { ...prevState.loadedTaskEvents, [nextSelected]: true }
+          : prevState.loadedTaskEvents;
+
       set({
         tasks: mergedTasks,
         agents: agentsRes.agents,
@@ -1303,6 +1351,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         draftMode: nextDraftMode,
         targetRunId: requestedRunId,
         loadedTaskDetails,
+        loadedTaskEvents,
+        events: mergedInitialEvents,
+        lastSeq: Math.max(prevState.lastSeq, maxPreloadedSeq),
         bootstrapped: true,
         errorBanner: null,
       });
@@ -1315,12 +1366,22 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       }
 
-      // Load active task detail if not already preloaded in critical batch, plus active task events
+      // Hydrate live runs missing persisted transcripts, plus fallback detail/events if preload failed
       if (nextSelected) {
+        const activeTask = mergedTasks.find((t) => t.id === nextSelected);
+        if (activeTask) {
+          for (const run of activeTask.runs) {
+            if (!run.transcript) {
+              get().loadRunDetail(nextSelected, run);
+            }
+          }
+        }
         if (!loadedTaskDetails[nextSelected]) {
           void get().loadTaskDetail(nextSelected, { force: true });
         }
-        void get().loadTaskEvents(nextSelected);
+        if (!loadedTaskEvents[nextSelected]) {
+          void get().loadTaskEvents(nextSelected);
+        }
       }
 
       // Secondary workspace metadata hydrates silently in the background without blocking first paint

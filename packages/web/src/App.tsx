@@ -13,17 +13,40 @@ import {
   SquarePen,
   X,
 } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AddRepoDialog } from "./components/AddRepoDialog.js";
-import { CommandPalette } from "./components/CommandPalette.js";
+import {
+  type CSSProperties,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
-import { SettingsView } from "./components/SettingsView.js";
 import { SplitSash } from "./components/SplitSash.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
-import { TaskInspectorDrawer } from "./components/TaskInspectorDrawer.js";
-import { TaskTerminalWorkbench } from "./components/TaskTerminalWorkbench.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
+
+const AddRepoDialog = lazy(() =>
+  import("./components/AddRepoDialog.js").then((m) => ({ default: m.AddRepoDialog })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette.js").then((m) => ({ default: m.CommandPalette })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView.js").then((m) => ({ default: m.SettingsView })),
+);
+const TaskInspectorDrawer = lazy(() =>
+  import("./components/TaskInspectorDrawer.js").then((m) => ({ default: m.TaskInspectorDrawer })),
+);
+const TaskTerminalWorkbench = lazy(() =>
+  import("./components/TaskTerminalWorkbench.js").then((m) => ({
+    default: m.TaskTerminalWorkbench,
+  })),
+);
+
 import {
   getVisibleInspectorTabs,
   shouldCloseInspectorAfterTabClose,
@@ -1846,11 +1869,23 @@ export function App() {
         )}
 
         {isSettingsView ? (
-          <SettingsView
-            sidebarCollapsed={effectiveSidebarCollapsed}
-            hasSidebarAlert={allNeedsDecisionTasks.length > 0}
-            onToggleSidebar={toggleSidebar}
-          />
+          <Suspense
+            fallback={
+              <div className={layout.stageSkeleton} role="status" aria-live="polite">
+                <div className={layout.stageBootstrapCenter}>
+                  <div className={layout.stageBootstrapTrack} aria-hidden="true">
+                    <span className={layout.stageBootstrapBar} />
+                  </div>
+                </div>
+              </div>
+            }
+          >
+            <SettingsView
+              sidebarCollapsed={effectiveSidebarCollapsed}
+              hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+              onToggleSidebar={toggleSidebar}
+            />
+          </Suspense>
         ) : (
           <div
             ref={stageGridRef}
@@ -1900,16 +1935,18 @@ export function App() {
                         flexDirection: "column",
                       }}
                     >
-                      <TaskTerminalWorkbench
-                        task={selectedTask}
-                        dock="bottom"
-                        allowDockToggle={!isNarrowViewport}
-                        onToggleDock={toggleTerminalDock}
-                        onCloseBottomDock={() => setBottomTerminalOpen(false)}
-                        onResizeBottomHeight={(nextH) =>
-                          setUiPreferences({ terminalBottomHeight: nextH })
-                        }
-                      />
+                      <Suspense fallback={null}>
+                        <TaskTerminalWorkbench
+                          task={selectedTask}
+                          dock="bottom"
+                          allowDockToggle={!isNarrowViewport}
+                          onToggleDock={toggleTerminalDock}
+                          onCloseBottomDock={() => setBottomTerminalOpen(false)}
+                          onResizeBottomHeight={(nextH) =>
+                            setUiPreferences({ terminalBottomHeight: nextH })
+                          }
+                        />
+                      </Suspense>
                     </div>
                   )}
                 </>
@@ -1986,34 +2023,56 @@ export function App() {
                     onReset={handleInspectorReset}
                   />
                 )}
-                <TaskInspectorDrawer
-                  task={selectedTask}
-                  onClose={closeInspector}
-                  onOpenMountDialog={() => setMountOpen(true)}
-                  onToggleTerminalDock={toggleTerminalDock}
-                  onOpenTerminalInScope={openTerminalInScope}
-                />
+                <Suspense
+                  fallback={
+                    <div className={layout.stageSkeleton} role="status" aria-live="polite">
+                      <div className={layout.stageBootstrapCenter}>
+                        <div className={layout.stageBootstrapTrack} aria-hidden="true">
+                          <span className={layout.stageBootstrapBar} />
+                        </div>
+                      </div>
+                    </div>
+                  }
+                >
+                  <TaskInspectorDrawer
+                    task={selectedTask}
+                    onClose={closeInspector}
+                    onOpenMountDialog={() => setMountOpen(true)}
+                    onToggleTerminalDock={toggleTerminalDock}
+                    onOpenTerminalInScope={openTerminalInScope}
+                  />
+                </Suspense>
               </div>
             )}
           </div>
         )}
       </main>
 
-      <CommandPalette
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        onOpenAddRepo={() => setAddRepoOpen(true)}
-        sidebarCollapsed={effectiveSidebarCollapsed}
-        onToggleSidebar={toggleSidebar}
-        onToggleTerminal={selectedTask ? toggleTerminal : undefined}
-        onToggleTerminalDock={selectedTask && !isNarrowViewport ? toggleTerminalDock : undefined}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            onOpenAddRepo={() => setAddRepoOpen(true)}
+            sidebarCollapsed={effectiveSidebarCollapsed}
+            onToggleSidebar={toggleSidebar}
+            onToggleTerminal={selectedTask ? toggleTerminal : undefined}
+            onToggleTerminalDock={
+              selectedTask && !isNarrowViewport ? toggleTerminalDock : undefined
+            }
+          />
+        </Suspense>
+      )}
 
-      <AddRepoDialog
-        open={addRepoOpen}
-        onOpenChange={setAddRepoOpen}
-        defaultNodeId={machineFilterId}
-      />
+      {addRepoOpen && (
+        <Suspense fallback={null}>
+          <AddRepoDialog
+            open={addRepoOpen}
+            onOpenChange={setAddRepoOpen}
+            defaultNodeId={machineFilterId}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

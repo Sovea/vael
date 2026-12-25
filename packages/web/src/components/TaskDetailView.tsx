@@ -2163,6 +2163,7 @@ export function TaskDetailView({
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const loadOlderRuns = useVaelStore((s) => s.loadOlderRuns);
   const loadingOlderRuns = useVaelStore((s) => Boolean(s.loadingOlderRuns[task.id]));
+  const detailLoaded = useVaelStore((s) => Boolean(s.loadedTaskDetails[task.id]));
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -2246,6 +2247,7 @@ export function TaskDetailView({
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [timelineStartMargin, setTimelineStartMargin] = useState(24);
+  const [anchoredTaskId, setAnchoredTaskId] = useState<string | null>(null);
   const [editingTurn, setEditingTurn] = useState<{
     run: RunRecord;
     preview: RunRewindPreview | null;
@@ -2278,6 +2280,7 @@ export function TaskDetailView({
   const prevLastItemKeyRef = useRef<string | null>(null);
   const prependSettlingUntilRef = useRef(0);
   const isFollowingBottomRef = useRef(true);
+  const isInitialAnchoringRef = useRef(false);
   const prevScrollTopRef = useRef(0);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<number | null>(null);
@@ -3371,6 +3374,14 @@ export function TaskDetailView({
     });
   }, [timelineItems]);
 
+  const syncVisibleRunIdsRef = useRef(syncVisibleRunIds);
+  syncVisibleRunIdsRef.current = syncVisibleRunIds;
+  const timelineCountRef = useRef(timelineItems.length);
+  timelineCountRef.current = timelineItems.length;
+  const hasTimelineItems = timelineItems.length > 0;
+  const needsInitialAnchor =
+    detailLoaded && hasTimelineItems && !targetRunId && anchoredTaskId !== task.id;
+
   const handleLoadOlder = useCallback(
     async (upToRunId?: string) => {
       if (loadingOlderRuns) return 0;
@@ -3591,6 +3602,13 @@ export function TaskDetailView({
       if (now < prependSettlingUntilRef.current) return;
       if (now < detailsToggleSuppressedUntilRef.current) return;
 
+      if (isInitialAnchoringRef.current) {
+        markProgrammaticScroll();
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        prevScrollTopRef.current = scrollEl.scrollTop;
+        return;
+      }
+
       const dist = getDistanceFromBottom();
       if (isFollowingBottomRef.current) {
         if (dist > 1) {
@@ -3607,10 +3625,11 @@ export function TaskDetailView({
     ro.observe(innerEl);
     ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [getDistanceFromBottom]);
+  }, [getDistanceFromBottom, markProgrammaticScroll]);
 
   const handleTimelineScroll = useCallback(
     (offset: number) => {
+      if (isInitialAnchoringRef.current) return;
       const el = timelineScrollRef.current;
       const currentTop = el ? el.scrollTop : offset;
       const dist = getDistanceFromBottom();
@@ -3651,6 +3670,15 @@ export function TaskDetailView({
   );
 
   const handleVirtualizerResize = useCallback(() => {
+    if (isInitialAnchoringRef.current) {
+      const el = timelineScrollRef.current;
+      if (el) {
+        markProgrammaticScroll();
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        prevScrollTopRef.current = el.scrollTop;
+      }
+      return;
+    }
     syncVisibleRunIds();
     const now = performance.now();
     if (now < prependSettlingUntilRef.current) return;
@@ -3658,7 +3686,7 @@ export function TaskDetailView({
     if (isFollowingBottomRef.current && getDistanceFromBottom() > 1) {
       scrollToBottomImmediate({ twoPass: false });
     }
-  }, [syncVisibleRunIds, getDistanceFromBottom, scrollToBottomImmediate]);
+  }, [syncVisibleRunIds, getDistanceFromBottom, scrollToBottomImmediate, markProgrammaticScroll]);
 
   const scrollToTimelineRun = useCallback(
     (requestedRunId: string) => {
@@ -3724,6 +3752,135 @@ export function TaskDetailView({
     }
   }, [scrollToTimelineRun]);
 
+  // Anchor newly opened or switched conversations to the bottom before first paint
+  // and hold a brief opacity mask while Virtua settles tail item heights.
+  useLayoutEffect(() => {
+    if (anchoredTaskId === task.id) {
+      isInitialAnchoringRef.current = false;
+      return;
+    }
+    if (!detailLoaded) {
+      isInitialAnchoringRef.current = false;
+      return;
+    }
+    if (!hasTimelineItems || targetRunId) {
+      isInitialAnchoringRef.current = false;
+      setAnchoredTaskId(task.id);
+      return;
+    }
+
+    const el = timelineScrollRef.current;
+    if (!el) {
+      isInitialAnchoringRef.current = false;
+      setAnchoredTaskId(task.id);
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    let safetyTimer: number | null = null;
+
+    const finishAnchor = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (safetyTimer !== null) {
+        window.clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      isInitialAnchoringRef.current = false;
+      const currentEl = timelineScrollRef.current;
+      if (currentEl) {
+        markProgrammaticScroll();
+        currentEl.scrollTop = Math.max(0, currentEl.scrollHeight - currentEl.clientHeight);
+        prevScrollTopRef.current = currentEl.scrollTop;
+      }
+      syncVisibleRunIdsRef.current();
+      setAnchoredTaskId(task.id);
+    };
+
+    isInitialAnchoringRef.current = true;
+    isFollowingBottomRef.current = true;
+    cancelPendingFollowFrames();
+    setShowScrollToBottom(false);
+    setHasUnreadBelow(false);
+    markProgrammaticScroll();
+
+    const lastIdx = Math.max(0, timelineCountRef.current - 1);
+    virtualizerRef.current?.scrollToIndex(lastIdx, {
+      align: "end",
+      smooth: false,
+    });
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    prevScrollTopRef.current = el.scrollTop;
+
+    // Short threads that already fit inside the viewport settle immediately on frame 1.
+    if (el.scrollHeight <= el.clientHeight + 2) {
+      finishAnchor();
+      return;
+    }
+
+    let lastHeight = el.scrollHeight;
+    let stableFrames = 0;
+    let frameCount = 0;
+    const MAX_SETTLE_FRAMES = 5;
+
+    safetyTimer = window.setTimeout(finishAnchor, 180);
+
+    const tick = () => {
+      if (cancelled) return;
+      const currentEl = timelineScrollRef.current;
+      if (!currentEl) {
+        finishAnchor();
+        return;
+      }
+      markProgrammaticScroll();
+      const maxTop = Math.max(0, currentEl.scrollHeight - currentEl.clientHeight);
+      currentEl.scrollTop = maxTop;
+      prevScrollTopRef.current = currentEl.scrollTop;
+
+      const nextHeight = currentEl.scrollHeight;
+      const dist = Math.max(0, nextHeight - (currentEl.scrollTop + currentEl.clientHeight));
+      if (Math.abs(nextHeight - lastHeight) <= 2 && dist <= 2) {
+        stableFrames += 1;
+      } else {
+        stableFrames = 0;
+        lastHeight = nextHeight;
+      }
+      frameCount += 1;
+
+      if (stableFrames >= 2 || frameCount >= MAX_SETTLE_FRAMES) {
+        finishAnchor();
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      isInitialAnchoringRef.current = false;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (safetyTimer !== null) {
+        window.clearTimeout(safetyTimer);
+      }
+    };
+  }, [
+    task.id,
+    detailLoaded,
+    hasTimelineItems,
+    targetRunId,
+    anchoredTaskId,
+    cancelPendingFollowFrames,
+    markProgrammaticScroll,
+  ]);
+
   // Keep viewport anchored to latest turn on task switch or newly appended turns/decisions (never on prepend)
   useEffect(() => {
     const taskChanged = prevTaskIdRef.current !== task.id;
@@ -3744,9 +3901,9 @@ export function TaskDetailView({
       setDeleteError(null);
       setCloseWarning(null);
       setReopenNotice(null);
-      if (!useVaelStore.getState().targetRunId) {
-        enterFollowing({ twoPass: true });
-      }
+      isFollowingBottomRef.current = !useVaelStore.getState().targetRunId;
+      setShowScrollToBottom(false);
+      setHasUnreadBelow(false);
       return;
     }
 
@@ -3766,7 +3923,6 @@ export function TaskDetailView({
     task.runs,
     task.decisions.length,
     isPrependRender,
-    enterFollowing,
     scrollToBottomImmediate,
     getDistanceFromBottom,
     syncVisibleRunIds,
@@ -5003,7 +5159,11 @@ export function TaskDetailView({
             void handleLoadOlder();
           }}
         />
-        <div ref={timelineScrollRef} className={styles.timelineScroll}>
+        <div
+          ref={timelineScrollRef}
+          className={styles.timelineScroll}
+          data-anchoring={needsInitialAnchor ? "true" : "false"}
+        >
           <div ref={timelineInnerRef} className={styles.timelineInner}>
             <div ref={timelineTopRef} className={styles.timelineTop}>
               {hasMoreRuns && (
@@ -5026,19 +5186,26 @@ export function TaskDetailView({
             </div>
 
             {timelineItems.length === 0 ? (
-              <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
-                {task.specMd ? (
-                  <MarkdownView
-                    content={task.specMd}
-                    taskId={task.id}
-                    onOpenFile={handleOpenFilePreview}
-                    knownFileRefs={knownFileRefs}
-                    mountedSlugs={activeMountSlugs}
-                  />
-                ) : (
-                  <span>Send a message below to launch the agent in this workspace.</span>
-                )}
-              </div>
+              !detailLoaded ? (
+                <div className={styles.timelineLoadingPlaceholder} role="status" aria-live="polite">
+                  <span className={styles.timelineLoadingDot} aria-hidden="true" />
+                  <span>Loading conversation…</span>
+                </div>
+              ) : (
+                <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
+                  {task.specMd ? (
+                    <MarkdownView
+                      content={task.specMd}
+                      taskId={task.id}
+                      onOpenFile={handleOpenFilePreview}
+                      knownFileRefs={knownFileRefs}
+                      mountedSlugs={activeMountSlugs}
+                    />
+                  ) : (
+                    <span>Send a message below to launch the agent in this workspace.</span>
+                  )}
+                </div>
+              )
             ) : (
               <Virtualizer
                 key={task.id}

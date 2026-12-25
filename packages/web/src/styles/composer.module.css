@@ -2023,6 +2023,54 @@
   overflow-y: auto;
   overflow-anchor: none;
   padding: 0 28px 28px;
+  opacity: 1;
+  transition: opacity 120ms var(--ease-out);
+}
+
+.timelineScroll[data-anchoring="true"] {
+  opacity: 0;
+  transition: none;
+  pointer-events: none;
+}
+
+.timelineLoadingPlaceholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 0;
+  color: var(--text-tertiary);
+  font-size: 13px;
+}
+
+.timelineLoadingDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-theme);
+  opacity: 0.7;
+  animation: timelineLoadingPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes timelineLoadingPulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.06);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .timelineScroll {
+    transition: none;
+  }
+
+  .timelineLoadingDot {
+    animation: none;
+  }
 }
 
 .timelineInner {
