@@ -297,10 +297,27 @@ export function ReposView() {
         }}
       >
         <div className={ui.rowBetween}>
-          <div className={ui.row} style={{ gap: 8 }}>
-            <strong className="mono" style={{ fontSize: 13.5 }}>
-              {r.slug}
+          <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
+            <strong
+              className={r.name.toLowerCase() === r.slug.toLowerCase() ? "mono" : undefined}
+              style={{ fontSize: 13.5 }}
+            >
+              {r.name.toLowerCase() === r.slug.toLowerCase() ? r.slug : r.name}
             </strong>
+            {r.name.toLowerCase() !== r.slug.toLowerCase() && (
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--text-muted)",
+                  padding: "1px 6px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-surface-hover)",
+                }}
+              >
+                {r.slug}
+              </span>
+            )}
             <span
               className="mono"
               style={{

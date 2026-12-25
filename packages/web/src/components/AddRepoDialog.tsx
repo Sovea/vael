@@ -195,7 +195,11 @@ export function AddRepoDialog({
       await refreshRepos();
       const parentOfAdded = currentDir?.parentPath ?? currentDir?.currentPath ?? "";
       if (parentOfAdded) saveBrowseDir(parentOfAdded, targetNodeId);
-      onAdded?.(repo, `Added repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Added repository ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -222,7 +226,11 @@ export function AddRepoDialog({
       setCloneFolderName("");
       setCloneFolderEdited(false);
       setShowCloneBrowser(false);
-      onAdded?.(repo, `Cloned and added ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Cloned and added ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -246,7 +254,11 @@ export function AddRepoDialog({
       await refreshRepos();
       setCreateName("");
       setShowCreateBrowser(false);
-      onAdded?.(repo, `Created Git repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Created Git repository ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
