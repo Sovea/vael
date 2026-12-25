@@ -723,9 +723,11 @@ export class VaelServer {
           ? parsedLimit
           : undefined;
       const includeRunIndex = c.req.query("includeRunIndex") === "true" || runLimit !== undefined;
+      const targetRunId = (c.req.query("targetRunId") ?? "").trim() || undefined;
       const task = this.controlPlane.getTask(c.req.param("id"), {
         runLimit,
         includeRunIndex,
+        targetRunId,
       });
       return c.json({ task });
     });

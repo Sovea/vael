@@ -88,6 +88,8 @@ function isTaskWorking(task: TaskDetail): boolean {
 type SidebarScopeFilter = { kind: "all" } | { kind: "repoless" } | { kind: "repo"; slug: string };
 
 const ARCHIVE_PAGE_SIZE = 20;
+const TASK_SWITCH_GRACE_MS = 100;
+const SIDEBAR_HOVER_PREFETCH_DELAY_MS = 60;
 
 function getTaskTone(task: TaskDetail): TaskTone {
   switch (task.status) {
@@ -131,6 +133,7 @@ function SidebarTaskRow({
   machineName = null,
   nowMs,
   onSelect,
+  onPrefetch,
 }: {
   task: TaskDetail;
   selected: boolean;
@@ -140,7 +143,9 @@ function SidebarTaskRow({
   machineName?: string | null;
   nowMs: number;
   onSelect: () => void;
+  onPrefetch?: () => void;
 }) {
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
   const activeMounts = getRelevantMounts(task);
   const isWorking = isTaskWorking(task);
   const showWorking = showWorkingLabel && isWorking;
@@ -148,6 +153,21 @@ function SidebarTaskRow({
   const showMachine = Boolean(machineName);
   const hasMetaLeft = showWorking || showMounts || showMachine;
   const relativeTime = formatCompactRelativeTime(task.updatedAt, nowMs);
+
+  useEffect(() => {
+    return () => {
+      if (hoverPrefetchTimerRef.current !== null) {
+        window.clearTimeout(hoverPrefetchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const clearHoverPrefetch = () => {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+      hoverPrefetchTimerRef.current = null;
+    }
+  };
 
   return (
     <button
@@ -157,6 +177,22 @@ function SidebarTaskRow({
       data-decision={tone === "decision"}
       data-tone={tone}
       onClick={onSelect}
+      onPointerDown={() => {
+        clearHoverPrefetch();
+        onPrefetch?.();
+      }}
+      onMouseEnter={() => {
+        if (!onPrefetch || selected) return;
+        clearHoverPrefetch();
+        hoverPrefetchTimerRef.current = window.setTimeout(() => {
+          hoverPrefetchTimerRef.current = null;
+          onPrefetch();
+        }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
+      }}
+      onMouseLeave={clearHoverPrefetch}
+      onFocus={() => {
+        if (!selected) onPrefetch?.();
+      }}
     >
       <div className={layout.taskRowTop}>
         <span className={layout.taskDotWrap} aria-hidden="true">
@@ -215,8 +251,12 @@ export function App() {
   const serverVersion = useVaelStore((s) => s.serverVersion);
   const staleWebUi = useVaelStore((s) => s.staleWebUi);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
+  const targetRunId = useVaelStore((s) => s.targetRunId);
+  const loadedTaskDetails = useVaelStore((s) => s.loadedTaskDetails);
+  const taskDetailErrors = useVaelStore((s) => s.taskDetailErrors);
   const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const prefetchTask = useVaelStore((s) => s.prefetchTask);
   const syncFromBrowserLocation = useVaelStore((s) => s.syncFromBrowserLocation);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const errorBanner = useVaelStore((s) => s.errorBanner);
@@ -680,6 +720,48 @@ export function App() {
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
 
+  // Hold the previous hydrated task briefly (<= TASK_SWITCH_GRACE_MS) while a newly selected
+  // unhydrated task fetches its detail+events, eliminating loading flashes on fast local/LAN switches.
+  const [committedTaskId, setCommittedTaskId] = useState<string | null>(null);
+  const targetRunReady =
+    !targetRunId ||
+    !selectedTask ||
+    selectedTask.runs.some((r) => r.id === targetRunId) ||
+    selectedTask.hasMoreRuns === false;
+  const selectedTaskReady = Boolean(
+    selectedTask &&
+      ((loadedTaskDetails[selectedTask.id] && targetRunReady) || taskDetailErrors[selectedTask.id]),
+  );
+  const previousHydratedTask =
+    selectedTask &&
+    !selectedTaskReady &&
+    committedTaskId &&
+    committedTaskId !== selectedTask.id &&
+    loadedTaskDetails[committedTaskId]
+      ? (tasks.find((t) => t.id === committedTaskId) ?? null)
+      : null;
+  const isHoldingOutgoingTask = Boolean(previousHydratedTask);
+  const stageTask = isHoldingOutgoingTask ? previousHydratedTask : selectedTask;
+
+  useEffect(() => {
+    if (!selectedTask) {
+      setCommittedTaskId(null);
+      return;
+    }
+    if (selectedTaskReady) {
+      setCommittedTaskId(selectedTask.id);
+      return;
+    }
+    if (!previousHydratedTask) {
+      setCommittedTaskId(selectedTask.id);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCommittedTaskId(selectedTask.id);
+    }, TASK_SWITCH_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [selectedTask, selectedTaskReady, previousHydratedTask]);
+
   // Sync browser Back/Forward navigation (popstate) with in-app SPA routes
   useEffect(() => {
     const onPopState = () => {
@@ -695,8 +777,8 @@ export function App() {
     void loadTaskTerminals(selectedTask.id);
   }, [selectedTask?.id, loadTaskTerminals]);
 
-  const visibleInspectorTabs = selectedTask
-    ? getVisibleInspectorTabs(inspectorTabs, selectedTask.id)
+  const visibleInspectorTabs = stageTask
+    ? getVisibleInspectorTabs(inspectorTabs, stageTask.id)
     : [];
   const activeRightTab =
     visibleInspectorTabs.find((t) => t.id === activeInspectorTabId) ??
@@ -840,7 +922,7 @@ export function App() {
   const visibleArchivedTasks = archivedTasks.slice(0, archiveLimit);
   const remainingArchivedCount = Math.max(0, archivedTasks.length - visibleArchivedTasks.length);
 
-  const inspectorShowing = Boolean(selectedTask && inspectorOpen && !isNarrowViewport);
+  const inspectorShowing = Boolean(stageTask && inspectorOpen && !isNarrowViewport);
 
   useEffect(() => {
     if (!inspectorShowing && autoCollapsedForInspector) {
@@ -1378,6 +1460,7 @@ export function App() {
                             nowMs={nowMs}
                             selected={!isSettingsView && selectedTask?.id === t.id}
                             onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                            onPrefetch={() => prefetchTask(t.id)}
                           />
                         );
                       })}
@@ -1458,6 +1541,7 @@ export function App() {
                                 nowMs={nowMs}
                                 selected={!isSettingsView && selectedTask?.id === t.id}
                                 onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                                onPrefetch={() => prefetchTask(t.id)}
                               />
                             ))}
                         </div>
@@ -1484,6 +1568,7 @@ export function App() {
                           nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                          onPrefetch={() => prefetchTask(t.id)}
                         />
                       ))}
                     </div>
@@ -1570,6 +1655,7 @@ export function App() {
                                 nowMs={nowMs}
                                 selected={!isSettingsView && selectedTask?.id === t.id}
                                 onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                                onPrefetch={() => prefetchTask(t.id)}
                               />
                             ))}
                         </div>
@@ -1596,6 +1682,7 @@ export function App() {
                           nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                          onPrefetch={() => prefetchTask(t.id)}
                         />
                       ))}
                     </div>
@@ -1617,6 +1704,7 @@ export function App() {
                           nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                          onPrefetch={() => prefetchTask(t.id)}
                         />
                       ))}
                     </div>
@@ -1644,6 +1732,7 @@ export function App() {
                             nowMs={nowMs}
                             selected={!isSettingsView && selectedTask?.id === t.id}
                             onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                            onPrefetch={() => prefetchTask(t.id)}
                           />
                         ))
                       )}
@@ -1666,6 +1755,7 @@ export function App() {
                           nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                          onPrefetch={() => prefetchTask(t.id)}
                         />
                       ))}
                     </div>
@@ -1702,6 +1792,7 @@ export function App() {
                           nowMs={nowMs}
                           selected={!isSettingsView && selectedTask?.id === t.id}
                           onSelect={() => selectTaskAndCloseDrawer(t.id)}
+                          onPrefetch={() => prefetchTask(t.id)}
                         />
                       ))}
                       {remainingArchivedCount > 0 && (
@@ -1891,10 +1982,10 @@ export function App() {
             ref={stageGridRef}
             className={layout.stageGrid}
             style={stageGridStyle}
-            data-inspector-open={Boolean(selectedTask && inspectorOpen)}
+            data-inspector-open={Boolean(stageTask && inspectorOpen)}
           >
             <section className={layout.detailCol}>
-              {selectedTask ? (
+              {stageTask ? (
                 <>
                   <div
                     style={{
@@ -1903,11 +1994,13 @@ export function App() {
                       display: "flex",
                       flexDirection: "column",
                       overflow: "hidden",
+                      pointerEvents: isHoldingOutgoingTask ? "none" : undefined,
                     }}
+                    aria-busy={isHoldingOutgoingTask || undefined}
                   >
                     <TaskDetailView
-                      key={selectedTask.id}
-                      task={selectedTask}
+                      key={stageTask.id}
+                      task={stageTask}
                       sidebarCollapsed={effectiveSidebarCollapsed}
                       hasSidebarAlert={allNeedsDecisionTasks.length > 0}
                       onToggleSidebar={toggleSidebar}
@@ -1938,7 +2031,7 @@ export function App() {
                     >
                       <Suspense fallback={null}>
                         <TaskTerminalWorkbench
-                          task={selectedTask}
+                          task={stageTask}
                           dock="bottom"
                           allowDockToggle={!isNarrowViewport}
                           onToggleDock={toggleTerminalDock}
@@ -2008,7 +2101,7 @@ export function App() {
               )}
             </section>
 
-            {selectedTask && inspectorOpen && (
+            {stageTask && inspectorOpen && (
               <div ref={inspectorSlotRef} className={layout.inspectorSlot}>
                 {!isNarrowViewport && (
                   <SplitSash
@@ -2036,7 +2129,7 @@ export function App() {
                   }
                 >
                   <TaskInspectorDrawer
-                    task={selectedTask}
+                    task={stageTask}
                     onClose={closeInspector}
                     onOpenMountDialog={() => setMountOpen(true)}
                     onToggleTerminalDock={toggleTerminalDock}

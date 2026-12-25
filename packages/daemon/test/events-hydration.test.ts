@@ -288,4 +288,64 @@ describe("Event Hydration Queries (tail, runId) & Cancelled Run Transcript Persi
       cp.stop();
     }
   });
+
+  it("expands GET /api/tasks/:id runLimit window to include an older deep-linked targetRunId", async () => {
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode: new LocalInProcessNode({
+        dataDir,
+        registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+        enableMockAgent: true,
+      }),
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const listening = await server.start();
+
+    try {
+      const task = await cp.createTask({ title: "Deep-link targetRunId window test" });
+      const createdRunIds: string[] = [];
+      for (const prompt of ["Turn 1", "Turn 2", "Turn 3", "Turn 4"]) {
+        const run = await cp.startRun(task.id, {
+          agentId: "mock",
+          model: "default",
+          cwdScope: ".",
+          prompt,
+          providerOptions: {},
+          reuseSession: true,
+        });
+        await cp.waitForRun(run.id);
+        createdRunIds.push(run.id);
+      }
+
+      // Without targetRunId, runLimit=1 only returns the newest run
+      const tailOnlyRes = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}?runLimit=1&includeRunIndex=true`,
+      );
+      expect(tailOnlyRes.status).toBe(200);
+      const { task: tailOnlyTask } = (await tailOnlyRes.json()) as {
+        task: { runs: Array<{ id: string }>; hasMoreRuns: boolean; totalRuns: number };
+      };
+      expect(tailOnlyTask.runs.map((r) => r.id)).toEqual([createdRunIds[3]]);
+      expect(tailOnlyTask.hasMoreRuns).toBe(true);
+      expect(tailOnlyTask.totalRuns).toBe(4);
+
+      // With targetRunId=Turn 2, window expands contiguously from Turn 2 through Turn 4
+      const targetId = createdRunIds[1] ?? "";
+      const expandedRes = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}?runLimit=1&includeRunIndex=true&targetRunId=${encodeURIComponent(targetId)}`,
+      );
+      expect(expandedRes.status).toBe(200);
+      const { task: expandedTask } = (await expandedRes.json()) as {
+        task: { runs: Array<{ id: string }>; hasMoreRuns: boolean; totalRuns: number };
+      };
+      expect(expandedTask.runs.map((r) => r.id)).toEqual(createdRunIds.slice(1));
+      expect(expandedTask.hasMoreRuns).toBe(true);
+      expect(expandedTask.totalRuns).toBe(4);
+    } finally {
+      await server.stop();
+      cp.stop();
+    }
+  });
 });

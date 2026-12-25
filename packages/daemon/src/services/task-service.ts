@@ -336,6 +336,7 @@ export class TaskService extends ControlPlaneService {
       runLimit?: number;
       includeRunIndex?: boolean;
       summary?: boolean;
+      targetRunId?: string;
     },
   ): TaskDetail {
     const row = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -415,7 +416,33 @@ export class TaskService extends ControlPlaneService {
 
     const limit =
       options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
-    const selectedRunRows = limit && totalRuns > limit ? allRunRows.slice(-limit) : allRunRows;
+    let startIdx = limit && totalRuns > limit ? totalRuns - limit : 0;
+    const requestedTargetRunId = options?.targetRunId?.trim();
+    if (requestedTargetRunId && startIdx > 0) {
+      const idxById = new Map<string, number>();
+      const rowById = new Map<string, (typeof allRunRows)[number]>();
+      for (let i = 0; i < allRunRows.length; i += 1) {
+        const r = allRunRows[i];
+        if (!r) continue;
+        idxById.set(r.id, i);
+        rowById.set(r.id, r);
+      }
+      if (idxById.has(requestedTargetRunId)) {
+        // Walk up parent and retry links so the deep-linked run's full timeline chain is included.
+        let cursorId: string | null = requestedTargetRunId;
+        const visited = new Set<string>();
+        while (cursorId && !visited.has(cursorId)) {
+          visited.add(cursorId);
+          const idx = idxById.get(cursorId);
+          if (idx !== undefined && idx < startIdx) {
+            startIdx = idx;
+          }
+          const current = rowById.get(cursorId);
+          cursorId = current?.parentRunId ?? current?.retriedFromRunId ?? null;
+        }
+      }
+    }
+    const selectedRunRows = startIdx > 0 ? allRunRows.slice(startIdx) : allRunRows;
     const selectedAttMap = this.services.attachments.getAttachmentsByRunIds(
       selectedRunRows.map((r) => r.id),
     );

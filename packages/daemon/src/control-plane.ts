@@ -596,6 +596,7 @@ export class VaelControlPlane {
       runLimit?: number;
       includeRunIndex?: boolean;
       summary?: boolean;
+      targetRunId?: string;
     },
   ): TaskDetail {
     return this.services.tasks.getTask(taskId, options);

@@ -397,6 +397,8 @@ function readHtmlAttr(tagHtml: string, attrName: string): string | null {
 export interface ResolvedInlineImage {
   src: string;
   resolvedPath: string;
+  width?: number;
+  height?: number;
 }
 
 /**
@@ -412,6 +414,7 @@ export function transformMarkdownImageTag(
   options: {
     baseDir?: string;
     lookupCached: (candidates: readonly string[]) => ResolvedInlineImage | null;
+    lookupDimensions?: (candidates: readonly string[]) => { width: number; height: number } | null;
   },
 ): string {
   const src = readHtmlAttr(imgHtml, "src");
@@ -432,9 +435,22 @@ export function transformMarkdownImageTag(
 
   if (cached) {
     const titleAttr = title ? ` title="${escapeHtmlAttr(title)}"` : "";
-    return `<img data-markdown="img" src="${escapeHtmlAttr(cached.src)}" alt="${escapeHtmlAttr(alt)}"${titleAttr} data-vael-image-path="${escapeHtmlAttr(cached.resolvedPath)}" data-vael-image-state="loaded" loading="lazy" />`;
+    const dims =
+      cached.width && cached.height
+        ? { width: cached.width, height: cached.height }
+        : (options.lookupDimensions?.(candidates) ?? null);
+    const dimAttrs =
+      dims && dims.width > 0 && dims.height > 0
+        ? ` width="${Math.round(dims.width)}" height="${Math.round(dims.height)}"`
+        : "";
+    return `<img data-markdown="img" src="${escapeHtmlAttr(cached.src)}" alt="${escapeHtmlAttr(alt)}"${titleAttr}${dimAttrs} data-vael-image-path="${escapeHtmlAttr(cached.resolvedPath)}" data-vael-image-state="loaded" loading="lazy" />`;
   }
 
+  const knownDims = options.lookupDimensions?.(candidates) ?? null;
+  const slotStyleAttr =
+    knownDims && knownDims.width > 0 && knownDims.height > 0
+      ? ` data-vael-image-sized="true" style="aspect-ratio: ${Math.round(knownDims.width)} / ${Math.round(knownDims.height)}; width: min(100%, ${Math.round(knownDims.width)}px); max-height: 480px;"`
+      : "";
   const label = alt || parsed.path;
-  return `<span data-vael-image-slot="loading" data-vael-image-raw="${escapeHtmlAttr(parsed.path)}" data-vael-image-alt="${escapeHtmlAttr(alt)}"${title ? ` data-vael-image-title="${escapeHtmlAttr(title)}"` : ""}><span data-vael-image-pulse="true" aria-hidden="true"></span><span data-vael-image-label="true">${escapeHtmlAttr(label)}</span></span>`;
+  return `<span data-vael-image-slot="loading" data-vael-image-raw="${escapeHtmlAttr(parsed.path)}" data-vael-image-alt="${escapeHtmlAttr(alt)}"${title ? ` data-vael-image-title="${escapeHtmlAttr(title)}"` : ""}${slotStyleAttr}><span data-vael-image-pulse="true" aria-hidden="true"></span><span data-vael-image-label="true">${escapeHtmlAttr(label)}</span></span>`;
 }

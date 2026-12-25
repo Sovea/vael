@@ -283,3 +283,183 @@ it.each([0, 250])(
     }
   },
 );
+
+describe("atomic SWR task hydration", () => {
+  it("hydrates detail and tail events atomically, deduplicates in-flight calls, and avoids spurious per-run event fetches", async () => {
+    const original = useVaelStore.getState();
+    const summaryStub = task({
+      id: "tsk_hist",
+      status: "completed",
+      runs: [run("run_2", { status: "completed", transcript: null, summary: "short summary" })],
+      totalRuns: 2,
+      hasMoreRuns: true,
+    });
+    const fullDetail = task({
+      id: "tsk_hist",
+      status: "completed",
+      runs: [
+        run("run_1", {
+          status: "completed",
+          createdAt: 1,
+          transcript: { assistantText: "first" } as RunRecord["transcript"],
+        }),
+        run("run_2", {
+          status: "completed",
+          createdAt: 2,
+          transcript: { assistantText: "second full" } as RunRecord["transcript"],
+        }),
+      ],
+      totalRuns: 2,
+      hasMoreRuns: false,
+    });
+    const tailEvent = { ...event("task.repo.mounted", undefined, 42), taskId: "tsk_hist" };
+
+    const getTask = vi.spyOn(vaelApi, "getTask").mockResolvedValue({ task: fullDetail });
+    const listEvents = vi.spyOn(vaelApi, "listEvents").mockResolvedValue({ events: [tailEvent] });
+
+    useVaelStore.setState({
+      tasks: [summaryStub],
+      selectedTaskId: null,
+      loadedTaskDetails: {},
+      loadedTaskEvents: {},
+      events: [],
+    });
+
+    const snapshots: Array<{ detailLoaded: boolean; eventsLoaded: boolean; runCount: number }> = [];
+    const unsubscribe = useVaelStore.subscribe((s) => {
+      const current = s.tasks.find((t) => t.id === "tsk_hist");
+      snapshots.push({
+        detailLoaded: Boolean(s.loadedTaskDetails.tsk_hist),
+        eventsLoaded: Boolean(s.loadedTaskEvents.tsk_hist),
+        runCount: current?.runs.length ?? 0,
+      });
+    });
+
+    try {
+      await Promise.all([
+        useVaelStore.getState().hydrateTask("tsk_hist"),
+        useVaelStore.getState().hydrateTask("tsk_hist"),
+      ]);
+
+      expect(getTask).toHaveBeenCalledTimes(1);
+      // Only the tail events query should fire; never a spurious per-run loadRunEvents on the summary stub.
+      expect(listEvents).toHaveBeenCalledTimes(1);
+      expect(listEvents).toHaveBeenCalledWith(0, "tsk_hist", 500, { tail: true });
+
+      // Both detail and events land in one single atomic store update.
+      expect(snapshots).toEqual([{ detailLoaded: true, eventsLoaded: true, runCount: 2 }]);
+    } finally {
+      unsubscribe();
+      vi.restoreAllMocks();
+      useVaelStore.setState(original, true);
+    }
+  });
+
+  it("preserves cached full details as stale (SWR) across refreshTasks instead of downgrading to a 1-run summary", async () => {
+    const original = useVaelStore.getState();
+    const cachedFull = task({
+      id: "tsk_bg",
+      title: "Original title",
+      updatedAt: 10,
+      runs: [
+        run("run_1", {
+          status: "completed",
+          createdAt: 1,
+          transcript: { assistantText: "first" } as RunRecord["transcript"],
+        }),
+        run("run_2", {
+          status: "completed",
+          createdAt: 2,
+          transcript: { assistantText: "second" } as RunRecord["transcript"],
+        }),
+      ],
+      totalRuns: 2,
+      hasMoreRuns: false,
+    });
+    const activeTask = task({ id: "tsk_active", status: "active", updatedAt: 20 });
+    const bgSummary = task({
+      id: "tsk_bg",
+      title: "Updated title",
+      updatedAt: 30,
+      runs: [run("run_3", { status: "completed", transcript: null })],
+      totalRuns: 3,
+      hasMoreRuns: true,
+    });
+
+    vi.spyOn(vaelApi, "listTasks").mockResolvedValue({ tasks: [activeTask, bgSummary] });
+    vi.spyOn(vaelApi, "getTask").mockResolvedValue({ task: activeTask });
+
+    useVaelStore.setState({
+      tasks: [activeTask, cachedFull],
+      selectedTaskId: activeTask.id,
+      loadedTaskDetails: { tsk_active: true, tsk_bg: true },
+      loadedTaskEvents: { tsk_active: true, tsk_bg: true },
+    });
+
+    try {
+      await useVaelStore.getState().refreshTasks();
+      const state = useVaelStore.getState();
+      const bg = state.tasks.find((t) => t.id === "tsk_bg");
+      expect(state.loadedTaskDetails.tsk_bg).toBe("stale");
+      expect(bg?.title).toBe("Updated title");
+      expect(bg?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+      expect(bg?.totalRuns).toBe(3);
+    } finally {
+      vi.restoreAllMocks();
+      useVaelStore.setState(original, true);
+    }
+  });
+
+  it("forwards targetRunId to getTask when a deep-linked run is outside the loaded window", async () => {
+    const original = useVaelStore.getState();
+    const partial = task({
+      id: "tsk_deep",
+      runs: [
+        run("run_20", {
+          status: "completed",
+          transcript: { assistantText: "latest" } as RunRecord["transcript"],
+        }),
+      ],
+      totalRuns: 20,
+      hasMoreRuns: true,
+    });
+    const expanded = task({
+      id: "tsk_deep",
+      runs: [
+        run("run_5", {
+          status: "completed",
+          createdAt: 5,
+          transcript: { assistantText: "target" } as RunRecord["transcript"],
+        }),
+        run("run_20", {
+          status: "completed",
+          createdAt: 20,
+          transcript: { assistantText: "latest" } as RunRecord["transcript"],
+        }),
+      ],
+      totalRuns: 20,
+      hasMoreRuns: true,
+    });
+    const getTask = vi.spyOn(vaelApi, "getTask").mockResolvedValue({ task: expanded });
+
+    useVaelStore.setState({
+      tasks: [partial],
+      selectedTaskId: "tsk_deep",
+      loadedTaskDetails: { tsk_deep: true },
+      loadedTaskEvents: { tsk_deep: true },
+    });
+
+    try {
+      await useVaelStore.getState().hydrateTask("tsk_deep", { targetRunId: "run_5" });
+      expect(getTask).toHaveBeenCalledWith(
+        "tsk_deep",
+        expect.objectContaining({ targetRunId: "run_5", includeRunIndex: true }),
+      );
+      const updated = useVaelStore.getState().tasks.find((t) => t.id === "tsk_deep");
+      expect(updated?.runs.map((r) => r.id)).toEqual(["run_5", "run_20"]);
+    } finally {
+      vi.restoreAllMocks();
+      useVaelStore.setState(original, true);
+    }
+  });
+});
