@@ -261,6 +261,7 @@ export class VaelControlPlane {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
     }
+    this.services.titles.dispose();
     this.services.nodes.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();
@@ -583,6 +584,10 @@ export class VaelControlPlane {
 
   updateTask(taskId: string, input: UpdateTaskInput): TaskDetail {
     return this.services.tasks.updateTask(taskId, input);
+  }
+
+  regenerateTaskTitle(taskId: string): Promise<{ task: TaskDetail; updated: boolean }> {
+    return this.services.titles.regenerateTaskTitle(taskId);
   }
 
   getTask(

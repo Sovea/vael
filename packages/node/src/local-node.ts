@@ -1,5 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import {
   type AgentCatalogEntry,
   type AgentInstallResult,
@@ -18,6 +19,8 @@ import {
   type NodeCleanupTaskRequest,
   type NodeCleanupTaskResult,
   type NodeCloneRepoRequest,
+  type NodeCompleteTextRequest,
+  type NodeCompleteTextResult,
   type NodeCreateRepoRequest,
   type NodeDescriptor,
   type NodeExecuteRunRequest,
@@ -159,7 +162,9 @@ export class LocalInProcessNode implements NodeExecutor {
     this.mockAdapter = this.enableMockAgent
       ? (options.mockAdapter ?? new MockProviderAdapter())
       : null;
-    this.acpAdapter = new AcpAgentAdapter(this.acpRegistry);
+    this.acpAdapter = new AcpAgentAdapter(this.acpRegistry, {
+      utilityCwd: path.join(options.dataDir, "tmp", "utility-cwd"),
+    });
     this.adapters = this.mockAdapter ? [this.mockAdapter, this.acpAdapter] : [this.acpAdapter];
   }
 
@@ -357,6 +362,24 @@ export class LocalInProcessNode implements NodeExecutor {
     } finally {
       release();
     }
+  }
+
+  async completeText(
+    input: NodeCompleteTextRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<NodeCompleteTextResult> {
+    if (
+      this.enableMockAgent &&
+      this.mockAdapter &&
+      (input.agentId === "mock" || input.agentId.startsWith("mock:"))
+    ) {
+      return this.mockAdapter.completeText(input);
+    }
+    return this.acpAdapter.completeText(input, options);
+  }
+
+  async dispose(): Promise<void> {
+    await this.acpAdapter.disposeUtilityPool();
   }
 
   ensureTaskWorkspace(input: {

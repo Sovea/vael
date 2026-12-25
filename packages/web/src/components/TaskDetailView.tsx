@@ -60,6 +60,7 @@ import {
   Scale,
   Search,
   Shield,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -2172,6 +2173,7 @@ export function TaskDetailView({
   const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
   const addOptimisticRun = useVaelStore((s) => s.addOptimisticRun);
   const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
   const removeOptimisticRun = useVaelStore((s) => s.removeOptimisticRun);
@@ -2231,6 +2233,7 @@ export function TaskDetailView({
     }
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
+  const [regeneratingTitle, setRegeneratingTitle] = useState(false);
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2348,10 +2351,18 @@ export function TaskDetailView({
     });
   }, []);
 
+  const lastTitleTaskIdRef = useRef(task.id);
   useEffect(() => {
-    setTitleDraft(task.title);
-    setEditingTitle(false);
-  }, [task.title]);
+    if (lastTitleTaskIdRef.current !== task.id) {
+      lastTitleTaskIdRef.current = task.id;
+      setEditingTitle(false);
+      setTitleDraft(task.title);
+      return;
+    }
+    if (!editingTitle) {
+      setTitleDraft(task.title);
+    }
+  }, [task.id, task.title, editingTitle]);
 
   useEffect(() => {
     if (editingTitle) {
@@ -2814,6 +2825,21 @@ export function TaskDetailView({
     }
     await vaelApi.updateTask(task.id, { title: trimmed });
     await refreshTasks();
+  }
+
+  async function handleRegenerateTitle() {
+    if (regeneratingTitle) return;
+    setRegeneratingTitle(true);
+    try {
+      const res = await vaelApi.regenerateTaskTitle(task.id);
+      upsertTaskDetail(res.task);
+      setTitleDraft(res.task.title);
+      setEditingTitle(false);
+    } catch {
+      // Keep current title if utility completion is disabled or unavailable
+    } finally {
+      setRegeneratingTitle(false);
+    }
   }
 
   const rewindByReplacementRunId = useMemo(() => {
@@ -4294,34 +4320,65 @@ export function TaskDetailView({
             )}
 
             {editingTitle ? (
-              <input
-                ref={titleInputRef}
-                className={ui.input}
-                style={{ maxWidth: 460, padding: "3px 8px", fontSize: 15, fontWeight: 600 }}
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={() => void commitTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitTitle();
-                  if (e.key === "Escape") {
-                    setTitleDraft(task.title);
-                    setEditingTitle(false);
-                  }
-                }}
-              />
+              <div className={styles.titleGroup}>
+                <input
+                  ref={titleInputRef}
+                  className={ui.input}
+                  style={{ maxWidth: 460, padding: "3px 8px", fontSize: 15, fontWeight: 600 }}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void commitTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitTitle();
+                    if (e.key === "Escape") {
+                      setTitleDraft(task.title);
+                      setEditingTitle(false);
+                    }
+                  }}
+                />
+                {settings.utilityModel.mode !== "off" && (
+                  <button
+                    type="button"
+                    className={styles.titleActionBtn}
+                    data-visible="true"
+                    disabled={regeneratingTitle}
+                    title="Regenerate task title automatically"
+                    aria-label="Regenerate task title"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleRegenerateTitle()}
+                  >
+                    <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
+                  </button>
+                )}
+              </div>
             ) : (
-              <button
-                type="button"
-                className={styles.titleButton}
-                title="Click to rename task"
-                onClick={() => {
-                  if (!isCoarsePointerDevice()) {
-                    setEditingTitle(true);
-                  }
-                }}
-              >
-                {task.title}
-              </button>
+              <div className={styles.titleGroup}>
+                <button
+                  type="button"
+                  className={styles.titleButton}
+                  title="Click to rename task"
+                  onClick={() => {
+                    if (!isCoarsePointerDevice()) {
+                      setEditingTitle(true);
+                    }
+                  }}
+                >
+                  {task.title}
+                </button>
+                {settings.utilityModel.mode !== "off" && (
+                  <button
+                    type="button"
+                    className={styles.titleActionBtn}
+                    data-visible={regeneratingTitle ? "true" : undefined}
+                    disabled={regeneratingTitle}
+                    title="Regenerate task title automatically"
+                    aria-label="Regenerate task title"
+                    onClick={() => void handleRegenerateTitle()}
+                  >
+                    <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
+                  </button>
+                )}
+              </div>
             )}
 
             {showHeaderHost && (

@@ -12,6 +12,7 @@ import { ReviewService } from "./review-service.js";
 import { RewindService } from "./rewind-service.js";
 import { RunService } from "./run-service.js";
 import { TaskService } from "./task-service.js";
+import { TaskTitleService } from "./task-title-service.js";
 
 /** Every control-plane service, keyed by the accessor used in `this.services.<key>`. */
 export interface ServiceRegistry {
@@ -24,6 +25,7 @@ export interface ServiceRegistry {
   readonly rewind: RewindService;
   readonly decisions: DecisionService;
   readonly tasks: TaskService;
+  readonly titles: TaskTitleService;
   readonly runs: RunService;
   readonly stats: OrchestrationStatsService;
   readonly reviews: ReviewService;
@@ -41,6 +43,7 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     rewind: new RewindService(ctx),
     decisions: new DecisionService(ctx),
     tasks: new TaskService(ctx),
+    titles: new TaskTitleService(ctx),
     runs: new RunService(ctx),
     stats: new OrchestrationStatsService(ctx),
     reviews: new ReviewService(ctx),

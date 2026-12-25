@@ -736,6 +736,11 @@ export class VaelServer {
       return c.json({ task });
     });
 
+    app.post("/api/tasks/:id/regenerate-title", async (c) => {
+      const result = await this.controlPlane.regenerateTaskTitle(c.req.param("id"));
+      return c.json(result);
+    });
+
     app.get("/api/tasks/:id/diff", async (c) => {
       const diffs = await this.controlPlane.getTaskDiff(c.req.param("id"));
       return c.json({ diffs });

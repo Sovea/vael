@@ -836,6 +836,11 @@ export const vaelApi = {
     taskId: string,
     input: { title?: string; defaultAgentId?: string; defaultModel?: string },
   ) => apiFetch<{ task: TaskDetail }>("PATCH", `/api/tasks/${encodeURIComponent(taskId)}`, input),
+  regenerateTaskTitle: (taskId: string) =>
+    apiFetch<{ task: TaskDetail; updated: boolean }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/regenerate-title`,
+    ),
   mountRepo: (
     taskId: string,
     input: {

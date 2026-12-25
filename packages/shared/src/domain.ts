@@ -426,9 +426,14 @@ export const QueuedMessageRecordSchema = z.object({
 });
 export type QueuedMessageRecord = z.infer<typeof QueuedMessageRecordSchema>;
 
+export const TaskTitleSourceSchema = z.enum(["heuristic", "auto", "user"]);
+export type TaskTitleSource = z.infer<typeof TaskTitleSourceSchema>;
+
 export const TaskRecordSchema = z.object({
   id: z.string(),
   title: z.string(),
+  titleSource: TaskTitleSourceSchema.default("heuristic"),
+  titleVersion: z.number().int().nonnegative().default(0),
   specMd: z.string(),
   status: TaskStatusSchema,
   preferredNodeId: z.string().nullable(),
@@ -917,6 +922,24 @@ export const AgentInstallResultSchema = z.object({
 });
 export type AgentInstallResult = z.infer<typeof AgentInstallResultSchema>;
 
+export const UtilityModelModeSchema = z.enum(["auto", "custom", "off"]);
+export type UtilityModelMode = z.infer<typeof UtilityModelModeSchema>;
+
+export const UtilityModelConfigSchema = z.object({
+  mode: UtilityModelModeSchema.default("auto"),
+  nodeId: z.string().nullable().default(null),
+  agentId: z.string().nullable().default(null),
+  model: z.string().nullable().default(null),
+});
+export type UtilityModelConfig = z.infer<typeof UtilityModelConfigSchema>;
+
+export const DEFAULT_UTILITY_MODEL_CONFIG: UtilityModelConfig = {
+  mode: "auto",
+  nodeId: null,
+  agentId: null,
+  model: null,
+};
+
 export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
@@ -927,6 +950,8 @@ export const GlobalSettingsSchema = z.object({
   fetchRemoteOnMount: z.boolean().default(true),
   /** Experimental: allow seeking independent multi-model counsel on Lead answers. */
   counselEnabled: z.boolean().default(false),
+  /** Lightweight stateless ACP model policy used for background utility inference (e.g. task titles). */
+  utilityModel: UtilityModelConfigSchema.default(DEFAULT_UTILITY_MODEL_CONFIG),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 

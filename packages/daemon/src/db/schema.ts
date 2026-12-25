@@ -99,6 +99,9 @@ export const repoEdges = sqliteTable(
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
+  titleSource: text("title_source").notNull().default("heuristic"),
+  titleVersion: integer("title_version").notNull().default(0),
+  titleContextHash: text("title_context_hash"),
   specMd: text("spec_md").notNull(),
   status: text("status").notNull(),
   preferredNodeId: text("preferred_node_id").references(() => nodes.id),

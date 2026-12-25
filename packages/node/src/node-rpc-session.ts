@@ -324,6 +324,7 @@ export class NodeRpcSession {
     await this.closeSocket();
     this.unsubscribeTerminalEvents();
     this.localNode.terminalManager.closeAll();
+    await this.localNode.dispose();
     await this.mcpBridge.close();
   }
 
@@ -811,6 +812,10 @@ export class NodeRpcSession {
             progress,
           });
         });
+      }
+      case "node.completeText": {
+        const p = params as Parameters<LocalInProcessNode["completeText"]>[0];
+        return await this.localNode.completeText(p);
       }
       case "node.startAgentAuth": {
         const p = params as {

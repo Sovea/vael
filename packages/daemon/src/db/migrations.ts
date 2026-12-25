@@ -773,6 +773,15 @@ CREATE INDEX IF NOT EXISTS idx_task_queued_messages_task_pos
   ON task_queued_messages(task_id, position);
 `,
   },
+  {
+    version: 35,
+    name: "task_title_lifecycle",
+    sql: `
+ALTER TABLE tasks ADD COLUMN title_source TEXT NOT NULL DEFAULT 'heuristic';
+ALTER TABLE tasks ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN title_context_hash TEXT;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

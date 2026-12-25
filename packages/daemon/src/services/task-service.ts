@@ -33,6 +33,7 @@ import type {
   TaskRepoDiff,
   TaskRepoRecord,
   TaskStatus,
+  TaskTitleSource,
   TerminalSessionRecord,
   UpdateTaskInput,
 } from "@vael/shared";
@@ -157,11 +158,13 @@ export class TaskService extends ControlPlaneService {
         : pendingAttachmentNames.length > 1
           ? `Attached ${pendingAttachmentNames.length} files`
           : "";
+    const hasExplicitTitle = Boolean(input.title?.trim());
     const resolvedTitle =
       input.title?.trim() ||
       deriveTaskTitleFromPrompt(rawPrompt) ||
       attachmentTitleFallback ||
       "Untitled Task";
+    const resolvedTitleSource: TaskTitleSource = hasExplicitTitle ? "user" : "heuristic";
     const resolvedSpecMd = input.specMd?.trim() ? input.specMd : rawPrompt;
     const launchPrompt =
       rawPrompt ||
@@ -191,6 +194,9 @@ export class TaskService extends ControlPlaneService {
         .values({
           id: taskId,
           title: resolvedTitle,
+          titleSource: resolvedTitleSource,
+          titleVersion: 0,
+          titleContextHash: null,
           specMd: resolvedSpecMd,
           status: "active",
           preferredNodeId: input.preferredNodeId ?? nodeId,
@@ -245,9 +251,10 @@ export class TaskService extends ControlPlaneService {
 
     // The task's preferred node is a fallback, not an explicit location for every repo.
     for (const repoSpec of input.initialRepos ?? []) {
-      await this.mountTaskRepo(
+      await this.mountTaskRepoDetailed(
         taskId,
         typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
+        { skipTitleRefinement: true },
       );
     }
 
@@ -270,6 +277,10 @@ export class TaskService extends ControlPlaneService {
       });
     }
 
+    if (resolvedTitleSource === "heuristic") {
+      this.services.titles.scheduleInitialTitle(taskId);
+    }
+
     return this.getTask(taskId);
   }
 
@@ -279,7 +290,11 @@ export class TaskService extends ControlPlaneService {
       throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
     }
     const now = Date.now();
-    const nextTitle = input.title?.trim() || existing.title;
+    const explicitTitle = input.title?.trim();
+    const hasTitleUpdate = Boolean(explicitTitle);
+    const nextTitle = explicitTitle || existing.title;
+    const nextTitleSource = hasTitleUpdate ? "user" : existing.titleSource;
+    const nextTitleVersion = hasTitleUpdate ? existing.titleVersion + 1 : existing.titleVersion;
     const nextAgentId = input.defaultAgentId ?? existing.defaultAgentId;
     const nextModel = input.defaultModel ?? existing.defaultModel;
 
@@ -288,6 +303,8 @@ export class TaskService extends ControlPlaneService {
         .update(tasks)
         .set({
           title: nextTitle,
+          titleSource: nextTitleSource,
+          titleVersion: nextTitleVersion,
           defaultAgentId: nextAgentId,
           defaultModel: nextModel,
           updatedAt: now,
@@ -301,6 +318,8 @@ export class TaskService extends ControlPlaneService {
         payload: {
           taskId,
           title: nextTitle,
+          titleSource: nextTitleSource,
+          titleVersion: nextTitleVersion,
           defaultAgentId: nextAgentId,
           defaultModel: nextModel,
         },
@@ -462,6 +481,7 @@ export class TaskService extends ControlPlaneService {
       runId?: string | null;
       preferredMountMode?: MountMode;
       existingBranchName?: string;
+      skipTitleRefinement?: boolean;
     } = {},
   ): Promise<MountTaskRepoDetailedResult> {
     return this.ctx.withTaskLock(taskId, async () => {
@@ -761,6 +781,9 @@ export class TaskService extends ControlPlaneService {
         const row = this.ctx.db.select().from(taskRepos).where(eq(taskRepos.id, mountId)).get();
         if (!row) {
           throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted mount '${mountId}'`);
+        }
+        if (!refs.skipTitleRefinement) {
+          this.services.titles.scheduleRefinementCheck(taskId, "repo_mounted");
         }
         return {
           mount: this.mapTaskRepoRow(row),
@@ -1845,7 +1868,7 @@ export class TaskService extends ControlPlaneService {
                 mountSlug: m.mountSlug,
                 fetchRemote: false,
               },
-              { preferredMountMode: "direct" },
+              { preferredMountMode: "direct", skipTitleRefinement: true },
             );
             restoredMounts.push({
               mountSlug: detailed.mount.mountSlug,
@@ -1890,7 +1913,7 @@ export class TaskService extends ControlPlaneService {
               baseRef: m.baseRef,
               fetchRemote: false,
             },
-            { existingBranchName: m.branchName },
+            { existingBranchName: m.branchName, skipTitleRefinement: true },
           );
           restoredMounts.push({
             mountSlug: detailed.mount.mountSlug,
@@ -2199,9 +2222,13 @@ export class TaskService extends ControlPlaneService {
   }
 
   private mapTaskRow(row: typeof tasks.$inferSelect): TaskRecord {
+    const titleSource: TaskTitleSource =
+      row.titleSource === "user" || row.titleSource === "auto" ? row.titleSource : "heuristic";
     return {
       id: row.id,
       title: row.title,
+      titleSource,
+      titleVersion: row.titleVersion ?? 0,
       specMd: row.specMd,
       status: row.status as TaskStatus,
       preferredNodeId: row.preferredNodeId,

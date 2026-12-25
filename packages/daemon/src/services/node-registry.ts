@@ -96,6 +96,9 @@ export class NodeRegistry extends ControlPlaneService {
       clearTimeout(timer);
     }
     this.reattachGraceTimers.clear();
+    for (const executor of this.ctx.executors.values()) {
+      void Promise.resolve(executor.dispose?.()).catch(() => {});
+    }
   }
 
   getOrCreateHubId(): string {
