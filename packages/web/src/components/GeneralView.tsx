@@ -355,11 +355,13 @@ export function GeneralView() {
           text: `Delivered test notification to ${result.sent} device${result.sent === 1 ? "" : "s"}.`,
         });
       } else {
+        const detail =
+          result.errors && result.errors.length > 0 ? ` (${result.errors.join("; ")})` : "";
         setPushNotice({
           kind: "error",
           text:
             result.failed > 0
-              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}. Re-enable push on this device and try again.`
+              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}${detail}. Check daemon logs or re-enable push on this device.`
               : "No active push subscriptions found. Enable push notifications first.",
         });
       }

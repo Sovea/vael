@@ -1206,5 +1206,6 @@ export const PushTestResultSchema = z.object({
   sent: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),
   removed: z.number().int().nonnegative(),
+  errors: z.array(z.string()).optional(),
 });
 export type PushTestResult = z.infer<typeof PushTestResultSchema>;

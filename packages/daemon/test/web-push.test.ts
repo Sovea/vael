@@ -4,7 +4,13 @@ import path from "node:path";
 import { LocalInProcessNode } from "@vael/node";
 import { BRAND } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type PushSender, VaelControlPlane, VaelServer } from "../src/index.js";
+import {
+  defaultVapidSubject,
+  isValidVapidSubject,
+  type PushSender,
+  VaelControlPlane,
+  VaelServer,
+} from "../src/index.js";
 
 describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and SW headers)", () => {
   let tmpRoot: string;
@@ -33,8 +39,14 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
     const sender: PushSender = async (subscription, payloadJson, vapid) => {
       const failStatus = failEndpointWithStatus.get(subscription.endpoint);
       if (failStatus) {
-        const err = new Error(`HTTP ${failStatus}`) as Error & { statusCode: number };
+        const err = new Error(`HTTP ${failStatus}`) as Error & {
+          statusCode: number;
+          body?: string;
+        };
         err.statusCode = failStatus;
+        if (failStatus === 403) {
+          err.body = JSON.stringify({ reason: "BadJwtToken" });
+        }
         throw err;
       }
       delivered.push({
@@ -184,5 +196,90 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
     } finally {
       await server.stop();
     }
+  });
+
+  it("uses a push-service-compliant VAPID subject, upgrades legacy localhost subjects in place, and surfaces delivery failure reasons", async () => {
+    expect(isValidVapidSubject(defaultVapidSubject())).toBe(true);
+    expect(isValidVapidSubject("mailto:vael@localhost")).toBe(false);
+    expect(isValidVapidSubject("mailto:vael@box.local")).toBe(false);
+    expect(isValidVapidSubject("https://localhost")).toBe(false);
+    expect(isValidVapidSubject("https://127.0.0.1")).toBe(false);
+    expect(isValidVapidSubject("http://vael.io")).toBe(false);
+    expect(isValidVapidSubject("mailto:ops@vael.io")).toBe(true);
+    expect(isValidVapidSubject("https://vael.io")).toBe(true);
+
+    const initial = cp.pushService.getOrCreateVapidKeys();
+    expect(isValidVapidSubject(initial.subject)).toBe(true);
+    expect(initial.subject).not.toContain("localhost");
+
+    // Simulate an existing DB persisted with the legacy `mailto:vael@localhost` subject
+    cp.stop();
+    const { openVaelDatabase } = await import("../src/db/index.js");
+    const dbPath = path.join(dataDir, `${BRAND.cli}.db`);
+    const reopened = openVaelDatabase(dbPath);
+    reopened.sqlite
+      .prepare("UPDATE vael_settings SET value_json = ? WHERE key = 'web_push_vapid'")
+      .run(
+        JSON.stringify({
+          publicKey: initial.publicKey,
+          privateKey: initial.privateKey,
+          subject: "mailto:vael@localhost",
+        }),
+      );
+    reopened.close();
+
+    const upgradedNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+      enableMockAgent: true,
+    });
+    const upgradedCp = new VaelControlPlane({
+      dataDir,
+      localNode: upgradedNode,
+      outboxPollIntervalMs: 60_000,
+      pushSender: async (subscription) => {
+        const failStatus = failEndpointWithStatus.get(subscription.endpoint);
+        if (failStatus) {
+          const err = new Error(`HTTP ${failStatus}`) as Error & {
+            statusCode: number;
+            body?: string;
+          };
+          err.statusCode = failStatus;
+          err.body = JSON.stringify({ reason: "BadJwtToken" });
+          throw err;
+        }
+      },
+    });
+    cp = upgradedCp;
+
+    const healed = upgradedCp.pushService.getOrCreateVapidKeys();
+    // Keeps existing keys intact so active browser subscriptions stay valid
+    expect(healed.publicKey).toBe(initial.publicKey);
+    expect(healed.privateKey).toBe(initial.privateKey);
+    expect(isValidVapidSubject(healed.subject)).toBe(true);
+    expect(healed.subject).toBe(defaultVapidSubject());
+
+    // Verify upgraded subject was persisted to SQLite
+    const verifyHandle = openVaelDatabase(dbPath);
+    const savedRow = verifyHandle.sqlite
+      .prepare("SELECT value_json FROM vael_settings WHERE key = 'web_push_vapid'")
+      .get() as { value_json: string };
+    verifyHandle.close();
+    expect(JSON.parse(savedRow.value_json).subject).toBe(defaultVapidSubject());
+
+    // Non-404/410 failure reasons (e.g. Apple 403 BadJwtToken) are surfaced cleanly
+    const appleEndpoint = "https://web.push.apple.com/sub/test-apple";
+    upgradedCp.subscribePush({
+      endpoint: appleEndpoint,
+      keys: { p256dh: "p256-apple", auth: "auth-apple" },
+    });
+    failEndpointWithStatus.set(appleEndpoint, 403);
+    const failedRes = await upgradedCp.sendTestPush();
+    expect(failedRes).toEqual({
+      sent: 0,
+      failed: 1,
+      removed: 0,
+      errors: ["HTTP 403 (BadJwtToken)"],
+    });
   });
 });
