@@ -60,4 +60,22 @@ pnpm test
 ```
 
 - Keep tests fast, deterministic, and zero-token using `MockProviderAdapter` and temporary Git repositories / SQLite directories (`mkdtemp`).
-- Database schema changes MUST be added as new numbered migrations in `packages/daemon/src/db/migrations.ts` (never edit previously shipped migration versions).
+
+---
+
+## 5. Database Migration & Release Discipline
+
+All SQLite schema changes live in `packages/daemon/src/db/migrations.ts` and MUST match `packages/daemon/src/db/schema.ts` (enforced by `packages/daemon/test/db-migrations-resilience.test.ts`).
+
+1. **Timestamp-Prefixed Immutable IDs (Never Sequential Integers)**:
+   - Historical migrations `001`–`035` retain `legacyVersion` for backward compatibility.
+   - Every **new** migration MUST omit `legacyVersion` and use a UTC timestamp ID matching `YYYYMMDDHHMM_<snake_case_slug>` (e.g., `202612261430_add_webhook_deliveries`). Never reuse or collide on numeric versions across branches.
+   - Never edit or renumber a migration once merged to `main` or shipped in a release. During active work on an unmerged feature branch, iterate on a single migration file against an isolated data directory (`pnpm dev:isolated`).
+2. **Expand-Contract Compatibility (`additive` vs `breaking`)**:
+   - Prefer `kind: "additive"` changes (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN ... DEFAULT ...`) so adjacent minor versions remain rollback-safe.
+   - When a destructive change (`DROP COLUMN`, `DROP TABLE`, incompatible semantic rewrite) is necessary after a release, set `kind: "breaking"`, increment `CURRENT_BREAKING_EPOCH`, and assign `breakingEpoch: CURRENT_BREAKING_EPOCH` so older binaries refuse to open the upgraded database cleanly instead of failing at runtime.
+3. **Safe Table Rebuilds**:
+   - Migrations that drop and recreate tables referenced by foreign keys MUST set `foreignKeysOff: true` so `runMigrations()` disables `PRAGMA foreign_keys` outside the transaction, validates `PRAGMA foreign_key_check` before commit (rolling back atomically on any violation), and restores foreign keys afterward.
+4. **Release Tagging & Pre-Migration Backups**:
+   - Do not squash or renumber `main` migrations when cutting a semver release; optionally stamp `release: "<semver>"` on included migrations.
+   - Pre-migration snapshots use SQLite `VACUUM INTO` and fail closed by default (override only in emergencies via `VAEL_SKIP_MIGRATION_BACKUP=1`).

@@ -109,7 +109,7 @@ import type {
 import { BRAND, readBrandEnv } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
-import type { VaelDrizzleDb } from "./db/index.js";
+import { getSchemaStatus, type VaelDrizzleDb } from "./db/index.js";
 import type { HistoryReadField } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
 import { ControlPlaneContext } from "./services/context.js";
@@ -211,18 +211,23 @@ export class VaelControlPlane {
     nodes: number;
     onlineNodes: number;
     activeRuns: number;
+    schemaEpoch: number;
+    appliedMigrations: number;
   } {
     const allNodes = this.services.nodes.listNodes();
     const onlineNodes = allNodes.filter((n) => n.status === "online").length;
     const activeRunsRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
       .get() as { cnt: number } | undefined;
+    const schemaStatus = getSchemaStatus(this.sqlite);
     return {
       mode: this.ctx.disableLocalNode ? "hub-only" : "embedded",
       draining: this.ctx.hubDraining,
       nodes: allNodes.length,
       onlineNodes,
       activeRuns: activeRunsRow?.cnt ?? 0,
+      schemaEpoch: schemaStatus.breakingEpoch,
+      appliedMigrations: schemaStatus.appliedCount,
     };
   }
 

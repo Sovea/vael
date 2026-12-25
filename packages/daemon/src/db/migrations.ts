@@ -1,17 +1,83 @@
-import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import crypto from "node:crypto";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import { readBrandEnv } from "@vael/shared";
 import type Database from "better-sqlite3";
 
-interface Migration {
-  version: number;
-  name: string;
+export type MigrationKind = "additive" | "breaking";
+
+export interface Migration {
+  /** Globally unique, immutable migration identifier.
+   *  - Historical shipped migrations (1..35): "001_initial_schema" .. "035_task_title_lifecycle"
+   *  - All new migrations: timestamp-prefixed "YYYYMMDDHHMM_<snake_case_slug>" */
+  id: string;
+  /** Legacy numeric version (1..35) for historical migrations only. Omit on all new migrations. */
+  legacyVersion?: number;
+  /** Legacy `name` recorded in pre-ID databases if different from `id`. */
+  legacyName?: string;
+  /** Compatibility impact:
+   *  - "additive": older binaries can still safely read existing tables/columns.
+   *  - "breaking": drops/renames columns/tables or changes row semantics incompatibly. */
+  kind: MigrationKind;
+  /** Monotonic schema epoch required once this breaking migration is applied. */
+  breakingEpoch?: number;
+  /** Run with PRAGMA foreign_keys = OFF outside the transaction and validate PRAGMA foreign_key_check before commit. */
+  foreignKeysOff?: boolean;
+  /** Optional release semver tag (e.g. "0.2.0") stamped when cut into an official release. */
+  release?: string;
   sql: string;
 }
 
-const MIGRATIONS: Migration[] = [
+/**
+ * Highest breaking schema epoch supported by this binary.
+ * Increment ONLY when adding a `kind: "breaking"` migration (e.g., DROP COLUMN / DROP TABLE /
+ * incompatible semantic rewrite). Additive migrations do NOT bump this value.
+ */
+export const CURRENT_BREAKING_EPOCH = 1;
+
+/** Timestamp-prefixed ID format required for all post-legacy migrations: YYYYMMDDHHMM_snake_slug */
+export const TIMESTAMP_MIGRATION_ID_RE = /^\d{12}_[a-z][a-z0-9_]*$/;
+
+export class DatabaseSchemaIncompatibleError extends Error {
+  readonly code = "DB_SCHEMA_INCOMPATIBLE";
+  readonly dbBreakingEpoch: number;
+  readonly supportedBreakingEpoch: number;
+  readonly lastAppVersion: string | null;
+
+  constructor(params: {
+    dbBreakingEpoch: number;
+    supportedBreakingEpoch: number;
+    lastAppVersion: string | null;
+  }) {
+    const versionHint = params.lastAppVersion
+      ? ` (last upgraded by v${params.lastAppVersion})`
+      : "";
+    super(
+      `Database requires schema epoch ${params.dbBreakingEpoch}${versionHint}, ` +
+        `but this binary only supports up to epoch ${params.supportedBreakingEpoch}. ` +
+        `Upgrade your daemon binary, or restore a pre-migration backup (vael.db.bak-*) to downgrade.`,
+    );
+    this.name = "DatabaseSchemaIncompatibleError";
+    this.dbBreakingEpoch = params.dbBreakingEpoch;
+    this.supportedBreakingEpoch = params.supportedBreakingEpoch;
+    this.lastAppVersion = params.lastAppVersion;
+  }
+}
+
+export interface SchemaStatus {
+  breakingEpoch: number;
+  supportedBreakingEpoch: number;
+  appliedCount: number;
+  lastMigrationId: string | null;
+  lastAppVersion: string | null;
+}
+
+export const MIGRATIONS: readonly Migration[] = [
   {
-    version: 1,
-    name: "001_initial_schema",
+    id: "001_initial_schema",
+    legacyVersion: 1,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS nodes (
   id                TEXT PRIMARY KEY,
@@ -203,8 +269,10 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 `,
   },
   {
-    version: 2,
-    name: "002_provider_settings",
+    id: "002_provider_settings",
+    legacyVersion: 2,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS vael_settings (
   key               TEXT PRIMARY KEY,
@@ -226,8 +294,10 @@ CREATE TABLE IF NOT EXISTS node_agent_configs (
 `,
   },
   {
-    version: 3,
-    name: "003_provider_options_and_chat",
+    id: "003_provider_options_and_chat",
+    legacyVersion: 3,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE node_agent_configs ADD COLUMN custom_models_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE node_agent_configs ADD COLUMN default_options_json TEXT NOT NULL DEFAULT '{}';
@@ -240,8 +310,10 @@ ALTER TABLE runs ADD COLUMN provider_options_json TEXT NOT NULL DEFAULT '{}';
 `,
   },
   {
-    version: 4,
-    name: "004_permission_and_mount_context",
+    id: "004_permission_and_mount_context",
+    legacyVersion: 4,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE node_agent_configs ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto_edits';
 ALTER TABLE runs ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto_edits';
@@ -250,16 +322,20 @@ ALTER TABLE task_repos ADD COLUMN discovered_skills_json TEXT NOT NULL DEFAULT '
 `,
   },
   {
-    version: 5,
-    name: "005_agent_auth_methods",
+    id: "005_agent_auth_methods",
+    legacyVersion: 5,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE node_agent_configs ADD COLUMN auth_methods_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE node_agent_configs ADD COLUMN supports_logout INTEGER NOT NULL DEFAULT 0;
 `,
   },
   {
-    version: 6,
-    name: "006_agent_profiles_and_orchestration",
+    id: "006_agent_profiles_and_orchestration",
+    legacyVersion: 6,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS agent_profiles (
   id                    TEXT PRIMARY KEY,
@@ -284,15 +360,19 @@ ALTER TABLE runs ADD COLUMN resume_note TEXT;
 `,
   },
   {
-    version: 7,
-    name: "007_mvp_run_transcript",
+    id: "007_mvp_run_transcript",
+    legacyVersion: 7,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN transcript_json TEXT;
 `,
   },
   {
-    version: 8,
-    name: "008_repo_edges_and_stacks",
+    id: "008_repo_edges_and_stacks",
+    legacyVersion: 8,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS repo_edges (
   id                TEXT PRIMARY KEY,
@@ -324,37 +404,47 @@ CREATE TABLE IF NOT EXISTS repo_stacks (
 `,
   },
   {
-    version: 9,
-    name: "009_agent_slash_commands",
+    id: "009_agent_slash_commands",
+    legacyVersion: 9,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE node_agent_configs ADD COLUMN commands_json TEXT NOT NULL DEFAULT '[]';
 `,
   },
   {
-    version: 10,
-    name: "010_run_trigger_kind",
+    id: "010_run_trigger_kind",
+    legacyVersion: 10,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'user';
 `,
   },
   {
-    version: 11,
-    name: "011_repo_vcs_and_mount_kind",
+    id: "011_repo_vcs_and_mount_kind",
+    legacyVersion: 11,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE repos ADD COLUMN vcs_kind TEXT NOT NULL DEFAULT 'git';
 ALTER TABLE task_repos ADD COLUMN mount_kind TEXT NOT NULL DEFAULT 'worktree';
 `,
   },
   {
-    version: 12,
-    name: "012_run_retry_chain",
+    id: "012_run_retry_chain",
+    legacyVersion: 12,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN retried_from_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL;
 `,
   },
   {
-    version: 13,
-    name: "013_resilient_runs",
+    id: "013_resilient_runs",
+    legacyVersion: 13,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN run_token_hash TEXT;
 ALTER TABLE runs ADD COLUMN last_node_event_seq INTEGER NOT NULL DEFAULT 0;
@@ -363,15 +453,19 @@ CREATE INDEX IF NOT EXISTS idx_runs_token_hash ON runs(run_token_hash) WHERE run
 `,
   },
   {
-    version: 14,
-    name: "014_events_run_seq_idx",
+    id: "014_events_run_seq_idx",
+    legacyVersion: 14,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE INDEX IF NOT EXISTS events_run_seq_idx ON events(run_id, seq) WHERE run_id IS NOT NULL;
 `,
   },
   {
-    version: 15,
-    name: "015_turn_checkpoints_and_rewind",
+    id: "015_turn_checkpoints_and_rewind",
+    legacyVersion: 15,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN provider_cursor_before TEXT;
 ALTER TABLE runs ADD COLUMN superseded_by_rewind_id TEXT;
@@ -408,15 +502,19 @@ CREATE INDEX IF NOT EXISTS task_rewinds_task_idx
 `,
   },
   {
-    version: 16,
-    name: "016_run_readonly",
+    id: "016_run_readonly",
+    legacyVersion: 16,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE runs ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
 `,
   },
   {
-    version: 17,
-    name: "017_push_subscriptions",
+    id: "017_push_subscriptions",
+    legacyVersion: 17,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   id           TEXT PRIMARY KEY,
@@ -432,8 +530,10 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 `,
   },
   {
-    version: 18,
-    name: "018_attachments",
+    id: "018_attachments",
+    legacyVersion: 18,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE TABLE IF NOT EXISTS attachments (
   id                 TEXT PRIMARY KEY,
@@ -458,8 +558,10 @@ CREATE INDEX IF NOT EXISTS attachments_orphan_idx ON attachments(created_at) WHE
 `,
   },
   {
-    version: 19,
-    name: "019_hot_path_indexes",
+    id: "019_hot_path_indexes",
+    legacyVersion: 19,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 CREATE INDEX IF NOT EXISTS runs_task_created_idx ON runs(task_id, created_at, id);
 CREATE INDEX IF NOT EXISTS runs_status_idx ON runs(status);
@@ -477,8 +579,10 @@ CREATE INDEX IF NOT EXISTS port_slots_task_idx ON port_slots(task_id) WHERE task
 `,
   },
   {
-    version: 20,
-    name: "020_run_journal",
+    id: "020_run_journal",
+    legacyVersion: 20,
+    kind: "additive",
+    release: "0.1.0",
     // Crash-recovery journal of live runs: coalesced text deltas and full tool calls, replayed
     // into the transcript after a hub restart and deleted once the run settles.
     sql: `
@@ -493,8 +597,10 @@ CREATE INDEX IF NOT EXISTS run_journal_run_idx ON run_journal(run_id, id);
 `,
   },
   {
-    version: 21,
-    name: "021_prune_settled_run_deltas",
+    id: "021_prune_settled_run_deltas",
+    legacyVersion: 21,
+    kind: "additive",
+    release: "0.1.0",
     // Live text now streams instead of being stored as `run.delta` events. Settled runs keep their
     // full transcript in `runs.transcript_json`, which makes their old delta rows redundant.
     sql: `
@@ -508,8 +614,11 @@ DELETE FROM events
 `,
   },
   {
-    version: 22,
-    name: "022_remove_review_and_idle_statuses",
+    id: "022_remove_review_and_idle_statuses",
+    legacyVersion: 22,
+    kind: "breaking",
+    breakingEpoch: 1,
+    release: "0.1.0",
     // The `vael_mark_ready` hand-off was removed: a finished turn already returns control to the
     // human. Tasks parked in `ready_for_review` go back to `active`, and the brief column goes.
     // `idle` was never written by the control plane (the UI derives it from `active`), so any
@@ -520,8 +629,11 @@ ALTER TABLE tasks DROP COLUMN review_summary_md;
 `,
   },
   {
-    version: 23,
-    name: "023_drop_repo_stacks",
+    id: "023_drop_repo_stacks",
+    legacyVersion: 23,
+    kind: "breaking",
+    breakingEpoch: 1,
+    release: "0.1.0",
     // Repo Stacks (hand-curated repo groups) were removed: repos that change together are already
     // learned automatically as `co_changes_with` edges.
     sql: `
@@ -529,8 +641,12 @@ DROP TABLE IF EXISTS repo_stacks;
 `,
   },
   {
-    version: 24,
-    name: "024_co_change_only_repo_edges",
+    id: "024_co_change_only_repo_edges",
+    legacyVersion: 24,
+    kind: "breaking",
+    breakingEpoch: 1,
+    foreignKeysOff: true,
+    release: "0.1.0",
     // Hand-recorded repo relations (manual and agent-recorded contracts) were removed. Only the
     // automatically learned co-change edges remain, so the relation/origin/note columns go away.
     // SQLite cannot drop a column that is part of a UNIQUE constraint, so the table is rebuilt.
@@ -559,8 +675,11 @@ CREATE INDEX IF NOT EXISTS idx_repo_edges_target ON repo_edges(target_repo_id);
 `,
   },
   {
-    version: 25,
-    name: "025_remove_direct_mounts",
+    id: "025_remove_direct_mounts",
+    legacyVersion: 25,
+    kind: "breaking",
+    breakingEpoch: 1,
+    release: "0.1.0",
     // Non-Git direct folder mounts were removed: every mount is an isolated Git worktree. Leftover
     // direct mounts are marked unmounted, and former non-Git repos keep their row so they mount
     // normally once the folder is initialized with `git init`.
@@ -576,8 +695,10 @@ ALTER TABLE repos DROP COLUMN vcs_kind;
 `,
   },
   {
-    version: 26,
-    name: "026_run_routing_source",
+    id: "026_run_routing_source",
+    legacyVersion: 26,
+    kind: "additive",
+    release: "0.1.0",
     // Records who chose each run's agent and model. Existing runs are backfilled from their
     // trigger, preset, and parent; a delegated child on its parent's exact agent/model counts as
     // inherited because explicit same-model requests were not recorded.
@@ -605,8 +726,10 @@ CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
 `,
   },
   {
-    version: 27,
-    name: "027_reviews",
+    id: "027_reviews",
+    legacyVersion: 27,
+    kind: "additive",
+    release: "0.1.0",
     // Automatic cross-family reviews of the commits a mounted repository gains. The review run
     // holds the transcript; this row records the reviewed range, the verdict, and what the user
     // did with the findings.
@@ -638,18 +761,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_run ON reviews(run_id);
 `,
   },
   {
-    version: 28,
-    name: "028_pending_continuations",
+    id: "028_pending_continuations",
+    legacyVersion: 28,
+    kind: "additive",
+    release: "0.1.0",
     // Only new work is eligible for recovery. Old answers and reviews are historical.
     sql: `
 ALTER TABLE decisions ADD COLUMN resume_pending INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE task_repos ADD COLUMN pending_review_run_id TEXT;
-CREATE INDEX idx_decisions_resume_pending ON decisions(run_id) WHERE resume_pending = 1;
+CREATE INDEX IF NOT EXISTS idx_decisions_resume_pending ON decisions(run_id) WHERE resume_pending = 1;
 `,
   },
   {
-    version: 29,
-    name: "029_counsel",
+    id: "029_counsel",
+    legacyVersion: 29,
+    kind: "additive",
+    release: "0.1.0",
     // Independent answers from other model families to a question the Lead already answered. The
     // adviser runs hold the transcripts; these rows record the question, each full answer, and
     // where the Lead ended up after weighing them.
@@ -685,8 +812,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_counsel_answers_ordinal ON counsel_answers
 `,
   },
   {
-    version: 30,
-    name: "030_node_pairing_and_links",
+    id: "030_node_pairing_and_links",
+    legacyVersion: 30,
+    kind: "additive",
+    release: "0.1.0",
     // Supports server-initiated remote machine pairing (hub_outbound) and one-time pairing codes
     // with per-node credentials for NAT-traversing nodes (node_outbound), plus soft-removal when
     // historical runs still reference a retired node.
@@ -722,8 +851,10 @@ CREATE INDEX IF NOT EXISTS idx_hub_pairing_codes_expires ON hub_pairing_codes(ex
 `,
   },
   {
-    version: 31,
-    name: "031_node_version_and_capabilities",
+    id: "031_node_version_and_capabilities",
+    legacyVersion: 31,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE nodes ADD COLUMN app_version TEXT;
 ALTER TABLE nodes ADD COLUMN protocol_version INTEGER;
@@ -732,23 +863,29 @@ ALTER TABLE nodes ADD COLUMN update_strategy TEXT NOT NULL DEFAULT 'manual';
 `,
   },
   {
-    version: 32,
-    name: "032_node_proxy_config",
+    id: "032_node_proxy_config",
+    legacyVersion: 32,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE nodes ADD COLUMN proxy_config_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE nodes ADD COLUMN detected_system_proxy TEXT;
 `,
   },
   {
-    version: 33,
-    name: "033_task_repo_mount_mode",
+    id: "033_task_repo_mount_mode",
+    legacyVersion: 33,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE task_repos ADD COLUMN mount_mode TEXT NOT NULL DEFAULT 'worktree';
 `,
   },
   {
-    version: 34,
-    name: "034_task_queue_and_steer",
+    id: "034_task_queue_and_steer",
+    legacyVersion: 34,
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE tasks ADD COLUMN queue_paused_reason TEXT;
 ALTER TABLE runs ADD COLUMN steered_from_run_id TEXT;
@@ -774,8 +911,11 @@ CREATE INDEX IF NOT EXISTS idx_task_queued_messages_task_pos
 `,
   },
   {
-    version: 35,
-    name: "task_title_lifecycle",
+    id: "035_task_title_lifecycle",
+    legacyVersion: 35,
+    legacyName: "task_title_lifecycle",
+    kind: "additive",
+    release: "0.1.0",
     sql: `
 ALTER TABLE tasks ADD COLUMN title_source TEXT NOT NULL DEFAULT 'heuristic';
 ALTER TABLE tasks ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
@@ -786,72 +926,501 @@ ALTER TABLE tasks ADD COLUMN title_context_hash TEXT;
 
 const MAX_MIGRATION_BACKUPS = 3;
 
+/**
+ * Maps known preview-branch migration aliases to their canonical main migration IDs so
+ * databases upgraded on experimental branches bridge seamlessly into main without collisions.
+ */
+const LEGACY_NAME_TO_CANONICAL_ID: Readonly<Record<string, string>> = {
+  task_title_lifecycle: "035_task_title_lifecycle",
+  "038_task_queue_and_steer": "034_task_queue_and_steer",
+  "039_task_title_lifecycle": "035_task_title_lifecycle",
+};
+
+/**
+ * Legacy migrations whose columns may already exist on preview databases that underwent
+ * manual live repair before the ID-based ledger was introduced.
+ */
+const PREVIEW_IDEMPOTENT_MIGRATION_IDS = new Set<string>([
+  "034_task_queue_and_steer",
+  "035_task_title_lifecycle",
+]);
+
+export function computeMigrationChecksum(sql: string): string {
+  return crypto.createHash("sha256").update(sql.trim()).digest("hex").slice(0, 16);
+}
+
+function formatBackupLabel(label: string | number): string {
+  const safe = String(label).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return safe.length > 0 ? safe : "pre";
+}
+
+/**
+ * Creates an atomic, WAL-free SQLite snapshot via `VACUUM INTO` before applying migrations
+ * and prunes older automatic backups by modification time (newest `MAX_MIGRATION_BACKUPS` kept).
+ */
 export function createPreMigrationBackup(
   sqlite: Database.Database,
   dbPath: string,
-  fromVersion: number,
+  fromLabel: string | number,
 ): string | null {
   if (dbPath === ":memory:" || !existsSync(dbPath)) return null;
   const resolved = path.resolve(dbPath);
   const dir = path.dirname(resolved);
   const base = path.basename(resolved);
-  const backupPath = path.join(dir, `${base}.bak-v${fromVersion}-${Date.now()}`);
-  try {
-    sqlite.pragma("wal_checkpoint(TRUNCATE)");
-    copyFileSync(resolved, backupPath);
+  const tag = typeof fromLabel === "number" ? `v${fromLabel}` : formatBackupLabel(fromLabel);
+  const backupPath = path.join(dir, `${base}.bak-${tag}-${Date.now()}`);
+  const escapedPath = backupPath.replace(/'/g, "''");
 
-    // Prune older migration backups, keeping the newest MAX_MIGRATION_BACKUPS
-    const prefix = `${base}.bak-v`;
-    const backups = readdirSync(dir)
-      .filter((name) => name.startsWith(prefix))
-      .sort()
-      .reverse();
-    for (const stale of backups.slice(MAX_MIGRATION_BACKUPS)) {
-      rmSync(path.join(dir, stale), { force: true });
-    }
-    return backupPath;
-  } catch {
-    return null;
+  sqlite.exec(`VACUUM INTO '${escapedPath}'`);
+
+  // Prune older automatic migration backups by mtimeMs (never lexicographic version strings).
+  const autoPrefix = `${base}.bak-v`;
+  const backups = readdirSync(dir)
+    .filter((name) => name.startsWith(autoPrefix))
+    .map((name) => {
+      const fullPath = path.join(dir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(fullPath).mtimeMs;
+      } catch {
+        mtimeMs = 0;
+      }
+      return { name, fullPath, mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+
+  for (const stale of backups.slice(MAX_MIGRATION_BACKUPS)) {
+    rmSync(stale.fullPath, { force: true });
   }
+  return backupPath;
+}
+
+interface AppliedMigrationRow {
+  id: string;
+  version: number | null;
+  name: string;
+  checksum: string;
+  kind: string;
+  breaking_epoch: number;
+  app_version: string | null;
+  applied_at: number;
+}
+
+/**
+ * Ensures `_vael_migrations` (ID-keyed v2 ledger) and `_vael_schema_meta` exist.
+ * Transparently upgrades legacy `(version INTEGER PRIMARY KEY, name, applied_at)` ledgers
+ * in place while preserving both standard `1..35` rows and out-of-band preview branch rows.
+ */
+function ensureMigrationLedger(sqlite: Database.Database, migrations: readonly Migration[]): void {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS _vael_schema_meta (
+      key        TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+
+  const tableExists = Boolean(
+    sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_vael_migrations'")
+      .get(),
+  );
+
+  if (!tableExists) {
+    sqlite.exec(`
+      CREATE TABLE _vael_migrations (
+        id             TEXT PRIMARY KEY,
+        version        INTEGER UNIQUE,
+        name           TEXT NOT NULL,
+        checksum       TEXT NOT NULL DEFAULT '',
+        kind           TEXT NOT NULL DEFAULT 'additive',
+        breaking_epoch INTEGER NOT NULL DEFAULT 0,
+        app_version    TEXT,
+        applied_at     INTEGER NOT NULL
+      );
+    `);
+    return;
+  }
+
+  const columns = new Set(
+    (sqlite.prepare("PRAGMA table_info(_vael_migrations)").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  );
+  if (columns.has("id") && columns.has("checksum") && columns.has("breaking_epoch")) {
+    return;
+  }
+
+  // Upgrade legacy 3-column `_vael_migrations(version, name, applied_at)` in one atomic transaction.
+  const byId = new Map<string, Migration>(migrations.map((m) => [m.id, m]));
+  const byLegacyVersion = new Map<number, Migration>();
+  for (const m of migrations) {
+    if (m.legacyVersion !== undefined) {
+      byLegacyVersion.set(m.legacyVersion, m);
+    }
+  }
+
+  const legacyRows = sqlite
+    .prepare("SELECT version, name, applied_at FROM _vael_migrations ORDER BY version ASC")
+    .all() as Array<{ version: number; name: string; applied_at: number }>;
+
+  const upgradeLedgerTx = sqlite.transaction(() => {
+    sqlite.exec(`
+      CREATE TABLE _vael_migrations_v2 (
+        id             TEXT PRIMARY KEY,
+        version        INTEGER UNIQUE,
+        name           TEXT NOT NULL,
+        checksum       TEXT NOT NULL DEFAULT '',
+        kind           TEXT NOT NULL DEFAULT 'additive',
+        breaking_epoch INTEGER NOT NULL DEFAULT 0,
+        app_version    TEXT,
+        applied_at     INTEGER NOT NULL
+      );
+    `);
+
+    const insertRow = sqlite.prepare(`
+      INSERT OR IGNORE INTO _vael_migrations_v2
+        (id, version, name, checksum, kind, breaking_epoch, app_version, applied_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+    `);
+
+    let maxBreakingEpoch = 0;
+    let lastMigrationId: string | null = null;
+
+    for (const row of legacyRows) {
+      const aliasedId = LEGACY_NAME_TO_CANONICAL_ID[row.name];
+      const byExactName = byId.get(aliasedId ?? row.name);
+      const byVer = byLegacyVersion.get(row.version);
+      // Only bind by numeric version when the recorded name matches that migration (or is empty),
+      // Versions 1..33 predate any branch collisions, so numeric matching is always safe (including
+      // synthetic test ledgers). For version >= 34, require name agreement so preview-branch rows
+      // like `(34, '034_integration_clients')` never shadow main's `034_task_queue_and_steer`.
+      const matched =
+        byExactName ??
+        (byVer &&
+        (row.version < 34 ||
+          byVer.id === row.name ||
+          byVer.legacyName === row.name ||
+          row.name.trim() === "")
+          ? byVer
+          : undefined);
+
+      const canonicalId = matched ? matched.id : row.name || `legacy_${row.version}`;
+      const checksum = matched ? computeMigrationChecksum(matched.sql) : "";
+      const kind: MigrationKind = matched ? matched.kind : "additive";
+      const breakingEpoch = matched?.kind === "breaking" ? (matched.breakingEpoch ?? 0) : 0;
+      if (breakingEpoch > maxBreakingEpoch) {
+        maxBreakingEpoch = breakingEpoch;
+      }
+      lastMigrationId = canonicalId;
+
+      insertRow.run(
+        canonicalId,
+        row.version,
+        row.name,
+        checksum,
+        kind,
+        breakingEpoch,
+        row.applied_at,
+      );
+    }
+
+    sqlite.exec(`
+      DROP TABLE _vael_migrations;
+      ALTER TABLE _vael_migrations_v2 RENAME TO _vael_migrations;
+    `);
+
+    const now = Date.now();
+    const upsertMeta = sqlite.prepare(`
+      INSERT INTO _vael_schema_meta (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `);
+    if (maxBreakingEpoch > 0) {
+      upsertMeta.run("breaking_epoch", String(maxBreakingEpoch), now);
+    }
+    if (lastMigrationId) {
+      upsertMeta.run("last_migration_id", lastMigrationId, now);
+    }
+  });
+
+  upgradeLedgerTx();
+}
+
+function readSchemaMeta(sqlite: Database.Database): Map<string, string> {
+  const rows = sqlite.prepare("SELECT key, value FROM _vael_schema_meta").all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  return new Map(rows.map((r) => [r.key, r.value]));
+}
+
+function upsertSchemaMeta(
+  sqlite: Database.Database,
+  key: string,
+  value: string,
+  now: number,
+): void {
+  sqlite
+    .prepare(
+      `INSERT INTO _vael_schema_meta (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .run(key, value, now);
+}
+
+/**
+ * Executes single-line `ALTER TABLE ... ADD COLUMN ...` statements idempotently for legacy
+ * preview databases that received individual columns via live repair before the ID ledger existed.
+ */
+function applyAdditiveColumnsSafely(sqlite: Database.Database, sql: string): void {
+  const hasColumn = sqlite.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?");
+  const filtered = sql.replace(
+    /^ALTER TABLE (\w+) ADD COLUMN (\w+) [^;]+;$/gm,
+    (statement, table: string, column: string) => (hasColumn.get(table, column) ? "" : statement),
+  );
+  if (filtered.trim()) {
+    sqlite.exec(filtered);
+  }
+}
+
+export function getSchemaStatus(
+  sqlite: Database.Database,
+  supportedBreakingEpoch = CURRENT_BREAKING_EPOCH,
+): SchemaStatus {
+  const metaExists = Boolean(
+    sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_vael_schema_meta'")
+      .get(),
+  );
+  const meta = metaExists ? readSchemaMeta(sqlite) : new Map<string, string>();
+
+  const ledgerExists = Boolean(
+    sqlite
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_vael_migrations'")
+      .get(),
+  );
+  let appliedCount = 0;
+  let maxRowEpoch = 0;
+  let lastMigrationId = meta.get("last_migration_id") ?? null;
+
+  if (ledgerExists) {
+    const cols = new Set(
+      (sqlite.prepare("PRAGMA table_info(_vael_migrations)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (cols.has("id") && cols.has("breaking_epoch")) {
+      const stats = sqlite
+        .prepare(
+          "SELECT COUNT(*) AS cnt, COALESCE(MAX(breaking_epoch), 0) AS max_epoch FROM _vael_migrations",
+        )
+        .get() as { cnt: number; max_epoch: number } | undefined;
+      appliedCount = stats?.cnt ?? 0;
+      maxRowEpoch = stats?.max_epoch ?? 0;
+      if (!lastMigrationId && appliedCount > 0) {
+        const last = sqlite
+          .prepare("SELECT id FROM _vael_migrations ORDER BY applied_at DESC, rowid DESC LIMIT 1")
+          .get() as { id: string } | undefined;
+        lastMigrationId = last?.id ?? null;
+      }
+    } else {
+      const stats = sqlite.prepare("SELECT COUNT(*) AS cnt FROM _vael_migrations").get() as
+        | { cnt: number }
+        | undefined;
+      appliedCount = stats?.cnt ?? 0;
+    }
+  }
+
+  const metaEpoch = Number.parseInt(meta.get("breaking_epoch") ?? "0", 10);
+  const breakingEpoch = Math.max(Number.isFinite(metaEpoch) ? metaEpoch : 0, maxRowEpoch);
+
+  return {
+    breakingEpoch,
+    supportedBreakingEpoch,
+    appliedCount,
+    lastMigrationId,
+    lastAppVersion: meta.get("last_app_version") ?? null,
+  };
+}
+
+export interface RunMigrationsOptions {
+  dbPath?: string;
+  appVersion?: string;
+  /** Override migration catalog (intended for deterministic unit tests). */
+  migrations?: readonly Migration[];
+  /** Override max breaking schema epoch supported by caller (intended for tests). */
+  supportedBreakingEpoch?: number;
+  /** Allow migration to proceed if pre-migration backup fails (defaults to fail-closed). */
+  allowBackupFailure?: boolean;
 }
 
 export function runMigrations(
   sqlite: Database.Database,
-  options?: { dbPath?: string },
-): { appliedCount: number; backupPath: string | null } {
-  sqlite.exec(`
-    CREATE TABLE IF NOT EXISTS _vael_migrations (
-      version    INTEGER PRIMARY KEY,
-      name       TEXT NOT NULL,
-      applied_at INTEGER NOT NULL
-    );
-  `);
+  options?: RunMigrationsOptions,
+): { appliedCount: number; appliedIds: string[]; backupPath: string | null } {
+  const migrations = options?.migrations ?? MIGRATIONS;
+  const supportedBreakingEpoch = options?.supportedBreakingEpoch ?? CURRENT_BREAKING_EPOCH;
 
-  const appliedVersions = (
-    sqlite.prepare("SELECT version FROM _vael_migrations").all() as Array<{ version: number }>
-  ).map((r) => r.version);
-  const applied = new Set<number>(appliedVersions);
+  // Guard against accidental duplicate migration IDs or legacy versions in code.
+  const seenIds = new Set<string>();
+  const seenLegacyVersions = new Set<number>();
+  for (const m of migrations) {
+    if (seenIds.has(m.id)) {
+      throw new Error(`Duplicate migration id: ${m.id}`);
+    }
+    seenIds.add(m.id);
+    if (m.legacyVersion !== undefined) {
+      if (seenLegacyVersions.has(m.legacyVersion)) {
+        throw new Error(`Duplicate legacy migration version: ${m.legacyVersion}`);
+      }
+      seenLegacyVersions.add(m.legacyVersion);
+    }
+  }
 
-  const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+  ensureMigrationLedger(sqlite, migrations);
+
+  const meta = readSchemaMeta(sqlite);
+  const appliedRows = sqlite
+    .prepare(
+      "SELECT id, version, name, checksum, kind, breaking_epoch, app_version, applied_at FROM _vael_migrations",
+    )
+    .all() as AppliedMigrationRow[];
+
+  const appliedById = new Map<string, AppliedMigrationRow>();
+  const occupiedLegacyVersions = new Set<number>();
+  let dbBreakingEpoch = Number.parseInt(meta.get("breaking_epoch") ?? "0", 10);
+  if (!Number.isFinite(dbBreakingEpoch)) dbBreakingEpoch = 0;
+
+  for (const row of appliedRows) {
+    appliedById.set(row.id, row);
+    if (row.version !== null) {
+      occupiedLegacyVersions.add(row.version);
+    }
+    if (row.breaking_epoch > dbBreakingEpoch) {
+      dbBreakingEpoch = row.breaking_epoch;
+    }
+  }
+
+  // Hard downgrade guard: refuse to open a database written at a higher breaking epoch.
+  if (dbBreakingEpoch > supportedBreakingEpoch) {
+    throw new DatabaseSchemaIncompatibleError({
+      dbBreakingEpoch,
+      supportedBreakingEpoch,
+      lastAppVersion: meta.get("last_app_version") ?? null,
+    });
+  }
+
+  const pending = migrations.filter((m) => !appliedById.has(m.id));
   if (pending.length === 0) {
-    return { appliedCount: 0, backupPath: null };
+    if (options?.appVersion && meta.get("last_app_version") !== options.appVersion) {
+      upsertSchemaMeta(sqlite, "last_app_version", options.appVersion, Date.now());
+    }
+    return { appliedCount: 0, appliedIds: [], backupPath: null };
   }
 
   let backupPath: string | null = null;
-  if (options?.dbPath && appliedVersions.length > 0) {
-    const currentVersion = Math.max(...appliedVersions);
-    backupPath = createPreMigrationBackup(sqlite, options.dbPath, currentVersion);
+  if (options?.dbPath && appliedRows.length > 0) {
+    const skipBackup =
+      options.allowBackupFailure === true || readBrandEnv("SKIP_MIGRATION_BACKUP") === "1";
+    try {
+      backupPath = createPreMigrationBackup(sqlite, options.dbPath, appliedRows.length);
+    } catch (err) {
+      if (!skipBackup) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Pre-migration backup failed for ${options.dbPath}; aborting migration to protect data: ${msg}`,
+        );
+      }
+    }
   }
+
+  const appliedIds: string[] = [];
+  const insertMigration = sqlite.prepare(`
+    INSERT INTO _vael_migrations
+      (id, version, name, checksum, kind, breaking_epoch, app_version, applied_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
 
   for (const migration of pending) {
-    const applyTx = sqlite.transaction(() => {
-      sqlite.exec(migration.sql);
-      sqlite
-        .prepare("INSERT INTO _vael_migrations (version, name, applied_at) VALUES (?, ?, ?)")
-        .run(migration.version, migration.name, Date.now());
-    });
-    applyTx();
+    const migrationEpoch = migration.kind === "breaking" ? (migration.breakingEpoch ?? 0) : 0;
+    if (migrationEpoch > supportedBreakingEpoch) {
+      throw new DatabaseSchemaIncompatibleError({
+        dbBreakingEpoch: migrationEpoch,
+        supportedBreakingEpoch,
+        lastAppVersion: options?.appVersion ?? null,
+      });
+    }
+
+    const versionToStore =
+      migration.legacyVersion !== undefined && !occupiedLegacyVersions.has(migration.legacyVersion)
+        ? migration.legacyVersion
+        : null;
+    const checksum = computeMigrationChecksum(migration.sql);
+
+    const runStep = () => {
+      const applyTx = sqlite.transaction(() => {
+        if (PREVIEW_IDEMPOTENT_MIGRATION_IDS.has(migration.id)) {
+          applyAdditiveColumnsSafely(sqlite, migration.sql);
+        } else {
+          sqlite.exec(migration.sql);
+        }
+
+        if (migration.foreignKeysOff) {
+          const violations = sqlite.pragma("foreign_key_check") as unknown[];
+          if (violations.length > 0) {
+            throw new Error(
+              `Migration ${migration.id} introduced ${violations.length} foreign key violation(s); rolled back.`,
+            );
+          }
+        }
+
+        const now = Date.now();
+        insertMigration.run(
+          migration.id,
+          versionToStore,
+          migration.legacyName ?? migration.id,
+          checksum,
+          migration.kind,
+          migrationEpoch,
+          options?.appVersion ?? null,
+          now,
+        );
+        if (migrationEpoch > dbBreakingEpoch) {
+          dbBreakingEpoch = migrationEpoch;
+          upsertSchemaMeta(sqlite, "breaking_epoch", String(dbBreakingEpoch), now);
+        }
+        upsertSchemaMeta(sqlite, "last_migration_id", migration.id, now);
+        if (options?.appVersion) {
+          upsertSchemaMeta(sqlite, "last_app_version", options.appVersion, now);
+        }
+      });
+
+      applyTx();
+    };
+
+    if (migration.foreignKeysOff) {
+      const fkWasOn = Number(sqlite.pragma("foreign_keys", { simple: true })) === 1;
+      if (fkWasOn) {
+        sqlite.pragma("foreign_keys = OFF");
+      }
+      try {
+        runStep();
+      } finally {
+        if (fkWasOn) {
+          sqlite.pragma("foreign_keys = ON");
+        }
+      }
+    } else {
+      runStep();
+    }
+
+    if (versionToStore !== null) {
+      occupiedLegacyVersions.add(versionToStore);
+    }
+    appliedIds.push(migration.id);
   }
 
-  return { appliedCount: pending.length, backupPath };
+  return { appliedCount: appliedIds.length, appliedIds, backupPath };
 }
