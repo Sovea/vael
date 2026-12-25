@@ -987,6 +987,24 @@
 .composerActions {
   display: flex;
   align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.composerActionsDivider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.stopLiveLabel {
+  display: none;
+}
+
+.sendGlyph,
+.stopGlyph {
   flex-shrink: 0;
 }
 
@@ -1798,29 +1816,48 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 6px 12px;
-  border-radius: var(--radius-sm);
-  border: 0;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
   background: var(--accent);
   color: var(--accent-fg);
   font-size: 12.5px;
   font-weight: 600;
-  transition: background 110ms var(--ease-out);
+  letter-spacing: -0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    transform 90ms var(--ease-out);
+}
+
+.sendBtn svg,
+.stopBtn svg,
+.stopIconBtn svg,
+.steerBtn svg {
+  flex-shrink: 0;
 }
 
 .sendBtn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.sendBtn:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
-
-:global([data-theme="light"]) .sendBtn:disabled {
   opacity: 1;
   background: var(--accent-disabled-bg);
   color: var(--accent-disabled-fg);
+  border-color: var(--border-hairline);
+  cursor: not-allowed;
+}
+
+.sendBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .sendBtn:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
 }
 
 .stopBtn {
@@ -1828,42 +1865,73 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-hover);
-  color: var(--text-secondary);
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--status-failed) 28%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-failed) 9%, var(--bg-surface-hover));
+  color: var(--status-failed);
   font-size: 12.5px;
-  font-weight: 560;
+  font-weight: 580;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition:
     background-color 110ms var(--ease-out),
     border-color 110ms var(--ease-out),
-    color 110ms var(--ease-out);
+    color 110ms var(--ease-out),
+    transform 90ms var(--ease-out);
 }
 
-.stopBtn:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--status-failed) 42%, transparent);
-  background: var(--status-failed-bg);
-  color: var(--status-failed);
+.stopBtn:disabled {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface-hover);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.stopBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .stopBtn:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--status-failed) 54%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-failed) 16%, var(--bg-surface-hover));
+    color: var(--status-failed);
+  }
 }
 
 .stopIconBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  gap: 5px;
+  width: 32px;
+  height: 32px;
   padding: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface-hover);
   color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
   transition:
     background-color 110ms var(--ease-out),
     border-color 110ms var(--ease-out),
-    color 110ms var(--ease-out);
+    color 110ms var(--ease-out),
+    transform 90ms var(--ease-out);
+}
+
+.stopIconBtn .stopGlyph {
+  color: color-mix(in srgb, var(--status-failed) 78%, var(--text-secondary));
+  transition: color 110ms var(--ease-out);
 }
 
 .stopIconBtn:disabled {
@@ -1871,10 +1939,20 @@
   cursor: not-allowed;
 }
 
-.stopIconBtn:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--status-failed) 48%, transparent);
-  background: var(--status-failed-bg);
-  color: var(--status-failed);
+.stopIconBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .stopIconBtn:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--status-failed) 48%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-failed) 12%, var(--bg-surface-hover));
+    color: var(--status-failed);
+  }
+
+  .stopIconBtn:hover:not(:disabled) .stopGlyph {
+    color: var(--status-failed);
+  }
 }
 
 .steerBtn {
@@ -1882,18 +1960,24 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--brand-gold) 44%, var(--border-subtle));
-  background: color-mix(in srgb, var(--brand-gold) 8%, transparent);
-  color: var(--brand-gold);
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent-companion) 34%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-companion) 10%, var(--bg-surface));
+  color: var(--accent-companion);
   font-size: 12.5px;
-  font-weight: 580;
+  font-weight: 590;
+  letter-spacing: -0.01em;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
+  flex-shrink: 0;
   transition:
     background-color 110ms var(--ease-out),
     border-color 110ms var(--ease-out),
-    color 110ms var(--ease-out);
+    color 110ms var(--ease-out),
+    transform 90ms var(--ease-out);
 }
 
 .steerBtn:disabled {
@@ -1901,18 +1985,25 @@
   cursor: not-allowed;
 }
 
-.steerBtn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--brand-gold) 16%, transparent);
-  border-color: color-mix(in srgb, var(--brand-gold) 72%, var(--border-subtle));
-  color: var(--text-primary);
+.steerBtn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .steerBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent-companion) 17%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--accent-companion) 58%, var(--border-subtle));
+  }
 }
 
 .actionKbd {
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 500;
-  opacity: 0.72;
+  line-height: 1;
+  opacity: 0.6;
   letter-spacing: -0.02em;
+  margin-left: 1px;
 }
 
 /* Active Task Thread Layout */
@@ -3533,10 +3624,19 @@
   .stopBtn {
     width: 34px;
     height: 34px;
-    min-height: 34px;
     padding: 0;
     border-radius: var(--radius-pill);
     justify-content: center;
+  }
+
+  .sendBtn .sendGlyph {
+    width: 16px;
+    height: 16px;
+  }
+
+  .stopBtn .stopGlyph {
+    width: 11px;
+    height: 11px;
   }
 
   .sendBtnLabel,
@@ -3544,16 +3644,69 @@
     display: none;
   }
 
-  .steerBtn {
+  .composerFooter[data-live-actions="true"],
+  .composerContainer[data-docked="true"] .composerFooter[data-live-actions="true"] {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 4px 10px 10px;
+  }
+
+  .composerFooter[data-live-actions="true"] .composerControls {
+    width: 100%;
+    padding-bottom: 7px;
+  }
+
+  .composerFooter[data-live-actions="true"] .composerControls > :last-child {
+    margin-left: auto;
+  }
+
+  .composerFooter[data-live-actions="true"] .composerActions {
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-hairline);
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .composerFooter[data-live-actions="true"] .composerActionsDivider {
+    display: none;
+  }
+
+  .composerFooter[data-live-actions="true"] .stopIconBtn {
+    width: auto;
     height: 34px;
-    padding: 0 10px;
+    padding: 0 12px;
+    gap: 6px;
+    border-radius: var(--radius-pill);
+    margin-right: auto;
+  }
+
+  .composerFooter[data-live-actions="true"] .stopLiveLabel {
+    display: inline;
+  }
+
+  .composerFooter[data-live-actions="true"] .steerBtn {
+    height: 34px;
+    padding: 0 13px;
     border-radius: var(--radius-pill);
   }
 
-  .stopIconBtn {
-    width: 34px;
+  .composerFooter[data-live-actions="true"] .sendBtn {
+    width: auto;
     height: 34px;
+    padding: 0 14px;
+    gap: 5px;
     border-radius: var(--radius-pill);
+  }
+
+  .composerFooter[data-live-actions="true"] .sendBtn .sendGlyph {
+    width: 15px;
+    height: 15px;
+  }
+
+  .composerFooter[data-live-actions="true"] .sendBtnLabel {
+    display: inline;
   }
 
   .agentCapsule {
@@ -3575,12 +3728,24 @@
 
 /* Ultra-narrow screens (e.g. Fold cover displays ~344px) */
 @container composer (max-width: 380px) {
-  .composerFooter {
+  .composerFooter:not([data-live-actions="true"]) {
     gap: 4px;
   }
 
   .composerControls {
     gap: 4px;
+  }
+
+  .composerFooter[data-live-actions="true"] .stopIconBtn {
+    padding: 0 10px;
+  }
+
+  .composerFooter[data-live-actions="true"] .steerBtn {
+    padding: 0 11px;
+  }
+
+  .composerFooter[data-live-actions="true"] .sendBtn {
+    padding: 0 12px;
   }
 
   .agentCapsule {
@@ -3642,12 +3807,6 @@
     left: 12px;
     right: 12px;
     font-size: 15px;
-  }
-
-  .sendBtn,
-  .stopBtn {
-    min-height: 36px;
-    padding: 6px 13px;
   }
 
   .composerDock {
@@ -3781,6 +3940,14 @@
 @media (hover: none), (pointer: coarse) {
   .queuedRowActions {
     opacity: 1;
+  }
+
+  .queuedActionBtn {
+    height: 28px;
+  }
+
+  .queuedActionBtn[data-kind="icon"] {
+    width: 28px;
   }
 
   .dispatchTrigger {

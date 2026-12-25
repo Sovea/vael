@@ -2304,6 +2304,7 @@ export function ChatComposer({
       !submitting &&
       !busy,
   );
+  const showLiveDraftActions = Boolean(isLiveRemoteRun && supportsQueueAndSteer && hasDraftContent);
   const showQueuedTray = mode === "reply" && queuedMessages.length > 0;
   const pausedReasonText =
     queuePausedReason === "run_failed"
@@ -3014,7 +3015,10 @@ export function ChatComposer({
           </div>
         )}
 
-        <div className={styles.composerFooter}>
+        <div
+          className={styles.composerFooter}
+          data-live-actions={showLiveDraftActions ? "true" : "false"}
+        >
           <div className={styles.composerControls}>
             {/* Unified Capsule Trigger + Adaptive Model Picker */}
             <AdaptiveOverlay.Root open={pickerOpen} onOpenChange={setPickerOpen}>
@@ -3918,27 +3922,39 @@ export function ChatComposer({
           </div>
 
           <div className={styles.composerActions}>
-            {isLiveRemoteRun && supportsQueueAndSteer && hasDraftContent ? (
+            {showLiveDraftActions ? (
               <>
                 {onCancelRun && (
-                  <button
-                    type="button"
-                    className={styles.stopIconBtn}
-                    aria-label="Stop current run"
-                    title="Stop current run"
-                    disabled={stoppingRun}
-                    onClick={async () => {
-                      if (!activeRunId) return;
-                      setStoppingRun(true);
-                      try {
-                        await onCancelRun(activeRunId);
-                      } finally {
-                        setStoppingRun(false);
-                      }
-                    }}
-                  >
-                    <Square size={11} />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={styles.stopIconBtn}
+                      aria-label="Stop current run"
+                      title="Stop current run"
+                      disabled={stoppingRun}
+                      onClick={async () => {
+                        if (!activeRunId) return;
+                        setStoppingRun(true);
+                        try {
+                          await onCancelRun(activeRunId);
+                        } finally {
+                          setStoppingRun(false);
+                        }
+                      }}
+                    >
+                      <Square
+                        size={10}
+                        fill="currentColor"
+                        strokeWidth={1.5}
+                        className={styles.stopGlyph}
+                        aria-hidden="true"
+                      />
+                      <span className={styles.stopLiveLabel}>
+                        {stoppingRun ? "Stopping…" : "Stop"}
+                      </span>
+                    </button>
+                    <span className={styles.composerActionsDivider} aria-hidden="true" />
+                  </>
                 )}
                 <button
                   type="button"
@@ -3948,7 +3964,7 @@ export function ChatComposer({
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("steer", "pointer")}
                 >
-                  <CornerDownRight size={13} />
+                  <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
                   <span>Steer</span>
                   <span className={styles.actionKbd}>{steerShortcutLabel}</span>
                 </button>
@@ -3960,7 +3976,12 @@ export function ChatComposer({
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("queue", "pointer")}
                 >
-                  <ArrowUp size={15} />
+                  <ArrowUp
+                    size={15}
+                    strokeWidth={2.25}
+                    className={styles.sendGlyph}
+                    aria-hidden="true"
+                  />
                   <span className={styles.sendBtnLabel}>Queue</span>
                   <span className={styles.actionKbd}>↵</span>
                 </button>
@@ -3982,7 +4003,13 @@ export function ChatComposer({
                   }
                 }}
               >
-                <Square size={12} />
+                <Square
+                  size={10}
+                  fill="currentColor"
+                  strokeWidth={1.5}
+                  className={styles.stopGlyph}
+                  aria-hidden="true"
+                />
                 <span className={styles.sendBtnLabel}>
                   {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
                 </span>
@@ -3996,7 +4023,12 @@ export function ChatComposer({
                 disabled={!canSend}
                 onClick={() => void submitMessage("default", "pointer")}
               >
-                <ArrowUp size={15} />
+                <ArrowUp
+                  size={15}
+                  strokeWidth={2.25}
+                  className={styles.sendGlyph}
+                  aria-hidden="true"
+                />
                 <span className={styles.sendBtnLabel}>
                   {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
                 </span>

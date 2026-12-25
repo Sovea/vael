@@ -290,9 +290,9 @@
 
 /* Composer Attach Icon Trigger */
 .attachTriggerBtn {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
