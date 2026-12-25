@@ -1,6 +1,6 @@
 /* Vael Service Worker — App Shell Cache + Web Push + Deep-Link Routing */
 
-const CACHE_NAME = "vael-shell-v7";
+const CACHE_NAME = "vael-shell-v8";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",

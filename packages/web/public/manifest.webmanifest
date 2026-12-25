@@ -1,4 +1,5 @@
 {
+  "id": "/",
   "name": "Vael",
   "short_name": "Vael",
   "description": "Multi-repo, multi-device coding agent orchestrator.",
