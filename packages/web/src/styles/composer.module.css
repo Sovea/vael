@@ -2023,14 +2023,6 @@
   overflow-y: auto;
   overflow-anchor: none;
   padding: 0 28px 28px;
-  opacity: 1;
-  transition: opacity 120ms var(--ease-out);
-}
-
-.timelineScroll[data-anchoring="true"] {
-  opacity: 0;
-  transition: none;
-  pointer-events: none;
 }
 
 .timelineLoadingPlaceholder {
@@ -2064,10 +2056,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .timelineScroll {
-    transition: none;
-  }
-
   .timelineLoadingDot {
     animation: none;
   }

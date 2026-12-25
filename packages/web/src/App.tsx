@@ -1906,6 +1906,7 @@ export function App() {
                     }}
                   >
                     <TaskDetailView
+                      key={selectedTask.id}
                       task={selectedTask}
                       sidebarCollapsed={effectiveSidebarCollapsed}
                       hasSidebarAlert={allNeedsDecisionTasks.length > 0}

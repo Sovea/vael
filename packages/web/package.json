@@ -24,7 +24,6 @@
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "virtua": "^0.56.0",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
