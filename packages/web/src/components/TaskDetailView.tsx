@@ -42,10 +42,8 @@ import {
   ChevronUp,
   Copy,
   CornerDownRight,
-  FileDiff,
   FolderGit2,
   FolderOpen,
-  FolderTree,
   GitBranch,
   History,
   Layers,
@@ -2224,6 +2222,14 @@ export function TaskDetailView({
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const globalSkills = useVaelStore((s) => s.globalSkills);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
+  const activeInspectorTabId = useVaelStore((s) => s.activeInspectorTabId);
+  const activeInspectorTool = useMemo(
+    () =>
+      inspectorOpen
+        ? (inspectorTabs.find((t) => t.id === activeInspectorTabId)?.tool ?? null)
+        : null,
+    [inspectorOpen, inspectorTabs, activeInspectorTabId],
+  );
   const runningTerminalCount = useVaelStore(
     (s) => (s.terminalsByTask[task.id] ?? []).filter((t) => t.status === "running").length,
   );
@@ -2287,6 +2293,11 @@ export function TaskDetailView({
     slug: string;
   } | null>(null);
   const [quickMountFetchRemote, setQuickMountFetchRemote] = useState(settings.fetchRemoteOnMount);
+  const [mobileWorkspaceOpen, setMobileWorkspaceOpen] = useState(false);
+  const [mobileWorkspaceMode, setMobileWorkspaceMode] = useState<
+    "overview" | "mount" | { mountSlug: string }
+  >("overview");
+  const [mobileWorkspaceRetargeting, setMobileWorkspaceRetargeting] = useState(false);
   const [preferredCwdScope, setPreferredCwdScope] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [reopening, setReopening] = useState(false);
@@ -4443,7 +4454,7 @@ export function TaskDetailView({
     >
       <AdaptiveOverlay.Trigger
         className={
-          isNarrow ? `${styles.mobileQuickPill} ${styles.mobileHostPill}` : styles.headerHostBtn
+          isNarrow ? `${styles.instrumentToolBtn} ${styles.mobileHostPill}` : styles.headerHostBtn
         }
         data-state={getMachineBeaconState(primaryNode)}
         title={
@@ -4534,12 +4545,315 @@ export function TaskDetailView({
     </AdaptiveOverlay.Root>
   ) : null;
 
+  const hasWorkspaceStrip = activeMounts.length > 0 || (!isClosed && repos.length > 0);
+  const primaryMount = activeMounts[0] ?? null;
+  const primaryMountRepo = primaryMount
+    ? repos.find((r) => r.id === primaryMount.repoId || r.slug === primaryMount.mountSlug)
+    : undefined;
+  const primaryMountIsDirect = primaryMount?.mountMode === "direct";
+  const primaryMountShortBase = primaryMount
+    ? formatShortBaseRef(primaryMount.baseRef, primaryMountRepo?.defaultBranch)
+    : "";
+  const primaryMountIsCustomBase = Boolean(
+    primaryMount &&
+      !primaryMountIsDirect &&
+      isNonDefaultBaseRef(primaryMount.baseRef, primaryMountRepo?.defaultBranch),
+  );
+  const mobileFocusedMount =
+    typeof mobileWorkspaceMode === "object"
+      ? (activeMounts.find((m) => m.mountSlug === mobileWorkspaceMode.mountSlug) ?? null)
+      : activeMounts.length === 1 && mobileWorkspaceMode === "overview"
+        ? (activeMounts[0] ?? null)
+        : null;
+  const mobileFocusedRepo = mobileFocusedMount
+    ? repos.find(
+        (r) => r.id === mobileFocusedMount.repoId || r.slug === mobileFocusedMount.mountSlug,
+      )
+    : undefined;
+  const mobileShowingQuickMount =
+    !isClosed && (mobileWorkspaceMode === "mount" || activeMounts.length === 0);
+
+  function renderQuickMountContent(closePopover: () => void, onBack?: () => void) {
+    if (quickMountBranchRepo) {
+      return (
+        <BranchPickerPanel
+          repoRef={quickMountBranchRepo.id}
+          repoLabel={quickMountBranchRepo.slug}
+          nodeId={primaryNodeId ?? undefined}
+          excludeTaskId={task.id}
+          fetchRemote={quickMountFetchRemote}
+          onFetchRemoteChange={setQuickMountFetchRemote}
+          busy={Boolean(mountingSlug)}
+          backLabel="Repositories"
+          onBack={() => setQuickMountBranchRepo(null)}
+          onSelect={(ref, opts) => {
+            const slug = quickMountBranchRepo.slug;
+            closePopover();
+            setQuickMountBranchRepo(null);
+            void handleQuickMountRepo(slug, {
+              mountMode: "worktree",
+              baseRef: ref,
+              fetchRemote: opts.fetchRemote,
+            });
+          }}
+          onClose={closePopover}
+        />
+      );
+    }
+
+    return (
+      <>
+        {onBack && (
+          <div className={ws.mobileWorkspaceHead} style={{ marginBottom: 0 }}>
+            <button type="button" className={ws.mobileWorkspaceBackBtn} onClick={onBack}>
+              <ChevronLeft size={13} />
+              <span>Workspace</span>
+            </button>
+          </div>
+        )}
+        <div className={ws.repoPickerSearch}>
+          <Search size={12} color="var(--text-muted)" />
+          <input
+            type="text"
+            className={ws.repoPickerSearchInput}
+            placeholder="Search repos to mount..."
+            value={quickMountSearch}
+            onChange={(e) => setQuickMountSearch(e.target.value)}
+          />
+          {quickMountSearch && (
+            <button
+              type="button"
+              className={styles.pickerSearchClear}
+              aria-label="Clear search"
+              onClick={() => setQuickMountSearch("")}
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+        <div className={ws.repoPickerScroll}>
+          {filteredQuickMountRepos.length === 0 ? (
+            <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+          ) : nodes.length >= 2 && primaryNode ? (
+            <>
+              {groupedQuickMountRepos.local.length > 0 && (
+                <>
+                  <div className={ws.repoPickerSection}>
+                    <span>On {primaryNode.name}</span>
+                    <span className="mono">{groupedQuickMountRepos.local.length}</span>
+                  </div>
+                  {groupedQuickMountRepos.local.map((r) => {
+                    const isMounted = activeMountSlugs.includes(r.slug);
+                    return (
+                      <div key={r.id} className={ws.repoPickerRowWrap}>
+                        <button
+                          type="button"
+                          className={ws.repoPickerItem}
+                          style={{ flex: 1, minWidth: 0 }}
+                          data-selected={isMounted ? "true" : "false"}
+                          disabled={isMounted || Boolean(mountingSlug)}
+                          onClick={() => {
+                            closePopover();
+                            void handleQuickMountRepo(r.slug);
+                          }}
+                        >
+                          <span className={ws.repoPickerItemLeading}>
+                            <span
+                              className={ws.repoAvailDot}
+                              data-kind="local"
+                              aria-hidden="true"
+                            />
+                            <span className={ws.repoPickerItemText}>
+                              <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                              {r.summary && (
+                                <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                              )}
+                            </span>
+                          </span>
+                          {isMounted ? (
+                            <Check size={12} color="var(--status-review)" />
+                          ) : (
+                            <Plus size={12} color="var(--text-muted)" />
+                          )}
+                        </button>
+                        {!isMounted && (
+                          <button
+                            type="button"
+                            className={ws.repoPickerBranchBtn}
+                            disabled={Boolean(mountingSlug)}
+                            title={`Choose base branch for ${r.slug}`}
+                            aria-label={`Choose base branch for ${r.slug}`}
+                            onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
+                          >
+                            <GitBranch size={12} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              {groupedQuickMountRepos.remoteClone.length > 0 && (
+                <>
+                  <div className={ws.repoPickerSection}>
+                    <span>Remote clone on {primaryNode.name}</span>
+                    <span className="mono">{groupedQuickMountRepos.remoteClone.length}</span>
+                  </div>
+                  {groupedQuickMountRepos.remoteClone.map((r) => {
+                    const isMounted = activeMountSlugs.includes(r.slug);
+                    return (
+                      <div key={r.id} className={ws.repoPickerRowWrap}>
+                        <button
+                          type="button"
+                          className={ws.repoPickerItem}
+                          style={{ flex: 1, minWidth: 0 }}
+                          data-selected={isMounted ? "true" : "false"}
+                          disabled={isMounted || Boolean(mountingSlug)}
+                          onClick={() => {
+                            closePopover();
+                            void handleQuickMountRepo(r.slug);
+                          }}
+                        >
+                          <span className={ws.repoPickerItemLeading}>
+                            <span
+                              className={ws.repoAvailDot}
+                              data-kind="remote"
+                              aria-hidden="true"
+                            />
+                            <span className={ws.repoPickerItemText}>
+                              <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                              {r.summary && (
+                                <span className={ws.repoPickerItemSub}>{r.summary}</span>
+                              )}
+                            </span>
+                          </span>
+                          <span className={ws.repoPickerRight}>
+                            {!isMounted && <span className={ws.repoAvailHint}>Clone remote</span>}
+                            {isMounted ? (
+                              <Check size={12} color="var(--status-review)" />
+                            ) : (
+                              <Plus size={12} color="var(--text-muted)" />
+                            )}
+                          </span>
+                        </button>
+                        {!isMounted && (
+                          <button
+                            type="button"
+                            className={ws.repoPickerBranchBtn}
+                            disabled={Boolean(mountingSlug)}
+                            title={`Choose base branch for ${r.slug}`}
+                            aria-label={`Choose base branch for ${r.slug}`}
+                            onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
+                          >
+                            <GitBranch size={12} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
+                <>
+                  <div className={ws.repoPickerSection}>
+                    <span>Only on other machines</span>
+                    <span className="mono">{groupedQuickMountRepos.otherLocalOnly.length}</span>
+                  </div>
+                  <div className={ws.repoPickerNote}>
+                    No remote URL — start a task on that machine to use them.
+                  </div>
+                  {groupedQuickMountRepos.otherLocalOnly.map(({ repo: r, ownerNodeName }) => {
+                    const isMounted = activeMountSlugs.includes(r.slug);
+                    return (
+                      <div key={r.id} className={ws.repoPickerItemMuted}>
+                        <span className={ws.repoPickerItemLeading}>
+                          <span className={ws.repoAvailDot} data-kind="other" aria-hidden="true" />
+                          <span className={ws.repoPickerItemText}>
+                            <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                            {r.summary && <span className={ws.repoPickerItemSub}>{r.summary}</span>}
+                          </span>
+                        </span>
+                        <span className={ws.repoPickerRight}>
+                          <span className={ws.repoAvailHint}>{ownerNodeName}</span>
+                          {isMounted && <Check size={12} color="var(--status-review)" />}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </>
+          ) : (
+            filteredQuickMountRepos.map((r) => {
+              const isMounted = activeMountSlugs.includes(r.slug);
+              return (
+                <div key={r.id} className={ws.repoPickerRowWrap}>
+                  <button
+                    type="button"
+                    className={ws.repoPickerItem}
+                    style={{ flex: 1, minWidth: 0 }}
+                    data-selected={isMounted ? "true" : "false"}
+                    disabled={isMounted || Boolean(mountingSlug)}
+                    onClick={() => {
+                      closePopover();
+                      void handleQuickMountRepo(r.slug);
+                    }}
+                  >
+                    <span className={ws.repoPickerItemText}>
+                      <span className={`${ws.repoPickerItemName} mono`}>{r.slug}</span>
+                      {r.summary && <span className={ws.repoPickerItemSub}>{r.summary}</span>}
+                    </span>
+                    {isMounted ? (
+                      <Check size={12} color="var(--status-review)" />
+                    ) : (
+                      <Plus size={12} color="var(--text-muted)" />
+                    )}
+                  </button>
+                  {!isMounted && (
+                    <button
+                      type="button"
+                      className={ws.repoPickerBranchBtn}
+                      disabled={Boolean(mountingSlug)}
+                      title={`Choose base branch for ${r.slug}`}
+                      aria-label={`Choose base branch for ${r.slug}`}
+                      onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
+                    >
+                      <GitBranch size={12} />
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className={ws.repoPickerFooter}>
+          <button
+            type="button"
+            className={ws.repoPickerItem}
+            style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
+            onClick={() => {
+              closePopover();
+              setMountFetchRemote(settings.fetchRemoteOnMount);
+              setMountDialogError(null);
+              setMountOpen(true);
+            }}
+          >
+            Mount by Git URL or custom ref...
+          </button>
+        </div>
+      </>
+    );
+  }
+
   return (
     <div className={styles.threadShell}>
-      {/* Calm, Restrained Header */}
+      {/* Two-Tier Precision Instrument Header */}
       <header className={styles.threadHeader}>
-        <div className={styles.threadHeaderRow}>
-          <div className={styles.threadHeaderLeft}>
+        <div className={styles.threadHeaderTop}>
+          <div className={styles.headerIdentity}>
             {sidebarCollapsed && (
               <button
                 type="button"
@@ -4558,7 +4872,7 @@ export function TaskDetailView({
                 <input
                   ref={titleInputRef}
                   className={ui.input}
-                  style={{ maxWidth: 460, padding: "3px 8px", fontSize: 15, fontWeight: 600 }}
+                  style={{ maxWidth: 460, padding: "3px 8px", fontSize: 14.5, fontWeight: 600 }}
                   value={titleDraft}
                   onChange={(e) => setTitleDraft(e.target.value)}
                   onBlur={() => void commitTitle()}
@@ -4618,114 +4932,13 @@ export function TaskDetailView({
             {!isNarrow && hostStatusControl}
           </div>
 
-          <div className={styles.threadHeaderActions}>
-            {!isClosed ? (
-              <>
-                <div className={styles.headerLifecycleGroup}>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${styles.headerApproveBtn}`}
-                    title={archiveButtonTooltip}
-                    aria-label="Archive task"
-                    disabled={closing}
-                    onClick={() => void handleClose("completed")}
-                  >
-                    <Archive size={14} color="var(--status-review)" />
-                    <span className={styles.headerBtnLabel}>
-                      {closing ? "Archiving..." : "Archive"}
-                    </span>
-                  </button>
-
-                  {hasActiveWorktreeMount && (
-                    <Popover.Root open={killConfirmOpen} onOpenChange={setKillConfirmOpen}>
-                      <Popover.Trigger
-                        className={`${ui.btn} ${styles.headerKillBtn}`}
-                        title="Discard temporary worktrees and task branches"
-                        aria-label="Discard worktrees"
-                        disabled={closing}
-                      >
-                        <ArchiveX size={14} />
-                        <span className={styles.headerBtnLabel}>Discard</span>
-                      </Popover.Trigger>
-                      <Popover.Portal>
-                        <Popover.Positioner sideOffset={6} align="end">
-                          <Popover.Popup
-                            className={styles.killConfirmPopup}
-                            initialFocus={skipTouchInitialFocus}
-                          >
-                            <div className={styles.killConfirmTitle}>
-                              Discard worktrees &amp; archive?
-                            </div>
-                            <div className={styles.killConfirmDesc}>
-                              {hasActiveDirectMount
-                                ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
-                                : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."}
-                            </div>
-                            <div className={styles.killConfirmActions}>
-                              <button
-                                type="button"
-                                className={`${ui.btn} ${ui.btnGhost}`}
-                                onClick={() => setKillConfirmOpen(false)}
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                className={`${ui.btn} ${ui.btnDanger}`}
-                                disabled={closing}
-                                onClick={() => void handleClose("killed")}
-                              >
-                                <ArchiveX size={13} />
-                                <span>{closing ? "Discarding..." : "Discard & archive"}</span>
-                              </button>
-                            </div>
-                          </Popover.Popup>
-                        </Popover.Positioner>
-                      </Popover.Portal>
-                    </Popover.Root>
-                  )}
-                </div>
-
-                {!isCompact && <span className={styles.headerDivider} aria-hidden="true" />}
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${styles.headerApproveBtn}`}
-                  title="Reopen task and restore workspace"
-                  aria-label="Reopen task"
-                  disabled={reopening}
-                  onClick={() => void handleReopen()}
-                >
-                  <RotateCcw size={13} color="var(--status-review)" />
-                  <span className={styles.headerBtnLabel}>
-                    {reopening ? "Reopening..." : "Reopen"}
-                  </span>
-                </button>
-                {!isCompact && <span className={styles.headerDivider} aria-hidden="true" />}
-              </>
-            )}
-
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnGhost} ${styles.headerIconBtn}`}
-              title={copiedTaskLink ? "Task link copied" : "Copy task link"}
-              aria-label="Copy task link"
-              onClick={handleCopyTaskLink}
-            >
-              {copiedTaskLink ? (
-                <Check size={14} color="var(--accent-interactive)" />
-              ) : (
-                <Link2 size={14} />
-              )}
-            </button>
-
+          <div className={styles.headerActions}>
             {!isCompact && (
               <>
                 <button
                   type="button"
-                  className={`${ui.btn} ${terminalOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
+                  className={`${styles.headerToolBtn} ${styles.headerDesktopViewBtn}`}
+                  data-active={terminalOpen ? "true" : "false"}
                   disabled={!terminalSupported}
                   title={
                     terminalSupported
@@ -4734,31 +4947,64 @@ export function TaskDetailView({
                   }
                   onClick={onToggleTerminal}
                 >
-                  <Terminal size={14} />
+                  <Terminal size={13.5} />
                   <span className={styles.headerBtnLabel}>Terminal</span>
                   {runningTerminalCount > 0 && (
-                    <span className={ui.countPill}>{runningTerminalCount}</span>
+                    <span className={styles.headerBtnCount}>{runningTerminalCount}</span>
                   )}
                 </button>
 
                 <button
                   type="button"
-                  className={`${ui.btn} ${inspectorOpen ? "" : ui.btnGhost} ${styles.headerDesktopViewBtn}`}
+                  className={`${styles.headerToolBtn} ${styles.headerDesktopViewBtn}`}
+                  data-active={inspectorOpen ? "true" : "false"}
                   title={inspectorOpen ? "Hide side panel" : "Show side panel"}
                   onClick={onToggleInspector}
                 >
-                  <PanelRight size={14} />
+                  <PanelRight size={13.5} />
                   <span className={styles.headerBtnLabel}>Panel</span>
                   {inspectorTabs.length > 0 && (
-                    <span className={ui.countPill}>{inspectorTabs.length}</span>
+                    <span className={styles.headerBtnCount}>{inspectorTabs.length}</span>
                   )}
                 </button>
+
+                <span className={styles.headerDivider} aria-hidden="true" />
               </>
+            )}
+
+            {!isClosed ? (
+              <button
+                type="button"
+                className={`${styles.headerToolBtn} ${styles.headerArchiveBtn}`}
+                title={archiveButtonTooltip}
+                aria-label="Archive task"
+                disabled={closing}
+                onClick={() => void handleClose("completed")}
+              >
+                <Archive size={14} className={styles.headerArchiveIcon} />
+                <span className={styles.headerBtnLabel}>
+                  {closing ? "Archiving..." : "Archive"}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`${styles.headerToolBtn} ${styles.headerArchiveBtn}`}
+                title="Reopen task and restore workspace"
+                aria-label="Reopen task"
+                disabled={reopening}
+                onClick={() => void handleReopen()}
+              >
+                <RotateCcw size={13.5} className={styles.headerArchiveIcon} />
+                <span className={styles.headerBtnLabel}>
+                  {reopening ? "Reopening..." : "Reopen"}
+                </span>
+              </button>
             )}
 
             <AdaptiveOverlay.Root open={menuOpen} onOpenChange={setMenuOpen}>
               <AdaptiveOverlay.Trigger
-                className={`${ui.btn} ${ui.btnGhost} ${styles.headerIconBtn}`}
+                className={styles.headerIconBtn}
                 aria-label="More task actions"
               >
                 <MoreHorizontal size={15} />
@@ -4769,9 +5015,26 @@ export function TaskDetailView({
                 align="end"
                 sideOffset={6}
                 className={prim.menuPopup}
-                style={{ minWidth: 184 }}
+                style={{ minWidth: 204 }}
                 initialFocus={skipTouchInitialFocus}
               >
+                <button
+                  type="button"
+                  className={prim.menuItem}
+                  onClick={() => {
+                    handleCopyTaskLink();
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span className={ui.row} style={{ gap: 8 }}>
+                    {copiedTaskLink ? (
+                      <Check size={13} color="var(--accent-interactive)" />
+                    ) : (
+                      <Link2 size={13} />
+                    )}
+                    {copiedTaskLink ? "Task link copied" : "Copy task link"}
+                  </span>
+                </button>
                 <button
                   type="button"
                   className={prim.menuItem}
@@ -4832,6 +5095,22 @@ export function TaskDetailView({
                     margin: "4px 6px",
                   }}
                 />
+                {!isClosed && hasActiveWorktreeMount && (
+                  <button
+                    type="button"
+                    className={prim.menuItem}
+                    style={{ color: "var(--status-failed)" }}
+                    disabled={closing}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setKillConfirmOpen(true);
+                    }}
+                  >
+                    <span className={ui.row} style={{ gap: 8 }}>
+                      <ArchiveX size={13} /> Discard worktrees &amp; archive
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className={prim.menuItem}
@@ -4851,445 +5130,448 @@ export function TaskDetailView({
           </div>
         </div>
 
-        {/* Mobile one-thumb quick stage switcher (Host / Diff / Files / Terminal / Turns) */}
-        <nav className={styles.mobileQuickBar} aria-label="Task quick views">
-          {isNarrow && hostStatusControl}
-          <button
-            type="button"
-            className={styles.mobileQuickPill}
-            onClick={() => onOpenInspectorTool("diff")}
-          >
-            <FileDiff size={12} />
-            <span>Diff</span>
-            {diffKnownPaths.length > 0 && (
-              <span className={ui.countPill}>{diffKnownPaths.length}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={styles.mobileQuickPill}
-            onClick={() => onOpenInspectorTool("files")}
-          >
-            <FolderTree size={12} />
-            <span>Files</span>
-          </button>
-          <button
-            type="button"
-            className={styles.mobileQuickPill}
-            data-active={terminalOpen ? "true" : "false"}
-            disabled={!terminalSupported}
-            title={
-              terminalSupported
-                ? "Toggle terminal"
-                : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
-            }
-            onClick={onToggleTerminal}
-          >
-            <Terminal size={12} />
-            <span>Terminal</span>
-            {runningTerminalCount > 0 && (
-              <span className={ui.countPill}>{runningTerminalCount}</span>
-            )}
-          </button>
-          {(scrubberItems.length > 1 || hasMoreRuns) && (
-            <button
-              type="button"
-              className={styles.mobileQuickPill}
-              onClick={() => setTurnsHistoryOpen(true)}
-            >
-              <History size={12} />
-              <span>Turns</span>
-              <span className={ui.countPill}>{task.totalRuns ?? scrubberItems.length}</span>
-            </button>
-          )}
-        </nav>
-
-        {/* Live Multi-Repo Workspace Strip */}
-        {(activeMounts.length > 0 || (!isClosed && repos.length > 0)) && (
-          <div className={ws.workspaceStrip}>
-            {activeMounts.map((m) => {
-              const runningWorker = task.runs.find(
-                (r) =>
-                  (r.status === "running" || r.status === "starting") &&
-                  r.cwdScope === `repos/${m.mountSlug}`,
-              );
-              const repoRecord = repos.find((r) => r.id === m.repoId || r.slug === m.mountSlug);
-              return (
-                <MountedRepoChip
-                  key={m.id}
-                  taskId={task.id}
-                  mount={m}
-                  defaultBranch={repoRecord?.defaultBranch}
-                  defaultFetchRemote={settings.fetchRemoteOnMount}
-                  runningWorkerAlias={runningWorker?.alias ?? null}
-                  isClosed={isClosed}
-                  unmounting={unmountingSlug === m.mountSlug}
-                  onFocusScope={() => setPreferredCwdScope(`repos/${m.mountSlug}`)}
-                  onInspectDiff={() => onOpenInspectorTool("diff")}
-                  onUnmount={() => void handleUnmountRepo(m.mountSlug)}
-                  onRetargeted={() => void refreshTasks()}
-                />
-              );
-            })}
-
-            {/* Dashed Ghost Neighbor Suggestions from Compounding Memory */}
-            {!isClosed &&
-              relatedSuggestions.map((sug) => {
-                const isMounting = mountingSlug === sug.repo.slug;
-                return (
-                  <button
-                    key={sug.repo.id}
-                    type="button"
-                    className={ws.ghostRepoChip}
-                    disabled={Boolean(mountingSlug)}
-                    title={`Mount related repository ${sug.repo.slug} (${sug.badgeText})`}
-                    onClick={() => void handleQuickMountRepo(sug.repo.slug)}
-                  >
-                    <Plus size={11} />
-                    <span className="mono">
-                      {isMounting ? `Mounting ${sug.repo.slug}...` : sug.repo.slug}
-                    </span>
-                    {!isMounting && <span className={ws.ghostRepoMeta}>{sug.badgeText}</span>}
-                  </button>
-                );
-              })}
-
-            {/* Quick + Mount Adaptive Overlay */}
-            {!isClosed && (
+        {/* Hairline Instrument Bar: Unified Workspace Context + Workbench Views */}
+        <div
+          className={styles.threadInstrumentBar}
+          data-mobile-only={hasWorkspaceStrip ? "false" : "true"}
+        >
+          {/* Mobile Unified Workspace Context Anchor */}
+          {hasWorkspaceStrip && (
+            <>
               <AdaptiveOverlay.Root
-                open={quickMountOpen}
+                open={mobileWorkspaceOpen}
                 onOpenChange={(open) => {
-                  setQuickMountOpen(open);
+                  setMobileWorkspaceOpen(open);
                   if (open) {
                     setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+                    setMobileWorkspaceMode(activeMounts.length === 0 ? "mount" : "overview");
+                    setMobileWorkspaceRetargeting(false);
                   } else {
                     setQuickMountSearch("");
                     setQuickMountBranchRepo(null);
+                    setMobileWorkspaceMode("overview");
+                    setMobileWorkspaceRetargeting(false);
                   }
                 }}
               >
-                <AdaptiveOverlay.Trigger className={ws.stripActionBtn}>
-                  <Plus size={12} />
-                  <span>{activeMounts.length === 0 ? "Mount repo" : "Mount"}</span>
+                <AdaptiveOverlay.Trigger
+                  className={ws.mobileWorkspaceAnchor}
+                  data-empty={activeMounts.length === 0 ? "true" : "false"}
+                  title={
+                    primaryMount
+                      ? activeMounts.length > 1
+                        ? `${activeMounts.length} mounted repositories`
+                        : primaryMountIsDirect
+                          ? `Local directory (${primaryMount.worktreePath}) — branch ${primaryMount.branchName}`
+                          : `Worktree branch ${primaryMount.branchName} — based on ${primaryMount.baseRef}`
+                      : "Mount repository"
+                  }
+                >
+                  {primaryMount ? (
+                    <>
+                      <span className={ws.mountLiveDot} aria-hidden="true" />
+                      <span className={`${ws.mountSlugGroup} mono`}>
+                        <span>{primaryMount.mountSlug}</span>
+                        {primaryMountIsDirect ? (
+                          <span className={ws.mountBaseTag} data-custom-base="false">
+                            <span className={ws.mountSlash}>/</span>
+                            {primaryMount.branchName && primaryMount.branchName !== "HEAD"
+                              ? primaryMount.branchName
+                              : "local"}
+                          </span>
+                        ) : (
+                          primaryMountShortBase && (
+                            <span
+                              className={ws.mountBaseTag}
+                              data-custom-base={primaryMountIsCustomBase ? "true" : "false"}
+                            >
+                              <span className={ws.mountSlash}>/</span>
+                              {primaryMountShortBase}
+                            </span>
+                          )
+                        )}
+                      </span>
+                      {activeMounts.length > 1 && (
+                        <span className={ws.mobileWorkspaceMore}>+{activeMounts.length - 1}</span>
+                      )}
+                      <ChevronDown size={11} className={ws.mobileWorkspaceChevron} />
+                    </>
+                  ) : (
+                    <>
+                      <Plus size={12} />
+                      <span>Mount</span>
+                    </>
+                  )}
                 </AdaptiveOverlay.Trigger>
                 <AdaptiveOverlay.Content
                   title={
-                    quickMountBranchRepo
-                      ? `Base branch · ${quickMountBranchRepo.slug}`
-                      : "Mount repository"
+                    mobileShowingQuickMount
+                      ? quickMountBranchRepo
+                        ? `Base branch · ${quickMountBranchRepo.slug}`
+                        : "Mount repository"
+                      : mobileFocusedMount
+                        ? mobileWorkspaceRetargeting
+                          ? `Switch branch · ${mobileFocusedMount.mountSlug}`
+                          : mobileFocusedMount.mountSlug
+                        : "Workspace"
                   }
                   side="bottom"
                   align="start"
                   sideOffset={6}
-                  className={ws.repoPickerPopup}
+                  className={
+                    mobileShowingQuickMount || mobileWorkspaceRetargeting
+                      ? ws.repoPickerPopup
+                      : prim.menuPopup
+                  }
                   initialFocus={skipTouchInitialFocus}
-                  style={quickMountBranchRepo ? { width: "auto", maxHeight: "none" } : undefined}
+                  style={
+                    mobileShowingQuickMount && quickMountBranchRepo
+                      ? { width: "auto", maxHeight: "none" }
+                      : mobileWorkspaceRetargeting
+                        ? { width: "auto", maxHeight: "none" }
+                        : mobileShowingQuickMount
+                          ? undefined
+                          : { minWidth: 268, maxWidth: 340 }
+                  }
                 >
-                  {quickMountBranchRepo ? (
-                    <BranchPickerPanel
-                      repoRef={quickMountBranchRepo.id}
-                      repoLabel={quickMountBranchRepo.slug}
-                      nodeId={primaryNodeId ?? undefined}
-                      excludeTaskId={task.id}
-                      fetchRemote={quickMountFetchRemote}
-                      onFetchRemoteChange={setQuickMountFetchRemote}
-                      busy={Boolean(mountingSlug)}
-                      backLabel="Repositories"
-                      onBack={() => setQuickMountBranchRepo(null)}
-                      onSelect={(ref, opts) => {
-                        const slug = quickMountBranchRepo.slug;
-                        setQuickMountOpen(false);
-                        setQuickMountBranchRepo(null);
-                        void handleQuickMountRepo(slug, {
-                          mountMode: "worktree",
-                          baseRef: ref,
-                          fetchRemote: opts.fetchRemote,
-                        });
-                      }}
-                      onClose={() => setQuickMountOpen(false)}
-                    />
-                  ) : (
+                  {mobileShowingQuickMount ? (
+                    renderQuickMountContent(
+                      () => setMobileWorkspaceOpen(false),
+                      activeMounts.length > 0
+                        ? () => setMobileWorkspaceMode("overview")
+                        : undefined,
+                    )
+                  ) : mobileFocusedMount ? (
                     <>
-                      <div className={ws.repoPickerSearch}>
-                        <Search size={12} color="var(--text-muted)" />
-                        <input
-                          type="text"
-                          className={ws.repoPickerSearchInput}
-                          placeholder="Search repos to mount..."
-                          value={quickMountSearch}
-                          onChange={(e) => setQuickMountSearch(e.target.value)}
-                        />
-                        {quickMountSearch && (
+                      <MountedRepoActions
+                        key={mobileFocusedMount.id}
+                        taskId={task.id}
+                        mount={mobileFocusedMount}
+                        defaultBranch={mobileFocusedRepo?.defaultBranch}
+                        defaultFetchRemote={settings.fetchRemoteOnMount}
+                        isClosed={isClosed}
+                        unmounting={unmountingSlug === mobileFocusedMount.mountSlug}
+                        backLabel={activeMounts.length > 1 ? "Workspace" : undefined}
+                        onBack={
+                          activeMounts.length > 1
+                            ? () => {
+                                setMobileWorkspaceRetargeting(false);
+                                setMobileWorkspaceMode("overview");
+                              }
+                            : undefined
+                        }
+                        onViewChange={(v) => setMobileWorkspaceRetargeting(v === "retarget")}
+                        onFocusScope={() =>
+                          setPreferredCwdScope(`repos/${mobileFocusedMount.mountSlug}`)
+                        }
+                        onInspectDiff={() => onOpenInspectorTool("diff")}
+                        onUnmount={() => void handleUnmountRepo(mobileFocusedMount.mountSlug)}
+                        onRetargeted={() => void refreshTasks()}
+                        onClose={() => setMobileWorkspaceOpen(false)}
+                      />
+                      {!mobileWorkspaceRetargeting && activeMounts.length === 1 && !isClosed && (
+                        <>
+                          {relatedSuggestions.length > 0 && (
+                            <>
+                              <div className={ws.mobileWorkspaceDivider} />
+                              <div className={ws.mobileWorkspaceSection}>Related repos</div>
+                              {relatedSuggestions.map((sug) => {
+                                const isMounting = mountingSlug === sug.repo.slug;
+                                return (
+                                  <button
+                                    key={sug.repo.id}
+                                    type="button"
+                                    className={prim.menuItem}
+                                    disabled={Boolean(mountingSlug)}
+                                    onClick={() => {
+                                      setMobileWorkspaceOpen(false);
+                                      void handleQuickMountRepo(sug.repo.slug);
+                                    }}
+                                  >
+                                    <span className={ui.row} style={{ gap: 7 }}>
+                                      <Plus size={12} color="var(--text-muted)" />
+                                      <span className="mono">
+                                        {isMounting
+                                          ? `Mounting ${sug.repo.slug}...`
+                                          : sug.repo.slug}
+                                      </span>
+                                    </span>
+                                    {!isMounting && (
+                                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                        {sug.badgeText}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </>
+                          )}
+                          <div className={ws.mobileWorkspaceDivider} />
                           <button
                             type="button"
-                            className={styles.pickerSearchClear}
-                            aria-label="Clear search"
-                            onClick={() => setQuickMountSearch("")}
+                            className={prim.menuItem}
+                            onClick={() => setMobileWorkspaceMode("mount")}
                           >
-                            <X size={11} />
+                            <span className={ui.row} style={{ gap: 8 }}>
+                              <Plus size={12} /> Mount repository…
+                            </span>
                           </button>
-                        )}
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className={ws.mobileWorkspaceSection}>
+                        Mounted repositories ({activeMounts.length})
                       </div>
-                      <div className={ws.repoPickerScroll}>
-                        {filteredQuickMountRepos.length === 0 ? (
-                          <div className={ws.repoPickerEmpty}>No matching repositories.</div>
-                        ) : nodes.length >= 2 && primaryNode ? (
-                          <>
-                            {groupedQuickMountRepos.local.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>On {primaryNode.name}</span>
-                                  <span className="mono">
-                                    {groupedQuickMountRepos.local.length}
+                      {activeMounts.map((m) => {
+                        const repoRec = repos.find(
+                          (r) => r.id === m.repoId || r.slug === m.mountSlug,
+                        );
+                        const mDirect = m.mountMode === "direct";
+                        const mBase = formatShortBaseRef(m.baseRef, repoRec?.defaultBranch);
+                        const mCustom =
+                          !mDirect && isNonDefaultBaseRef(m.baseRef, repoRec?.defaultBranch);
+                        const runningWorker = task.runs.find(
+                          (r) =>
+                            (r.status === "running" || r.status === "starting") &&
+                            r.cwdScope === `repos/${m.mountSlug}`,
+                        );
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={prim.menuItem}
+                            onClick={() => setMobileWorkspaceMode({ mountSlug: m.mountSlug })}
+                          >
+                            <span className={ui.row} style={{ gap: 7, minWidth: 0 }}>
+                              <span className={ws.mountLiveDot} aria-hidden="true" />
+                              <span className={`${ws.mountSlugGroup} mono`}>
+                                <span>{m.mountSlug}</span>
+                                {mDirect ? (
+                                  <span className={ws.mountBaseTag} data-custom-base="false">
+                                    <span className={ws.mountSlash}>/</span>
+                                    {m.branchName && m.branchName !== "HEAD"
+                                      ? m.branchName
+                                      : "local"}
                                   </span>
-                                </div>
-                                {groupedQuickMountRepos.local.map((r) => {
-                                  const isMounted = activeMountSlugs.includes(r.slug);
-                                  return (
-                                    <div key={r.id} className={ws.repoPickerRowWrap}>
-                                      <button
-                                        type="button"
-                                        className={ws.repoPickerItem}
-                                        style={{ flex: 1, minWidth: 0 }}
-                                        data-selected={isMounted ? "true" : "false"}
-                                        disabled={isMounted || Boolean(mountingSlug)}
-                                        onClick={() => {
-                                          setQuickMountOpen(false);
-                                          void handleQuickMountRepo(r.slug);
-                                        }}
-                                      >
-                                        <span className={ws.repoPickerItemLeading}>
-                                          <span
-                                            className={ws.repoAvailDot}
-                                            data-kind="local"
-                                            aria-hidden="true"
-                                          />
-                                          <span className={ws.repoPickerItemText}>
-                                            <span className={`${ws.repoPickerItemName} mono`}>
-                                              {r.slug}
-                                            </span>
-                                            {r.summary && (
-                                              <span className={ws.repoPickerItemSub}>
-                                                {r.summary}
-                                              </span>
-                                            )}
-                                          </span>
-                                        </span>
-                                        {isMounted ? (
-                                          <Check size={12} color="var(--status-review)" />
-                                        ) : (
-                                          <Plus size={12} color="var(--text-muted)" />
-                                        )}
-                                      </button>
-                                      {!isMounted && (
-                                        <button
-                                          type="button"
-                                          className={ws.repoPickerBranchBtn}
-                                          disabled={Boolean(mountingSlug)}
-                                          title={`Choose base branch for ${r.slug}`}
-                                          aria-label={`Choose base branch for ${r.slug}`}
-                                          onClick={() =>
-                                            setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                          }
-                                        >
-                                          <GitBranch size={12} />
-                                        </button>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </>
-                            )}
-
-                            {groupedQuickMountRepos.remoteClone.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>Remote clone on {primaryNode.name}</span>
-                                  <span className="mono">
-                                    {groupedQuickMountRepos.remoteClone.length}
-                                  </span>
-                                </div>
-                                {groupedQuickMountRepos.remoteClone.map((r) => {
-                                  const isMounted = activeMountSlugs.includes(r.slug);
-                                  return (
-                                    <div key={r.id} className={ws.repoPickerRowWrap}>
-                                      <button
-                                        type="button"
-                                        className={ws.repoPickerItem}
-                                        style={{ flex: 1, minWidth: 0 }}
-                                        data-selected={isMounted ? "true" : "false"}
-                                        disabled={isMounted || Boolean(mountingSlug)}
-                                        onClick={() => {
-                                          setQuickMountOpen(false);
-                                          void handleQuickMountRepo(r.slug);
-                                        }}
-                                      >
-                                        <span className={ws.repoPickerItemLeading}>
-                                          <span
-                                            className={ws.repoAvailDot}
-                                            data-kind="remote"
-                                            aria-hidden="true"
-                                          />
-                                          <span className={ws.repoPickerItemText}>
-                                            <span className={`${ws.repoPickerItemName} mono`}>
-                                              {r.slug}
-                                            </span>
-                                            {r.summary && (
-                                              <span className={ws.repoPickerItemSub}>
-                                                {r.summary}
-                                              </span>
-                                            )}
-                                          </span>
-                                        </span>
-                                        <span className={ws.repoPickerRight}>
-                                          {!isMounted && (
-                                            <span className={ws.repoAvailHint}>Clone remote</span>
-                                          )}
-                                          {isMounted ? (
-                                            <Check size={12} color="var(--status-review)" />
-                                          ) : (
-                                            <Plus size={12} color="var(--text-muted)" />
-                                          )}
-                                        </span>
-                                      </button>
-                                      {!isMounted && (
-                                        <button
-                                          type="button"
-                                          className={ws.repoPickerBranchBtn}
-                                          disabled={Boolean(mountingSlug)}
-                                          title={`Choose base branch for ${r.slug}`}
-                                          aria-label={`Choose base branch for ${r.slug}`}
-                                          onClick={() =>
-                                            setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                          }
-                                        >
-                                          <GitBranch size={12} />
-                                        </button>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </>
-                            )}
-
-                            {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
-                              <>
-                                <div className={ws.repoPickerSection}>
-                                  <span>Only on other machines</span>
-                                  <span className="mono">
-                                    {groupedQuickMountRepos.otherLocalOnly.length}
-                                  </span>
-                                </div>
-                                <div className={ws.repoPickerNote}>
-                                  No remote URL — start a task on that machine to use them.
-                                </div>
-                                {groupedQuickMountRepos.otherLocalOnly.map(
-                                  ({ repo: r, ownerNodeName }) => {
-                                    const isMounted = activeMountSlugs.includes(r.slug);
-                                    return (
-                                      <div key={r.id} className={ws.repoPickerItemMuted}>
-                                        <span className={ws.repoPickerItemLeading}>
-                                          <span
-                                            className={ws.repoAvailDot}
-                                            data-kind="other"
-                                            aria-hidden="true"
-                                          />
-                                          <span className={ws.repoPickerItemText}>
-                                            <span className={`${ws.repoPickerItemName} mono`}>
-                                              {r.slug}
-                                            </span>
-                                            {r.summary && (
-                                              <span className={ws.repoPickerItemSub}>
-                                                {r.summary}
-                                              </span>
-                                            )}
-                                          </span>
-                                        </span>
-                                        <span className={ws.repoPickerRight}>
-                                          <span className={ws.repoAvailHint}>{ownerNodeName}</span>
-                                          {isMounted && (
-                                            <Check size={12} color="var(--status-review)" />
-                                          )}
-                                        </span>
-                                      </div>
-                                    );
-                                  },
-                                )}
-                              </>
-                            )}
-                          </>
-                        ) : (
-                          filteredQuickMountRepos.map((r) => {
-                            const isMounted = activeMountSlugs.includes(r.slug);
-                            return (
-                              <div key={r.id} className={ws.repoPickerRowWrap}>
-                                <button
-                                  type="button"
-                                  className={ws.repoPickerItem}
-                                  style={{ flex: 1, minWidth: 0 }}
-                                  data-selected={isMounted ? "true" : "false"}
-                                  disabled={isMounted || Boolean(mountingSlug)}
-                                  onClick={() => {
-                                    setQuickMountOpen(false);
-                                    void handleQuickMountRepo(r.slug);
-                                  }}
-                                >
-                                  <span className={ws.repoPickerItemText}>
-                                    <span className={`${ws.repoPickerItemName} mono`}>
-                                      {r.slug}
+                                ) : (
+                                  mBase && (
+                                    <span
+                                      className={ws.mountBaseTag}
+                                      data-custom-base={mCustom ? "true" : "false"}
+                                    >
+                                      <span className={ws.mountSlash}>/</span>
+                                      {mBase}
                                     </span>
-                                    {r.summary && (
-                                      <span className={ws.repoPickerItemSub}>{r.summary}</span>
-                                    )}
-                                  </span>
-                                  {isMounted ? (
-                                    <Check size={12} color="var(--status-review)" />
-                                  ) : (
-                                    <Plus size={12} color="var(--text-muted)" />
-                                  )}
-                                </button>
-                                {!isMounted && (
-                                  <button
-                                    type="button"
-                                    className={ws.repoPickerBranchBtn}
-                                    disabled={Boolean(mountingSlug)}
-                                    title={`Choose base branch for ${r.slug}`}
-                                    aria-label={`Choose base branch for ${r.slug}`}
-                                    onClick={() =>
-                                      setQuickMountBranchRepo({ id: r.id, slug: r.slug })
-                                    }
-                                  >
-                                    <GitBranch size={12} />
-                                  </button>
+                                  )
                                 )}
-                              </div>
+                              </span>
+                              {runningWorker?.alias && (
+                                <span className={ws.mountWorkerTag}>{runningWorker.alias}</span>
+                              )}
+                            </span>
+                            <ChevronRight size={12} color="var(--text-muted)" />
+                          </button>
+                        );
+                      })}
+                      {!isClosed && relatedSuggestions.length > 0 && (
+                        <>
+                          <div className={ws.mobileWorkspaceDivider} />
+                          <div className={ws.mobileWorkspaceSection}>Related repos</div>
+                          {relatedSuggestions.map((sug) => {
+                            const isMounting = mountingSlug === sug.repo.slug;
+                            return (
+                              <button
+                                key={sug.repo.id}
+                                type="button"
+                                className={prim.menuItem}
+                                disabled={Boolean(mountingSlug)}
+                                onClick={() => {
+                                  setMobileWorkspaceOpen(false);
+                                  void handleQuickMountRepo(sug.repo.slug);
+                                }}
+                              >
+                                <span className={ui.row} style={{ gap: 7 }}>
+                                  <Plus size={12} color="var(--text-muted)" />
+                                  <span className="mono">
+                                    {isMounting ? `Mounting ${sug.repo.slug}...` : sug.repo.slug}
+                                  </span>
+                                </span>
+                                {!isMounting && (
+                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {sug.badgeText}
+                                  </span>
+                                )}
+                              </button>
                             );
-                          })
-                        )}
-                      </div>
-
-                      <div className={ws.repoPickerFooter}>
-                        <button
-                          type="button"
-                          className={ws.repoPickerItem}
-                          style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
-                          onClick={() => {
-                            setQuickMountOpen(false);
-                            setMountFetchRemote(settings.fetchRemoteOnMount);
-                            setMountDialogError(null);
-                            setMountOpen(true);
-                          }}
-                        >
-                          Mount by Git URL or custom ref...
-                        </button>
-                      </div>
+                          })}
+                        </>
+                      )}
+                      {!isClosed && (
+                        <>
+                          <div className={ws.mobileWorkspaceDivider} />
+                          <button
+                            type="button"
+                            className={prim.menuItem}
+                            onClick={() => setMobileWorkspaceMode("mount")}
+                          >
+                            <span className={ui.row} style={{ gap: 8 }}>
+                              <Plus size={12} /> Mount repository…
+                            </span>
+                          </button>
+                        </>
+                      )}
                     </>
                   )}
                 </AdaptiveOverlay.Content>
               </AdaptiveOverlay.Root>
+              <span className={styles.instrumentDivider} aria-hidden="true" />
+            </>
+          )}
+
+          {/* Mobile Flat Workbench Tool Rail (Host / Diff / Files / Terminal / Turns) */}
+          <nav className={styles.mobileQuickBar} aria-label="Task quick views">
+            {isNarrow && hostStatusControl}
+            <button
+              type="button"
+              className={styles.instrumentToolBtn}
+              data-active={activeInspectorTool === "diff" ? "true" : "false"}
+              onClick={() => onOpenInspectorTool("diff")}
+            >
+              <span>Diff</span>
+              {diffKnownPaths.length > 0 && (
+                <span className={styles.instrumentCount}>{diffKnownPaths.length}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={styles.instrumentToolBtn}
+              data-active={activeInspectorTool === "files" ? "true" : "false"}
+              onClick={() => onOpenInspectorTool("files")}
+            >
+              <span>Files</span>
+            </button>
+            <button
+              type="button"
+              className={styles.instrumentToolBtn}
+              data-active={terminalOpen ? "true" : "false"}
+              disabled={!terminalSupported}
+              title={
+                terminalSupported
+                  ? "Toggle terminal"
+                  : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+              }
+              onClick={onToggleTerminal}
+            >
+              <span>Terminal</span>
+              {runningTerminalCount > 0 && (
+                <span className={styles.instrumentCount}>{runningTerminalCount}</span>
+              )}
+            </button>
+            {(scrubberItems.length > 1 || hasMoreRuns) && (
+              <button
+                type="button"
+                className={styles.instrumentToolBtn}
+                data-active={turnsHistoryOpen ? "true" : "false"}
+                onClick={() => setTurnsHistoryOpen(true)}
+              >
+                <span>Turns</span>
+                <span className={styles.instrumentCount}>
+                  {task.totalRuns ?? scrubberItems.length}
+                </span>
+              </button>
             )}
-          </div>
-        )}
+          </nav>
+
+          {/* Desktop Live Multi-Repo Workspace Strip (flat inline, zero pills) */}
+          {hasWorkspaceStrip && (
+            <div className={ws.workspaceStrip}>
+              {activeMounts.map((m) => {
+                const runningWorker = task.runs.find(
+                  (r) =>
+                    (r.status === "running" || r.status === "starting") &&
+                    r.cwdScope === `repos/${m.mountSlug}`,
+                );
+                const repoRecord = repos.find((r) => r.id === m.repoId || r.slug === m.mountSlug);
+                return (
+                  <MountedRepoChip
+                    key={m.id}
+                    taskId={task.id}
+                    mount={m}
+                    defaultBranch={repoRecord?.defaultBranch}
+                    defaultFetchRemote={settings.fetchRemoteOnMount}
+                    runningWorkerAlias={runningWorker?.alias ?? null}
+                    isClosed={isClosed}
+                    unmounting={unmountingSlug === m.mountSlug}
+                    onFocusScope={() => setPreferredCwdScope(`repos/${m.mountSlug}`)}
+                    onInspectDiff={() => onOpenInspectorTool("diff")}
+                    onUnmount={() => void handleUnmountRepo(m.mountSlug)}
+                    onRetargeted={() => void refreshTasks()}
+                  />
+                );
+              })}
+
+              {/* Dashed Ghost Neighbor Suggestions from Compounding Memory */}
+              {!isClosed &&
+                relatedSuggestions.map((sug) => {
+                  const isMounting = mountingSlug === sug.repo.slug;
+                  return (
+                    <button
+                      key={sug.repo.id}
+                      type="button"
+                      className={`${ws.ghostRepoChip} ${ws.workspaceGhostChip}`}
+                      disabled={Boolean(mountingSlug)}
+                      title={`Mount related repository ${sug.repo.slug} (${sug.badgeText})`}
+                      onClick={() => void handleQuickMountRepo(sug.repo.slug)}
+                    >
+                      <Plus size={11} />
+                      <span className="mono">
+                        {isMounting ? `Mounting ${sug.repo.slug}...` : sug.repo.slug}
+                      </span>
+                      {!isMounting && <span className={ws.ghostRepoMeta}>{sug.badgeText}</span>}
+                    </button>
+                  );
+                })}
+
+              {/* Quick + Mount Adaptive Overlay */}
+              {!isClosed && (
+                <AdaptiveOverlay.Root
+                  open={quickMountOpen}
+                  onOpenChange={(open) => {
+                    setQuickMountOpen(open);
+                    if (open) {
+                      setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+                    } else {
+                      setQuickMountSearch("");
+                      setQuickMountBranchRepo(null);
+                    }
+                  }}
+                >
+                  <AdaptiveOverlay.Trigger className={ws.stripActionBtn}>
+                    <Plus size={12} />
+                    <span>{activeMounts.length === 0 ? "Mount repo" : "Mount"}</span>
+                  </AdaptiveOverlay.Trigger>
+                  <AdaptiveOverlay.Content
+                    title={
+                      quickMountBranchRepo
+                        ? `Base branch · ${quickMountBranchRepo.slug}`
+                        : "Mount repository"
+                    }
+                    side="bottom"
+                    align="start"
+                    sideOffset={6}
+                    className={ws.repoPickerPopup}
+                    initialFocus={skipTouchInitialFocus}
+                    style={quickMountBranchRepo ? { width: "auto", maxHeight: "none" } : undefined}
+                  >
+                    {renderQuickMountContent(() => setQuickMountOpen(false))}
+                  </AdaptiveOverlay.Content>
+                </AdaptiveOverlay.Root>
+              )}
+            </div>
+          )}
+        </div>
         <FrontierSyncIndicator context="conversation" />
       </header>
 
@@ -5630,6 +5912,56 @@ export function TaskDetailView({
           </>
         )}
       </ComposerDock>
+
+      {/* Discard Worktrees Confirmation Dialog */}
+      <Dialog.Root
+        open={killConfirmOpen}
+        onOpenChange={(open) => {
+          if (!closing) {
+            setKillConfirmOpen(open);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className={ui.dialogBackdrop} />
+          <Dialog.Popup
+            className={ui.dialogPopup}
+            style={{ width: "min(440px, calc(100vw - 28px))" }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <Dialog.Title className={ui.dialogTitle}>
+                  Discard worktrees &amp; archive?
+                </Dialog.Title>
+                <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
+                  {hasActiveDirectMount
+                    ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
+                    : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."}
+                </Dialog.Description>
+              </div>
+              <div className={ui.row} style={{ justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  disabled={closing}
+                  onClick={() => setKillConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnDanger}`}
+                  disabled={closing}
+                  onClick={() => void handleClose("killed")}
+                >
+                  <ArchiveX size={13} />
+                  <span>{closing ? "Discarding..." : "Discard & archive"}</span>
+                </button>
+              </div>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Delete Task Confirmation Dialog */}
       <Dialog.Root
@@ -6165,6 +6497,237 @@ export function TaskDetailView({
   );
 }
 
+function MountedRepoActions({
+  taskId,
+  mount,
+  defaultBranch,
+  defaultFetchRemote,
+  isClosed,
+  unmounting,
+  backLabel,
+  onBack,
+  onViewChange,
+  onFocusScope,
+  onInspectDiff,
+  onUnmount,
+  onRetargeted,
+  onClose,
+}: {
+  taskId: string;
+  mount: TaskRepoRecord;
+  defaultBranch?: string;
+  defaultFetchRemote: boolean;
+  isClosed: boolean;
+  unmounting: boolean;
+  backLabel?: string;
+  onBack?: () => void;
+  onViewChange?: (view: "actions" | "retarget") => void;
+  onFocusScope: () => void;
+  onInspectDiff: () => void;
+  onUnmount: () => void;
+  onRetargeted: () => void;
+  onClose: () => void;
+}) {
+  const [view, setView] = useState<"actions" | "retarget">("actions");
+  const [fetchOnSwitch, setFetchOnSwitch] = useState(defaultFetchRemote);
+  const [busy, setBusy] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusInfo, setStatusInfo] = useState<string | null>(null);
+
+  const isDirect = mount.mountMode === "direct";
+  const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
+  const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
+
+  function switchView(next: "actions" | "retarget") {
+    setView(next);
+    onViewChange?.(next);
+  }
+
+  async function handleRetarget(targetBaseRef: string, fetchRemote: boolean) {
+    setBusy(true);
+    setStatusError(null);
+    setStatusInfo(null);
+    try {
+      const { result } = await vaelApi.retargetMount(taskId, mount.mountSlug, {
+        baseRef: targetBaseRef,
+        mode: "auto",
+        fetchRemote,
+      });
+      onRetargeted();
+      switchView("actions");
+      setStatusInfo(
+        result.strategyUsed === "rebase"
+          ? `Rebased ${result.aheadCountBefore} commit${result.aheadCountBefore === 1 ? "" : "s"} onto ${result.baseRef}.`
+          : `Now based on ${result.baseRef}${result.headSha ? ` (${result.headSha})` : ""}.`,
+      );
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (view === "retarget") {
+    return (
+      <BranchPickerPanel
+        repoRef={mount.repoId}
+        repoLabel={mount.mountSlug}
+        selectedRef={mount.baseRef}
+        excludeTaskId={taskId}
+        fetchRemote={fetchOnSwitch}
+        onFetchRemoteChange={setFetchOnSwitch}
+        fetchToggleLabel="Fetch latest on switch"
+        busy={busy}
+        externalError={statusError}
+        backLabel="Back"
+        onBack={() => {
+          setStatusError(null);
+          switchView("actions");
+        }}
+        onSelect={(ref, opts) => void handleRetarget(ref, opts.fetchRemote)}
+        onClose={onClose}
+      />
+    );
+  }
+
+  return (
+    <>
+      {onBack && (
+        <div className={ws.mobileWorkspaceHead}>
+          <button type="button" className={ws.mobileWorkspaceBackBtn} onClick={onBack}>
+            <ChevronLeft size={13} />
+            <span>{backLabel ?? "Back"}</span>
+          </button>
+        </div>
+      )}
+      <div className={ws.mountMetaBlock}>
+        <div className={ws.mountMetaHeading}>
+          <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+            repos/{mount.mountSlug}
+          </span>
+          {mount.discoveredSkills.length > 0 && (
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {mount.discoveredSkills.length} skill
+              {mount.discoveredSkills.length > 1 ? "s" : ""}
+            </span>
+          )}
+        </div>
+        <div className={ws.mountMetaGrid}>
+          <span className={ws.mountMetaKey}>Mode</span>
+          <span className={ws.mountMetaVal}>
+            {isDirect ? "Local directory" : "Isolated worktree"}
+          </span>
+          <span className={ws.mountMetaKey}>Branch</span>
+          <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
+            {mount.branchName}
+          </span>
+          {isDirect ? (
+            <>
+              <span className={ws.mountMetaKey}>Path</span>
+              <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
+                {mount.worktreePath}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className={ws.mountMetaKey}>Based on</span>
+              <span
+                className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
+                title={mount.baseRef}
+              >
+                {mount.baseRef}
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {statusError && (
+        <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>{statusError}</div>
+      )}
+      {statusInfo && !statusError && (
+        <div className={`${ws.mountInlineStatus} ${ws.mountInlineInfo}`}>{statusInfo}</div>
+      )}
+
+      {!isClosed && !isDirect && (
+        <>
+          <button
+            type="button"
+            className={prim.menuItem}
+            disabled={busy}
+            onClick={() => {
+              setStatusError(null);
+              setStatusInfo(null);
+              switchView("retarget");
+            }}
+          >
+            <span className={ui.row} style={{ gap: 8 }}>
+              <ArrowRightLeft size={12} /> Switch base branch…
+            </span>
+          </button>
+          {mount.baseRef && (
+            <button
+              type="button"
+              className={prim.menuItem}
+              disabled={busy}
+              onClick={() => void handleRetarget(mount.baseRef, true)}
+            >
+              <span className={ui.row} style={{ gap: 8 }}>
+                <RefreshCw size={12} />
+                {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
+              </span>
+            </button>
+          )}
+        </>
+      )}
+
+      {!isClosed && (
+        <button
+          type="button"
+          className={prim.menuItem}
+          onClick={() => {
+            onFocusScope();
+            onClose();
+          }}
+        >
+          <span className={ui.row} style={{ gap: 8 }}>
+            <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
+          </span>
+        </button>
+      )}
+      <button
+        type="button"
+        className={prim.menuItem}
+        onClick={() => {
+          onInspectDiff();
+          onClose();
+        }}
+      >
+        <span className={ui.row} style={{ gap: 8 }}>
+          <PanelRight size={12} /> Inspect diff
+        </span>
+      </button>
+      {!isClosed && (
+        <button
+          type="button"
+          className={prim.menuItem}
+          style={{ color: "var(--status-failed)" }}
+          disabled={unmounting || busy}
+          onClick={() => {
+            onClose();
+            onUnmount();
+          }}
+        >
+          <span className={ui.row} style={{ gap: 8 }}>
+            <Trash2 size={12} />
+            {unmounting ? "Unmounting..." : isDirect ? "Detach local repo" : "Unmount worktree"}
+          </span>
+        </button>
+      )}
+    </>
+  );
+}
+
 function MountedRepoChip({
   taskId,
   mount,
@@ -6192,50 +6755,18 @@ function MountedRepoChip({
 }) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"actions" | "retarget">("actions");
-  const [fetchOnSwitch, setFetchOnSwitch] = useState(defaultFetchRemote);
-  const [busy, setBusy] = useState(false);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusInfo, setStatusInfo] = useState<string | null>(null);
 
   const isDirect = mount.mountMode === "direct";
   const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
   const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
-
-  async function handleRetarget(targetBaseRef: string, fetchRemote: boolean) {
-    setBusy(true);
-    setStatusError(null);
-    setStatusInfo(null);
-    try {
-      const { result } = await vaelApi.retargetMount(taskId, mount.mountSlug, {
-        baseRef: targetBaseRef,
-        mode: "auto",
-        fetchRemote,
-      });
-      onRetargeted();
-      setView("actions");
-      setStatusInfo(
-        result.strategyUsed === "rebase"
-          ? `Rebased ${result.aheadCountBefore} commit${result.aheadCountBefore === 1 ? "" : "s"} onto ${result.baseRef}.`
-          : `Now based on ${result.baseRef}${result.headSha ? ` (${result.headSha})` : ""}.`,
-      );
-    } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <AdaptiveOverlay.Root
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (next) {
-          setFetchOnSwitch(defaultFetchRemote);
-        } else {
+        if (!next) {
           setView("actions");
-          setStatusError(null);
-          setStatusInfo(null);
         }
       }}
     >
@@ -6249,23 +6780,22 @@ function MountedRepoChip({
         }
       >
         <span className={ws.mountLiveDot} aria-hidden="true" />
-        <span className="mono">{mount.mountSlug}</span>
-        {isDirect ? (
-          <span className={`${ws.mountBaseTag} mono`} data-custom-base="false">
-            <FolderOpen size={10} style={{ flexShrink: 0 }} />
-            local{mount.branchName && mount.branchName !== "HEAD" ? ` · ${mount.branchName}` : ""}
-          </span>
-        ) : (
-          shortBase && (
-            <span
-              className={`${ws.mountBaseTag} mono`}
-              data-custom-base={isCustomBase ? "true" : "false"}
-            >
-              {isCustomBase && <GitBranch size={10} style={{ flexShrink: 0 }} />}
-              {shortBase}
+        <span className={`${ws.mountSlugGroup} mono`}>
+          <span>{mount.mountSlug}</span>
+          {isDirect ? (
+            <span className={ws.mountBaseTag} data-custom-base="false">
+              <span className={ws.mountSlash}>/</span>
+              {mount.branchName && mount.branchName !== "HEAD" ? mount.branchName : "local"}
             </span>
-          )
-        )}
+          ) : (
+            shortBase && (
+              <span className={ws.mountBaseTag} data-custom-base={isCustomBase ? "true" : "false"}>
+                <span className={ws.mountSlash}>/</span>
+                {shortBase}
+              </span>
+            )
+          )}
+        </span>
         {runningWorkerAlias && <span className={ws.mountWorkerTag}>{runningWorkerAlias}</span>}
       </AdaptiveOverlay.Trigger>
       <AdaptiveOverlay.Content
@@ -6281,156 +6811,21 @@ function MountedRepoChip({
             : { minWidth: 268, maxWidth: 340 }
         }
       >
-        {view === "retarget" ? (
-          <BranchPickerPanel
-            repoRef={mount.repoId}
-            repoLabel={mount.mountSlug}
-            selectedRef={mount.baseRef}
-            excludeTaskId={taskId}
-            fetchRemote={fetchOnSwitch}
-            onFetchRemoteChange={setFetchOnSwitch}
-            fetchToggleLabel="Fetch latest on switch"
-            busy={busy}
-            externalError={statusError}
-            backLabel="Back"
-            onBack={() => {
-              setStatusError(null);
-              setView("actions");
-            }}
-            onSelect={(ref, opts) => void handleRetarget(ref, opts.fetchRemote)}
+        {open && (
+          <MountedRepoActions
+            taskId={taskId}
+            mount={mount}
+            defaultBranch={defaultBranch}
+            defaultFetchRemote={defaultFetchRemote}
+            isClosed={isClosed}
+            unmounting={unmounting}
+            onViewChange={setView}
+            onFocusScope={onFocusScope}
+            onInspectDiff={onInspectDiff}
+            onUnmount={onUnmount}
+            onRetargeted={onRetargeted}
             onClose={() => setOpen(false)}
           />
-        ) : (
-          <>
-            <div className={ws.mountMetaBlock}>
-              <div className={ws.mountMetaHeading}>
-                <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                  repos/{mount.mountSlug}
-                </span>
-                {mount.discoveredSkills.length > 0 && (
-                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {mount.discoveredSkills.length} skill
-                    {mount.discoveredSkills.length > 1 ? "s" : ""}
-                  </span>
-                )}
-              </div>
-              <div className={ws.mountMetaGrid}>
-                <span className={ws.mountMetaKey}>Mode</span>
-                <span className={ws.mountMetaVal}>
-                  {isDirect ? "Local directory" : "Isolated worktree"}
-                </span>
-                <span className={ws.mountMetaKey}>Branch</span>
-                <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
-                  {mount.branchName}
-                </span>
-                {isDirect ? (
-                  <>
-                    <span className={ws.mountMetaKey}>Path</span>
-                    <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
-                      {mount.worktreePath}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className={ws.mountMetaKey}>Based on</span>
-                    <span
-                      className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
-                      title={mount.baseRef}
-                    >
-                      {mount.baseRef}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {statusError && (
-              <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>{statusError}</div>
-            )}
-            {statusInfo && !statusError && (
-              <div className={`${ws.mountInlineStatus} ${ws.mountInlineInfo}`}>{statusInfo}</div>
-            )}
-
-            {!isClosed && !isDirect && (
-              <>
-                <button
-                  type="button"
-                  className={prim.menuItem}
-                  disabled={busy}
-                  onClick={() => {
-                    setStatusError(null);
-                    setStatusInfo(null);
-                    setView("retarget");
-                  }}
-                >
-                  <span className={ui.row} style={{ gap: 8 }}>
-                    <ArrowRightLeft size={12} /> Switch base branch…
-                  </span>
-                </button>
-                {mount.baseRef && (
-                  <button
-                    type="button"
-                    className={prim.menuItem}
-                    disabled={busy}
-                    onClick={() => void handleRetarget(mount.baseRef, true)}
-                  >
-                    <span className={ui.row} style={{ gap: 8 }}>
-                      <RefreshCw size={12} />
-                      {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
-                    </span>
-                  </button>
-                )}
-              </>
-            )}
-
-            {!isClosed && (
-              <button
-                type="button"
-                className={prim.menuItem}
-                onClick={() => {
-                  onFocusScope();
-                  setOpen(false);
-                }}
-              >
-                <span className={ui.row} style={{ gap: 8 }}>
-                  <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
-                </span>
-              </button>
-            )}
-            <button
-              type="button"
-              className={prim.menuItem}
-              onClick={() => {
-                onInspectDiff();
-                setOpen(false);
-              }}
-            >
-              <span className={ui.row} style={{ gap: 8 }}>
-                <PanelRight size={12} /> Inspect diff
-              </span>
-            </button>
-            {!isClosed && (
-              <button
-                type="button"
-                className={prim.menuItem}
-                style={{ color: "var(--status-failed)" }}
-                disabled={unmounting || busy}
-                onClick={() => {
-                  setOpen(false);
-                  onUnmount();
-                }}
-              >
-                <span className={ui.row} style={{ gap: 8 }}>
-                  <Trash2 size={12} />
-                  {unmounting
-                    ? "Unmounting..."
-                    : isDirect
-                      ? "Detach local repo"
-                      : "Unmount worktree"}
-                </span>
-              </button>
-            )}
-          </>
         )}
       </AdaptiveOverlay.Content>
     </AdaptiveOverlay.Root>
