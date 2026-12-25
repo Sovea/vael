@@ -158,6 +158,7 @@ export const providerSessions = sqliteTable(
     model: text("model").notNull(),
     providerSessionId: text("provider_session_id").notNull(),
     syncedUntilSeq: integer("synced_until_seq").notNull().default(0),
+    profilesFingerprint: text("profiles_fingerprint"),
     lastActiveAt: integer("last_active_at").notNull(),
   },
   (table) => [

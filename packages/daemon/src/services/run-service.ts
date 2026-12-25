@@ -1106,6 +1106,7 @@ export class RunService extends ControlPlaneService {
   }
 
   private readonly dispatchErrors = new Map<string, { error: unknown; at: number }>();
+  private readonly runProfilesFingerprints = new Map<string, string>();
 
   /** Remembers a deterministic dispatch failure so a waiting `startRun` caller can rethrow it. */
   recordDispatchError(runId: string, error: unknown): void {
@@ -1369,22 +1370,73 @@ export class RunService extends ControlPlaneService {
       : null;
 
     // Compose read-only constraint & policy-driven orchestrator routing guidance on fresh sessions
-    // without bloating resumed cache, and always resolve explicit `$skill` references.
+    // without bloating resumed cache, sync preset changes on resumed sessions only when their
+    // fingerprint changes, and always resolve explicit `$skill`, `@task`, and `@preset` references.
     const prefixBlocks: string[] = [];
-    if (!resumeProviderSessionId) {
-      if (effectiveReadOnly) {
-        prefixBlocks.push(
-          `[${BRAND.name} Read-Only Mode] Non-mutating run: ${BRAND.name} hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.`,
+    if (!resumeProviderSessionId && effectiveReadOnly) {
+      prefixBlocks.push(
+        `[${BRAND.name} Read-Only Mode] Non-mutating run: ${BRAND.name} hard-blocks mutating tool permissions. Inspect, analyze, and report findings without editing files, running mutating commands, or committing changes.`,
+      );
+    }
+
+    if (!input.parentRunId && !isAdviser && settings.delegationPolicy !== "manual") {
+      const caps = await this.services.agents.listOrchestrationCapabilities();
+      const leadIdentity = { agentId: effectiveAgentId, model: effectiveModel };
+      const currentProfilesFingerprint = this.services.prompts.computeProfilesFingerprint(
+        caps,
+        leadIdentity,
+      );
+      this.runProfilesFingerprints.set(runId, currentProfilesFingerprint);
+
+      if (!resumeProviderSessionId) {
+        const guidance = this.services.prompts.buildOrchestratorGuidanceFromCaps(
+          caps,
+          leadIdentity,
         );
-      }
-      if (!input.parentRunId && settings.delegationPolicy !== "manual") {
-        const caps = await this.services.agents.listOrchestrationCapabilities();
-        const guidance = this.services.prompts.buildOrchestratorGuidanceFromCaps(caps, {
-          agentId: effectiveAgentId,
-          model: effectiveModel,
-        });
         if (guidance) {
           prefixBlocks.push(guidance);
+        }
+      } else {
+        const sessionRow = this.ctx.db
+          .select({
+            id: providerSessions.id,
+            profilesFingerprint: providerSessions.profilesFingerprint,
+          })
+          .from(providerSessions)
+          .where(
+            and(
+              eq(providerSessions.taskId, taskId),
+              eq(providerSessions.nodeId, nodeId),
+              eq(providerSessions.alias, alias),
+              eq(providerSessions.agentId, effectiveAgentId),
+              eq(providerSessions.model, effectiveModel),
+            ),
+          )
+          .get();
+
+        const storedFingerprint = sessionRow?.profilesFingerprint ?? null;
+        if (storedFingerprint !== currentProfilesFingerprint) {
+          // For pre-migration sessions without a stored fingerprint, only inject a delta when
+          // enabled presets actually exist so zero-preset sessions don't get spurious notices.
+          const hasRelevantPresets =
+            settings.delegationPolicy === "same_model"
+              ? caps.profiles.some(
+                  (p) => p.enabled && p.agentId === effectiveAgentId && p.model === effectiveModel,
+                )
+              : caps.profiles.some((p) => p.enabled);
+          if (storedFingerprint !== null || hasRelevantPresets) {
+            const syncDelta = this.services.prompts.buildProfilesSyncDeltaBlock(caps, leadIdentity);
+            if (syncDelta) {
+              prefixBlocks.push(syncDelta);
+            }
+          }
+          if (sessionRow) {
+            this.ctx.db
+              .update(providerSessions)
+              .set({ profilesFingerprint: currentProfilesFingerprint })
+              .where(eq(providerSessions.id, sessionRow.id))
+              .run();
+          }
         }
       }
     }
@@ -1404,6 +1456,14 @@ export class RunService extends ControlPlaneService {
       : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
+    }
+
+    const referencedPresetsBlock =
+      !input.parentRunId && !isAdviser
+        ? this.services.prompts.buildReferencedPresetsBlock(input.prompt)
+        : null;
+    if (referencedPresetsBlock) {
+      prefixBlocks.push(referencedPresetsBlock);
     }
 
     const trimmedUserPrompt = input.prompt.trim();
@@ -1757,6 +1817,7 @@ export class RunService extends ControlPlaneService {
             model: current.model,
             providerSessionId: ev.providerSessionId,
             syncedUntilSeq: this.admissionSeq(runId),
+            profilesFingerprint: this.runProfilesFingerprints.get(runId),
             now,
           });
 
@@ -1976,6 +2037,8 @@ export class RunService extends ControlPlaneService {
           }
 
           const finalSessionId = ev.providerSessionId ?? fresh.providerSessionId;
+          const runFingerprint = this.runProfilesFingerprints.get(runId);
+          this.runProfilesFingerprints.delete(runId);
           if (finalSessionId) {
             this.upsertProviderSessionInTx({
               taskId: current.taskId,
@@ -1985,6 +2048,7 @@ export class RunService extends ControlPlaneService {
               model: current.model,
               providerSessionId: finalSessionId,
               syncedUntilSeq: this.admissionSeq(runId),
+              profilesFingerprint: runFingerprint,
               now,
             });
           }
@@ -2314,6 +2378,7 @@ export class RunService extends ControlPlaneService {
     model: string;
     providerSessionId: string;
     syncedUntilSeq: number;
+    profilesFingerprint?: string;
     now: number;
   }): void {
     const existing = this.ctx.db
@@ -2336,6 +2401,9 @@ export class RunService extends ControlPlaneService {
         .set({
           providerSessionId: input.providerSessionId,
           syncedUntilSeq: input.syncedUntilSeq,
+          ...(input.profilesFingerprint !== undefined
+            ? { profilesFingerprint: input.profilesFingerprint }
+            : {}),
           lastActiveAt: input.now,
         })
         .where(eq(providerSessions.id, existing.id))
@@ -2352,6 +2420,7 @@ export class RunService extends ControlPlaneService {
           model: input.model,
           providerSessionId: input.providerSessionId,
           syncedUntilSeq: input.syncedUntilSeq,
+          profilesFingerprint: input.profilesFingerprint ?? null,
           lastActiveAt: input.now,
         })
         .run();

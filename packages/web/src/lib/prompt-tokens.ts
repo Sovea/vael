@@ -1,4 +1,5 @@
 import {
+  type AgentProfile,
   type AgentSlashCommand,
   BRAND,
   type DiscoveredSkill,
@@ -7,7 +8,7 @@ import {
   type TaskRepoRecord,
 } from "@vael/shared";
 
-export type PromptReferenceKind = "skill" | "repo" | "command" | "task";
+export type PromptReferenceKind = "skill" | "repo" | "command" | "task" | "preset";
 
 export interface PromptTextSegment {
   kind: "text";
@@ -29,6 +30,8 @@ export interface PromptReferenceSegment {
   mountedRepoSlug?: string;
   /** Referenced Vael task ID when clickable to navigate to another task */
   taskId?: string;
+  /** Referenced Orchestrator preset ID when clickable to inspect in Settings */
+  presetId?: string;
 }
 
 export type PromptSegment = PromptTextSegment | PromptReferenceSegment;
@@ -38,6 +41,7 @@ export interface PromptReferenceCatalog {
   repos?: RepoWithLocations[];
   globalSkills?: GlobalSkillRecord[];
   tasks?: Array<{ id: string; title: string; status: string }>;
+  profiles?: AgentProfile[];
   slashCommands?: AgentSlashCommand[];
   builtinCommands?: Array<{ name: string; description: string }>;
 }
@@ -101,6 +105,14 @@ export function tokenizePromptReferences(
   const taskMap = new Map<string, { id: string; title: string; status: string }>();
   for (const t of catalog.tasks ?? []) {
     taskMap.set(t.id.toLowerCase(), t);
+  }
+
+  const profileById = new Map<string, AgentProfile>();
+  const profileByName = new Map<string, AgentProfile>();
+  for (const p of catalog.profiles ?? []) {
+    if (!p.enabled) continue;
+    profileById.set(p.id.toLowerCase(), p);
+    profileByName.set(p.name.trim().toLowerCase(), p);
   }
 
   const commandMap = new Map<string, string>();
@@ -225,6 +237,29 @@ export function tokenizePromptReferences(
             : `Task ${taskId}`,
           taskId,
         };
+      } else {
+        const matchedProfile = profileById.get(lower) ?? profileByName.get(lower);
+        if (matchedProfile) {
+          const specParts = [
+            matchedProfile.model === "default"
+              ? matchedProfile.agentId
+              : `${matchedProfile.agentId}/${matchedProfile.model}`,
+            matchedProfile.readOnly ? "read-only" : null,
+          ].filter(Boolean);
+          const desc = matchedProfile.description.trim();
+          resolved = {
+            kind: "preset",
+            start: startIdx,
+            raw,
+            sigil: "@",
+            name: matchedProfile.name,
+            label: matchedProfile.name,
+            tooltip: desc
+              ? `Preset: ${matchedProfile.name} (${specParts.join(" · ")}) — ${desc}`
+              : `Preset: ${matchedProfile.name} (${specParts.join(" · ")})`,
+            presetId: matchedProfile.id,
+          };
+        }
       }
     } else if (sigil === "/") {
       // Only treat /command as a slash command at the start of the prompt or a new line

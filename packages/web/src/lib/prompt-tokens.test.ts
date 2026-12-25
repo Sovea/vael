@@ -36,4 +36,60 @@ describe("prompt reference tokenization for cross-task mentions", () => {
       taskId: "tsk_20261215_ff001122",
     });
   });
+
+  it("tokenizes @preset mentions by ID or name for enabled Orchestrator presets only", () => {
+    const segments = tokenizePromptReferences(
+      "Ask @codex-review and @DisabledOne (not user@codex-review) to audit this.",
+      {
+        mountedRepos: [],
+        repos: [],
+        globalSkills: [],
+        tasks: [],
+        profiles: [
+          {
+            id: "codex-review",
+            name: "Codex Reviewer",
+            description: "Deep code review and edge-case audit",
+            role: "worker",
+            agentId: "codex",
+            model: "gpt-5.4",
+            providerOptions: {},
+            permissionMode: "ask",
+            readOnly: true,
+            nodeTags: [],
+            instructions: "",
+            enabled: true,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          {
+            id: "disabled-one",
+            name: "DisabledOne",
+            description: "",
+            role: "worker",
+            agentId: "claude",
+            model: "default",
+            providerOptions: {},
+            permissionMode: "auto_edits",
+            readOnly: false,
+            nodeTags: [],
+            instructions: "",
+            enabled: false,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      },
+    );
+
+    const refs = segments.filter((s) => s.kind !== "text");
+    expect(refs).toHaveLength(1);
+    expect(refs[0]).toMatchObject({
+      kind: "preset",
+      raw: "@codex-review",
+      sigil: "@",
+      name: "Codex Reviewer",
+      presetId: "codex-review",
+    });
+  });
 });

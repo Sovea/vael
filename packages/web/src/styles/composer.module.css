@@ -964,6 +964,22 @@
     color-mix(in srgb, var(--ref-task-prefix, var(--accent-theme)) 46%, transparent);
 }
 
+.vref[data-kind="preset"] {
+  color: color-mix(in srgb, var(--brand-gold) 44%, var(--text-primary));
+  background: color-mix(in srgb, var(--brand-gold) 10%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand-gold) 28%, transparent);
+}
+
+.vref[data-kind="preset"] .vrefIcon {
+  color: var(--brand-gold);
+}
+
+.vref[data-kind="preset"]:hover,
+.vref[data-kind="preset"][data-selected="true"] {
+  background: color-mix(in srgb, var(--brand-gold) 17%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand-gold) 48%, transparent);
+}
+
 .vref[data-kind="command"] {
   color: var(--ref-cmd-fg);
   background: var(--ref-cmd-bg);

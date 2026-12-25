@@ -922,6 +922,13 @@ ALTER TABLE tasks ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN title_context_hash TEXT;
 `,
   },
+  {
+    id: "202612251820_provider_session_profiles_sync",
+    kind: "additive",
+    sql: `
+ALTER TABLE provider_sessions ADD COLUMN profiles_fingerprint TEXT;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

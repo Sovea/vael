@@ -104,6 +104,17 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           status TEXT NOT NULL,
           created_at INTEGER NOT NULL
         );
+        CREATE TABLE provider_sessions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          alias TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          model TEXT NOT NULL,
+          provider_session_id TEXT NOT NULL,
+          synced_until_seq INTEGER NOT NULL DEFAULT 0,
+          last_active_at INTEGER NOT NULL
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite

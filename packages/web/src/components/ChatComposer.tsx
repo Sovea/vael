@@ -97,6 +97,7 @@ import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { toast } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
@@ -623,7 +624,6 @@ export function ChatComposer({
   );
 
   const [localPrompt, setLocalPrompt] = useState("");
-  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("default");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
@@ -1256,7 +1256,6 @@ export function ChatComposer({
   }
 
   const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
-  const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
 
   const promptCatalog = useMemo<PromptReferenceCatalog>(
@@ -1264,10 +1263,11 @@ export function ChatComposer({
       mountedRepos,
       repos,
       tasks,
+      profiles: enabledProfiles,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
     }),
-    [mountedRepos, repos, tasks, globalSkills, activeProvider?.commands],
+    [mountedRepos, repos, tasks, enabledProfiles, globalSkills, activeProvider?.commands],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -1275,9 +1275,7 @@ export function ChatComposer({
     if (!pickerOpen) return;
     setModelSearch("");
     setHighlightedIdx(0);
-    if (selectedProfileId && enabledProfiles.length > 0) {
-      setActiveRailTab("profiles");
-    } else if (activeProvider) {
+    if (activeProvider) {
       setActiveRailTab(activeProvider.id);
     } else if (enabledProviders[0]) {
       setActiveRailTab(enabledProviders[0].id);
@@ -1286,12 +1284,9 @@ export function ChatComposer({
       focusIfFinePointer(searchInputRef.current);
     });
     return () => cancelAnimationFrame(raf);
-  }, [pickerOpen, activeProvider, enabledProviders, enabledProfiles.length, selectedProfileId]);
+  }, [pickerOpen, activeProvider, enabledProviders]);
 
-  const railProvider =
-    activeRailTab === "profiles"
-      ? null
-      : (enabledProviders.find((a) => a.id === activeRailTab) ?? activeProvider);
+  const railProvider = enabledProviders.find((a) => a.id === activeRailTab) ?? activeProvider;
 
   const nonModelConfigOptions = useMemo(() => {
     if (!activeProvider) return [];
@@ -1321,8 +1316,7 @@ export function ChatComposer({
     [nonModelConfigOptions, thinkingOption, modeOption],
   );
 
-  const hasInspectorPane =
-    activeRailTab !== "profiles" && Boolean(activeProvider) && nonModelConfigOptions.length > 0;
+  const hasInspectorPane = Boolean(activeProvider) && nonModelConfigOptions.length > 0;
 
   // Resolve thinking level index & display name for outer capsule
   const activeThinkingValue = thinkingOption
@@ -1383,18 +1377,7 @@ export function ChatComposer({
     );
   }, [providerModelItems, normalizedQuery]);
 
-  const filteredProfiles = useMemo(() => {
-    if (!normalizedQuery) return enabledProfiles;
-    return enabledProfiles.filter(
-      (p) =>
-        p.name.toLowerCase().includes(normalizedQuery) ||
-        p.model.toLowerCase().includes(normalizedQuery) ||
-        p.agentId.toLowerCase().includes(normalizedQuery),
-    );
-  }, [enabledProfiles, normalizedQuery]);
-
   const canOfferCustomModel =
-    activeRailTab !== "profiles" &&
     Boolean(railProvider) &&
     Boolean(trimmedQuery) &&
     !providerModelItems.some(
@@ -1404,10 +1387,7 @@ export function ChatComposer({
     );
 
   // Clamp keyboard highlight index when search changes
-  const totalVisibleChoices =
-    activeRailTab === "profiles"
-      ? filteredProfiles.length
-      : filteredModels.length + (canOfferCustomModel ? 1 : 0);
+  const totalVisibleChoices = filteredModels.length + (canOfferCustomModel ? 1 : 0);
 
   useEffect(() => {
     setHighlightedIdx((prev) =>
@@ -1415,26 +1395,7 @@ export function ChatComposer({
     );
   }, [totalVisibleChoices]);
 
-  function handleSelectProfile(profile: AgentProfile) {
-    const prov = enabledProviders.find((a) => a.id === profile.agentId);
-    if (!prov) return;
-    setSelectedProfileId(profile.id);
-    setSelectedAgentId(prov.id);
-    setSelectedModel(profile.model || prov.defaultModel || "default");
-    setReadOnlyMode(profile.readOnly);
-    setPermissionMode(profile.readOnly ? "ask" : profile.permissionMode);
-    const nextOpts = reconcileAcpConfigOptions({
-      availableOptions: prov.configOptions,
-      sources: [profile.providerOptions, prov.defaultOptions],
-      includeCurrentDefaults: true,
-    }).options;
-    setOptionValues(nextOpts);
-    setSavePresetOpen(false);
-    setPickerOpen(false);
-  }
-
   function handleSelectProviderModel(agent: AgentCatalogEntry, model: string, closeAfter = false) {
-    setSelectedProfileId(null);
     setSelectedAgentId(agent.id);
     setSelectedModel(model);
     setReadOnlyMode(false);
@@ -1461,7 +1422,7 @@ export function ChatComposer({
     setActiveRailTab(agent.id);
     setModelSearch("");
     setHighlightedIdx(0);
-    if (agent.id !== selectedAgentId || selectedProfileId) {
+    if (agent.id !== selectedAgentId) {
       const nextModel = agent.defaultModel || agent.models[0] || "default";
       handleSelectProviderModel(agent, nextModel, false);
     }
@@ -1499,10 +1460,13 @@ export function ChatComposer({
         instructions: "",
         enabled: true,
       });
-      setSelectedProfileId(saved.id);
       setSavePresetOpen(false);
       setSavePresetName("");
       setSavePresetUseFor("");
+      toast.success(
+        `Saved preset "${saved.name}"`,
+        `Mention @${saved.id} to delegate or let Lead route automatically.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1524,16 +1488,10 @@ export function ChatComposer({
   }
 
   function handlePickerKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    // Ctrl+1..9 quick select for visible models/profiles
+    // Ctrl+1..9 quick select for visible models
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key >= "1" && e.key <= "9") {
       const slot = Number.parseInt(e.key, 10) - 1;
-      if (activeRailTab === "profiles") {
-        const target = filteredProfiles[slot];
-        if (target) {
-          e.preventDefault();
-          handleSelectProfile(target);
-        }
-      } else if (railProvider) {
+      if (railProvider) {
         const target = filteredModels[slot];
         if (target) {
           e.preventDefault();
@@ -1557,11 +1515,6 @@ export function ChatComposer({
 
     if (e.key === "Enter" && document.activeElement === searchInputRef.current) {
       e.preventDefault();
-      if (activeRailTab === "profiles") {
-        const target = filteredProfiles[highlightedIdx];
-        if (target) handleSelectProfile(target);
-        return;
-      }
       if (!railProvider) return;
       const target = filteredModels[highlightedIdx];
       if (target) {
@@ -1765,6 +1718,7 @@ export function ChatComposer({
         .filter(
           (p) =>
             !q ||
+            p.id.toLowerCase().includes(q) ||
             p.name.toLowerCase().includes(q) ||
             p.model.toLowerCase().includes(q) ||
             p.description.toLowerCase().includes(q),
@@ -1773,13 +1727,13 @@ export function ChatComposer({
           const optVals = Object.values(p.providerOptions).filter(Boolean);
           const spec = [p.model === "default" ? p.agentId : p.model, ...optVals].join(" · ");
           return {
-            section: "Execution presets",
+            section: "Orchestrator presets (delegate)",
             kind: "profile",
             key: `profile:${p.id}`,
-            token: `@${p.name}`,
+            token: `@${p.id}`,
             title: p.name,
-            subtitle: p.description || spec,
-            badge: p.readOnly ? "read-only" : "preset",
+            subtitle: p.description ? `Delegate · ${p.description}` : `Delegate · ${spec}`,
+            badge: p.readOnly ? "preset · RO" : "preset",
             profile: p,
           };
         });
@@ -1930,8 +1884,16 @@ export function ChatComposer({
     }
 
     if (candidate.kind === "profile" && candidate.profile) {
-      editorRef.current?.removeTrigger(currentMatch);
-      handleSelectProfile(candidate.profile);
+      const p = candidate.profile;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "preset",
+        raw: `@${p.id}`,
+        sigil: "@",
+        name: p.name,
+        tooltip: p.description
+          ? `Delegate to preset ${p.name} (${p.agentId}/${p.model}) — ${p.description}`
+          : `Delegate to preset ${p.name} (${p.agentId}/${p.model})`,
+      });
       requestAnimationFrame(() => editorRef.current?.focus());
       return;
     }
@@ -2033,7 +1995,6 @@ export function ChatComposer({
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
       attachments: readyAttachments,
-      profileId: activeProfile?.id,
       agentId: activeProvider.id,
       model: selectedModel || "default",
       permissionMode: readOnlyMode ? "ask" : permissionMode,
@@ -2262,15 +2223,13 @@ export function ChatComposer({
     [effectiveNodeId, repos],
   );
 
-  const capsuleModelLabel = activeProfile
-    ? activeProfile.name
-    : activeProvider
-      ? resolveModelDisplayName(activeProvider, selectedModel)
-      : isLoadingNodeAgents
-        ? "Loading models…"
-        : isProviderLocked
-          ? `${selectedAgentId} (disabled)`
-          : "Select model";
+  const capsuleModelLabel = activeProvider
+    ? resolveModelDisplayName(activeProvider, selectedModel)
+    : isLoadingNodeAgents
+      ? "Loading models…"
+      : isProviderLocked
+        ? `${selectedAgentId} (disabled)`
+        : "Select model";
 
   const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
   const hasErroredAttachments = attachments.some((a) => a.status === "error");
@@ -2386,11 +2345,11 @@ export function ChatComposer({
                       aria-selected={idx === triggerIdx}
                       className={ws.mentionRow}
                       data-kind={
-                        cand.kind === "profile" ||
-                        cand.kind === "repo_skill" ||
-                        cand.kind === "global_skill"
-                          ? "skill"
-                          : cand.kind
+                        cand.kind === "profile"
+                          ? "preset"
+                          : cand.kind === "repo_skill" || cand.kind === "global_skill"
+                            ? "skill"
+                            : cand.kind
                       }
                       data-highlighted={idx === triggerIdx ? "true" : "false"}
                       onMouseEnter={() => setTriggerIdx(idx)}
@@ -2404,9 +2363,9 @@ export function ChatComposer({
                           <FolderGit2 size={14} color="var(--ref-repo-fg)" />
                         ) : cand.kind === "task" ? (
                           <MessageSquare size={14} color="var(--ref-task-fg)" />
-                        ) : cand.kind === "profile" ||
-                          cand.kind === "repo_skill" ||
-                          cand.kind === "global_skill" ? (
+                        ) : cand.kind === "profile" ? (
+                          <Layers size={14} color="var(--brand-gold)" />
+                        ) : cand.kind === "repo_skill" || cand.kind === "global_skill" ? (
                           <Sparkles size={14} color="var(--ref-skill-prefix)" />
                         ) : (
                           <Terminal size={13} color="var(--ref-cmd-fg)" />
@@ -3045,11 +3004,7 @@ export function ChatComposer({
                 aria-label="Configure provider, model, thinking level, and mode"
               >
                 <span className={styles.capsuleIdentity}>
-                  {activeProfile ? (
-                    <Layers size={14} className={styles.capsuleProfileGlyph} />
-                  ) : (
-                    <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
-                  )}
+                  <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
                   <span className={styles.capsuleModel}>{capsuleModelLabel}</span>
                 </span>
 
@@ -3085,28 +3040,6 @@ export function ChatComposer({
                 <div className={styles.pickerBody}>
                   {/* Left Vertical Provider Icon Rail */}
                   <div className={styles.providerRail} role="tablist" aria-label="Providers">
-                    {enabledProfiles.length > 0 && (
-                      <>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeRailTab === "profiles"}
-                          className={styles.railBtn}
-                          data-active={activeRailTab === "profiles" ? "true" : "false"}
-                          title="Execution Presets"
-                          onClick={() => {
-                            setActiveRailTab("profiles");
-                            setModelSearch("");
-                            setHighlightedIdx(0);
-                            focusIfFinePointer(searchInputRef.current);
-                          }}
-                        >
-                          <Layers size={16} />
-                        </button>
-                        <div className={styles.railSeparator} aria-hidden="true" />
-                      </>
-                    )}
-
                     <div className={styles.railProviders}>
                       {enabledProviders.map((agent) => {
                         const isTabActive = activeRailTab === agent.id;
@@ -3142,7 +3075,7 @@ export function ChatComposer({
                     </button>
                   </div>
 
-                  {/* Center Column: Searchable Models or Profiles */}
+                  {/* Center Column: Searchable Models */}
                   <div className={styles.modelColumn}>
                     <div className={styles.pickerSearchRow}>
                       <Search size={13} className={styles.pickerSearchIcon} />
@@ -3150,11 +3083,7 @@ export function ChatComposer({
                         ref={searchInputRef}
                         type="text"
                         className={styles.pickerSearchInput}
-                        placeholder={
-                          activeRailTab === "profiles"
-                            ? "Search presets..."
-                            : `Search ${railProvider?.name ?? "models"}...`
-                        }
+                        placeholder={`Search ${railProvider?.name ?? "models"}...`}
                         value={modelSearch}
                         onChange={(e) => {
                           setModelSearch(e.target.value);
@@ -3177,128 +3106,68 @@ export function ChatComposer({
                     </div>
 
                     <div className={styles.modelList} role="listbox">
-                      {activeRailTab === "profiles" ? (
-                        filteredProfiles.length === 0 ? (
-                          <div className={styles.modelEmpty}>No matching presets</div>
-                        ) : (
-                          filteredProfiles.map((profile, idx) => {
-                            const prov = enabledProviders.find((a) => a.id === profile.agentId);
-                            const isSelected = selectedProfileId === profile.id;
-                            const isHighlighted = idx === highlightedIdx;
-                            const optLabels = Object.values(profile.providerOptions).filter(
-                              Boolean,
-                            );
-                            const specLine = [
-                              resolveModelDisplayName(prov, profile.model),
-                              ...optLabels,
-                              profile.readOnly ? "Read-only" : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ");
-                            return (
-                              <button
-                                key={profile.id}
-                                type="button"
-                                role="option"
-                                aria-selected={isSelected}
-                                className={styles.modelRow}
-                                data-selected={isSelected ? "true" : "false"}
-                                data-highlighted={isHighlighted ? "true" : "false"}
-                                title={profile.description || specLine}
-                                onMouseEnter={() => setHighlightedIdx(idx)}
-                                onClick={() => handleSelectProfile(profile)}
-                              >
-                                <span className={styles.modelRowMain}>
-                                  <AgentIcon agent={prov} size={15} />
-                                  <span className={styles.modelRowText}>
-                                    <span className={styles.modelRowName}>{profile.name}</span>
-                                    <span className={styles.modelRowSub}>{specLine}</span>
-                                  </span>
-                                </span>
-                                <span className={styles.modelRowMeta}>
-                                  {isSelected && <Check size={13} className={styles.modelCheck} />}
-                                  {idx < 9 && <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>}
-                                </span>
-                              </button>
-                            );
-                          })
-                        )
+                      {filteredModels.length === 0 && !canOfferCustomModel ? (
+                        <div className={styles.modelEmpty}>No matching models</div>
                       ) : (
-                        <>
-                          {filteredModels.length === 0 && !canOfferCustomModel ? (
-                            <div className={styles.modelEmpty}>No matching models</div>
-                          ) : (
-                            filteredModels.map((item, idx) => {
-                              const isSelected =
-                                !selectedProfileId &&
-                                railProvider?.id === selectedAgentId &&
-                                selectedModel === item.value;
-                              const isHighlighted = idx === highlightedIdx;
-                              return (
-                                <button
-                                  key={item.value}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={isSelected}
-                                  className={styles.modelRow}
-                                  data-selected={isSelected ? "true" : "false"}
-                                  data-highlighted={isHighlighted ? "true" : "false"}
-                                  title={item.description ?? item.value}
-                                  onMouseEnter={() => setHighlightedIdx(idx)}
-                                  onClick={() => {
-                                    if (!railProvider) return;
-                                    const shouldClose = isSelected || !hasInspectorPane;
-                                    handleSelectProviderModel(
-                                      railProvider,
-                                      item.value,
-                                      shouldClose,
-                                    );
-                                  }}
-                                >
-                                  <span className={styles.modelRowMain}>
-                                    <span className={styles.modelRowText}>
-                                      <span className={styles.modelRowName}>{item.label}</span>
-                                      {item.showSlug && (
-                                        <span className={`${styles.modelRowSub} mono`}>
-                                          {item.value}
-                                        </span>
-                                      )}
-                                    </span>
-                                  </span>
-                                  <span className={styles.modelRowMeta}>
-                                    {isSelected && (
-                                      <Check size={13} className={styles.modelCheck} />
-                                    )}
-                                    {idx < 9 && (
-                                      <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
-                                    )}
-                                  </span>
-                                </button>
-                              );
-                            })
-                          )}
-
-                          {canOfferCustomModel && railProvider && (
+                        filteredModels.map((item, idx) => {
+                          const isSelected =
+                            railProvider?.id === selectedAgentId && selectedModel === item.value;
+                          const isHighlighted = idx === highlightedIdx;
+                          return (
                             <button
+                              key={item.value}
                               type="button"
-                              className={`${styles.modelRow} ${styles.customModelRow}`}
-                              data-highlighted={
-                                highlightedIdx === filteredModels.length ? "true" : "false"
-                              }
-                              onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                              role="option"
+                              aria-selected={isSelected}
+                              className={styles.modelRow}
+                              data-selected={isSelected ? "true" : "false"}
+                              data-highlighted={isHighlighted ? "true" : "false"}
+                              title={item.description ?? item.value}
+                              onMouseEnter={() => setHighlightedIdx(idx)}
                               onClick={() => {
-                                handleSelectProviderModel(railProvider, trimmedQuery, true);
+                                if (!railProvider) return;
+                                const shouldClose = isSelected || !hasInspectorPane;
+                                handleSelectProviderModel(railProvider, item.value, shouldClose);
                               }}
                             >
                               <span className={styles.modelRowMain}>
-                                <Plus size={13} color="var(--accent-interactive)" />
-                                <span className={styles.modelRowName}>
-                                  Use custom model <span className="mono">{trimmedQuery}</span>
+                                <span className={styles.modelRowText}>
+                                  <span className={styles.modelRowName}>{item.label}</span>
+                                  {item.showSlug && (
+                                    <span className={`${styles.modelRowSub} mono`}>
+                                      {item.value}
+                                    </span>
+                                  )}
                                 </span>
                               </span>
+                              <span className={styles.modelRowMeta}>
+                                {isSelected && <Check size={13} className={styles.modelCheck} />}
+                                {idx < 9 && <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>}
+                              </span>
                             </button>
-                          )}
-                        </>
+                          );
+                        })
+                      )}
+
+                      {canOfferCustomModel && railProvider && (
+                        <button
+                          type="button"
+                          className={`${styles.modelRow} ${styles.customModelRow}`}
+                          data-highlighted={
+                            highlightedIdx === filteredModels.length ? "true" : "false"
+                          }
+                          onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                          onClick={() => {
+                            handleSelectProviderModel(railProvider, trimmedQuery, true);
+                          }}
+                        >
+                          <span className={styles.modelRowMain}>
+                            <Plus size={13} color="var(--accent-interactive)" />
+                            <span className={styles.modelRowName}>
+                              Use custom model <span className="mono">{trimmedQuery}</span>
+                            </span>
+                          </span>
+                        </button>
                       )}
                     </div>
                   </div>

@@ -2252,10 +2252,11 @@ export function TaskDetailView({
       mountedRepos: task.mounts,
       repos,
       tasks,
+      profiles,
       globalSkills,
       slashCommands,
     };
-  }, [task.mounts, repos, tasks, globalSkills, agents]);
+  }, [task.mounts, repos, tasks, profiles, globalSkills, agents]);
 
   const [copiedTaskLink, setCopiedTaskLink] = useState(false);
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
@@ -2696,11 +2697,14 @@ export function TaskDetailView({
     },
     [refreshTasks],
   );
-  // The composer continues the conversation, so a side run that finished last must not pick its
-  // model.
-  const lastRun = task.runs.findLast((r) => !isSideRunTrigger(r.triggerKind)) ?? null;
+  // The composer continues the top-level lead conversation, so delegated child runs and side runs
+  // (reviews/counsel) must never hijack the composer's lead provider or model.
+  const lastRun =
+    task.runs.findLast((r) => !r.parentRunId && !isSideRunTrigger(r.triggerKind)) ?? null;
   const lastCompletedLeadRun =
-    task.runs.findLast((r) => !isSideRunTrigger(r.triggerKind) && r.status === "completed") ?? null;
+    task.runs.findLast(
+      (r) => !r.parentRunId && !isSideRunTrigger(r.triggerKind) && r.status === "completed",
+    ) ?? null;
   const primaryPendingDecisionId = task.decisions.find((d) => d.status === "pending")?.id ?? null;
 
   const agentById = useMemo(() => {

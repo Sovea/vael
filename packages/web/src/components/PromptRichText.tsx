@@ -28,9 +28,10 @@ export function PromptRichText({
         const isClickableFile = Boolean(seg.workspaceFilePath && onOpenFile);
         const isClickableRepo = Boolean(seg.mountedRepoSlug && onOpenRepoFiles);
         const isClickableTask = Boolean(seg.kind === "task" && seg.taskId);
+        const isClickablePreset = Boolean(seg.kind === "preset" && seg.presetId);
 
         const handleClick =
-          isClickableFile || isClickableRepo || isClickableTask
+          isClickableFile || isClickableRepo || isClickableTask || isClickablePreset
             ? () => {
                 if (seg.workspaceFilePath && onOpenFile) {
                   onOpenFile(seg.workspaceFilePath);
@@ -42,6 +43,8 @@ export function PromptRichText({
                   } else {
                     useVaelStore.getState().selectTask(seg.taskId);
                   }
+                } else if (seg.presetId) {
+                  useVaelStore.getState().openSettings("profiles");
                 }
               }
             : undefined;
@@ -52,7 +55,9 @@ export function PromptRichText({
             ? `${seg.tooltip} — Click to browse files`
             : isClickableTask
               ? `${seg.tooltip} — Click to open task`
-              : seg.tooltip;
+              : isClickablePreset
+                ? `${seg.tooltip} — Click to inspect Orchestrator presets`
+                : seg.tooltip;
 
         return (
           <ReferenceToken

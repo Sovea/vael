@@ -52,6 +52,24 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
       </svg>
     );
   }
+  if (kind === "preset") {
+    return (
+      <svg
+        className={styles.vrefIcon}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M8 2.2 2.2 5.2 8 8.2l5.8-3L8 2.2Z" />
+        <path d="m2.2 8.2 5.8 3 5.8-3" />
+        <path d="m2.2 11.1 5.8 3 5.8-3" />
+      </svg>
+    );
+  }
   return null;
 }
 
