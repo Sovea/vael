@@ -1,5 +1,4 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { Switch } from "@base-ui/react/switch";
 import {
   type AgentAuthMethod,
   type AgentCatalogEntry,
@@ -49,6 +48,7 @@ import {
 import { agentProgressKey, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
+import { Switch } from "../ui/index.js";
 import {
   PERMISSION_MODE_META,
   PermissionModeSegmented,
@@ -627,15 +627,13 @@ function ActiveAuthSessionBox({
                     options={field.options.map((o) => ({ value: o, label: o }))}
                   />
                 ) : field.type === "boolean" ? (
-                  <Switch.Root
-                    className={ui.switchRoot}
+                  <Switch
+                    ariaLabel={field.title || field.name}
                     checked={Boolean(rawVal)}
                     onCheckedChange={(checked) =>
                       setFormValues((prev) => ({ ...prev, [field.name]: checked }))
                     }
-                  >
-                    <Switch.Thumb className={ui.switchThumb} />
-                  </Switch.Root>
+                  />
                 ) : (
                   <input
                     className={ui.input}
@@ -1542,14 +1540,12 @@ function ProviderDetailPane({
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               {agent.enabled ? "Enabled" : "Disabled"}
             </span>
-            <Switch.Root
-              className={ui.switchRoot}
+            <Switch
+              ariaLabel={`${agent.name} enabled`}
               checked={agent.enabled}
               disabled={busyAction !== null}
               onCheckedChange={(checked) => void patchConfig({ enabled: checked })}
-            >
-              <Switch.Thumb className={ui.switchThumb} />
-            </Switch.Root>
+            />
           </div>
           {probeStatus === "ready" && supportsLogout && (
             <button

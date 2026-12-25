@@ -1,4 +1,3 @@
-import { Switch } from "@base-ui/react/switch";
 import {
   type AgentProfile,
   type DelegationPolicy,
@@ -13,6 +12,7 @@ import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
+import { Switch } from "../ui/index.js";
 import { OrchestrationStatsPanel } from "./OrchestrationStatsPanel.js";
 import { VaelSelect } from "./Primitives.js";
 
@@ -498,13 +498,11 @@ export function ProfilesView() {
                 <div className={ui.row}>
                   <div className={ui.row} style={{ gap: 7, fontSize: 12.5 }}>
                     <span>Enabled</span>
-                    <Switch.Root
-                      className={ui.switchRoot}
+                    <Switch
+                      ariaLabel="Preset enabled"
                       checked={draft.enabled}
                       onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked })}
-                    >
-                      <Switch.Thumb className={ui.switchThumb} />
-                    </Switch.Root>
+                    />
                   </div>
                   {!draft.isNew && (
                     <button

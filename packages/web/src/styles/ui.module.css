@@ -22,6 +22,12 @@
   cursor: not-allowed;
 }
 
+.btn:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: var(--shadow-focus-field);
+}
+
 .btn:hover:not(:disabled) {
   background: var(--bg-surface-hover);
   border-color: var(--border-strong);
@@ -189,7 +195,10 @@
   color: var(--text-primary);
   font-size: 13px;
   outline: none;
-  transition: border-color 120ms var(--ease-out);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
 }
 
 .textarea {
@@ -204,7 +213,9 @@
 .textarea:focus-visible,
 .select:focus-visible {
   outline: none;
-  border-color: var(--accent-interactive);
+  border-color: var(--border-focus);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-focus-field);
 }
 
 .field {
@@ -223,20 +234,27 @@
 .dialogBackdrop {
   position: fixed;
   inset: 0;
-  background: rgba(10, 10, 9, 0.56);
+  background: var(--backdrop-overlay);
   backdrop-filter: blur(4px);
   z-index: 40;
+  transition: opacity var(--motion-normal) var(--ease-out);
+}
+
+.dialogBackdrop[data-starting-style],
+.dialogBackdrop[data-ending-style] {
+  opacity: 0;
 }
 
 .dialogPopup {
   position: fixed;
   top: 50%;
   left: 50%;
-  transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%) scale(1);
   width: min(560px, calc(100vw - 24px));
   max-height: calc(100dvh - 36px);
   overflow-y: auto;
   background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popup);
   padding: 20px 22px;
@@ -244,6 +262,16 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  outline: none;
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    transform var(--motion-normal) var(--ease-out);
+}
+
+.dialogPopup[data-starting-style],
+.dialogPopup[data-ending-style] {
+  opacity: 0;
+  transform: translate(-50%, -48%) scale(0.975);
 }
 
 @media (max-width: 640px) {
@@ -387,7 +415,7 @@ button.monoChip:hover {
 }
 
 button.monoChip:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
+  outline: 1.5px solid var(--border-focus);
   outline-offset: 1px;
 }
 

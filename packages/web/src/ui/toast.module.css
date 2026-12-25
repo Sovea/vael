@@ -1,0 +1,197 @@
+/* Vael Design System — Global Toast Stack (Base UI Toast) */
+
+.viewport {
+  position: fixed;
+  right: 16px;
+  bottom: calc(16px + var(--safe-bottom));
+  z-index: 120;
+  width: min(356px, calc(100vw - 24px));
+  pointer-events: none;
+  outline: none;
+}
+
+.toast {
+  --gap: 10px;
+  --peek: 10px;
+  --scale: calc(max(0, 1 - (var(--toast-index) * 0.06)));
+  --shrink: calc(1 - var(--scale));
+  --height: var(--toast-frontmost-height, var(--toast-height));
+  --offset-y: calc(
+    var(--toast-offset-y) *
+    -1 +
+    (var(--toast-index) * var(--gap) * -1) +
+    var(--toast-swipe-movement-y)
+  );
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  box-sizing: border-box;
+  pointer-events: auto;
+  user-select: none;
+  cursor: default;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popup);
+  padding: 11px 12px;
+  z-index: calc(100 - var(--toast-index));
+  transform-origin: bottom center;
+  transform: translateX(var(--toast-swipe-movement-x))
+    translateY(
+      calc(
+        var(--toast-swipe-movement-y) -
+        (var(--toast-index) * var(--peek)) -
+        (var(--shrink) * var(--height))
+      )
+    )
+    scale(var(--scale));
+  transition:
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.28s var(--ease-out),
+    height 0.24s var(--ease-out);
+}
+
+.toast::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: calc(var(--gap) + 2px);
+}
+
+.toast[data-expanded] {
+  transform: translateX(var(--toast-swipe-movement-x)) translateY(var(--offset-y));
+}
+
+.toast[data-starting-style] {
+  opacity: 0;
+  transform: translateY(16px) scale(0.96);
+}
+
+.toast[data-ending-style] {
+  opacity: 0;
+  transform: translateX(var(--toast-swipe-movement-x))
+    translateY(calc(var(--toast-swipe-movement-y) + 12px)) scale(0.96);
+}
+
+.toast[data-limited] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.toast[data-swiping] {
+  transition: none;
+}
+
+.content {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  transition: opacity 0.2s var(--ease-out);
+}
+
+.content[data-behind] {
+  opacity: 0;
+}
+
+.content[data-expanded] {
+  opacity: 1;
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.icon[data-tone="success"] {
+  color: var(--status-review);
+}
+
+.icon[data-tone="error"] {
+  color: var(--status-failed);
+}
+
+.icon[data-tone="warning"] {
+  color: var(--status-decision);
+}
+
+.icon[data-tone="loading"] {
+  color: var(--text-muted);
+}
+
+.spin {
+  animation: vaelToastSpin 0.85s linear infinite;
+}
+
+@keyframes vaelToastSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.38;
+  color: var(--text-primary);
+}
+
+.description {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.44;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.close {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out);
+}
+
+.close:hover {
+  opacity: 1;
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+@media (max-width: 640px) {
+  .viewport {
+    right: 50%;
+    transform: translateX(50%);
+    bottom: calc(12px + var(--safe-bottom));
+    width: calc(100vw - 20px);
+  }
+}

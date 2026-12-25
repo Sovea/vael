@@ -1,4 +1,3 @@
-import { Dialog } from "@base-ui/react/dialog";
 import { BRAND, type TaskDetail } from "@vael/shared";
 import {
   Archive,
@@ -47,7 +46,7 @@ import {
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
-import { Tooltip } from "./ui/index.js";
+import { AlertDialog, Button, Tooltip, toast } from "./ui/index.js";
 
 const UiKitShowcase = lazy(() =>
   import("./components/UiKitShowcase.js").then((m) => ({ default: m.UiKitShowcase })),
@@ -741,6 +740,7 @@ export function App() {
           setBottomTerminalOpen(false);
         }
         await refreshTasks();
+        toast.info("Task archived", task.title);
       } catch (err) {
         if (!force && err instanceof ApiError && Array.isArray(err.details?.dirtyMounts)) {
           setPendingForceArchive({
@@ -766,6 +766,7 @@ export function App() {
       try {
         await vaelApi.reopenTask(task.id);
         await refreshTasks();
+        toast.success("Task reopened", task.title);
       } catch (err) {
         setSidebarActionError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -783,6 +784,7 @@ export function App() {
       try {
         await vaelApi.updateTask(task.id, { title: nextTitle });
         await refreshTasks();
+        toast.success("Task renamed", nextTitle);
       } catch (err) {
         setSidebarActionError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -795,7 +797,14 @@ export function App() {
   const handleSidebarCopyLink = useCallback((task: TaskDetail) => {
     setTaskContextMenu(null);
     const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
-    void navigator.clipboard?.writeText(url).catch(() => {});
+    if (!navigator.clipboard?.writeText) {
+      toast.error("Clipboard unavailable", "Copy the URL from your address bar instead.");
+      return;
+    }
+    void navigator.clipboard.writeText(url).then(
+      () => toast.success("Task link copied"),
+      () => toast.error("Could not copy task link"),
+    );
   }, []);
 
   const handleConfirmSidebarDelete = useCallback(async () => {
@@ -813,6 +822,7 @@ export function App() {
         setBottomTerminalOpen(false);
       }
       await refreshTasks();
+      toast.info("Task deleted", target.title);
     } catch (err) {
       setSidebarDeleteError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2608,100 +2618,63 @@ export function App() {
         </div>
       )}
 
-      <Dialog.Root
+      <AlertDialog
         open={pendingForceArchive !== null}
         onOpenChange={(open) => {
-          if (!open && !sidebarForceArchiving) setPendingForceArchive(null);
+          if (!open) setPendingForceArchive(null);
         }}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className={ui.dialogBackdrop} />
-          <Dialog.Popup className={ui.dialogPopup} style={{ maxWidth: 440 }}>
-            {pendingForceArchive && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <div>
-                  <Dialog.Title className={ui.dialogTitle}>Uncommitted changes</Dialog.Title>
-                  <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
-                    {pendingForceArchive.message}
-                  </Dialog.Description>
-                </div>
-                <div className={ui.dialogActions}>
-                  <Dialog.Close className={ui.btn} disabled={sidebarForceArchiving}>
-                    Cancel
-                  </Dialog.Close>
-                  <button
-                    type="button"
-                    className={ui.btn}
-                    disabled={sidebarForceArchiving}
-                    onClick={() => {
-                      const targetId = pendingForceArchive.task.id;
-                      setPendingForceArchive(null);
-                      selectTaskAndCloseDrawer(targetId);
-                    }}
-                  >
-                    Open task
-                  </button>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnDanger}`}
-                    disabled={sidebarForceArchiving}
-                    onClick={() => void handleSidebarArchiveTask(pendingForceArchive.task, true)}
-                  >
-                    {sidebarForceArchiving ? "Archiving…" : "Archive anyway"}
-                  </button>
-                </div>
-              </div>
-            )}
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+        title="Uncommitted changes"
+        description={pendingForceArchive?.message}
+        tone="danger"
+        confirmLabel="Archive anyway"
+        busy={sidebarForceArchiving}
+        busyLabel="Archiving…"
+        onConfirm={() => {
+          if (pendingForceArchive) {
+            void handleSidebarArchiveTask(pendingForceArchive.task, true);
+          }
+        }}
+        extraActions={
+          pendingForceArchive ? (
+            <Button
+              variant="default"
+              disabled={sidebarForceArchiving}
+              onClick={() => {
+                const targetId = pendingForceArchive.task.id;
+                setPendingForceArchive(null);
+                selectTaskAndCloseDrawer(targetId);
+              }}
+            >
+              Open task
+            </Button>
+          ) : null
+        }
+      />
 
-      <Dialog.Root
+      <AlertDialog
         open={pendingSidebarDeleteTask !== null}
         onOpenChange={(open) => {
-          if (!open && !sidebarDeleting) {
+          if (!open) {
             setPendingSidebarDeleteTask(null);
             setSidebarDeleteError(null);
           }
         }}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className={ui.dialogBackdrop} />
-          <Dialog.Popup className={ui.dialogPopup} style={{ maxWidth: 440 }}>
-            {pendingSidebarDeleteTask && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <div>
-                  <Dialog.Title className={ui.dialogTitle}>Delete task permanently?</Dialog.Title>
-                  <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
-                    This permanently deletes <strong>{pendingSidebarDeleteTask.title}</strong>, its
-                    conversation history, temporary worktrees, and task branches. This cannot be
-                    undone.
-                  </Dialog.Description>
-                </div>
-                {sidebarDeleteError && (
-                  <div style={{ color: "var(--status-failed)", fontSize: 12.5 }}>
-                    {sidebarDeleteError}
-                  </div>
-                )}
-                <div className={ui.dialogActions}>
-                  <Dialog.Close className={ui.btn} disabled={sidebarDeleting}>
-                    Cancel
-                  </Dialog.Close>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnDanger}`}
-                    disabled={sidebarDeleting}
-                    onClick={() => void handleConfirmSidebarDelete()}
-                  >
-                    <Trash2 size={13} />
-                    {sidebarDeleting ? "Deleting…" : "Delete permanently"}
-                  </button>
-                </div>
-              </div>
-            )}
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+        title="Delete task permanently?"
+        description={
+          pendingSidebarDeleteTask ? (
+            <>
+              This permanently deletes <strong>{pendingSidebarDeleteTask.title}</strong>, its
+              conversation history, temporary worktrees, and task branches. This cannot be undone.
+            </>
+          ) : null
+        }
+        error={sidebarDeleteError}
+        tone="danger"
+        confirmLabel="Delete permanently"
+        busy={sidebarDeleting}
+        busyLabel="Deleting…"
+        onConfirm={() => void handleConfirmSidebarDelete()}
+      />
     </>
   );
 

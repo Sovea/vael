@@ -34,6 +34,21 @@ describe("Vael Design System guardrails", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("forbids raw or hand-rolled switches in business components (use src/ui/Switch)", () => {
+    const files = collectFiles(componentsDir, [".tsx", ".ts"]);
+    const offenders: string[] = [];
+    for (const file of files) {
+      const content = readFileSync(file, "utf8");
+      if (
+        /from\s+["']@base-ui\/react\/switch["']/.test(content) ||
+        /role\s*=\s*["']switch["']/.test(content)
+      ) {
+        offenders.push(path.relative(webSrcDir, file));
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it("defines unified interaction-state semantic tokens for both dark and light themes", () => {
     const css = readFileSync(tokensCssPath, "utf8");
     for (const token of [

@@ -1,8 +1,10 @@
 import { BRAND } from "@vael/shared";
 import {
   ArrowLeft,
+  Bell,
   Columns2,
   FolderPlus,
+  KeyRound,
   Moon,
   PanelLeftClose,
   Rows2,
@@ -10,12 +12,24 @@ import {
   Server,
   Sparkles,
   Sun,
+  Trash2,
 } from "lucide-react";
 import { useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
-import ui from "../styles/ui.module.css";
 import styles from "../styles/ui-kit.module.css";
-import { OptionCardGroup, SegmentedControl, Select, Tooltip } from "../ui/index.js";
+import {
+  AlertDialog,
+  Button,
+  Input,
+  OptionCardGroup,
+  SegmentedControl,
+  Select,
+  Switch,
+  SwitchRow,
+  Textarea,
+  Tooltip,
+  toast,
+} from "../ui/index.js";
 
 const SAMPLE_PROVIDERS = [
   { value: "antigravity", label: "Google Antigravity", badge: "instance-20260731" },
@@ -50,6 +64,32 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
   const [pillFilter, setPillFilter] = useState("all");
   const [mode, setMode] = useState<"auto" | "custom" | "off">("custom");
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">("unified");
+  const [proxyEnabled, setProxyEnabled] = useState(true);
+  const [fetchRemote, setFetchRemote] = useState(false);
+  const [sampleInput, setSampleInput] = useState("vael/design-system");
+  const [sampleNotes, setSampleNotes] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const handleConfirmDemo = () => {
+    setConfirmBusy(true);
+    window.setTimeout(() => {
+      setConfirmBusy(false);
+      setConfirmOpen(false);
+      toast.info("Workspace archived", "Demo task was cleanly removed.");
+    }, 650);
+  };
+
+  const handlePromiseToast = () => {
+    const fakeSync = new Promise<string>((resolve) => {
+      window.setTimeout(() => resolve("origin/main"), 1100);
+    });
+    void toast.promise(fakeSync, {
+      loading: "Fetching latest refs…",
+      success: (branch) => `Synced ${branch}`,
+      error: "Sync failed",
+    });
+  };
 
   return (
     <div className={styles.page}>
@@ -70,11 +110,55 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
               ]}
               onChange={(next) => setThemePreference(next)}
             />
-            <button type="button" className={ui.btn} onClick={onExit}>
+            <Button onClick={onExit}>
               <ArrowLeft size={14} /> Back to {BRAND.name}
-            </button>
+            </Button>
           </div>
         </header>
+
+        <section className={styles.section}>
+          <h2 className={styles.sectionTitle}>Button &amp; Input (Calm Neutral Focus Ring)</h2>
+          <div className={styles.surface}>
+            <div className={styles.row}>
+              <Button variant="primary">Primary Action</Button>
+              <Button variant="default">Default</Button>
+              <Button variant="ghost">Ghost</Button>
+              <Button variant="success">Approve</Button>
+              <Button variant="danger">Delete</Button>
+              <Button size="sm">Small</Button>
+              <Button loading>Saving…</Button>
+              <Button disabled>Disabled</Button>
+            </div>
+            <div className={styles.grid2}>
+              <div className={styles.field}>
+                <span className={styles.fieldLabel}>Monospace Input with Prefix</span>
+                <Input
+                  mono
+                  prefix={<KeyRound size={13} />}
+                  value={sampleInput}
+                  onChange={(e) => setSampleInput(e.target.value)}
+                  placeholder="Enter branch or token…"
+                />
+              </div>
+              <div className={styles.field}>
+                <span className={styles.fieldLabel}>Invalid State Input</span>
+                <Input
+                  invalid
+                  defaultValue="http://bad proxy url"
+                  placeholder="http://127.0.0.1:7890"
+                />
+              </div>
+            </div>
+            <div className={styles.field}>
+              <span className={styles.fieldLabel}>Textarea</span>
+              <Textarea
+                value={sampleNotes}
+                onChange={(e) => setSampleNotes(e.target.value)}
+                placeholder="Focus this field to inspect the calm neutral focus ring on Windows and macOS…"
+              />
+            </div>
+          </div>
+        </section>
 
         <section className={styles.section}>
           <h2 className={styles.sectionTitle}>Select (Base UI Select + Searchable Sheet)</h2>
@@ -121,6 +205,39 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
                 ]}
                 onChange={setPillFilter}
               />
+            </div>
+          </div>
+        </section>
+
+        <section className={styles.section}>
+          <h2 className={styles.sectionTitle}>Switch (Base UI Switch + Motion Spring Thumb)</h2>
+          <div className={styles.surface}>
+            <SwitchRow
+              id="ui-kit-proxy-switch"
+              label="Apply proxy to ACP agent processes"
+              description="Route npx/uvx downloads and coding-agent network traffic through the configured machine proxy."
+              checked={proxyEnabled}
+              onCheckedChange={setProxyEnabled}
+            />
+            <div className={styles.row}>
+              <Switch
+                size="sm"
+                ariaLabel="Fetch latest on mount"
+                checked={fetchRemote}
+                onCheckedChange={setFetchRemote}
+              />
+              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Compact <code className="mono">size="sm"</code> switch ({fetchRemote ? "On" : "Off"}
+                )
+              </span>
+              <Switch
+                size="md"
+                ariaLabel="Disabled switch"
+                checked={true}
+                disabled
+                onCheckedChange={() => {}}
+              />
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Disabled</span>
             </div>
           </div>
         </section>
@@ -175,6 +292,40 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
         </section>
 
         <section className={styles.section}>
+          <h2 className={styles.sectionTitle}>
+            Toast Stack &amp; AlertDialog (Base UI Toast + Destructive Confirmation)
+          </h2>
+          <div className={styles.surface}>
+            <div className={styles.row}>
+              <Button onClick={() => toast.success("Task link copied")}>
+                <Bell size={13} /> Success toast
+              </Button>
+              <Button onClick={() => toast.info("Task archived", "PC PWA titlebar polish")}>
+                Info toast
+              </Button>
+              <Button
+                onClick={() =>
+                  toast.warning("Worktree has uncommitted changes", "Review before archiving.")
+                }
+              >
+                Warning toast
+              </Button>
+              <Button
+                onClick={() =>
+                  toast.error("Machine offline", "Reconnect node_local to run this task.")
+                }
+              >
+                Error toast
+              </Button>
+              <Button onClick={handlePromiseToast}>Promise toast</Button>
+              <Button variant="danger" onClick={() => setConfirmOpen(true)}>
+                <Trash2 size={13} /> Open AlertDialog
+              </Button>
+            </div>
+          </div>
+        </section>
+
+        <section className={styles.section}>
           <h2 className={styles.sectionTitle}>Tooltip (Delay Group + Shortcut Keycaps)</h2>
           <div className={styles.surface}>
             <div className={styles.row}>
@@ -200,6 +351,18 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
           </div>
         </section>
       </div>
+
+      <AlertDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title="Delete demo task permanently?"
+        description="This demonstrates Base UI AlertDialog: clicking the backdrop will not accidentally dismiss a destructive confirmation."
+        tone="danger"
+        confirmLabel="Delete permanently"
+        busy={confirmBusy}
+        busyLabel="Deleting…"
+        onConfirm={handleConfirmDemo}
+      />
     </div>
   );
 }

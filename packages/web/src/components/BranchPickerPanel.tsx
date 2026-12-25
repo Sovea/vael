@@ -9,7 +9,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { focusIfFinePointer } from "../lib/input-device.js";
 import {
   ensureRepoRefs,
@@ -18,6 +18,7 @@ import {
 } from "../lib/repo-refs-cache.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/branch-picker.module.css";
+import { Switch } from "../ui/index.js";
 
 export function formatShortBaseRef(baseRef: string, defaultBranch?: string): string {
   const trimmed = baseRef.trim();
@@ -96,20 +97,22 @@ export function BranchFetchSwitch({
   label: string;
   standalone?: boolean;
 }) {
+  const switchId = useId();
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+    <label
+      htmlFor={switchId}
       className={`${styles.switchRow} ${standalone ? styles.switchRowStandalone : ""}`}
       data-checked={checked ? "true" : "false"}
-      onClick={() => onChange(!checked)}
     >
       <span>{label}</span>
-      <span className={styles.switchTrack} aria-hidden="true">
-        <span className={styles.switchThumb} />
-      </span>
-    </button>
+      <Switch
+        id={switchId}
+        size="sm"
+        ariaLabel={label}
+        checked={checked}
+        onCheckedChange={onChange}
+      />
+    </label>
   );
 }
 
