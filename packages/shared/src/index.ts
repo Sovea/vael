@@ -5,6 +5,7 @@ export * from "./domain.js";
 export * from "./errors.js";
 export * from "./ids.js";
 export * from "./model-family.js";
+export * from "./orchestrator.js";
 export * from "./pairing.js";
 export * from "./protocol.js";
 export * from "./proxy.js";

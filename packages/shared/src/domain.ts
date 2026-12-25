@@ -988,11 +988,20 @@ export const OrchestratorReadyAgentSchema = z.object({
 });
 export type OrchestratorReadyAgent = z.infer<typeof OrchestratorReadyAgentSchema>;
 
+export const OrchestratorUnschedulablePresetSchema = z.object({
+  profileId: z.string(),
+  name: z.string(),
+  reason: z.string(),
+});
+export type OrchestratorUnschedulablePreset = z.infer<typeof OrchestratorUnschedulablePresetSchema>;
+
 export const OrchestratorPreviewSchema = z.object({
   delegationPolicy: DelegationPolicySchema,
   onlineNodeCount: z.number().int().nonnegative(),
   readyAgents: z.array(OrchestratorReadyAgentSchema).default([]),
   presets: z.array(AgentProfileSchema).default([]),
+  unschedulablePresets: z.array(OrchestratorUnschedulablePresetSchema).default([]),
+  profilesFingerprint: z.string().default(""),
   promptPreview: z.string(),
 });
 export type OrchestratorPreview = z.infer<typeof OrchestratorPreviewSchema>;

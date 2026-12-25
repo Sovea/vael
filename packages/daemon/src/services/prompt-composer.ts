@@ -7,7 +7,7 @@ import type {
   OrchestratorReadyAgent,
   RunTranscript,
 } from "@vael/shared";
-import { BRAND, mcpToolName, VaelError } from "@vael/shared";
+import { BRAND, formatPresetRuntimeParts, mcpToolName, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
@@ -27,14 +27,11 @@ const MAX_GUIDANCE_PRESETS = 8;
 const MAX_PRESET_DESC_CHARS = 110;
 
 function formatGuidancePresetLine(p: AgentProfile): string {
-  const tags: string[] = [];
-  if (p.readOnly) tags.push("read-only");
-  if (p.nodeTags.length > 0) tags.push(`tags: ${p.nodeTags.join(",")}`);
-  const meta = tags.length > 0 ? `, ${tags.join(", ")}` : "";
+  const spec = formatPresetRuntimeParts(p).join(", ");
   const desc = p.description.trim().replace(/\s+/g, " ");
   const clipped =
     desc.length > MAX_PRESET_DESC_CHARS ? `${desc.slice(0, MAX_PRESET_DESC_CHARS - 1)}…` : desc;
-  return `- \`${p.id}\` (${p.name}${meta})${clipped ? `: ${clipped}` : ""}`;
+  return `- \`${p.id}\` (${p.name} · ${spec})${clipped ? `: ${clipped}` : ""}`;
 }
 
 export class PromptComposer extends ControlPlaneService {
@@ -75,6 +72,7 @@ export class PromptComposer extends ControlPlaneService {
         name: p.name,
         agentId: p.agentId,
         model: p.model,
+        providerOptions: Object.entries(p.providerOptions).sort(([a], [b]) => a.localeCompare(b)),
         readOnly: p.readOnly,
         nodeTags: [...p.nodeTags].sort(),
         description: p.description.trim(),
@@ -221,9 +219,7 @@ export class PromptComposer extends ControlPlaneService {
       `The user explicitly named the following Orchestrator preset(s). Keep this lead session intact and delegate the requested work with \`${t("spawn_run")}({ profileId, prompt })\` (then await results with \`${t("wait_runs")}\`):`,
     ];
     for (const p of matched) {
-      const specParts = [`${p.agentId}/${p.model}`];
-      if (p.readOnly) specParts.push("read-only");
-      if (p.nodeTags.length > 0) specParts.push(`tags: ${p.nodeTags.join(",")}`);
+      const specParts = formatPresetRuntimeParts(p);
       const desc = p.description.trim().replace(/\s+/g, " ");
       lines.push(
         `- \`@${p.id}\` -> \`profileId: "${p.id}"\` (${p.name} · ${specParts.join(", ")})${desc ? `: ${desc}` : ""}`,

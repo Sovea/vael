@@ -23,7 +23,6 @@ import type {
   CreateTaskInput,
   CreateTerminalInput,
   DecisionRecord,
-  DelegationPolicy,
   DeleteTaskInput,
   EnqueueMessageInput,
   ExchangeHubPairingCodeInput,
@@ -53,7 +52,6 @@ import type {
   NodeTerminalAttachResult,
   NormalizedRunEvent,
   OrchestratorPreview,
-  OrchestratorReadyAgent,
   OrchestratorStats,
   OutboxCommandRecord,
   PendingPermissionRequest,
@@ -746,12 +744,7 @@ export class VaelControlPlane {
     return this.services.agents.deleteProfile(profileId);
   }
 
-  listOrchestrationCapabilities(): Promise<{
-    delegationPolicy: DelegationPolicy;
-    onlineNodeCount: number;
-    profiles: AgentProfile[];
-    readyAgents: OrchestratorReadyAgent[];
-  }> {
+  listOrchestrationCapabilities() {
     return this.services.agents.listOrchestrationCapabilities();
   }
 

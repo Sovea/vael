@@ -1,10 +1,10 @@
 import type { OrchestratorStats } from "@vael/shared";
-import { BarChart3, ChevronDown, ChevronRight } from "lucide-react";
+import { BarChart3 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { ROUTING_SOURCE_LABELS } from "../lib/routing.js";
 import { useVaelStore } from "../store/vael-store.js";
-import styles from "../styles/providers.module.css";
+import styles from "../styles/orchestrator.module.css";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
 
 const WINDOW_DAYS = 30;
@@ -14,17 +14,21 @@ function formatPercent(part: number, whole: number): string {
   return `${Math.round((part / whole) * 100)}%`;
 }
 
-/** Collapsible routing statistics: who chose each run's model, and how often Leads delegate. */
-export function OrchestrationStatsPanel() {
-  const [open, setOpen] = useState(false);
+function ratioPercent(part: number, whole: number): number {
+  if (whole <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((part / whole) * 100)));
+}
+
+/** Routing activity panel showing model selection sources, reviews, counsel, and lead delegations. */
+export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: string }) {
   const [stats, setStats] = useState<OrchestratorStats | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const agents = useVaelStore((s) => s.agents);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
   useEffect(() => {
-    if (!open) return;
+    if (typeof refreshKey !== "string") return;
     let active = true;
     setLoading(true);
     setError(null);
@@ -42,140 +46,169 @@ export function OrchestrationStatsPanel() {
     return () => {
       active = false;
     };
-  }, [open]);
+  }, [refreshKey]);
 
   return (
-    <div className={styles.orchPreviewBar}>
-      <button type="button" className={styles.orchPreviewToggle} onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <BarChart3 size={13} style={{ opacity: 0.75 }} />
-        <span>Routing activity</span>
-        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-          (last {WINDOW_DAYS} days)
+    <div className={styles.panelBox}>
+      <div className={styles.panelHead}>
+        <span className={styles.panelTitle}>
+          <BarChart3 size={14} color="var(--text-muted)" />
+          Routing activity
         </span>
-      </button>
+        <span className={styles.statHeadingMeta}>Last {WINDOW_DAYS} days</span>
+      </div>
 
-      {open && (
-        <div className={styles.orchStats}>
-          {loading && !stats ? (
-            <span className={styles.orchStatsMuted}>Loading routing activity…</span>
-          ) : error ? (
-            <span className={styles.orchStatsMuted}>{error}</span>
-          ) : !stats || stats.totalRuns === 0 ? (
-            <span className={styles.orchStatsMuted}>No runs in the last {WINDOW_DAYS} days.</span>
-          ) : (
-            <>
-              <section className={styles.orchStatsSection}>
-                <strong className={styles.orchStatsHeading}>
-                  Who chose the model · {stats.totalRuns} run{stats.totalRuns === 1 ? "" : "s"}
-                </strong>
-                {stats.bySource.map((entry) => (
-                  <div key={entry.source} className={styles.orchStatsRow}>
-                    <span>{ROUTING_SOURCE_LABELS[entry.source]}</span>
-                    <span className="mono">
-                      {entry.runs} · {formatPercent(entry.runs, stats.totalRuns)}
+      <div className={styles.statsBody}>
+        {loading && !stats ? (
+          <span className={styles.statMuted}>Loading routing activity…</span>
+        ) : error ? (
+          <span className={styles.statMuted}>{error}</span>
+        ) : !stats || stats.totalRuns === 0 ? (
+          <span className={styles.statMuted}>
+            No runs recorded in the last {WINDOW_DAYS} days. Activity will appear here as Lead
+            sessions delegate, run automatic reviews, or seek counsel.
+          </span>
+        ) : (
+          <>
+            <div className={styles.statGroup}>
+              <div className={styles.statHeading}>
+                <span>Who chose the model</span>
+                <span className={styles.statHeadingMeta}>
+                  {stats.totalRuns} run{stats.totalRuns === 1 ? "" : "s"}
+                </span>
+              </div>
+              {stats.bySource.map((entry) => {
+                const pct = ratioPercent(entry.runs, stats.totalRuns);
+                const tone =
+                  entry.source === "lead_preset" || entry.source === "lead_explicit"
+                    ? "accent"
+                    : entry.source === "user_preset"
+                      ? "online"
+                      : undefined;
+                return (
+                  <div key={entry.source} className={styles.statBarRow}>
+                    <div className={styles.statRow}>
+                      <span>{ROUTING_SOURCE_LABELS[entry.source]}</span>
+                      <span className={styles.statRowVal}>
+                        {entry.runs} ({formatPercent(entry.runs, stats.totalRuns)})
+                      </span>
+                    </div>
+                    <div className={styles.statTrack} aria-hidden="true">
+                      <div
+                        className={styles.statFill}
+                        data-tone={tone}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className={styles.statGroup}>
+              <div className={styles.statHeading}>
+                <span>Automatic reviews</span>
+                {stats.reviews.total > 0 && (
+                  <span className={styles.statHeadingMeta}>
+                    {stats.reviews.crossFamily}/{stats.reviews.total} cross-family
+                  </span>
+                )}
+              </div>
+              {stats.reviews.total === 0 ? (
+                <span className={styles.statMuted}>No automatic reviews yet.</span>
+              ) : (
+                <>
+                  <div className={styles.statRow}>
+                    <span>Verdicts</span>
+                    <span className={styles.statRowVal}>
+                      {stats.reviews.byVerdict.clean} clean, {stats.reviews.byVerdict.issues}{" "}
+                      issues, {stats.reviews.byVerdict.blocking} blocking
+                      {stats.reviews.byVerdict.unknown > 0
+                        ? `, ${stats.reviews.byVerdict.unknown} unspecified`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className={styles.statRow}>
+                    <span>Findings handed to Lead</span>
+                    <span className={styles.statRowVal}>
+                      {stats.reviews.handed}/{stats.reviews.withFindings} (
+                      {formatPercent(stats.reviews.handed, stats.reviews.withFindings)}),{" "}
+                      {stats.reviews.dismissed} dismissed
+                    </span>
+                  </div>
+                  {(stats.reviews.failed > 0 || stats.reviews.running > 0) && (
+                    <div className={styles.statRow}>
+                      <span>In flight / failed</span>
+                      <span className={styles.statRowVal}>
+                        {stats.reviews.running} running, {stats.reviews.failed} failed
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {stats.counsel && (
+              <div className={styles.statGroup}>
+                <div className={styles.statHeading}>
+                  <span>Counsel</span>
+                  {stats.counsel.total > 0 && (
+                    <span className={styles.statHeadingMeta}>
+                      {stats.counsel.weighed}/{stats.counsel.total} weighed
+                    </span>
+                  )}
+                </div>
+                {stats.counsel.total === 0 ? (
+                  <span className={styles.statMuted}>No counsel sought yet.</span>
+                ) : (
+                  <>
+                    <div className={styles.statRow}>
+                      <span>Dismissed</span>
+                      <span className={styles.statRowVal}>
+                        {stats.counsel.dismissed} (
+                        {formatPercent(stats.counsel.dismissed, stats.counsel.total)})
+                      </span>
+                    </div>
+                    <div className={styles.statRow}>
+                      <span>Lead position</span>
+                      <span className={styles.statRowVal}>
+                        kept {stats.counsel.byPosition.kept}, revised{" "}
+                        {stats.counsel.byPosition.revised}, changed{" "}
+                        {stats.counsel.byPosition.changed}
+                        {stats.counsel.byPosition.unknown > 0
+                          ? `, unspecified ${stats.counsel.byPosition.unknown}`
+                          : ""}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {stats.leads.length > 0 && (
+              <div className={styles.statGroup}>
+                <div className={styles.statHeading}>
+                  <span>Delegation by Lead model</span>
+                </div>
+                {stats.leads.map((lead) => (
+                  <div key={`${lead.agentId}:${lead.model}`} className={styles.statRow}>
+                    <span>
+                      {agentById.get(lead.agentId)?.name ?? lead.agentId}
+                      {lead.model !== "default"
+                        ? ` / ${resolveModelDisplayName(agentById.get(lead.agentId), lead.model)}`
+                        : ""}
+                    </span>
+                    <span className={styles.statRowVal}>
+                      {lead.delegatingRuns}/{lead.runs} runs (
+                      {formatPercent(lead.delegatingRuns, lead.runs)}), {lead.childRuns} child
                     </span>
                   </div>
                 ))}
-              </section>
-
-              <section className={styles.orchStatsSection}>
-                <strong className={styles.orchStatsHeading}>Automatic reviews</strong>
-                {stats.reviews.total === 0 ? (
-                  <span className={styles.orchStatsMuted}>No reviews yet.</span>
-                ) : (
-                  <>
-                    <div className={styles.orchStatsRow}>
-                      <span>Reviews</span>
-                      <span className="mono">
-                        {stats.reviews.total} · {stats.reviews.crossFamily} cross-family
-                      </span>
-                    </div>
-                    <div className={styles.orchStatsRow}>
-                      <span>Verdicts</span>
-                      <span className="mono">
-                        {stats.reviews.byVerdict.clean} clean · {stats.reviews.byVerdict.issues}{" "}
-                        issues · {stats.reviews.byVerdict.blocking} blocking
-                        {stats.reviews.byVerdict.unknown > 0
-                          ? ` · ${stats.reviews.byVerdict.unknown} no verdict`
-                          : ""}
-                      </span>
-                    </div>
-                    <div className={styles.orchStatsRow}>
-                      <span>Findings handed to the Lead</span>
-                      <span className="mono">
-                        {stats.reviews.handed}/{stats.reviews.withFindings} (
-                        {formatPercent(stats.reviews.handed, stats.reviews.withFindings)}) ·{" "}
-                        {stats.reviews.dismissed} dismissed
-                      </span>
-                    </div>
-                    {(stats.reviews.failed > 0 || stats.reviews.running > 0) && (
-                      <div className={styles.orchStatsRow}>
-                        <span>Unfinished</span>
-                        <span className="mono">
-                          {stats.reviews.running} running · {stats.reviews.failed} failed
-                        </span>
-                      </div>
-                    )}
-                  </>
-                )}
-              </section>
-
-              {stats.counsel && (
-                <section className={styles.orchStatsSection}>
-                  <strong className={styles.orchStatsHeading}>Counsel</strong>
-                  {stats.counsel.total === 0 ? (
-                    <span className={styles.orchStatsMuted}>No counsel sought yet.</span>
-                  ) : (
-                    <>
-                      <div className={styles.orchStatsRow}>
-                        <span>Requests</span>
-                        <span className="mono">
-                          {stats.counsel.total} · {stats.counsel.weighed} weighed ·{" "}
-                          {stats.counsel.dismissed} dismissed (
-                          {formatPercent(stats.counsel.dismissed, stats.counsel.total)})
-                        </span>
-                      </div>
-                      <div className={styles.orchStatsRow}>
-                        <span>Lead position</span>
-                        <span className="mono">
-                          kept {stats.counsel.byPosition.kept} · revised{" "}
-                          {stats.counsel.byPosition.revised} · changed{" "}
-                          {stats.counsel.byPosition.changed}
-                          {stats.counsel.byPosition.unknown > 0
-                            ? ` · did not say ${stats.counsel.byPosition.unknown}`
-                            : ""}
-                        </span>
-                      </div>
-                    </>
-                  )}
-                </section>
-              )}
-
-              {stats.leads.length > 0 && (
-                <section className={styles.orchStatsSection}>
-                  <strong className={styles.orchStatsHeading}>Delegation by top-level model</strong>
-                  {stats.leads.map((lead) => (
-                    <div key={`${lead.agentId}:${lead.model}`} className={styles.orchStatsRow}>
-                      <span>
-                        {agentById.get(lead.agentId)?.name ?? lead.agentId}
-                        {lead.model !== "default"
-                          ? ` · ${resolveModelDisplayName(agentById.get(lead.agentId), lead.model)}`
-                          : ""}
-                      </span>
-                      <span className="mono">
-                        {lead.delegatingRuns}/{lead.runs} runs delegated (
-                        {formatPercent(lead.delegatingRuns, lead.runs)}) · {lead.childRuns} child
-                        run{lead.childRuns === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                  ))}
-                </section>
-              )}
-            </>
-          )}
-        </div>
-      )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

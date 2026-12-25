@@ -599,12 +599,26 @@ export class RunService extends ControlPlaneService {
     input: StartRunInput,
     nodeTags: string[],
     fallback: string | null,
+    agentId?: string,
   ): string {
     const scope = path.posix.normalize((input.cwdScope ?? ".").trim().replaceAll("\\", "/"));
     const slug = /^repos\/([^/]+)/.exec(scope)?.[1];
     if (!slug) {
       if (!input.nodeId && nodeTags.length > 0) {
-        return this.services.agents.resolveNodeForProfile(undefined, nodeTags);
+        return this.services.agents.resolveNodeForProfile(undefined, nodeTags, agentId);
+      }
+      if (!input.nodeId && agentId && this.ctx.executors.size > 1) {
+        const fallbackId = fallback && this.ctx.executors.has(fallback) ? fallback : null;
+        const fallbackReady = fallbackId
+          ? this.services.agents.getAgentConfigRow(fallbackId, agentId)?.enabled === 1
+          : false;
+        if (!fallbackReady) {
+          for (const id of this.ctx.executors.keys()) {
+            if (this.services.agents.getAgentConfigRow(id, agentId)?.enabled === 1) {
+              return id;
+            }
+          }
+        }
       }
       return this.services.nodes.resolveTargetNodeId(input.nodeId ?? fallback);
     }
@@ -717,10 +731,31 @@ export class RunService extends ControlPlaneService {
       input,
       profile?.nodeTags ?? [],
       parentRun?.nodeId ?? task.preferredNodeId,
+      profile ? effectiveAgentId : input.agentId?.trim() || undefined,
     );
     const runId = createPrefixedId("run");
     const dispatchId = createPrefixedId("dsp");
-    const alias = input.alias ?? profile?.id ?? effectiveRole;
+    const baseAlias = input.alias ?? profile?.id ?? effectiveRole;
+    let alias = baseAlias;
+    if (input.parentRunId && !input.alias && !input.reuseSession) {
+      const activeAliases = new Set(
+        this.ctx.db
+          .select({ alias: runs.alias })
+          .from(runs)
+          .where(
+            and(eq(runs.taskId, taskId), inArray(runs.status, ["queued", "running", "waiting"])),
+          )
+          .all()
+          .map((r) => r.alias),
+      );
+      if (activeAliases.has(alias)) {
+        let suffix = 2;
+        while (activeAliases.has(`${baseAlias}-${suffix}`)) {
+          suffix += 1;
+        }
+        alias = `${baseAlias}-${suffix}`;
+      }
+    }
     const now = Date.now();
     const routing =
       internalOptions?.routing ??

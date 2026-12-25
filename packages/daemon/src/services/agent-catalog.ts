@@ -12,6 +12,7 @@ import type {
   GlobalSkillRecord,
   OrchestratorPreview,
   OrchestratorReadyAgent,
+  OrchestratorUnschedulablePreset,
   PermissionMode,
   RelayAuthCallbackInput,
   RelayAuthCallbackResult,
@@ -22,6 +23,7 @@ import type {
 } from "@vael/shared";
 import {
   createPrefixedId,
+  evaluatePresetSchedulability,
   GlobalSettingsSchema,
   sanitizeStoredAcpOptions,
   slugify,
@@ -1114,22 +1116,38 @@ export class AgentCatalogService extends ControlPlaneService {
     return { deleted: true, id: profileId };
   }
 
-  resolveNodeForProfile(preferredNodeId: string | undefined, nodeTags: string[]): string {
+  resolveNodeForProfile(
+    preferredNodeId: string | undefined,
+    nodeTags: string[],
+    agentId?: string,
+  ): string {
     if (preferredNodeId) {
       return this.services.nodes.resolveTargetNodeId(preferredNodeId);
     }
-    if (nodeTags.length > 0) {
-      const required = nodeTags.map((t) => t.toLowerCase());
-      for (const [id, executor] of this.ctx.executors.entries()) {
-        const have = new Set(executor.descriptor.tags.map((t) => t.toLowerCase()));
-        if (required.every((tag) => have.has(tag))) {
-          return id;
-        }
+    const required = nodeTags.map((t) => t.toLowerCase());
+    const matchingIds: string[] = [];
+    for (const [id, executor] of this.ctx.executors.entries()) {
+      const have = new Set(executor.descriptor.tags.map((t) => t.toLowerCase()));
+      if (required.every((tag) => have.has(tag))) {
+        matchingIds.push(id);
       }
+    }
+    if (nodeTags.length > 0 && matchingIds.length === 0) {
       throw new VaelError(
         "NODE_OFFLINE",
         `No online execution node matches required profile tags: ${nodeTags.join(", ")}`,
       );
+    }
+    if (agentId && matchingIds.length > 1) {
+      for (const id of matchingIds) {
+        const cfg = this.getAgentConfigRow(id, agentId);
+        if (cfg && cfg.enabled === 1) {
+          return id;
+        }
+      }
+    }
+    if (matchingIds[0]) {
+      return matchingIds[0];
     }
     return this.services.nodes.resolveTargetNodeId(undefined);
   }
@@ -1138,16 +1156,26 @@ export class AgentCatalogService extends ControlPlaneService {
     delegationPolicy: DelegationPolicy;
     onlineNodeCount: number;
     profiles: AgentProfile[];
+    unschedulableProfiles: OrchestratorUnschedulablePreset[];
     readyAgents: OrchestratorReadyAgent[];
   }> {
     const settings = this.getSettings();
-    const profiles = this.listProfiles({ enabledOnly: true });
+    const enabledProfiles = this.listProfiles({ enabledOnly: true });
     const readyAgents: OrchestratorReadyAgent[] = [];
+    const onlineNodes: Array<{ id: string; name: string; tags: string[]; agents: string[] }> = [];
+    const providerNameById = new Map<string, string>();
 
     for (const [nodeId, executor] of this.ctx.executors.entries()) {
+      onlineNodes.push({
+        id: nodeId,
+        name: executor.descriptor.name,
+        tags: executor.descriptor.tags,
+        agents: executor.descriptor.agents,
+      });
       try {
         const catalog = await this.listAgents({ nodeId });
         for (const a of catalog) {
+          providerNameById.set(a.id, a.name);
           if (!a.configured || !a.enabled) continue;
           const nonModelOptions = a.configOptions.filter(
             (opt) => opt.category !== "model" && opt.id.toLowerCase() !== "model",
@@ -1170,10 +1198,30 @@ export class AgentCatalogService extends ControlPlaneService {
       }
     }
 
+    const profiles: AgentProfile[] = [];
+    const unschedulableProfiles: OrchestratorUnschedulablePreset[] = [];
+    for (const profile of enabledProfiles) {
+      const check = evaluatePresetSchedulability(profile, readyAgents, {
+        onlineNodes,
+        allowMockAgent: this.ctx.enableMockAgent,
+        providerName: providerNameById.get(profile.agentId),
+      });
+      if (check.schedulable) {
+        profiles.push(profile);
+      } else {
+        unschedulableProfiles.push({
+          profileId: profile.id,
+          name: profile.name,
+          reason: check.reason ?? "No matching online node",
+        });
+      }
+    }
+
     return {
       delegationPolicy: settings.delegationPolicy,
       onlineNodeCount: this.ctx.executors.size,
       profiles,
+      unschedulableProfiles,
       readyAgents,
     };
   }
@@ -1181,11 +1229,14 @@ export class AgentCatalogService extends ControlPlaneService {
   async getOrchestratorPreview(): Promise<OrchestratorPreview> {
     const caps = await this.listOrchestrationCapabilities();
     const promptPreview = this.services.prompts.buildOrchestratorGuidanceFromCaps(caps);
+    const profilesFingerprint = this.services.prompts.computeProfilesFingerprint(caps);
     return {
       delegationPolicy: caps.delegationPolicy,
       onlineNodeCount: caps.onlineNodeCount,
       readyAgents: caps.readyAgents,
       presets: caps.profiles,
+      unschedulablePresets: caps.unschedulableProfiles,
+      profilesFingerprint,
       promptPreview,
     };
   }
