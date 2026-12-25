@@ -289,6 +289,7 @@ export const StartRunInputSchema = z
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     reuseSession: z.boolean().default(true),
+    clientRequestId: z.string().min(1).max(128).optional(),
   })
   .refine(
     (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
@@ -308,6 +309,7 @@ export const EnqueueMessageInputSchema = z
     permissionMode: PermissionModeSchema.optional(),
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
+    clientRequestId: z.string().min(1).max(128).optional(),
   })
   .refine(
     (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,

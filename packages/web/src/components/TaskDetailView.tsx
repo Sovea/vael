@@ -3105,6 +3105,7 @@ export function TaskDetailView({
         readOnly: payload.readOnly,
         providerOptions: payload.providerOptions,
         reuseSession: true,
+        clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
       void refreshTasks();
@@ -3199,6 +3200,7 @@ export function TaskDetailView({
         permissionMode: payload.permissionMode,
         readOnly: payload.readOnly,
         providerOptions: payload.providerOptions,
+        clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
       void refreshTasks();

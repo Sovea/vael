@@ -187,6 +187,96 @@ describe("replaceRun / appendEventBounded", () => {
     expect(rolledBack[0]?.totalRuns).toBe(1);
   });
 
+  it("reconciles optimistic turn in-place when WS run.started arrives before startRun HTTP response", () => {
+    const baseRun = run("run_1", { status: "completed", prompt: "First", createdAt: 1000 });
+    const initial = [
+      task({
+        runs: [baseRun],
+        runIndex: [
+          {
+            id: "run_1",
+            parentRunId: null,
+            retriedFromRunId: null,
+            steeredFromRunId: null,
+            profileId: null,
+            alias: "lead",
+            role: "lead",
+            triggerKind: "user",
+            agentId: "mock",
+            model: "mock-v1",
+            cwdScope: ".",
+            status: "completed",
+            promptPreview: "First",
+            replyPreview: "",
+            hasDecision: false,
+            createdAt: 1000,
+          },
+        ],
+        totalRuns: 1,
+      }),
+    ];
+    const opt = run("opt_send_1", { status: "queued", prompt: "Ship it", createdAt: 2000 });
+    const withOpt = appendOptimisticRun(initial, opt);
+
+    const real = run("run_2", { status: "starting", prompt: "Ship it", createdAt: 2005 });
+    const wsEvent: VaelEvent = {
+      ...event("run.started", {
+        task: task({ runs: [real], totalRuns: 2, updatedAt: 2005 }),
+        run: real,
+      }),
+      runId: "run_2",
+      payload: { runId: "run_2", clientRequestId: "opt_send_1" },
+    };
+
+    const applied = applyEventSnapshot(withOpt, { tsk_1: true }, wsEvent);
+    expect(applied.complete).toBe(true);
+    expect(applied.tasks[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+    expect(applied.tasks[0]?.runIndex?.map((e) => e.id)).toEqual(["run_1", "run_2"]);
+
+    // Subsequent HTTP response calling confirmOptimisticRun stays idempotent with zero duplicates.
+    const confirmed = reconcileOptimisticRun(applied.tasks, "tsk_1", "opt_send_1", real);
+    expect(confirmed[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+  });
+
+  it("deduplicates optimistic turns 1-to-1 when a server task refresh overtakes POST /runs", () => {
+    const oldRepeat = run("run_1", {
+      status: "completed",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 1000,
+    });
+    const opt1 = run("opt_1", {
+      status: "queued",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5000,
+    });
+    const opt2 = run("opt_2", {
+      status: "queued",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5010,
+    });
+
+    // Stale refresh with only the earlier identical prompt MUST NOT drop opt1 or opt2.
+    const staleRefresh = preserveOptimisticRuns([oldRepeat, opt1, opt2], [oldRepeat]);
+    expect(staleRefresh.map((r) => r.id)).toEqual(["run_1", "opt_1", "opt_2"]);
+
+    // Refresh that includes one newly created matching server run consumes only one optimistic turn.
+    const newReal = run("run_2", {
+      status: "starting",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5005,
+    });
+    const oneArrived = preserveOptimisticRuns([oldRepeat, opt1, opt2], [oldRepeat, newReal]);
+    expect(oneArrived.map((r) => r.id)).toEqual(["run_1", "run_2", "opt_2"]);
+
+    // Single optimistic turn matched by the newly arrived real run leaves zero duplicates.
+    const singleDeduped = preserveOptimisticRuns([oldRepeat, opt1], [oldRepeat, newReal]);
+    expect(singleDeduped.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+  });
+
   it("replaces a listed run and leaves unknown runs alone", () => {
     const tasks = [task({ runs: [run("run_a")] })];
     const next = replaceRun(tasks, run("run_a", { status: "completed" }));

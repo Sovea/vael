@@ -988,6 +988,7 @@ export class RunService extends ControlPlaneService {
             providerOptions: effectiveProviderOptions,
             resumedSession: resumeProviderSessionId !== null,
             hasDeltaContext: deltaContextMd !== null,
+            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
             ...(boundAttachments.length > 0
               ? { attachments: boundAttachments.map((a) => a.record) }
               : {}),
@@ -3127,6 +3128,7 @@ export class RunService extends ControlPlaneService {
         readOnly: input.readOnly,
         providerOptions: input.providerOptions ?? {},
         reuseSession: true,
+        clientRequestId: input.clientRequestId,
       },
       {
         steeredFromRunId: prep.redirectedRunId,

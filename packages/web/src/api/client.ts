@@ -942,6 +942,7 @@ export const vaelApi = {
       readOnly?: boolean;
       providerOptions?: Record<string, string>;
       reuseSession?: boolean;
+      clientRequestId?: string;
     },
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
   enqueueMessage: (taskId: string, input: EnqueueMessageInput) =>

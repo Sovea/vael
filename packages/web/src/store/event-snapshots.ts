@@ -56,7 +56,9 @@ export function applyEventSnapshot(
     next = mergeTaskSnapshot(next, snapshot.task, Boolean(loadedTaskDetails[snapshot.task.id]));
   }
   if (snapshot.run) {
-    const merged = mergeRunSnapshot(next, snapshot.run, loadedTaskDetails);
+    const clientRequestId =
+      typeof event.payload?.clientRequestId === "string" ? event.payload.clientRequestId : null;
+    const merged = mergeRunSnapshot(next, snapshot.run, loadedTaskDetails, clientRequestId);
     next = merged.tasks;
     // A run the loaded detail does not know yet: refetch to get it with its run index entry.
     if (!merged.known) complete = false;
@@ -94,19 +96,46 @@ export function mergeTaskSnapshot(
       hasMoreRuns: nextTotal > prev.runs.length,
     };
   } else {
-    const optimistic = prev.runs.filter((r) => isOptimisticRunId(r.id));
-    merged =
-      optimistic.length > 0 ? { ...summary, runs: [...summary.runs, ...optimistic] } : summary;
+    merged = { ...summary, runs: preserveOptimisticRuns(prev.runs, summary.runs) };
   }
   const next = tasks.slice();
   next[idx] = merged;
   return next;
 }
 
+const OPTIMISTIC_CLOCK_SKEW_MS = 15_000;
+
+function matchesOptimisticUserRun(opt: RunRecord, real: RunRecord): boolean {
+  if (!isOptimisticRunId(opt.id) || isOptimisticRunId(real.id)) return false;
+  if ((opt.triggerKind ?? "user") !== "user" || (real.triggerKind ?? "user") !== "user") {
+    return false;
+  }
+  if (opt.prompt !== real.prompt) return false;
+  if ((opt.attachments?.length ?? 0) !== (real.attachments?.length ?? 0)) return false;
+  return real.createdAt >= opt.createdAt - OPTIMISTIC_CLOCK_SKEW_MS;
+}
+
+function findMatchingOptimisticRunId(
+  runs: readonly RunRecord[],
+  realRun: RunRecord,
+  clientRequestId?: string | null,
+): string | null {
+  if (
+    clientRequestId &&
+    isOptimisticRunId(clientRequestId) &&
+    runs.some((r) => r.id === clientRequestId)
+  ) {
+    return clientRequestId;
+  }
+  const structural = runs.find((r) => matchesOptimisticUserRun(r, realRun));
+  return structural ? structural.id : null;
+}
+
 function mergeRunSnapshot(
   tasks: TaskDetail[],
   run: RunRecord,
   loadedTaskDetails: Readonly<TaskDetailCache>,
+  clientRequestId?: string | null,
 ): { tasks: TaskDetail[]; known: boolean } {
   const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
   const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
@@ -114,6 +143,13 @@ function mergeRunSnapshot(
   const runIdx = task.runs.findIndex((r) => r.id === run.id);
   const prevRun = runIdx >= 0 ? task.runs[runIdx] : undefined;
   if (!prevRun) {
+    const matchedOptId = findMatchingOptimisticRunId(task.runs, run, clientRequestId);
+    if (matchedOptId) {
+      return {
+        tasks: reconcileOptimisticRun(tasks, task.id, matchedOptId, run),
+        known: true,
+      };
+    }
     // Summary tasks only list active/latest runs, which the task snapshot already replaced.
     return { tasks, known: !loadedTaskDetails[task.id] };
   }
@@ -239,15 +275,35 @@ export function removeOptimisticRun(
   });
 }
 
-/** Preserves in-flight optimistic runs across concurrent server task refreshes. */
+/**
+ * Preserves in-flight optimistic runs across concurrent server task refreshes,
+ * while 1-to-1 consuming any optimistic placeholder whose real server run has
+ * newly arrived in `nextRuns` (preventing duplicate user turns when a refresh
+ * overtakes the `POST /runs` or `POST /steer` HTTP response).
+ */
 export function preserveOptimisticRuns(
   prevRuns: readonly RunRecord[] | undefined,
   nextRuns: RunRecord[],
 ): RunRecord[] {
   if (!prevRuns || prevRuns.length === 0) return nextRuns;
-  const optimistic = prevRuns.filter(
-    (r) => isOptimisticRunId(r.id) && !nextRuns.some((n) => n.id === r.id),
-  );
+
+  const prevRealIds = new Set(prevRuns.filter((r) => !isOptimisticRunId(r.id)).map((r) => r.id));
+  const newRealRuns = nextRuns.filter((r) => !isOptimisticRunId(r.id) && !prevRealIds.has(r.id));
+  const consumedRealIds = new Set<string>();
+
+  const optimistic: RunRecord[] = [];
+  for (const prev of prevRuns) {
+    if (!isOptimisticRunId(prev.id)) continue;
+    if (nextRuns.some((n) => n.id === prev.id)) continue;
+    const matchedReal = newRealRuns.find(
+      (real) => !consumedRealIds.has(real.id) && matchesOptimisticUserRun(prev, real),
+    );
+    if (matchedReal) {
+      consumedRealIds.add(matchedReal.id);
+      continue;
+    }
+    optimistic.push(prev);
+  }
   return optimistic.length > 0 ? [...nextRuns, ...optimistic] : nextRuns;
 }
 
