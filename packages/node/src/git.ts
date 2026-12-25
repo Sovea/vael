@@ -133,7 +133,7 @@ export async function resolveBaseRef(
   repoDir: string,
   requestedRef: string | undefined,
   defaultBranch: string,
-  baseStrategy: DefaultBaseStrategy = "remote_default",
+  baseStrategy: DefaultBaseStrategy = "local_head",
 ): Promise<string> {
   const remote = await detectPrimaryRemote(repoDir);
 
@@ -156,9 +156,15 @@ export async function resolveBaseRef(
 
   const candidates: string[] = [];
   if (baseStrategy === "local_head") {
-    const headBranch = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
-    if (headBranch?.stdout) {
-      candidates.push(headBranch.stdout);
+    const isBareRes = await tryExecGit(["rev-parse", "--is-bare-repository"], repoDir);
+    if (isBareRes?.stdout !== "true") {
+      const headBranch = await tryExecGit(["symbolic-ref", "--short", "HEAD"], repoDir);
+      if (headBranch?.stdout) {
+        candidates.push(headBranch.stdout);
+      } else {
+        // Detached HEAD on a local checkout: respect the checked-out commit instead of falling back to main.
+        candidates.push("HEAD");
+      }
     }
   }
   if (remote) {
@@ -269,6 +275,30 @@ export async function listGitRefs(repoDir: string, defaultBranch: string): Promi
         isCurrentLocalHead,
         dirty: isCurrentLocalHead && localHeadDirtyCount > 0,
         dirtyFilesCount: isCurrentLocalHead ? localHeadDirtyCount : 0,
+      });
+    }
+  }
+
+  // Include a synthetic local_head entry when a non-bare local checkout is on a detached HEAD.
+  if (!isBare && localHeadBranch === null) {
+    const detachedRes = await tryExecGit(
+      ["show", "-s", "--format=%h%x09%ct%x09%s", "HEAD"],
+      repoDir,
+    );
+    if (detachedRes?.stdout) {
+      const [sha, unixStr, ...subjectParts] = detachedRes.stdout.split("\t");
+      const unixSec = Number(unixStr);
+      refs.unshift({
+        ref: "HEAD",
+        name: sha ? `HEAD (${sha})` : "HEAD",
+        kind: "local_head",
+        sha: sha || null,
+        subject: subjectParts.join("\t").trim() || null,
+        committedAt: Number.isFinite(unixSec) && unixSec > 0 ? unixSec * 1000 : null,
+        isDefault: false,
+        isCurrentLocalHead: true,
+        dirty: localHeadDirtyCount > 0,
+        dirtyFilesCount: localHeadDirtyCount,
       });
     }
   }

@@ -140,16 +140,16 @@ const BASE_STRATEGY_OPTIONS: Array<{
   description: string;
 }> = [
   {
+    value: "local_head",
+    label: "Current checked-out branch",
+    description:
+      "Follow whichever Git branch is currently checked out in the local repository (committed state). Falls back to the default branch for remote-only repos.",
+  },
+  {
     value: "remote_default",
     label: "Remote default branch",
     description:
-      "Start every new task worktree from origin's default branch (e.g. origin/main) for a clean, consistent baseline.",
-  },
-  {
-    value: "local_head",
-    label: "Local checked-out branch",
-    description:
-      "Follow whichever Git branch is currently checked out in the local source repository (committed state only).",
+      "Always start new task worktrees from origin's default branch (e.g. origin/main) for a consistent main-line baseline.",
   },
 ];
 

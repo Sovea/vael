@@ -498,7 +498,7 @@ export const NodeMountRepoRequestSchema = z.object({
   defaultBranch: z.string(),
   baseRef: z.string().optional(),
   existingBranchName: z.string().min(1).optional(),
-  baseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  baseStrategy: DefaultBaseStrategySchema.default("local_head"),
   envCopyPatterns: z.array(z.string()).default([]),
   fetchRemote: z.boolean().default(false),
   portSlot: z.object({

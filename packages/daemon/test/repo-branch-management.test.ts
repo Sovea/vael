@@ -133,7 +133,38 @@ describe("Branch baseline management: listRepoRefs, per-repo baseRef, strategies
     const repo = await cp.registerLocalOrRemoteRepo({ localPath: localRepo });
     cp.updateSettings({ defaultMountMode: "worktree" });
 
-    // Default strategy is remote_default + fetchRemoteOnMount=true -> should fetch v2-remote
+    // Default strategy is local_head -> new task follows feat/local-branch automatically
+    const taskLocal = await cp.createTask({
+      title: "Local head default check",
+      initialRepos: [repo.slug],
+    });
+    const localMount = taskLocal.mounts[0];
+    expect(localMount?.baseRef).toBe("feat/local-branch");
+    const localContent = await readFile(
+      path.join(localMount?.worktreePath ?? "", "local.txt"),
+      "utf8",
+    );
+    expect(localContent.trim()).toBe("from-local");
+
+    // Detached HEAD under local_head respects the checked-out commit instead of jumping to origin/main
+    const detachedSha = (await execGit(["rev-parse", "HEAD"], localRepo)).stdout.trim();
+    await execGit(["checkout", "--detach", detachedSha], localRepo);
+    const detachedRefs = await cp.listRepoRefs(repo.id);
+    expect(detachedRefs.localHeadBranch).toBeNull();
+    expect(detachedRefs.refs.some((r) => r.kind === "local_head" && r.ref === "HEAD")).toBe(true);
+    const taskDetached = await cp.createTask({
+      title: "Detached head check",
+      initialRepos: [repo.slug],
+    });
+    expect(taskDetached.mounts[0]?.baseRef).toBe("HEAD");
+    const detachedContent = await readFile(
+      path.join(taskDetached.mounts[0]?.worktreePath ?? "", "local.txt"),
+      "utf8",
+    );
+    expect(detachedContent.trim()).toBe("from-local");
+
+    // Switch global setting to remote_default + fetchRemoteOnMount=true -> fetches v2-remote from origin/main
+    cp.updateSettings({ defaultBaseStrategy: "remote_default" });
     const taskRemote = await cp.createTask({
       title: "Remote default check",
       initialRepos: [repo.slug],
@@ -145,20 +176,6 @@ describe("Branch baseline management: listRepoRefs, per-repo baseRef, strategies
       "utf8",
     );
     expect(verInRemoteTask.trim()).toBe("v2-remote");
-
-    // Switch global setting to local_head -> new task follows feat/local-branch
-    cp.updateSettings({ defaultBaseStrategy: "local_head" });
-    const taskLocal = await cp.createTask({
-      title: "Local head check",
-      initialRepos: [repo.slug],
-    });
-    const localMount = taskLocal.mounts[0];
-    expect(localMount?.baseRef).toBe("feat/local-branch");
-    const localContent = await readFile(
-      path.join(localMount?.worktreePath ?? "", "local.txt"),
-      "utf8",
-    );
-    expect(localContent.trim()).toBe("from-local");
   });
 
   it("safely retargets a mounted worktree (reset, rebase, dirty block, conflict rollback) and exposes HTTP endpoints", async () => {

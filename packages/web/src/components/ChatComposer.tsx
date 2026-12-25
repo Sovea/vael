@@ -4,14 +4,18 @@ import {
   type AttachmentRecord,
   type AttachmentSource,
   BRAND,
+  type GlobalSettings,
   type InitialRepoMountSpec,
   type MountMode,
+  type NodeRecord,
   type PermissionMode,
   type QueuedMessageRecord,
   type QueuePausedReason,
+  type RepoWithLocations,
   type RunRole,
   reconcileAcpConfigOptions,
   sanitizeStoredAcpOptions,
+  type TaskDetail,
   type TaskRepoRecord,
 } from "@vael/shared";
 import {
@@ -78,6 +82,7 @@ import {
   summarizeReposForMachine,
 } from "../lib/machines.js";
 import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
+import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useViewport } from "../lib/viewport.js";
 import { isOptimisticRunId } from "../store/event-snapshots.js";
@@ -112,6 +117,225 @@ interface StickySelection {
   model: string;
   permissionMode?: PermissionMode;
   options: Record<string, string>;
+}
+
+function StagedRepoChip({
+  slug,
+  repo,
+  override,
+  effectiveNode,
+  effectiveNodeId,
+  nodes,
+  tasks,
+  settings,
+  open,
+  onOpenChange,
+  onUpdateOverride,
+  onResetOverride,
+  onRemove,
+}: {
+  slug: string;
+  repo: RepoWithLocations | undefined;
+  override: DraftRepoBaseOverride | undefined;
+  effectiveNode: NodeRecord | null;
+  effectiveNodeId: string | null;
+  nodes: NodeRecord[];
+  tasks: TaskDetail[];
+  settings: GlobalSettings;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onUpdateOverride: (next: DraftRepoBaseOverride) => void;
+  onResetOverride: () => void;
+  onRemove: () => void;
+}) {
+  const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
+  const repoAvailability = repo
+    ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
+    : "local";
+  const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
+  const occupyingTask =
+    repo && effectiveNodeId
+      ? tasks.find(
+          (t) =>
+            t.status !== "completed" &&
+            t.status !== "killed" &&
+            t.mounts.some(
+              (m) =>
+                m.status === "mounted" &&
+                m.mountMode === "direct" &&
+                m.repoId === repo.id &&
+                m.nodeId === effectiveNodeId,
+            ),
+        )
+      : undefined;
+  const canUseDirect = repoAvailability === "local" && nodeSupportsDirect && !occupyingTask;
+  const effectiveMountMode: MountMode =
+    override?.mountMode === "direct" && canUseDirect
+      ? "direct"
+      : override?.mountMode === "worktree" || override?.baseRef
+        ? "worktree"
+        : settings.defaultMountMode === "direct" && canUseDirect
+          ? "direct"
+          : "worktree";
+
+  // Warm the shared SWR branch cache as soon as a repo is staged in worktree mode so the
+  // chip displays the actual checked-out branch and opening the branch picker is instant (0ms).
+  const repoRefsEntry = useRepoRefs(repo?.id ?? slug, {
+    nodeId: effectiveNodeId || undefined,
+    enabled: Boolean(
+      repo &&
+        effectiveMountMode === "worktree" &&
+        (!effectiveNode || effectiveNode.status === "online"),
+    ),
+  });
+
+  const effectiveDefault = resolveEffectiveDefaultBaseRef({
+    data: repoRefsEntry.data,
+    defaultBranch: repo?.defaultBranch,
+    baseStrategy: settings.defaultBaseStrategy,
+    hasLocalCheckout: repoAvailability === "local",
+  });
+
+  const effectiveBaseLabel = override?.baseRef
+    ? formatShortBaseRef(override.baseRef, repo?.defaultBranch)
+    : effectiveDefault.label;
+  const isCustomBase = Boolean(
+    override?.baseRef &&
+      (!effectiveDefault.ref || override.baseRef !== effectiveDefault.ref) &&
+      isNonDefaultBaseRef(override.baseRef, effectiveDefault.ref ?? repo?.defaultBranch),
+  );
+
+  const worktreeFallbackNote =
+    settings.defaultMountMode === "direct" &&
+    effectiveMountMode === "worktree" &&
+    !override?.mountMode &&
+    !override?.baseRef
+      ? occupyingTask
+        ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
+        : repoAvailability === "remote_clone" && effectiveNode
+          ? `Will clone as worktree on ${effectiveNode.name}`
+          : "Will mount as isolated worktree"
+      : undefined;
+
+  const branchBtnTitle =
+    worktreeFallbackNote ??
+    (override?.baseRef
+      ? `Base branch: ${override.baseRef} — click to change`
+      : effectiveDefault.isLocalCheckout && effectiveDefault.dirtyCount > 0
+        ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local checkout; worktrees use committed state)`
+        : `Worktree base: ${effectiveBaseLabel} — click to pick a branch`);
+
+  return (
+    <span
+      className={ws.stagedChip}
+      data-custom-base={effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"}
+      title={
+        worktreeFallbackNote ??
+        (repoAvailability === "remote_clone" && effectiveNode
+          ? `Will clone from remote on ${effectiveNode.name}`
+          : undefined)
+      }
+    >
+      <span className={ws.stagedChipSlug}>
+        <FolderGit2 size={11} color="var(--ref-repo-fg)" />
+        <span className="mono">{slug}</span>
+      </span>
+
+      {effectiveMountMode === "direct" ? (
+        <button
+          type="button"
+          className={ws.stagedChipBranchBtn}
+          title="Using local directory directly — click to switch to an isolated worktree"
+          onClick={() => onUpdateOverride({ ...override, mountMode: "worktree" })}
+        >
+          <FolderOpen size={10} style={{ flexShrink: 0 }} />
+          <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
+        </button>
+      ) : (
+        <>
+          {canUseDirect && (
+            <button
+              type="button"
+              className={ws.stagedChipBranchBtn}
+              title="Isolated worktree — click to switch back to local directory"
+              onClick={() => {
+                onUpdateOverride({
+                  ...override,
+                  mountMode: "direct",
+                  baseRef: undefined,
+                });
+                onOpenChange(false);
+              }}
+            >
+              <GitBranch size={10} style={{ flexShrink: 0 }} />
+              <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
+            </button>
+          )}
+          <AdaptiveOverlay.Root open={open} onOpenChange={onOpenChange}>
+            <AdaptiveOverlay.Trigger
+              className={ws.stagedChipBranchBtn}
+              data-custom-base={isCustomBase ? "true" : "false"}
+              title={branchBtnTitle}
+            >
+              {!canUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
+              <span className={`${ws.stagedChipBranchLabel} mono`}>{effectiveBaseLabel}</span>
+              <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
+            </AdaptiveOverlay.Trigger>
+            <AdaptiveOverlay.Content
+              title={slug}
+              side="top"
+              align="start"
+              sideOffset={8}
+              className={ws.repoPickerPopup}
+              style={{ width: "auto", maxHeight: "none" }}
+              initialFocus={skipTouchInitialFocus}
+            >
+              <BranchPickerPanel
+                repoRef={repo?.id ?? slug}
+                repoLabel={slug}
+                selectedRef={override?.baseRef}
+                baseStrategy={settings.defaultBaseStrategy}
+                nodeId={effectiveNodeId || undefined}
+                fetchRemote={effectiveFetch}
+                onFetchRemoteChange={(next) =>
+                  onUpdateOverride({
+                    ...override,
+                    mountMode: "worktree",
+                    fetchRemote: next,
+                  })
+                }
+                onResetToDefault={() => {
+                  onResetOverride();
+                  onOpenChange(false);
+                }}
+                onSelect={(ref, opts) => {
+                  const matchesImplicitDefault = Boolean(
+                    effectiveDefault.ref && ref === effectiveDefault.ref,
+                  );
+                  onUpdateOverride({
+                    mountMode: "worktree",
+                    baseRef: matchesImplicitDefault ? undefined : ref,
+                    fetchRemote: opts.fetchRemote,
+                  });
+                  onOpenChange(false);
+                }}
+                onClose={() => onOpenChange(false)}
+              />
+            </AdaptiveOverlay.Content>
+          </AdaptiveOverlay.Root>
+        </>
+      )}
+
+      <button
+        type="button"
+        className={ws.stagedChipRemove}
+        aria-label={`Remove ${slug}`}
+        onClick={onRemove}
+      >
+        <X size={11} />
+      </button>
+    </span>
+  );
 }
 
 function loadStickySelection(): StickySelection | null {
@@ -2547,213 +2771,50 @@ export function ChatComposer({
 
         {mode === "draft" && selectedRepos.length > 0 && (
           <div className={ws.stagedRibbon}>
-            {selectedRepos.map((slug) => {
-              const repo = repos.find((r) => r.slug === slug);
-              const override = selectedRepoBases[slug];
-              const effectiveBaseLabel = override?.baseRef
-                ? formatShortBaseRef(override.baseRef, repo?.defaultBranch)
-                : settings.defaultBaseStrategy === "local_head"
-                  ? "local HEAD"
-                  : repo?.defaultBranch || "main";
-              const isCustomBase = Boolean(
-                override?.baseRef && isNonDefaultBaseRef(override.baseRef, repo?.defaultBranch),
-              );
-              const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
-              const repoAvailability = repo
-                ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
-                : "local";
-              const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
-              const occupyingTask =
-                repo && effectiveNodeId
-                  ? tasks.find(
-                      (t) =>
-                        t.status !== "completed" &&
-                        t.status !== "killed" &&
-                        t.mounts.some(
-                          (m) =>
-                            m.status === "mounted" &&
-                            m.mountMode === "direct" &&
-                            m.repoId === repo.id &&
-                            m.nodeId === effectiveNodeId,
-                        ),
-                    )
-                  : undefined;
-              const canUseDirect =
-                repoAvailability === "local" && nodeSupportsDirect && !occupyingTask;
-              const effectiveMountMode: MountMode =
-                override?.mountMode === "direct" && canUseDirect
-                  ? "direct"
-                  : override?.mountMode === "worktree" || override?.baseRef
-                    ? "worktree"
-                    : settings.defaultMountMode === "direct" && canUseDirect
-                      ? "direct"
-                      : "worktree";
-              const worktreeFallbackNote =
-                settings.defaultMountMode === "direct" &&
-                effectiveMountMode === "worktree" &&
-                !override?.mountMode &&
-                !override?.baseRef
-                  ? occupyingTask
-                    ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
-                    : repoAvailability === "remote_clone" && effectiveNode
-                      ? `Will clone as worktree on ${effectiveNode.name}`
-                      : "Will mount as isolated worktree"
-                  : undefined;
-
-              return (
-                <span
-                  key={slug}
-                  className={ws.stagedChip}
-                  data-custom-base={
-                    effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"
-                  }
-                  title={
-                    worktreeFallbackNote ??
-                    (repoAvailability === "remote_clone" && effectiveNode
-                      ? `Will clone from remote on ${effectiveNode.name}`
-                      : undefined)
-                  }
-                >
-                  <span className={ws.stagedChipSlug}>
-                    <FolderGit2 size={11} color="var(--ref-repo-fg)" />
-                    <span className="mono">{slug}</span>
-                  </span>
-
-                  {effectiveMountMode === "direct" ? (
-                    <button
-                      type="button"
-                      className={ws.stagedChipBranchBtn}
-                      title="Using local directory directly — click to switch to an isolated worktree"
-                      onClick={() => {
-                        setSelectedRepoBases((prev) => ({
-                          ...prev,
-                          [slug]: { ...prev[slug], mountMode: "worktree" },
-                        }));
-                      }}
-                    >
-                      <FolderOpen size={10} style={{ flexShrink: 0 }} />
-                      <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
-                    </button>
-                  ) : (
-                    <>
-                      {canUseDirect && (
-                        <button
-                          type="button"
-                          className={ws.stagedChipBranchBtn}
-                          title="Isolated worktree — click to switch back to local directory"
-                          onClick={() => {
-                            setSelectedRepoBases((prev) => ({
-                              ...prev,
-                              [slug]: {
-                                ...prev[slug],
-                                mountMode: "direct",
-                                baseRef: undefined,
-                              },
-                            }));
-                            setOpenBranchPickerSlug((curr) => (curr === slug ? null : curr));
-                          }}
-                        >
-                          <GitBranch size={10} style={{ flexShrink: 0 }} />
-                          <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
-                        </button>
-                      )}
-                      <AdaptiveOverlay.Root
-                        open={openBranchPickerSlug === slug}
-                        onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
-                      >
-                        <AdaptiveOverlay.Trigger
-                          className={ws.stagedChipBranchBtn}
-                          data-custom-base={isCustomBase ? "true" : "false"}
-                          title={
-                            worktreeFallbackNote ??
-                            (override?.baseRef
-                              ? `Base branch: ${override.baseRef} — click to change`
-                              : `Worktree base (${effectiveBaseLabel}) — click to pick a branch`)
-                          }
-                        >
-                          {!canUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
-                          <span className={`${ws.stagedChipBranchLabel} mono`}>
-                            {effectiveBaseLabel}
-                          </span>
-                          <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
-                        </AdaptiveOverlay.Trigger>
-                        <AdaptiveOverlay.Content
-                          title={`Base branch · ${slug}`}
-                          side="top"
-                          align="start"
-                          sideOffset={8}
-                          className={ws.repoPickerPopup}
-                          style={{ width: "auto", maxHeight: "none" }}
-                          initialFocus={skipTouchInitialFocus}
-                        >
-                          <BranchPickerPanel
-                            repoRef={repo?.id ?? slug}
-                            repoLabel={slug}
-                            selectedRef={override?.baseRef}
-                            nodeId={effectiveNodeId || undefined}
-                            fetchRemote={effectiveFetch}
-                            onFetchRemoteChange={(next) =>
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: {
-                                  ...prev[slug],
-                                  mountMode: "worktree",
-                                  fetchRemote: next,
-                                },
-                              }))
-                            }
-                            onResetToDefault={() => {
-                              setSelectedRepoBases((prev) => {
-                                const current = prev[slug];
-                                if (!current?.mountMode) {
-                                  const next = { ...prev };
-                                  delete next[slug];
-                                  return next;
-                                }
-                                return {
-                                  ...prev,
-                                  [slug]: { mountMode: current.mountMode },
-                                };
-                              });
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onSelect={(ref, opts) => {
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: {
-                                  mountMode: "worktree",
-                                  baseRef: ref,
-                                  fetchRemote: opts.fetchRemote,
-                                },
-                              }));
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onClose={() => setOpenBranchPickerSlug(null)}
-                          />
-                        </AdaptiveOverlay.Content>
-                      </AdaptiveOverlay.Root>
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    className={ws.stagedChipRemove}
-                    aria-label={`Remove ${slug}`}
-                    onClick={() => {
-                      toggleInitialRepo(slug);
-                      setSelectedRepoBases((prev) => {
-                        if (!(slug in prev)) return prev;
-                        const next = { ...prev };
-                        delete next[slug];
-                        return next;
-                      });
-                    }}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              );
-            })}
+            {selectedRepos.map((slug) => (
+              <StagedRepoChip
+                key={slug}
+                slug={slug}
+                repo={repos.find((r) => r.slug === slug)}
+                override={selectedRepoBases[slug]}
+                effectiveNode={effectiveNode}
+                effectiveNodeId={effectiveNodeId}
+                nodes={nodes}
+                tasks={tasks}
+                settings={settings}
+                open={openBranchPickerSlug === slug}
+                onOpenChange={(nextOpen) => setOpenBranchPickerSlug(nextOpen ? slug : null)}
+                onUpdateOverride={(nextOverride) =>
+                  setSelectedRepoBases((prev) => ({
+                    ...prev,
+                    [slug]: nextOverride,
+                  }))
+                }
+                onResetOverride={() =>
+                  setSelectedRepoBases((prev) => {
+                    const current = prev[slug];
+                    if (!current?.mountMode) {
+                      const next = { ...prev };
+                      delete next[slug];
+                      return next;
+                    }
+                    return {
+                      ...prev,
+                      [slug]: { mountMode: current.mountMode },
+                    };
+                  })
+                }
+                onRemove={() => {
+                  toggleInitialRepo(slug);
+                  setSelectedRepoBases((prev) => {
+                    if (!(slug in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[slug];
+                    return next;
+                  });
+                }}
+              />
+            ))}
 
             {draftRelatedSuggestions.map((sug) => (
               <button

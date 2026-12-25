@@ -945,7 +945,7 @@ export const GlobalSettingsSchema = z.object({
   defaultLeadModel: z.string().default("default"),
   autoResumeInterruptedRuns: z.boolean().default(false),
   delegationPolicy: DelegationPolicySchema.default("auto"),
-  defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  defaultBaseStrategy: DefaultBaseStrategySchema.default("local_head"),
   defaultMountMode: MountModeSchema.default("direct"),
   fetchRemoteOnMount: z.boolean().default(true),
   /** Experimental: allow seeking independent multi-model counsel on Lead answers. */

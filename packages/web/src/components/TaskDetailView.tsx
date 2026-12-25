@@ -88,6 +88,7 @@ import {
 } from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
+import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
 import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
@@ -2509,6 +2510,28 @@ export function TaskDetailView({
     () =>
       matchedDialogRepo ? classifyRepoForMachine(matchedDialogRepo, primaryNodeId, nodes) : null,
     [matchedDialogRepo, primaryNodeId, nodes],
+  );
+  const dialogRepoRefsEntry = useRepoRefs(matchedDialogRepo?.id, {
+    nodeId: primaryNodeId ?? undefined,
+    excludeTaskId: task.id,
+    enabled: Boolean(mountOpen && matchedDialogRepo && mountMode === "worktree"),
+  });
+  const dialogDefaultBase = useMemo(
+    () =>
+      matchedDialogRepo
+        ? resolveEffectiveDefaultBaseRef({
+            data: dialogRepoRefsEntry.data,
+            defaultBranch: matchedDialogRepo.defaultBranch,
+            baseStrategy: settings.defaultBaseStrategy,
+            hasLocalCheckout: matchedDialogClassification?.availability === "local",
+          })
+        : null,
+    [
+      matchedDialogRepo,
+      dialogRepoRefsEntry.data,
+      settings.defaultBaseStrategy,
+      matchedDialogClassification?.availability,
+    ],
   );
   const isDialogRemoteUrl = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef.trim());
   const dialogDirectSupported = nodeHasCapability(primaryNode, "mounts.direct.v1");
@@ -6005,8 +6028,8 @@ export function TaskDetailView({
                       value={mountBaseRef}
                       onChange={(e) => setMountBaseRef(e.target.value)}
                       placeholder={
-                        matchedDialogRepo
-                          ? `Default (${settings.defaultBaseStrategy === "local_head" ? "local HEAD" : `origin/${matchedDialogRepo.defaultBranch}`})`
+                        matchedDialogRepo && dialogDefaultBase
+                          ? `Default (${dialogDefaultBase.label})`
                           : "origin/main, feat/branch, or commit SHA"
                       }
                     />
