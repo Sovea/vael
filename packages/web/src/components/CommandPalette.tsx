@@ -1,4 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
+import { deriveTaskAttention, TASK_ATTENTION_META } from "@vael/shared";
 import {
   Bot,
   FolderGit2,
@@ -238,30 +239,37 @@ export function CommandPalette({
       },
     ];
 
-    const taskItems: PaletteItem[] = tasks.map((t) => ({
-      id: `tsk:${t.id}`,
-      group: "Tasks",
-      title: t.title,
-      hint: t.status.replace(/_/g, " "),
-      icon: (
-        <span
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: "50%",
-            background:
-              t.status === "needs_decision"
-                ? "var(--status-decision)"
-                : t.status === "failed"
-                  ? "var(--status-failed)"
-                  : t.status === "active"
-                    ? "var(--status-active)"
-                    : "var(--status-closed)",
-          }}
-        />
-      ),
-      run: () => selectTask(t.id),
-    }));
+    const taskItems: PaletteItem[] = tasks.map((t) => {
+      const attention = deriveTaskAttention(t);
+      const attentionMeta = attention.primaryKind
+        ? TASK_ATTENTION_META[attention.primaryKind]
+        : null;
+      const hint = attentionMeta ? attentionMeta.paletteHint : t.status.replace(/_/g, " ");
+      const dotColor = attentionMeta
+        ? attentionMeta.cssColorVar
+        : t.status === "failed"
+          ? "var(--status-failed)"
+          : t.status === "active"
+            ? "var(--status-active)"
+            : "var(--status-closed)";
+      return {
+        id: `tsk:${t.id}`,
+        group: "Tasks",
+        title: t.title,
+        hint,
+        icon: (
+          <span
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              background: dotColor,
+            }}
+          />
+        ),
+        run: () => selectTask(t.id),
+      };
+    });
 
     const q = query.trim().toLowerCase();
     const all = [...actions, ...taskItems];

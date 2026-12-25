@@ -671,6 +671,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   portLeases: z.array(PortLeaseSchema),
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
+  pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),

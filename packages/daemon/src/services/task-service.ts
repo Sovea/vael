@@ -37,7 +37,14 @@ import type {
   TerminalSessionRecord,
   UpdateTaskInput,
 } from "@vael/shared";
-import { createPrefixedId, createTaskId, portRangeForSlot, slugify, VaelError } from "@vael/shared";
+import {
+  createPrefixedId,
+  createTaskId,
+  portRangeForSlot,
+  slugify,
+  taskNeedsAttention,
+  VaelError,
+} from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
@@ -504,6 +511,7 @@ export class TaskService extends ControlPlaneService {
       .all();
     const totalRuns = allRunRows.length;
     const taskDecisions = this.services.decisions.listDecisions(taskId);
+    const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
     const activeRewinds = options?.summary
       ? []
       : this.services.rewind.listActiveTaskRewinds(taskId);
@@ -515,7 +523,9 @@ export class TaskService extends ControlPlaneService {
           r.status === "queued" ||
           r.status === "running" ||
           r.status === "starting" ||
-          r.status === "waiting_decision"
+          r.status === "waiting_decision" ||
+          r.status === "waiting_children" ||
+          r.status === "waiting_node"
         ) {
           activeOrLatestIds.add(r.id);
         }
@@ -537,6 +547,7 @@ export class TaskService extends ControlPlaneService {
         portLeases: leases,
         runs: summaryRuns,
         decisions: taskDecisions.filter((d) => d.status === "pending"),
+        pendingPermissions,
         artifacts: [],
         rewinds: [],
         reviews: [],
@@ -597,6 +608,7 @@ export class TaskService extends ControlPlaneService {
       portLeases: leases,
       runs: taskRuns,
       decisions: taskDecisions,
+      pendingPermissions,
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
@@ -622,15 +634,18 @@ export class TaskService extends ControlPlaneService {
   }
 
   getInbox(): {
+    needsAttention: TaskDetail[];
     needsDecision: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];
   } {
     const all = this.listTasks();
+    const needsAttention = all.filter((t) => taskNeedsAttention(t));
     return {
+      needsAttention,
       needsDecision: all.filter((t) => t.status === "needs_decision"),
-      failed: all.filter((t) => t.status === "failed"),
-      active: all.filter((t) => t.status === "active"),
+      failed: all.filter((t) => t.status === "failed" && !taskNeedsAttention(t)),
+      active: all.filter((t) => t.status === "active" && !taskNeedsAttention(t)),
     };
   }
 

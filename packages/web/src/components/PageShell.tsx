@@ -1,3 +1,4 @@
+import type { TaskAttentionTone } from "@vael/shared";
 import { PanelLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import layout from "../styles/layout.module.css";
@@ -7,6 +8,7 @@ import { type FrontierSyncContext, FrontierSyncIndicator } from "./FrontierSyncI
 export function StageTopBar({
   sidebarCollapsed = false,
   hasSidebarAlert = false,
+  sidebarAlertTone = null,
   onToggleSidebar,
   leading,
   trailing,
@@ -16,6 +18,7 @@ export function StageTopBar({
 }: {
   sidebarCollapsed?: boolean;
   hasSidebarAlert?: boolean;
+  sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
   leading?: ReactNode;
   trailing?: ReactNode;
@@ -47,7 +50,13 @@ export function StageTopBar({
             onClick={onToggleSidebar}
           >
             <PanelLeft size={15} />
-            {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+            {hasSidebarAlert && (
+              <span
+                className={layout.sidebarToggleDot}
+                data-tone={sidebarAlertTone ?? undefined}
+                aria-hidden="true"
+              />
+            )}
           </button>
         )}
         {leading}

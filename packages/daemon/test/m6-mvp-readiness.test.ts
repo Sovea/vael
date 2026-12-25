@@ -270,6 +270,13 @@ rl.on("line", (line) => {
 
     try {
       cp.configureAgent("fake-mvp-acp", { enabled: true, permissionMode: "ask" });
+      const runStatusUpdates: string[] = [];
+      const unsubTransient = cp.subscribeTransient((payload) => {
+        if (payload.method === "vael.runUpdated") {
+          const run = (payload.params as { run?: { status?: string } }).run;
+          if (run?.status) runStatusUpdates.push(run.status);
+        }
+      });
       const task = await cp.createTask({
         prompt: "Run checks with ask-first approval",
         defaultAgentId: "fake-mvp-acp",
@@ -280,6 +287,8 @@ rl.on("line", (line) => {
 
       // Wait for live interactive permission request to appear on GET /api/permissions
       await waitUntil(() => cp.listPendingPermissions(task.id).length === 1);
+      unsubTransient();
+      expect(runStatusUpdates).toContain("running");
       const permsRes = await fetch(`${listening.url}/api/permissions?taskId=${task.id}`);
       expect(permsRes.status).toBe(200);
       const permsJson = (await permsRes.json()) as { permissions: PendingPermissionRequest[] };
@@ -287,6 +296,13 @@ rl.on("line", (line) => {
       expect(req?.toolTitle).toBe("Run test suite");
       expect(req?.toolKind).toBe("execute");
       expect(req?.options.map((o) => o.optionId)).toEqual(["opt_allow_once", "opt_reject"]);
+
+      // Task summary, full detail, and inbox must project live pendingPermissions directly
+      const summaryTask = cp.getTask(task.id, { summary: true });
+      expect(summaryTask.pendingPermissions).toHaveLength(1);
+      expect(summaryTask.pendingPermissions[0]?.requestId).toBe(req?.requestId);
+      expect(cp.getInbox().needsAttention.map((t) => t.id)).toContain(task.id);
+      expect(cp.getInbox().active.map((t) => t.id)).not.toContain(task.id);
 
       // Approve via REST API
       const approveRes = await fetch(

@@ -1,4 +1,4 @@
-import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type { PendingPermissionRequest, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 import { describe, expect, it, vi } from "vitest";
 import { vaelApi } from "../api/client.js";
 import {
@@ -6,13 +6,16 @@ import {
   appendOptimisticRun,
   appendOptimisticTask,
   applyEventSnapshot,
+  applyRunUpdate,
   buildOptimisticTaskId,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
   reconcileOptimisticTask,
   removeOptimisticRun,
   removeOptimisticTask,
+  removeTaskPermission,
   replaceRun,
+  upsertTaskPermission,
 } from "./event-snapshots.js";
 import { useVaelStore } from "./vael-store.js";
 
@@ -30,6 +33,7 @@ function task(patch: Partial<TaskDetail> = {}): TaskDetail {
     portLeases: [],
     runs: [],
     decisions: [],
+    pendingPermissions: [],
     artifacts: [],
     rewinds: [],
     totalRuns: 0,
@@ -633,5 +637,47 @@ describe("optimistic task launch and reconciliation", () => {
     } finally {
       useVaelStore.setState(original, true);
     }
+  });
+
+  it("advances live run statuses monotonically via applyRunUpdate without regressing settled runs", () => {
+    const queued = task({
+      status: "active",
+      runs: [run("run_1", { status: "queued" })],
+    });
+    const started = applyRunUpdate([queued], run("run_1", { status: "starting" }));
+    expect(started[0]?.runs[0]?.status).toBe("starting");
+
+    const running = applyRunUpdate(
+      started,
+      run("run_1", { status: "running", providerSessionId: "sess_1" }),
+    );
+    expect(running[0]?.runs[0]?.status).toBe("running");
+    expect(running[0]?.runs[0]?.providerSessionId).toBe("sess_1");
+
+    // Out-of-order stale `starting` update must never regress `running`.
+    const stale = applyRunUpdate(running, run("run_1", { status: "starting" }));
+    expect(stale[0]?.runs[0]?.status).toBe("running");
+  });
+
+  it("keeps embedded task pendingPermissions synchronized across upsert and remove", () => {
+    const perm: PendingPermissionRequest = {
+      requestId: "perm_1",
+      taskId: "tsk_1",
+      runId: "run_1",
+      nodeId: "node_local",
+      toolTitle: "Run command",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      createdAt: 100,
+    };
+    const initial = [
+      task({ id: "tsk_1", status: "active" }),
+      task({ id: "tsk_2", status: "active" }),
+    ];
+    const afterUpsert = upsertTaskPermission(initial, perm);
+    expect(afterUpsert[0]?.pendingPermissions).toEqual([perm]);
+    expect(afterUpsert[1]?.pendingPermissions).toEqual([]);
+
+    const afterRemove = removeTaskPermission(afterUpsert, "perm_1", "tsk_1");
+    expect(afterRemove[0]?.pendingPermissions).toEqual([]);
   });
 });

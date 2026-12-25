@@ -1,3 +1,4 @@
+import type { TaskAttentionTone } from "@vael/shared";
 import {
   ArrowLeft,
   Bot,
@@ -22,10 +23,12 @@ import { ReposView } from "./ReposView.js";
 export function SettingsView({
   sidebarCollapsed = false,
   hasSidebarAlert = false,
+  sidebarAlertTone = null,
   onToggleSidebar,
 }: {
   sidebarCollapsed?: boolean;
   hasSidebarAlert?: boolean;
+  sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
 }) {
   const settingsTab = useVaelStore((s) => s.settingsTab);
@@ -118,7 +121,13 @@ export function SettingsView({
                 onClick={onToggleSidebar}
               >
                 <PanelLeft size={15} />
-                {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+                {hasSidebarAlert && (
+                  <span
+                    className={layout.sidebarToggleDot}
+                    data-tone={sidebarAlertTone ?? undefined}
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             )}
             <button

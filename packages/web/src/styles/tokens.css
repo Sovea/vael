@@ -57,7 +57,9 @@
   --accent-interactive-soft: var(--accent-theme-soft);
   --brand-gold: var(--accent-companion);
 
-  /* Calibrated semantic statuses (Scheme 1: decisions use Companion Accent, zero muddy ochre) */
+  /* Calibrated semantic statuses (Scheme 1: decisions use Companion Accent, live tool approvals use luminous amber) */
+  --status-approval: #f0a73a;
+  --status-approval-bg: rgba(240, 167, 58, 0.16);
   --status-decision: var(--accent-companion);
   --status-decision-bg: var(--accent-companion-soft);
   --status-active: var(--accent-theme);
@@ -177,6 +179,8 @@
   --accent-interactive-soft: var(--accent-theme-soft);
   --brand-gold: var(--accent-companion);
 
+  --status-approval: #c26d0a;
+  --status-approval-bg: rgba(194, 109, 10, 0.11);
   --status-decision: var(--accent-companion);
   --status-decision-bg: var(--accent-companion-soft);
   --status-active: var(--accent-theme);

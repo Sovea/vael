@@ -23,6 +23,7 @@ import {
   type RunTranscriptBlock,
   type RunTriggerKind,
   stripMarkdownToPlainText,
+  type TaskAttentionTone,
   type TaskDetail,
   type TaskRepoRecord,
   type TaskRewindRecord,
@@ -1594,6 +1595,11 @@ const RunTurn = memo(function RunTurn({
                   <span
                     className={liveSpine.subagentLiveDot}
                     data-tone={runLiveState.tone === "blocked" ? "blocked" : "live"}
+                    data-blocked-kind={
+                      runLiveState.tone === "blocked"
+                        ? (runLiveState.blockedReason ?? undefined)
+                        : undefined
+                    }
                     aria-hidden="true"
                   />
                   <span>{runLiveState.frontierLabel}</span>
@@ -2176,6 +2182,7 @@ export function TaskDetailView({
   task,
   sidebarCollapsed,
   hasSidebarAlert = false,
+  sidebarAlertTone = null,
   onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
@@ -2190,6 +2197,7 @@ export function TaskDetailView({
   task: TaskDetail;
   sidebarCollapsed: boolean;
   hasSidebarAlert?: boolean;
+  sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -2215,7 +2223,6 @@ export function TaskDetailView({
   const openSettings = useVaelStore((s) => s.openSettings);
   const agents = useVaelStore((s) => s.agents);
   const profiles = useVaelStore((s) => s.profiles);
-  const pendingPermissions = useVaelStore((s) => s.pendingPermissions);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
@@ -2752,10 +2759,7 @@ export function TaskDetailView({
     return map;
   }, [task.decisions]);
 
-  const taskPermissions = useMemo(
-    () => pendingPermissions.filter((p) => p.taskId === task.id),
-    [pendingPermissions, task.id],
-  );
+  const taskPermissions = task.pendingPermissions;
   const pendingPermissionsByRunId = useMemo(() => {
     const map = new Map<string, PendingPermissionRequest[]>();
     for (const perm of taskPermissions) {
@@ -4884,7 +4888,13 @@ export function TaskDetailView({
                 onClick={onToggleSidebar}
               >
                 <PanelLeft size={15} />
-                {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+                {hasSidebarAlert && (
+                  <span
+                    className={layout.sidebarToggleDot}
+                    data-tone={sidebarAlertTone ?? undefined}
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             )}
 
@@ -5808,6 +5818,7 @@ export function TaskDetailView({
             <LiveFrontierPill
               label={activeRunFrontier.frontierLabel}
               tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+              blockedReason={activeRunFrontier.blockedReason}
               startedAt={activeRun.startedAt}
               createdAt={activeRun.createdAt}
               paused={activeRunFrontier.tone === "blocked"}

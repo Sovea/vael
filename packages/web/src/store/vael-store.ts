@@ -5,6 +5,7 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   BRAND,
+  countAttentionBadge,
   type GlobalSettings,
   type GlobalSkillRecord,
   type NodeRecord,
@@ -21,6 +22,7 @@ import {
   type SystemUpdateStatus,
   type TaskDetail,
   type TerminalSessionRecord,
+  taskNeedsAttention,
   type UpsertAgentProfileInput,
   type VaelEvent,
 } from "@vael/shared";
@@ -61,6 +63,7 @@ import {
   appendOptimisticRun,
   appendOptimisticTask,
   applyEventSnapshot,
+  applyRunUpdate,
   isDetailEventType,
   isOptimisticRunId,
   isOptimisticTaskId,
@@ -70,8 +73,10 @@ import {
   reconcileOptimisticTask,
   removeOptimisticRun,
   removeOptimisticTask,
+  removeTaskPermission,
   replaceRun,
   type TaskDetailCache,
+  upsertTaskPermission,
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
@@ -598,7 +603,6 @@ interface VaelStoreState {
   probeResults: Record<string, AgentProbeResult>;
   agentProgress: Record<string, AgentSetupProgress>;
   authSessions: Record<string, AuthSessionState>;
-  pendingPermissions: PendingPermissionRequest[];
   repos: RepoWithLocations[];
   repoEdges: RepoEdgeRecord[];
   globalSkills: GlobalSkillRecord[];
@@ -768,9 +772,39 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
 }
 
-function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
-  const needsDecisionCount = tasks.filter((t) => t.status === "needs_decision").length;
-  syncBrowserAppBadge(needsDecisionCount + pendingPermissionsCount);
+function syncAppBadge(tasks: readonly TaskDetail[]): void {
+  syncBrowserAppBadge(countAttentionBadge(tasks));
+}
+
+type LivePermissionDelta =
+  | { kind: "add"; perm: PendingPermissionRequest; at: number }
+  | { kind: "remove"; requestId: string; taskId?: string; at: number };
+
+const PERMISSION_DELTA_WINDOW_MS = 30_000;
+const recentPermissionDeltas: LivePermissionDelta[] = [];
+
+function recordPermissionDelta(delta: LivePermissionDelta): void {
+  const cutoff = delta.at - PERMISSION_DELTA_WINDOW_MS;
+  while (recentPermissionDeltas.length > 0 && (recentPermissionDeltas[0]?.at ?? 0) < cutoff) {
+    recentPermissionDeltas.shift();
+  }
+  recentPermissionDeltas.push(delta);
+}
+
+/**
+ * Replays any live WebSocket permission events observed since an HTTP task fetch began so a
+ * slower `listTasks` / `getTask` response can never overwrite a fresher transient permission.
+ */
+function replayPermissionDeltasSince(tasks: TaskDetail[], sinceMs: number): TaskDetail[] {
+  let next = tasks;
+  for (const delta of recentPermissionDeltas) {
+    if (delta.at < sinceMs) continue;
+    next =
+      delta.kind === "add"
+        ? upsertTaskPermission(next, delta.perm)
+        : removeTaskPermission(next, delta.requestId, delta.taskId);
+  }
+  return next;
 }
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
@@ -828,7 +862,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   probeResults: {},
   agentProgress: {},
   authSessions: {},
-  pendingPermissions: [],
   repos: [],
   repoEdges: [],
   globalSkills: [],
@@ -1280,6 +1313,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump),
       // including fast SQLite layout metadata so header/counsel/profile labels never shift after paint.
+      const bootstrapFetchStartedAt = Date.now();
       const [
         tasksRes,
         agentsRes,
@@ -1316,7 +1350,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       const summaryTasks = tasksRes.tasks;
       const priorityTask =
-        summaryTasks.find((t) => t.status === "needs_decision") ??
+        summaryTasks.find((t) => taskNeedsAttention(t)) ??
         summaryTasks.find((t) => t.status === "active") ??
         summaryTasks[0] ??
         null;
@@ -1410,8 +1444,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           ? { ...prevState.loadedTaskEvents, [nextSelected]: true }
           : prevState.loadedTaskEvents;
 
+      const hydratedTasks = replayPermissionDeltasSince(mergedTasks, bootstrapFetchStartedAt);
       set({
-        tasks: mergedTasks,
+        tasks: hydratedTasks,
         agents: agentsRes.agents,
         agentsByNode: initialAgentsByNode,
         nodes: nodesRes.nodes,
@@ -1430,7 +1465,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
-      syncAppBadge(mergedTasks, get().pendingPermissions.length);
+      syncAppBadge(hydratedTasks);
 
       // Silently hydrate per-node agent catalogs for other online machines so Draft switching is instant
       for (const n of nodesRes.nodes) {
@@ -1460,10 +1495,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       // Secondary workspace metadata hydrates silently in the background without blocking first paint
       void Promise.all([
         vaelApi.listSkills().catch(() => ({ skills: [] })),
-        vaelApi.listPendingPermissions().catch(() => ({ permissions: [] })),
         vaelApi.getAgentSetupProgress().catch(() => ({ progress: [] })),
         vaelApi.getSystemUpdate().catch(() => null),
-      ]).then(([skillsRes, permsRes, progressRes, updateRes]) => {
+      ]).then(([skillsRes, progressRes, updateRes]) => {
         set((s) => {
           const hydratedProgress: Record<string, AgentSetupProgress> = { ...s.agentProgress };
           const fallbackNodeId = resolveDefaultOnlineNodeId(s.nodes);
@@ -1492,7 +1526,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             initialWebBuildHash: initialHash,
             staleWebUi: stale,
             globalSkills: skillsRes.skills,
-            pendingPermissions: permsRes.permissions,
             agentProgress: hydratedProgress,
           };
         });
@@ -1550,6 +1583,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           : INITIAL_RUN_PAGE_SIZE,
       );
 
+      const hydrateFetchStartedAt = Date.now();
       const [detailRes, eventsRes] = await Promise.all([
         needDetail
           ? vaelApi
@@ -1592,12 +1626,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               : detailed.runs,
           );
           const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
-          const nextTask: TaskDetail = {
+          const baseNextTask: TaskDetail = {
             ...detailed,
             runs: mergedRuns,
             totalRuns,
             hasMoreRuns: totalRuns > mergedRuns.length,
           };
+          const nextTask: TaskDetail =
+            replayPermissionDeltasSince([baseNextTask], hydrateFetchStartedAt)[0] ?? baseNextTask;
           patch.tasks =
             idx >= 0
               ? s.tasks.map((t) => (t.id === taskId ? nextTask : t))
@@ -1962,12 +1998,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async respondRunPermission(runId, requestId, input) {
     await vaelApi.respondRunPermission(runId, requestId, input);
+    recordPermissionDelta({ kind: "remove", requestId, at: Date.now() });
     set((s) => ({
-      pendingPermissions: s.pendingPermissions.filter((p) => p.requestId !== requestId),
+      tasks: removeTaskPermission(s.tasks, requestId),
     }));
+    syncAppBadge(get().tasks);
   },
 
   async refreshTasks() {
+    const fetchStartedAt = Date.now();
     const selectedTaskId = get().selectedTaskId;
     const realSelectedTaskId =
       selectedTaskId && !isOptimisticTaskId(selectedTaskId) ? selectedTaskId : null;
@@ -2022,31 +2061,36 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
         const prev = prevById.get(summaryTask.id);
         if (prev && s.loadedTaskDetails[summaryTask.id]) {
+          const mergedFromSummary = mergeTaskSnapshot([prev], summaryTask, true)[0] ?? prev;
           if (
             s.loadedTaskDetails[summaryTask.id] === true &&
             prev.updatedAt === summaryTask.updatedAt &&
             prev.totalRuns === summaryTask.totalRuns
           ) {
-            return prev;
+            return mergedFromSummary;
           }
           // Keep cached full detail visible (SWR) while marking it stale so re-selecting
           // refreshes in the background without ever downgrading back to a 1-run summary.
           nextLoadedDetails[summaryTask.id] = "stale";
-          return mergeTaskSnapshot([prev], summaryTask, true)[0] ?? prev;
+          return mergedFromSummary;
         }
         return summaryTask;
       });
 
       const pendingOptimisticTasks = s.tasks.filter((t) => isOptimisticTaskId(t.id));
-      const finalTasks =
+      const combinedTasks =
         pendingOptimisticTasks.length > 0
           ? [...pendingOptimisticTasks, ...mergedTasks]
           : mergedTasks;
+      const finalTasks = replayPermissionDeltasSince(combinedTasks, fetchStartedAt);
 
-      return { tasks: finalTasks, loadedTaskDetails: nextLoadedDetails };
+      return {
+        tasks: finalTasks,
+        loadedTaskDetails: nextLoadedDetails,
+      };
     });
     pruneLiveTranscripts(get().tasks, get().liveTranscripts);
-    syncAppBadge(get().tasks, get().pendingPermissions.length);
+    syncAppBadge(get().tasks);
   },
 
   async refreshRepos() {
@@ -2520,18 +2564,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const updatePromise = get()
           .refreshSystemUpdate()
           .catch(() => {});
-        const permsPromise = vaelApi
-          .listPendingPermissions()
-          .then((res) => set({ pendingPermissions: res.permissions }))
-          .catch(() => {});
 
-        await Promise.allSettled([
-          resyncLivePromise,
-          tasksPromise,
-          nodesPromise,
-          updatePromise,
-          permsPromise,
-        ]);
+        await Promise.allSettled([resyncLivePromise, tasksPromise, nodesPromise, updatePromise]);
       })().finally(() => {
         inFlightResync = null;
         lastResyncCompletedAt = Date.now();
@@ -2758,22 +2792,38 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.permissionRequest" && parsed.params) {
             const perm = parsed.params as PendingPermissionRequest;
+            recordPermissionDelta({ kind: "add", perm, at: Date.now() });
             set((s) => ({
-              pendingPermissions: [
-                ...s.pendingPermissions.filter((p) => p.requestId !== perm.requestId),
-                perm,
-              ],
+              tasks: upsertTaskPermission(s.tasks, perm),
             }));
+            syncAppBadge(get().tasks);
             return;
           }
           if (parsed.method === "vael.permissionResolved" && parsed.params) {
-            const p = parsed.params as { requestId?: string };
+            const p = parsed.params as { requestId?: string; taskId?: string };
             if (p.requestId) {
+              const requestId = p.requestId;
+              recordPermissionDelta({
+                kind: "remove",
+                requestId,
+                ...(p.taskId ? { taskId: p.taskId } : {}),
+                at: Date.now(),
+              });
               set((s) => ({
-                pendingPermissions: s.pendingPermissions.filter(
-                  (item) => item.requestId !== p.requestId,
-                ),
+                tasks: removeTaskPermission(s.tasks, requestId, p.taskId),
               }));
+              syncAppBadge(get().tasks);
+            }
+            return;
+          }
+          if (parsed.method === "vael.runUpdated" && parsed.params) {
+            const p = parsed.params as { run?: RunRecord };
+            if (p.run) {
+              const updatedRun = p.run;
+              set((s) => {
+                const nextTasks = applyRunUpdate(s.tasks, updatedRun);
+                return nextTasks === s.tasks ? s : { tasks: nextTasks };
+              });
             }
             return;
           }
@@ -2837,7 +2887,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 "push",
               );
             }
-            if (ev.snapshot?.task) syncAppBadge(get().tasks, get().pendingPermissions.length);
+            if (ev.snapshot?.task) {
+              syncAppBadge(get().tasks);
+            }
 
             maybeNotifyUser(ev);
             if (ev.runId && RUN_SETTLED_EVENT_TYPES.has(ev.type)) {
@@ -2880,7 +2932,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                     ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),
                   };
                 });
-                syncAppBadge(get().tasks, get().pendingPermissions.length);
+                syncAppBadge(get().tasks);
               }
               void get().refreshRepos();
             } else if (ev.type.startsWith("node.")) {

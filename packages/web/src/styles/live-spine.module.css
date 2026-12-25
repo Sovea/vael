@@ -76,6 +76,10 @@
   background: color-mix(in srgb, var(--brand-gold) 55%, var(--frontier-spine));
 }
 
+.workSpine[data-state="blocked"][data-blocked-kind="permission"]::before {
+  background: color-mix(in srgb, var(--status-approval) 58%, var(--frontier-spine));
+}
+
 .workSpine[data-state="streaming"] {
   opacity: 0.72;
 }
@@ -492,6 +496,10 @@
   animation: none;
 }
 
+.frontier[data-tone="blocked"][data-blocked-kind="permission"] .frontierDiamond {
+  background: var(--status-approval);
+}
+
 .frontier[data-tone="blocked"] .frontierBeacon::after {
   display: none;
 }
@@ -563,6 +571,10 @@
   background-clip: initial;
   color: var(--status-decision);
   animation: none;
+}
+
+.frontier[data-tone="blocked"][data-blocked-kind="permission"] .frontierVerb {
+  color: var(--status-approval);
 }
 
 @keyframes inkSweep {
@@ -880,6 +892,10 @@ button.frontierTarget:hover {
   border-color: color-mix(in srgb, var(--brand-gold) 45%, var(--border-subtle));
 }
 
+.frontierPill[data-tone="blocked"][data-blocked-kind="permission"] {
+  border-color: color-mix(in srgb, var(--status-approval) 48%, var(--border-subtle));
+}
+
 .frontierPillDot {
   width: 6px;
   height: 6px;
@@ -890,6 +906,10 @@ button.frontierTarget:hover {
 
 .frontierPill[data-tone="blocked"] .frontierPillDot {
   background: var(--brand-gold);
+}
+
+.frontierPill[data-tone="blocked"][data-blocked-kind="permission"] .frontierPillDot {
+  background: var(--status-approval);
 }
 
 .frontierPillText {
@@ -924,6 +944,10 @@ button.frontierTarget:hover {
 .subagentLiveDot[data-tone="blocked"] {
   background: var(--brand-gold);
   animation: none;
+}
+
+.subagentLiveDot[data-tone="blocked"][data-blocked-kind="permission"] {
+  background: var(--status-approval);
 }
 
 /* Reduced Motion Accessibility */

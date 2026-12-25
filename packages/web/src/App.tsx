@@ -1,4 +1,12 @@
-import { BRAND, type TaskDetail } from "@vael/shared";
+import {
+  BRAND,
+  deriveTaskAttention,
+  getHighestAttentionKind,
+  pickPriorityAttentionTask,
+  TASK_ATTENTION_META,
+  type TaskDetail,
+  taskNeedsAttention,
+} from "@vael/shared";
 import {
   Archive,
   Check,
@@ -291,7 +299,7 @@ function SidebarTaskRow({
     <div
       className={layout.taskRow}
       data-selected={selected}
-      data-decision={display.tone === "decision"}
+      data-decision={display.tone === "decision" || display.tone === "approval"}
       data-tone={display.tone}
       data-menu-open={menuOpen ? "true" : undefined}
     >
@@ -393,7 +401,7 @@ function SidebarTaskRow({
                 >
                   <RotateCcw size={12} />
                 </button>
-              ) : display.tone === "active" ? (
+              ) : display.activeRunIds.length > 0 ? (
                 <button
                   type="button"
                   className={layout.taskRowIconBtn}
@@ -632,10 +640,11 @@ export function App() {
         wasWorking &&
         !workingNow &&
         t.status === "active" &&
+        !taskNeedsAttention(t) &&
         (!isViewingTaskDetail || selectedTaskId !== t.id)
       ) {
         newlyUnread.push(t.id);
-      } else if (workingNow || t.status !== "active") {
+      } else if (workingNow || t.status !== "active" || taskNeedsAttention(t)) {
         clearedIds.push(t.id);
       }
     }
@@ -967,10 +976,12 @@ export function App() {
     };
   }, [handleNewTaskClick, toggleSidebar]);
 
-  const allNeedsDecisionTasks = useMemo(
-    () => tasks.filter((t) => t.status === "needs_decision"),
-    [tasks],
+  const allNeedsAttentionTasks = useMemo(() => tasks.filter((t) => taskNeedsAttention(t)), [tasks]);
+  const sidebarAlertKind = useMemo(
+    () => getHighestAttentionKind(allNeedsAttentionTasks),
+    [allNeedsAttentionTasks],
   );
+  const sidebarAlertTone = sidebarAlertKind ? TASK_ATTENTION_META[sidebarAlertKind].tone : null;
 
   // Scope counts across open (non-archived) tasks for the filter popover
   const openTasksAll = useMemo(
@@ -1056,18 +1067,22 @@ export function App() {
     });
   }, [tasks, machineFilterId, scopeFilter, normalizedSearch, nodeById]);
 
-  const needsDecisionTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "needs_decision"),
+  const needsAttentionTasks = useMemo(
+    () => filteredTasks.filter((t) => taskNeedsAttention(t)),
     [filteredTasks],
   );
+  const attentionHeaderColor = useMemo(() => {
+    const highest = getHighestAttentionKind(needsAttentionTasks);
+    return highest ? TASK_ATTENTION_META[highest].cssColorVar : "var(--status-decision)";
+  }, [needsAttentionTasks]);
   const activeTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "active"),
+    () => filteredTasks.filter((t) => t.status === "active" && !taskNeedsAttention(t)),
     [filteredTasks],
   );
   const runningTasks = useMemo(() => activeTasks.filter((t) => isTaskWorking(t)), [activeTasks]);
   const idleTasks = useMemo(() => activeTasks.filter((t) => !isTaskWorking(t)), [activeTasks]);
   const failedTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "failed"),
+    () => filteredTasks.filter((t) => t.status === "failed" && !taskNeedsAttention(t)),
     [filteredTasks],
   );
   const archivedTasks = useMemo(
@@ -1077,7 +1092,7 @@ export function App() {
 
   // Repository-grouped view sections (pinned attention + single-occurrence repo groups)
   const repoGroupedView = useMemo(() => {
-    const attention = [...needsDecisionTasks];
+    const attention = [...needsAttentionTasks];
     const restOpen = [...activeTasks, ...failedTasks];
 
     type RepoGroupBucket = {
@@ -1134,10 +1149,10 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsDecisionTasks, activeTasks, failedTasks]);
+  }, [needsAttentionTasks, activeTasks, failedTasks]);
 
   const machineGroupedView = useMemo(() => {
-    const attention = [...needsDecisionTasks];
+    const attention = [...needsAttentionTasks];
     const restOpen = [...activeTasks, ...failedTasks];
 
     type MachineGroupBucket = {
@@ -1179,7 +1194,7 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsDecisionTasks, activeTasks, failedTasks, nodeById]);
+  }, [needsAttentionTasks, activeTasks, failedTasks, nodeById]);
 
   const activeScopeChipLabel = useMemo(() => {
     if (scopeFilter.kind === "repoless") return "Repo-less";
@@ -1408,13 +1423,18 @@ export function App() {
     maybeAutoCollapseSidebarForInspector();
   }
 
-  const nextAttentionTask =
-    allNeedsDecisionTasks.find((t) => t.id !== selectedTask?.id) ??
-    allNeedsDecisionTasks[0] ??
-    null;
+  const nextAttentionTask = useMemo(
+    () => pickPriorityAttentionTask(allNeedsAttentionTasks, selectedTask?.id),
+    [allNeedsAttentionTasks, selectedTask?.id],
+  );
+  const nextAttentionMeta = useMemo(() => {
+    if (!nextAttentionTask) return null;
+    const primary = deriveTaskAttention(nextAttentionTask).primaryKind;
+    return primary ? TASK_ATTENTION_META[primary] : null;
+  }, [nextAttentionTask]);
   const showAttentionBar =
-    allNeedsDecisionTasks.length > 0 &&
-    (allNeedsDecisionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
+    allNeedsAttentionTasks.length > 0 &&
+    (allNeedsAttentionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
 
   const effectiveArchiveOpen =
     archiveOpen || (normalizedSearch.length > 0 && archivedTasks.length > 0);
@@ -1889,7 +1909,7 @@ export function App() {
             {machineGroupedView.attention.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
                     {machineGroupedView.attention.length}
                   </span>
@@ -1979,7 +1999,7 @@ export function App() {
             {repoGroupedView.attention.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
                     {repoGroupedView.attention.length}
                   </span>
@@ -2069,15 +2089,15 @@ export function App() {
           </>
         ) : (
           <>
-            {needsDecisionTasks.length > 0 && (
+            {needsAttentionTasks.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs decision</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
-                    {needsDecisionTasks.length}
+                    {needsAttentionTasks.length}
                   </span>
                 </div>
-                {needsDecisionTasks.map((t) =>
+                {needsAttentionTasks.map((t) =>
                   renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
                 )}
               </div>
@@ -2100,7 +2120,7 @@ export function App() {
 
             {(idleTasks.length > 0 ||
               (runningTasks.length === 0 &&
-                needsDecisionTasks.length === 0 &&
+                needsAttentionTasks.length === 0 &&
                 failedTasks.length === 0)) && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
@@ -2306,7 +2326,7 @@ export function App() {
         </div>
       )}
 
-      {showAttentionBar && nextAttentionTask && (
+      {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
         <div className={layout.attentionBar}>
           <span className={ui.row} style={{ gap: 8 }}>
             <span
@@ -2314,12 +2334,13 @@ export function App() {
                 width: 7,
                 height: 7,
                 borderRadius: "50%",
-                background: "var(--brand-gold)",
+                background: nextAttentionMeta.cssColorVar,
               }}
             />
             <strong>
-              {allNeedsDecisionTasks.length} decision
-              {allNeedsDecisionTasks.length > 1 ? "s" : ""} pending
+              {allNeedsAttentionTasks.length === 1
+                ? nextAttentionMeta.singleBannerTitle
+                : `${allNeedsAttentionTasks.length} tasks need attention`}
             </strong>
             <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
           </span>
@@ -2329,7 +2350,7 @@ export function App() {
             style={{ padding: "4px 10px", fontSize: 12 }}
             onClick={() => selectTask(nextAttentionTask.id)}
           >
-            Review decision
+            {nextAttentionMeta.reviewActionLabel}
           </button>
         </div>
       )}
@@ -2354,7 +2375,8 @@ export function App() {
     >
       <SettingsView
         sidebarCollapsed={effectiveSidebarCollapsed}
-        hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+        hasSidebarAlert={allNeedsAttentionTasks.length > 0}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
       />
     </Suspense>
@@ -2376,7 +2398,8 @@ export function App() {
         key={stageTask.id}
         task={stageTask}
         sidebarCollapsed={effectiveSidebarCollapsed}
-        hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+        hasSidebarAlert={allNeedsAttentionTasks.length > 0}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
         inspectorOpen={inspectorOpen}
         onToggleInspector={toggleInspector}
@@ -2396,7 +2419,8 @@ export function App() {
     <div className={layout.stageSkeleton} role="status" aria-live="polite">
       <StageTopBar
         sidebarCollapsed={effectiveSidebarCollapsed}
-        hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+        hasSidebarAlert={allNeedsAttentionTasks.length > 0}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
       />
       <div className={layout.stageBootstrapCenter}>
@@ -2421,7 +2445,8 @@ export function App() {
   ) : (
     <DraftTaskView
       sidebarCollapsed={effectiveSidebarCollapsed}
-      hasSidebarAlert={allNeedsDecisionTasks.length > 0}
+      hasSidebarAlert={allNeedsAttentionTasks.length > 0}
+      sidebarAlertTone={sidebarAlertTone}
       onToggleSidebar={toggleSidebar}
     />
   );

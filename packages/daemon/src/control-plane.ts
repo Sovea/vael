@@ -617,6 +617,7 @@ export class VaelControlPlane {
   }
 
   getInbox(): {
+    needsAttention: TaskDetail[];
     needsDecision: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];

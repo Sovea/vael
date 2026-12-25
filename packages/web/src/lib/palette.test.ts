@@ -90,6 +90,7 @@ describe("parametric OKLCH palette engine", () => {
     );
     expect(velvetLight["--accent-theme"]).toBe("#4F46E5");
     expect(velvetLight["--accent-companion"]).toBe("#784BF2");
+    expect(velvetLight["--status-approval"]).toBe("#C26D0A");
     expect(velvetLight["--status-decision"]).toBe("#784BF2");
     expect(velvetLight["--frontier-live"]).toBe("#4F46E5");
     expect(velvetLight["--frontier-live-end"]).toBe("#784BF2");

@@ -1,11 +1,24 @@
-import type { RunRecord, TaskDetail } from "@vael/shared";
+import {
+  deriveTaskAttention,
+  formatAttentionPhase,
+  type RunRecord,
+  TASK_ATTENTION_META,
+  type TaskAttentionTone,
+  type TaskDetail,
+} from "@vael/shared";
 
-export type SidebarTaskTone = "decision" | "active" | "unread" | "idle" | "failed" | "closed";
+export type SidebarTaskTone =
+  | TaskAttentionTone
+  | "active"
+  | "unread"
+  | "idle"
+  | "failed"
+  | "closed";
 
 export interface SidebarTaskDisplay {
   tone: SidebarTaskTone;
   phaseLabel: string | null;
-  phaseTone: "active" | "decision" | "unread" | "failed" | null;
+  phaseTone: TaskAttentionTone | "active" | "unread" | "failed" | null;
   activeSubagentCount: number;
   queuedCount: number;
   liveElapsedSinceMs: number | null;
@@ -32,17 +45,28 @@ export function isTaskWorking(task: TaskDetail): boolean {
 }
 
 export function getBaseTaskTone(task: TaskDetail): Exclude<SidebarTaskTone, "unread"> {
-  switch (task.status) {
-    case "needs_decision":
-      return "decision";
-    case "failed":
-      return "failed";
-    case "completed":
-    case "killed":
-      return "closed";
-    default:
-      return isTaskWorking(task) ? "active" : "idle";
+  if (task.status === "completed" || task.status === "killed") {
+    return "closed";
   }
+  const attention = deriveTaskAttention(task);
+  if (attention.primaryKind) {
+    return TASK_ATTENTION_META[attention.primaryKind].tone;
+  }
+  if (task.status === "failed") {
+    return "failed";
+  }
+  return isTaskWorking(task) ? "active" : "idle";
+}
+
+function earliestActiveRunStartMs(activeRuns: readonly RunRecord[]): number | null {
+  let startedAtMs: number | null = null;
+  for (const run of activeRuns) {
+    const candidate = run.startedAt ?? run.createdAt;
+    if (candidate > 0 && (startedAtMs === null || candidate < startedAtMs)) {
+      startedAtMs = candidate;
+    }
+  }
+  return startedAtMs;
 }
 
 export function deriveSidebarTaskDisplay(
@@ -58,38 +82,32 @@ export function deriveSidebarTaskDisplay(
   const activeRunIds = activeRuns.map((r) => r.id);
   const activeSubagentCount = activeRuns.filter((r) => r.parentRunId !== null).length;
   const queuedCount = task.queuedMessages.length;
+  const attention = deriveTaskAttention(task);
 
   const baseTone = getBaseTaskTone(task);
   const tone: SidebarTaskTone = baseTone === "idle" && unreadCompleted ? "unread" : baseTone;
 
-  if (tone === "decision") {
-    const pendingCount = task.decisions.filter((d) => d.status === "pending").length;
-    const phaseLabel =
-      pendingCount > 1
-        ? `${pendingCount} decisions`
-        : pendingCount === 1
-          ? "1 decision"
-          : "Needs decision";
+  if (attention.primaryKind) {
+    const meta = TASK_ATTENTION_META[attention.primaryKind];
+    // Preserve live elapsed timer whenever an active run is still alive behind the blocker.
+    const liveElapsedSinceMs =
+      activeRuns.length > 0
+        ? earliestActiveRunStartMs(activeRuns)
+        : (task.pendingPermissions?.[0]?.createdAt ?? null);
     return {
-      tone,
-      phaseLabel,
-      phaseTone: "decision",
+      tone: meta.tone,
+      phaseLabel: formatAttentionPhase(attention),
+      phaseTone: meta.tone,
       activeSubagentCount,
       queuedCount,
-      liveElapsedSinceMs: null,
+      liveElapsedSinceMs,
       activeRunIds,
     };
   }
 
   if (tone === "active") {
     const leadActive = activeRuns.find((r) => r.parentRunId === null) ?? activeRuns[0] ?? null;
-    let startedAtMs: number | null = null;
-    for (const run of activeRuns) {
-      const candidate = run.startedAt ?? run.createdAt;
-      if (candidate > 0 && (startedAtMs === null || candidate < startedAtMs)) {
-        startedAtMs = candidate;
-      }
-    }
+    const startedAtMs = earliestActiveRunStartMs(activeRuns);
 
     let phaseLabel: string | null = null;
     if (leadActive?.status === "waiting_children") {

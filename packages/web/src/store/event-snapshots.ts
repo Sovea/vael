@@ -1,4 +1,4 @@
-import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type { PendingPermissionRequest, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 
 export const OPTIMISTIC_RUN_ID_PREFIX = "opt_";
 export const OPTIMISTIC_TASK_ID_PREFIX = "opt_tsk_";
@@ -111,11 +111,28 @@ export function mergeTaskSnapshot(
       ...record
     } = summary;
     const nextTotal = totalRuns ?? prev.totalRuns ?? prev.runs.length;
+    let mergedRuns = prev.runs;
+    if (summary.runs.length > 0) {
+      const summaryById = new Map(summary.runs.map((r) => [r.id, r]));
+      let runsChanged = false;
+      const updatedRuns = prev.runs.map((existing) => {
+        const incoming = summaryById.get(existing.id);
+        if (!incoming) return existing;
+        const nextRun = mergeFresherRun(existing, incoming);
+        if (nextRun.status !== existing.status || nextRun.endedAt !== existing.endedAt) {
+          runsChanged = true;
+          return nextRun;
+        }
+        return existing;
+      });
+      if (runsChanged) mergedRuns = updatedRuns;
+    }
     merged = {
       ...prev,
       ...record,
+      runs: mergedRuns,
       totalRuns: nextTotal,
-      hasMoreRuns: nextTotal > prev.runs.length,
+      hasMoreRuns: nextTotal > mergedRuns.length,
     };
   } else {
     merged = { ...summary, runs: preserveOptimisticRuns(prev.runs, summary.runs) };
@@ -190,6 +207,64 @@ export function replaceRun(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
   const runs = task.runs.slice();
   runs[runIdx] = run;
   return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/**
+ * Applies a transient live run status update (e.g. `queued -> starting -> running`) without
+ * ever regressing a run that has already moved further along its lifecycle.
+ */
+export function applyRunUpdate(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  const runIdx = task.runs.findIndex((r) => r.id === run.id);
+  if (runIdx < 0) return tasks;
+  const prevRun = task.runs[runIdx];
+  if (!prevRun) return tasks;
+  const mergedRun = mergeFresherRun(prevRun, run);
+  if (
+    mergedRun.status === prevRun.status &&
+    mergedRun.providerSessionId === prevRun.providerSessionId &&
+    mergedRun.endedAt === prevRun.endedAt
+  ) {
+    return tasks;
+  }
+  const runs = task.runs.slice();
+  runs[runIdx] = mergedRun;
+  return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/** Upserts a live pending permission request onto its owning task record. */
+export function upsertTaskPermission(
+  tasks: TaskDetail[],
+  perm: PendingPermissionRequest,
+): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === perm.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  const prev = task.pendingPermissions ?? [];
+  const nextPerms = [...prev.filter((p) => p.requestId !== perm.requestId), perm];
+  return replaceTask(tasks, taskIdx, { ...task, pendingPermissions: nextPerms });
+}
+
+/** Removes a resolved pending permission request from its owning task (or any task if omitted). */
+export function removeTaskPermission(
+  tasks: TaskDetail[],
+  requestId: string,
+  taskId?: string,
+): TaskDetail[] {
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (taskId && task.id !== taskId) return task;
+    const prev = task.pendingPermissions ?? [];
+    if (!prev.some((p) => p.requestId === requestId)) return task;
+    changed = true;
+    return {
+      ...task,
+      pendingPermissions: prev.filter((p) => p.requestId !== requestId),
+    };
+  });
+  return changed ? next : tasks;
 }
 
 /** Inserts a client-side optimistic task immediately on submit so navigation happens at 0ms. */

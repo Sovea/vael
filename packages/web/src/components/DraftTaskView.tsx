@@ -1,4 +1,4 @@
-import { BRAND, type RunRecord, type TaskDetail } from "@vael/shared";
+import { BRAND, type RunRecord, type TaskAttentionTone, type TaskDetail } from "@vael/shared";
 import { vaelApi } from "../api/client.js";
 import { NEW_TASK_DRAFT_KEY } from "../lib/composer-drafts.js";
 import { useViewport } from "../lib/viewport.js";
@@ -36,10 +36,12 @@ function deriveOptimisticTitle(payload: ChatComposerSubmitPayload): string {
 export function DraftTaskView({
   sidebarCollapsed = false,
   hasSidebarAlert = false,
+  sidebarAlertTone = null,
   onToggleSidebar,
 }: {
   sidebarCollapsed?: boolean;
   hasSidebarAlert?: boolean;
+  sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
 }) {
   const { isCompact } = useViewport();
@@ -111,6 +113,7 @@ export function DraftTaskView({
       portLeases: [],
       runs: [optimisticRun],
       decisions: [],
+      pendingPermissions: [],
       artifacts: [],
       rewinds: [],
       reviews: [],
@@ -172,6 +175,7 @@ export function DraftTaskView({
         <StageTopBar
           sidebarCollapsed={sidebarCollapsed}
           hasSidebarAlert={hasSidebarAlert}
+          sidebarAlertTone={sidebarAlertTone}
           onToggleSidebar={onToggleSidebar}
           leading={
             <span className={shellStyles.stageBrand}>
@@ -201,6 +205,7 @@ export function DraftTaskView({
       <StageTopBar
         sidebarCollapsed={sidebarCollapsed}
         hasSidebarAlert={hasSidebarAlert}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={onToggleSidebar}
       />
 

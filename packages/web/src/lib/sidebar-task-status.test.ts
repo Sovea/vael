@@ -1,4 +1,10 @@
-import type { DecisionRecord, QueuedMessageRecord, RunRecord, TaskDetail } from "@vael/shared";
+import type {
+  DecisionRecord,
+  PendingPermissionRequest,
+  QueuedMessageRecord,
+  RunRecord,
+  TaskDetail,
+} from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import { deriveSidebarTaskDisplay, isTaskWorking } from "./sidebar-task-status.js";
 
@@ -60,6 +66,7 @@ function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     portLeases: [],
     runs: [],
     decisions: [],
+    pendingPermissions: [],
     artifacts: [],
     rewinds: [],
     reviews: [],
@@ -140,5 +147,42 @@ describe("sidebar-task-status", () => {
     const read = deriveSidebarTaskDisplay(idleTask, { unreadCompleted: false });
     expect(read.tone).toBe("idle");
     expect(read.phaseLabel).toBeNull();
+  });
+
+  it("surfaces live tool approval state with amber tone while preserving working state and Stop capability", () => {
+    const perm: PendingPermissionRequest = {
+      requestId: "perm_1",
+      taskId: "tsk_1",
+      runId: "run_1",
+      nodeId: "node_local",
+      toolTitle: "Run command",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      createdAt: 15_000,
+    };
+    const task = makeTask({
+      status: "active",
+      runs: [makeRun({ id: "run_1", status: "running", startedAt: 12_000 })],
+      pendingPermissions: [perm],
+    });
+
+    // Orthogonality: task is still working (so it never falsely triggers unreadCompleted)
+    // and retains activeRunIds so hover quick action stays Stop instead of Archive.
+    expect(isTaskWorking(task)).toBe(true);
+    const display = deriveSidebarTaskDisplay(task);
+    expect(display.tone).toBe("approval");
+    expect(display.phaseTone).toBe("approval");
+    expect(display.phaseLabel).toBe("Needs approval");
+    expect(display.activeRunIds).toEqual(["run_1"]);
+    expect(display.liveElapsedSinceMs).toBe(12_000);
+
+    const multiPermAndDecision = makeTask({
+      status: "needs_decision",
+      runs: [makeRun({ id: "run_1", status: "running", startedAt: 12_000 })],
+      decisions: [{ id: "d1", status: "pending" } as DecisionRecord],
+      pendingPermissions: [perm, { ...perm, requestId: "perm_2" }],
+    });
+    const combined = deriveSidebarTaskDisplay(multiPermAndDecision);
+    expect(combined.tone).toBe("approval");
+    expect(combined.phaseLabel).toBe("2 approvals · 1 decision");
   });
 });

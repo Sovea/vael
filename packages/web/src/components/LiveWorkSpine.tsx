@@ -109,6 +109,7 @@ function ToolStepDuration({
 export function LiveFrontierPill({
   label,
   tone,
+  blockedReason,
   startedAt,
   createdAt,
   paused,
@@ -116,6 +117,7 @@ export function LiveFrontierPill({
 }: {
   label: string;
   tone: "live" | "blocked";
+  blockedReason?: "permission" | "decision" | null;
   startedAt: number | null;
   createdAt: number;
   paused: boolean;
@@ -126,6 +128,7 @@ export function LiveFrontierPill({
       type="button"
       className={styles.frontierPill}
       data-tone={tone}
+      data-blocked-kind={tone === "blocked" ? (blockedReason ?? undefined) : undefined}
       aria-label={`Jump to live progress: ${label}`}
       title="Jump to latest live activity"
       onClick={onClick}
@@ -669,6 +672,9 @@ export function LiveWorkSpine({
             <div
               className={styles.workSpine}
               data-state={live.phase === "blocked" ? "blocked" : "active"}
+              data-blocked-kind={
+                live.phase === "blocked" ? (live.blockedReason ?? undefined) : undefined
+              }
             >
               {activeTailSettledTools.length > 0 && (
                 <div className={styles.ledgerList}>
@@ -702,6 +708,9 @@ export function LiveWorkSpine({
               <div
                 className={styles.frontier}
                 data-tone={live.tone === "blocked" ? "blocked" : "live"}
+                data-blocked-kind={
+                  live.tone === "blocked" ? (live.blockedReason ?? undefined) : undefined
+                }
                 aria-live="polite"
               >
                 <span className={styles.frontierBeacon} aria-hidden="true">

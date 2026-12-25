@@ -52,6 +52,7 @@ export interface PaletteModeColors {
   theme: string;
   companion: string;
   semOk: string;
+  semWarn: string;
   semErr: string;
   semClosed: string;
   shimmerBase: string;
@@ -131,6 +132,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#8287F7",
       companion: "#B38CFA",
       semOk: "#4EC49C",
+      semWarn: "#F0A73A",
       semErr: "#EB6B7D",
       semClosed: "#76748C",
       shimmerBase: "#AAA8C2",
@@ -160,6 +162,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#4F46E5",
       companion: "#784BF2",
       semOk: "#177F5D",
+      semWarn: "#C26D0A",
       semErr: "#C9384D",
       semClosed: "#706D85",
       shimmerBase: "#585572",
@@ -196,6 +199,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#8185F8",
       companion: "#56C4D4",
       semOk: "#4CC395",
+      semWarn: "#EEA43C",
       semErr: "#EB6D7B",
       semClosed: "#72788C",
       shimmerBase: "#A6ACBF",
@@ -225,6 +229,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#4F46E5",
       companion: "#0B7A8A",
       semOk: "#187E5B",
+      semWarn: "#BF6B0A",
       semErr: "#CC3B4A",
       semClosed: "#6C7285",
       shimmerBase: "#565D73",
@@ -261,6 +266,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#868DF5",
       companion: "#D6A34D",
       semOk: "#4DBB92",
+      semWarn: "#E5A03E",
       semErr: "#E26A6F",
       semClosed: "#767582",
       shimmerBase: "#ABA9B6",
@@ -290,6 +296,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#4B46DC",
       companion: "#8F651C",
       semOk: "#1F7354",
+      semWarn: "#B86614",
       semErr: "#C23E3B",
       semClosed: "#706E7D",
       shimmerBase: "#5B5968",
@@ -326,6 +333,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#4BB88A",
       companion: "#6EC7C0",
       semOk: "#4EC49C",
+      semWarn: "#EDA840",
       semErr: "#E56D72",
       semClosed: "#6F7E77",
       shimmerBase: "#A4B5AD",
@@ -355,6 +363,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#156D4F",
       companion: "#137874",
       semOk: "#177F5D",
+      semWarn: "#B86A0E",
       semErr: "#C43B46",
       semClosed: "#6B7872",
       shimmerBase: "#54635C",
@@ -391,6 +400,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#F3F3F6",
       companion: "#B5B5C2",
       semOk: "#4EC49C",
+      semWarn: "#F0A73A",
       semErr: "#EB6B7D",
       semClosed: "#767680",
       shimmerBase: "#AAAAB4",
@@ -420,6 +430,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
       theme: "#151518",
       companion: "#52525C",
       semOk: "#177F5D",
+      semWarn: "#C26D0A",
       semErr: "#C9384D",
       semClosed: "#6F6F78",
       shimmerBase: "#5A5A63",
@@ -651,6 +662,7 @@ export function deriveCustomPaletteColors(
     theme,
     companion,
     semOk: isDark ? "#4EC49C" : "#177F5D",
+    semWarn: isDark ? "#F0A73A" : "#C26D0A",
     semErr: isDark ? "#EB6B7D" : "#C9384D",
     semClosed: isDark ? "#76748C" : "#706D85",
     shimmerBase: isDark ? "#AAA8C2" : "#58586B",
@@ -714,8 +726,10 @@ export function compilePaletteCssVars(
     "--accent-interactive": c.theme,
     "--accent-interactive-soft": hexToRgba(c.theme, isDark ? 0.14 : 0.09),
 
-    /* Scheme 1: Decisions & Steer speak in Companion Accent (zero muddy ochre) */
+    /* Scheme 1: Decisions & Steer speak in Companion Accent; live tool approvals speak in calibrated amber */
     "--brand-gold": c.companion,
+    "--status-approval": c.semWarn,
+    "--status-approval-bg": hexToRgba(c.semWarn, isDark ? 0.16 : 0.11),
     "--status-decision": c.companion,
     "--status-decision-bg": hexToRgba(c.companion, isDark ? 0.13 : 0.09),
 

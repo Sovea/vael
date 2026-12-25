@@ -552,6 +552,28 @@ export class RunService extends ControlPlaneService {
     }
   }
 
+  /**
+   * Transitions a run inside a unit-of-work transaction when no durable event is emitted
+   * (e.g. `queued -> starting -> running`) and automatically schedules a transient
+   * `vael.runUpdated` broadcast on commit so clients never stall on `queued`/`starting`.
+   */
+  private transitionRunAndBroadcastInTx(
+    tx: UnitOfWorkTx,
+    run: { id: string; status: string },
+    to: RunStatus,
+    patch: Partial<typeof runs.$inferInsert> = {},
+  ): void {
+    this.ctx.transitionRunInTx(run, to, patch);
+    if (run.status !== to) {
+      tx.afterCommit(() => {
+        const summary = this.getRunSummary(run.id);
+        if (summary) {
+          this.ctx.emitTransient("vael.runUpdated", { run: summary });
+        }
+      });
+    }
+  }
+
   listProviderSessions(taskId: string): ProviderSessionRecord[] {
     return this.ctx.db
       .select()
@@ -1316,7 +1338,7 @@ export class RunService extends ControlPlaneService {
       }
       const tokenPatch = { runTokenHash: hashRunToken(runToken) };
       if (fresh.status === "queued") {
-        this.ctx.transitionRunInTx(fresh, "starting", tokenPatch);
+        this.transitionRunAndBroadcastInTx(tx, fresh, "starting", tokenPatch);
       } else {
         this.ctx.db.update(runs).set(tokenPatch).where(eq(runs.id, runId)).run();
       }
@@ -1757,13 +1779,13 @@ export class RunService extends ControlPlaneService {
       }
 
       if (ev.kind === "started") {
-        this.ctx.uow.run(() => {
+        this.ctx.uow.run((tx) => {
           const startedPatch = {
             providerSessionId: ev.providerSessionId,
             ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
           };
           if (canTransitionRun(current.status, "running")) {
-            this.ctx.transitionRunInTx(current, "running", startedPatch);
+            this.transitionRunAndBroadcastInTx(tx, current, "running", startedPatch);
           } else {
             // Late/duplicate `started` for a run that already moved on: keep its status.
             this.ctx.db.update(runs).set(startedPatch).where(eq(runs.id, runId)).run();

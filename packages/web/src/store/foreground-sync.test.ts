@@ -23,6 +23,7 @@ function makeTask(id = "tsk_1"): TaskDetail {
     portLeases: [],
     runs: [],
     decisions: [],
+    pendingPermissions: [],
     artifacts: [],
     rewinds: [],
     reviews: [],
