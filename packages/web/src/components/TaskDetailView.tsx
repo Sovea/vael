@@ -5310,22 +5310,71 @@ export function TaskDetailView({
 
             {!detailLoaded ? (
               detailError ? (
-                <div className={styles.timelineLoadingPlaceholder} role="alert">
-                  <AlertCircle size={13} color="var(--status-failed)" />
-                  <span>Failed to load conversation.</span>
+                <div className={styles.timelineLoadError} role="alert">
+                  <div className={styles.timelineLoadErrorBody}>
+                    <div className={styles.timelineLoadErrorTitle}>
+                      <AlertCircle size={14} color="var(--status-failed)" />
+                      <span>Couldn&apos;t load conversation</span>
+                    </div>
+                    <p className={styles.timelineLoadErrorDesc}>
+                      The hub request failed or timed out. Check your connection and try again.
+                    </p>
+                  </div>
                   <button
                     type="button"
                     className={ui.btn}
-                    style={{ fontSize: 11.5, padding: "2px 9px" }}
                     onClick={() => void hydrateTask(task.id, { force: true })}
                   >
-                    Retry
+                    <RefreshCw size={12.5} />
+                    <span>Retry</span>
                   </button>
                 </div>
               ) : (
-                <div className={styles.timelineLoadingPlaceholder} role="status" aria-live="polite">
-                  <span className={styles.timelineLoadingDot} aria-hidden="true" />
-                  <span>Loading conversation…</span>
+                <div
+                  className={styles.timelineSkeleton}
+                  role="status"
+                  aria-live="polite"
+                  aria-label="Loading conversation"
+                >
+                  <div className={styles.timelineSkelStatus}>
+                    <span className={styles.timelineSkelTrack} aria-hidden="true">
+                      <span className={styles.timelineSkelSweep} />
+                    </span>
+                    <span>Loading conversation</span>
+                  </div>
+
+                  <div className={styles.timelineSkelCanvas} aria-hidden="true">
+                    {/* Ghost Turn 1: User Prompt + Editorial Work Spine + Response Prose */}
+                    <div className={styles.timelineSkelTurn}>
+                      <div className={styles.timelineSkelUserCard}>
+                        <span className={styles.timelineSkelBar} style={{ width: "76%" }} />
+                        <span className={styles.timelineSkelBar} style={{ width: "42%" }} />
+                      </div>
+
+                      <div className={styles.timelineSkelSpine}>
+                        <span className={styles.timelineSkelMetaBar} style={{ width: "38%" }} />
+                        <span className={styles.timelineSkelMetaBar} style={{ width: "26%" }} />
+                      </div>
+
+                      <div className={styles.timelineSkelProse}>
+                        <span className={styles.timelineSkelBar} style={{ width: "92%" }} />
+                        <span className={styles.timelineSkelBar} style={{ width: "84%" }} />
+                        <span className={styles.timelineSkelBar} style={{ width: "58%" }} />
+                      </div>
+                    </div>
+
+                    {/* Ghost Turn 2: Fades softly into canvas */}
+                    <div className={styles.timelineSkelTurn}>
+                      <div className={styles.timelineSkelUserCard}>
+                        <span className={styles.timelineSkelBar} style={{ width: "56%" }} />
+                      </div>
+
+                      <div className={styles.timelineSkelProse}>
+                        <span className={styles.timelineSkelBar} style={{ width: "88%" }} />
+                        <span className={styles.timelineSkelBar} style={{ width: "64%" }} />
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )
             ) : timelineItems.length === 0 ? (

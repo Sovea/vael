@@ -2242,39 +2242,245 @@
   padding: 0 28px 28px;
 }
 
-.timelineLoadingPlaceholder {
+/* Editorial Conversation Hydration Skeleton (mirrors real UserTurn + Work Spine + Prose anatomy) */
+.timelineSkeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 2px 0 24px;
+  animation: timelineSkelEnter 220ms var(--ease-out) 110ms both;
+}
+
+.timelineSkelStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text-muted);
+}
+
+.timelineSkelTrack {
+  position: relative;
+  width: 28px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.timelineSkelSweep {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 56%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--frontier-live),
+    var(--frontier-live-end, var(--frontier-live))
+  );
+  animation: timelineSkelTrackSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.timelineSkelCanvas {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 54%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 54%, transparent 100%);
+  pointer-events: none;
+  user-select: none;
+}
+
+.timelineSkelTurn {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.timelineSkelUserCard {
+  background: var(--bg-user-turn);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.timelineSkelSpine {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 0 2px 16px;
+}
+
+.timelineSkelSpine::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 2px;
+  bottom: 2px;
+  width: 1.5px;
+  border-radius: 2px;
+  background: var(--frontier-spine);
+}
+
+.timelineSkelSpine::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 2px;
+  bottom: 2px;
+  width: 1.5px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    var(--frontier-live) 40%,
+    var(--frontier-live-end, var(--frontier-live)) 70%,
+    transparent 100%
+  );
+  background-size: 100% 55%;
+  background-repeat: no-repeat;
+  animation: timelineSkelSpineFlow 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  opacity: 0.72;
+}
+
+.timelineSkelProse {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 2px;
+}
+
+.timelineSkelBar,
+.timelineSkelMetaBar {
+  display: block;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--text-primary) 5.5%, transparent) 20%,
+    color-mix(in srgb, var(--text-primary) 10.5%, transparent) 50%,
+    color-mix(in srgb, var(--text-primary) 5.5%, transparent) 80%
+  );
+  background-size: 220% 100%;
+  animation: timelineSkelShimmer 2s ease-in-out infinite;
+}
+
+.timelineSkelBar {
+  height: 11px;
+}
+
+.timelineSkelMetaBar {
+  height: 9px;
+  opacity: 0.72;
+}
+
+/* Conversation Load Failure Card (mirrors Vael's left-accent focal pattern) */
+.timelineLoadError {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 16px 0;
-  color: var(--text-tertiary);
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--status-failed);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.timelineLoadErrorBody {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.timelineLoadErrorTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
-.timelineLoadingDot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent-theme);
-  opacity: 0.7;
-  animation: timelineLoadingPulse 1.4s ease-in-out infinite;
+.timelineLoadErrorDesc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 
-@keyframes timelineLoadingPulse {
-  0%,
-  100% {
-    opacity: 0.35;
-    transform: scale(0.92);
+@keyframes timelineSkelEnter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
   }
-  50% {
-    opacity: 0.9;
-    transform: scale(1.06);
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes timelineSkelTrackSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes timelineSkelSpineFlow {
+  0% {
+    background-position: 0 -80%;
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.75;
+  }
+  80% {
+    opacity: 0.75;
+  }
+  100% {
+    background-position: 0 180%;
+    opacity: 0;
+  }
+}
+
+@keyframes timelineSkelShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .timelineLoadingDot {
+  .timelineSkeleton,
+  .timelineSkelSweep,
+  .timelineSkelSpine::after,
+  .timelineSkelBar,
+  .timelineSkelMetaBar {
     animation: none;
+  }
+
+  .timelineSkelSweep {
+    width: 100%;
+    opacity: 0.45;
+  }
+
+  .timelineSkelSpine::after {
+    display: none;
   }
 }
 
