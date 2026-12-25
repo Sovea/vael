@@ -247,9 +247,9 @@
 
 @media (max-width: 640px) {
   .dialogPopup {
-    padding: 16px 16px max(16px, var(--safe-bottom));
+    padding: 16px 16px var(--sheet-pad-bottom);
     width: calc(100vw - 16px);
-    max-height: calc(var(--app-height) - 24px - env(safe-area-inset-top) - var(--safe-bottom));
+    max-height: calc(var(--app-height) - 24px - var(--safe-top) - var(--safe-bottom));
   }
 }
 

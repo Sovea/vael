@@ -803,7 +803,7 @@
   border-bottom-color: var(--accent-interactive);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 900px) {
   .workspaceStrip,
   .stagedRibbon {
     flex-wrap: nowrap;

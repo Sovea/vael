@@ -339,7 +339,7 @@
     z-index: 35;
     border-left: 0;
     background: var(--bg-canvas);
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+    padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
   }
 
   .tabBar {
@@ -378,7 +378,7 @@
   }
 
   .scroll {
-    padding: 10px 10px max(14px, var(--safe-bottom));
+    padding: 10px 10px var(--sheet-pad-bottom);
     gap: 10px;
   }
 

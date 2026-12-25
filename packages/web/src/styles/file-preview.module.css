@@ -142,7 +142,7 @@
   object-fit: contain;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 900px) {
   .markdownFrame {
     padding: 14px 14px 24px;
   }

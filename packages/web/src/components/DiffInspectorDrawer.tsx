@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { mountReviewState } from "../lib/reviews.js";
+import { useViewport } from "../lib/viewport.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
 import ui from "../styles/ui.module.css";
@@ -149,9 +150,7 @@ export function DiffInspectorDrawer({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">(uiPreferences.diffDefaultStyle);
-  const [isNarrowDiffViewport, setIsNarrowDiffViewport] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.matchMedia("(max-width: 768px)").matches : false,
-  );
+  const { isCompact: isNarrowDiffViewport } = useViewport();
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
@@ -174,15 +173,6 @@ export function DiffInspectorDrawer({
       setRequestingReviewSlug(null);
     }
   }
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(max-width: 768px)");
-    const onChange = (e: MediaQueryListEvent) => setIsNarrowDiffViewport(e.matches);
-    setIsNarrowDiffViewport(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
 
   const effectiveDiffStyle: "unified" | "split" = isNarrowDiffViewport ? "unified" : diffStyle;
 
