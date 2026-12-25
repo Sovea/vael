@@ -1,12 +1,16 @@
 import { BRAND } from "@vael/shared";
 import {
+  Archive,
   ArrowLeft,
   Bell,
   Columns2,
   FolderPlus,
   KeyRound,
+  Link2,
   Moon,
+  MoreHorizontal,
   PanelLeftClose,
+  Pencil,
   Rows2,
   Search,
   Server,
@@ -18,8 +22,13 @@ import { useState } from "react";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/ui-kit.module.css";
 import {
+  ActionMenu,
+  type ActionMenuItem,
   AlertDialog,
   Button,
+  Checkbox,
+  Dialog,
+  FloatingActionMenu,
   Input,
   OptionCardGroup,
   SegmentedControl,
@@ -66,10 +75,14 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
   const [diffStyle, setDiffStyle] = useState<"unified" | "split">("unified");
   const [proxyEnabled, setProxyEnabled] = useState(true);
   const [fetchRemote, setFetchRemote] = useState(false);
+  const [restoreCode, setRestoreCode] = useState(true);
+  const [askSecondOpinion, setAskSecondOpinion] = useState(false);
   const [sampleInput, setSampleInput] = useState("vael/design-system");
   const [sampleNotes, setSampleNotes] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [contextAnchor, setContextAnchor] = useState<{ x: number; y: number } | null>(null);
 
   const handleConfirmDemo = () => {
     setConfirmBusy(true);
@@ -90,6 +103,37 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
       error: "Sync failed",
     });
   };
+
+  const demoMenuItems: ActionMenuItem[] = [
+    {
+      id: "rename",
+      label: "Rename task",
+      icon: <Pencil size={13} />,
+      shortcut: "F2",
+      onSelect: () => toast.info("Rename triggered"),
+    },
+    {
+      id: "copy",
+      label: "Copy task link",
+      icon: <Link2 size={13} />,
+      shortcut: "⌘C",
+      onSelect: () => toast.success("Task link copied"),
+    },
+    {
+      id: "archive",
+      label: "Archive task",
+      icon: <Archive size={13} />,
+      onSelect: () => toast.info("Task archived"),
+    },
+    { type: "separator", id: "sep" },
+    {
+      id: "delete",
+      label: "Delete task",
+      icon: <Trash2 size={13} />,
+      tone: "danger",
+      onSelect: () => setConfirmOpen(true),
+    },
+  ];
 
   return (
     <div className={styles.page}>
@@ -210,7 +254,9 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
         </section>
 
         <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Switch (Base UI Switch + Motion Spring Thumb)</h2>
+          <h2 className={styles.sectionTitle}>
+            Switch &amp; Checkbox (Base UI + Motion Spring Indicators)
+          </h2>
           <div className={styles.surface}>
             <SwitchRow
               id="ui-kit-proxy-switch"
@@ -238,6 +284,61 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
                 onCheckedChange={() => {}}
               />
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>Disabled</span>
+            </div>
+            <div className={styles.row} style={{ gap: 18 }}>
+              <label
+                htmlFor="ui-kit-cb-restore"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                }}
+              >
+                <Checkbox
+                  id="ui-kit-cb-restore"
+                  checked={restoreCode}
+                  onCheckedChange={setRestoreCode}
+                />
+                <span>Restore workspace snapshot</span>
+              </label>
+              <label
+                htmlFor="ui-kit-cb-counsel"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                }}
+              >
+                <Checkbox
+                  id="ui-kit-cb-counsel"
+                  checked={askSecondOpinion}
+                  onCheckedChange={setAskSecondOpinion}
+                />
+                <span>Ask independent counsel</span>
+              </label>
+              <label
+                htmlFor="ui-kit-cb-indeterminate"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12.5,
+                  color: "var(--text-muted)",
+                }}
+              >
+                <Checkbox
+                  id="ui-kit-cb-indeterminate"
+                  checked={false}
+                  indeterminate
+                  disabled
+                  onCheckedChange={() => {}}
+                />
+                <span>Indeterminate (disabled)</span>
+              </label>
             </div>
           </div>
         </section>
@@ -293,10 +394,22 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
 
         <section className={styles.section}>
           <h2 className={styles.sectionTitle}>
-            Toast Stack &amp; AlertDialog (Base UI Toast + Destructive Confirmation)
+            ActionMenu, FloatingActionMenu, Dialog, AlertDialog &amp; Toast
           </h2>
           <div className={styles.surface}>
             <div className={styles.row}>
+              <ActionMenu
+                items={demoMenuItems}
+                trigger={
+                  <Button>
+                    <MoreHorizontal size={14} /> Task Actions
+                  </Button>
+                }
+              />
+              <Button onClick={() => setDialogOpen(true)}>Open Dialog</Button>
+              <Button variant="danger" onClick={() => setConfirmOpen(true)}>
+                <Trash2 size={13} /> Open AlertDialog
+              </Button>
               <Button onClick={() => toast.success("Task link copied")}>
                 <Bell size={13} /> Success toast
               </Button>
@@ -318,9 +431,25 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
                 Error toast
               </Button>
               <Button onClick={handlePromiseToast}>Promise toast</Button>
-              <Button variant="danger" onClick={() => setConfirmOpen(true)}>
-                <Trash2 size={13} /> Open AlertDialog
-              </Button>
+            </div>
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: context-menu demo surface */}
+            <div
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setContextAnchor({ x: e.clientX, y: e.clientY });
+              }}
+              style={{
+                padding: "14px 16px",
+                borderRadius: "var(--radius-md)",
+                border: "1px dashed var(--border-subtle)",
+                background: "color-mix(in srgb, var(--text-primary) 2%, transparent)",
+                fontSize: 12.5,
+                color: "var(--text-secondary)",
+              }}
+            >
+              Right-click anywhere inside this zone to test{" "}
+              <code className="mono">FloatingActionMenu</code> (viewport collision flipping + arrow
+              keys + Escape).
             </div>
           </div>
         </section>
@@ -351,6 +480,42 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
           </div>
         </section>
       </div>
+
+      <FloatingActionMenu
+        open={contextAnchor !== null}
+        onOpenChange={(open) => {
+          if (!open) setContextAnchor(null);
+        }}
+        anchorPoint={contextAnchor}
+        ariaLabel="Demo context menu"
+        items={demoMenuItems}
+      />
+
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        eyebrow="Design System · Modal"
+        title="Standard Vael Dialog"
+        description="Built on Base UI Dialog with calibrated backdrop blur, smooth scale transitions, and Escape / outside-click dismissal."
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => {
+                setDialogOpen(false);
+                toast.success("Changes saved");
+              }}
+            >
+              Save changes
+            </Button>
+          </>
+        }
+      >
+        <Input mono defaultValue="vael/design-system-phase-3" placeholder="Branch name" />
+      </Dialog>
 
       <AlertDialog
         open={confirmOpen}

@@ -1,4 +1,3 @@
-import { Dialog } from "@base-ui/react/dialog";
 import { BRAND } from "@vael/shared";
 import { Check, ChevronUp, Download, MonitorDown, Share, Smartphone, X } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
@@ -15,6 +14,7 @@ import {
 import generalStyles from "../styles/general.module.css";
 import styles from "../styles/pwa-install.module.css";
 import ui from "../styles/ui.module.css";
+import { Button, Dialog } from "../ui/index.js";
 
 export type PwaGuideTarget = "safari-ios" | "safari-macos";
 
@@ -67,97 +67,86 @@ export function PwaInstallGuideDialog({
   const isIos = target === "safari-ios";
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className={styles.backdrop} />
-        <Dialog.Popup className={styles.popup}>
-          <div className={styles.popupHeader}>
-            <div>
-              <div className={styles.popupTag}>
-                {isIos ? "iOS Safari · 3 Steps" : "macOS Safari · 2 Steps"}
-              </div>
-              <Dialog.Title className={styles.popupTitle}>
-                {isIos ? `Add ${BRAND.name} to Home Screen` : `Add ${BRAND.name} to your Dock`}
-              </Dialog.Title>
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      maxWidth={420}
+      closeLabel="Close install guide"
+      eyebrow={isIos ? "iOS Safari · 3 Steps" : "macOS Safari · 2 Steps"}
+      title={isIos ? `Add ${BRAND.name} to Home Screen` : `Add ${BRAND.name} to your Dock`}
+      description={
+        isIos
+          ? `Safari on iOS installs web apps through the Share menu. Open ${BRAND.name} from your Home Screen to unlock full-screen layout and push notifications.`
+          : `Safari on macOS lets you save ${BRAND.name} as a standalone Dock app with its own window and app icon.`
+      }
+      footer={
+        <>
+          {showDismissOption && (
+            <Button
+              variant="ghost"
+              onClick={() => {
+                dismissPwaInstallPrompt();
+                onOpenChange(false);
+              }}
+            >
+              Don&apos;t remind me
+            </Button>
+          )}
+          <Button variant="primary" onClick={() => onOpenChange(false)}>
+            Got it
+          </Button>
+        </>
+      }
+    >
+      <div className={styles.stepList}>
+        {isIos ? (
+          <>
+            <div className={styles.stepItem}>
+              <span className={styles.stepNum}>1</span>
+              <span>
+                Tap the{" "}
+                <strong>
+                  Share{" "}
+                  <span className={styles.inlineIcon} aria-hidden="true">
+                    <Share size={13} />
+                  </span>
+                </strong>{" "}
+                button in your Safari toolbar.
+              </span>
             </div>
-            <Dialog.Close className={styles.dismissBtn} aria-label="Close install guide">
-              <X size={14} />
-            </Dialog.Close>
-          </div>
-
-          <Dialog.Description className={styles.popupDesc}>
-            {isIos
-              ? `Safari on iOS installs web apps through the Share menu. Open ${BRAND.name} from your Home Screen to unlock full-screen layout and push notifications.`
-              : `Safari on macOS lets you save ${BRAND.name} as a standalone Dock app with its own window and app icon.`}
-          </Dialog.Description>
-
-          <div className={styles.stepList}>
-            {isIos ? (
-              <>
-                <div className={styles.stepItem}>
-                  <span className={styles.stepNum}>1</span>
-                  <span>
-                    Tap the{" "}
-                    <strong>
-                      Share{" "}
-                      <span className={styles.inlineIcon} aria-hidden="true">
-                        <Share size={13} />
-                      </span>
-                    </strong>{" "}
-                    button in your Safari toolbar.
-                  </span>
-                </div>
-                <div className={styles.stepItem}>
-                  <span className={styles.stepNum}>2</span>
-                  <span>
-                    Scroll down the share sheet and tap <strong>Add to Home Screen</strong>.
-                  </span>
-                </div>
-                <div className={styles.stepItem}>
-                  <span className={styles.stepNum}>3</span>
-                  <span>
-                    Confirm <strong>Add</strong>, then launch {BRAND.name} from your Home Screen.
-                  </span>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className={styles.stepItem}>
-                  <span className={styles.stepNum}>1</span>
-                  <span>
-                    In Safari&apos;s top menu bar, click <strong>File</strong> →{" "}
-                    <strong>Add to Dock…</strong>
-                  </span>
-                </div>
-                <div className={styles.stepItem}>
-                  <span className={styles.stepNum}>2</span>
-                  <span>
-                    Confirm the app name and click <strong>Add</strong> to launch {BRAND.name} as a
-                    standalone desktop app.
-                  </span>
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className={styles.popupActions}>
-            {showDismissOption && (
-              <button
-                type="button"
-                className={`${ui.btn} ${ui.btnGhost}`}
-                onClick={() => {
-                  dismissPwaInstallPrompt();
-                  onOpenChange(false);
-                }}
-              >
-                Don&apos;t remind me
-              </button>
-            )}
-            <Dialog.Close className={`${ui.btn} ${ui.btnPrimary}`}>Got it</Dialog.Close>
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+            <div className={styles.stepItem}>
+              <span className={styles.stepNum}>2</span>
+              <span>
+                Scroll down the share sheet and tap <strong>Add to Home Screen</strong>.
+              </span>
+            </div>
+            <div className={styles.stepItem}>
+              <span className={styles.stepNum}>3</span>
+              <span>
+                Confirm <strong>Add</strong>, then launch {BRAND.name} from your Home Screen.
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className={styles.stepItem}>
+              <span className={styles.stepNum}>1</span>
+              <span>
+                In Safari&apos;s top menu bar, click <strong>File</strong> →{" "}
+                <strong>Add to Dock…</strong>
+              </span>
+            </div>
+            <div className={styles.stepItem}>
+              <span className={styles.stepNum}>2</span>
+              <span>
+                Confirm the app name and click <strong>Add</strong> to launch {BRAND.name} as a
+                standalone desktop app.
+              </span>
+            </div>
+          </>
+        )}
+      </div>
+    </Dialog>
   );
 }
 

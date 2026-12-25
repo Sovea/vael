@@ -1,5 +1,14 @@
+export {
+  ActionMenu,
+  type ActionMenuItem,
+  type ActionMenuProps,
+  FloatingActionMenu,
+  type FloatingActionMenuProps,
+} from "./ActionMenu.js";
 export { AlertDialog, type AlertDialogProps } from "./AlertDialog.js";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./Button.js";
+export { Checkbox, type CheckboxProps } from "./Checkbox.js";
+export { Dialog, type DialogProps } from "./Dialog.js";
 export { Input, type InputProps, Textarea, type TextareaProps } from "./Input.js";
 export {
   VAEL_SPRING_GENTLE,

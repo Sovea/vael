@@ -49,6 +49,21 @@ describe("Vael Design System guardrails", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("forbids raw native checkboxes in business components (use src/ui/Checkbox)", () => {
+    const files = collectFiles(componentsDir, [".tsx", ".ts"]);
+    const offenders: string[] = [];
+    for (const file of files) {
+      const content = readFileSync(file, "utf8");
+      if (
+        /type\s*=\s*["']checkbox["']/.test(content) ||
+        /from\s+["']@base-ui\/react\/checkbox["']/.test(content)
+      ) {
+        offenders.push(path.relative(webSrcDir, file));
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it("defines unified interaction-state semantic tokens for both dark and light themes", () => {
     const css = readFileSync(tokensCssPath, "utf8");
     for (const token of [

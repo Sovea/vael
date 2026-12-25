@@ -117,6 +117,7 @@ import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { AlertDialog, Checkbox } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
@@ -5930,110 +5931,48 @@ export function TaskDetailView({
       </ComposerDock>
 
       {/* Discard Worktrees Confirmation Dialog */}
-      <Dialog.Root
+      <AlertDialog
         open={killConfirmOpen}
-        onOpenChange={(open) => {
-          if (!closing) {
-            setKillConfirmOpen(open);
-          }
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className={ui.dialogBackdrop} />
-          <Dialog.Popup
-            className={ui.dialogPopup}
-            style={{ width: "min(440px, calc(100vw - 28px))" }}
-          >
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div>
-                <Dialog.Title className={ui.dialogTitle}>
-                  Discard worktrees &amp; archive?
-                </Dialog.Title>
-                <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
-                  {hasActiveDirectMount
-                    ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
-                    : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."}
-                </Dialog.Description>
-              </div>
-              <div className={ui.row} style={{ justifyContent: "flex-end", gap: 8 }}>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  disabled={closing}
-                  onClick={() => setKillConfirmOpen(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnDanger}`}
-                  disabled={closing}
-                  onClick={() => void handleClose("killed")}
-                >
-                  <ArchiveX size={13} />
-                  <span>{closing ? "Discarding..." : "Discard & archive"}</span>
-                </button>
-              </div>
-            </div>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+        onOpenChange={setKillConfirmOpen}
+        title="Discard worktrees & archive?"
+        description={
+          hasActiveDirectMount
+            ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
+            : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."
+        }
+        tone="danger"
+        confirmLabel="Discard & archive"
+        busy={closing}
+        busyLabel="Discarding…"
+        onConfirm={() => void handleClose("killed")}
+      />
 
       {/* Delete Task Confirmation Dialog */}
-      <Dialog.Root
+      <AlertDialog
         open={deleteConfirmOpen}
         onOpenChange={(open) => {
-          if (!deleting) {
-            setDeleteConfirmOpen(open);
-            if (!open) setDeleteError(null);
-          }
+          setDeleteConfirmOpen(open);
+          if (!open) setDeleteError(null);
         }}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className={ui.dialogBackdrop} />
-          <Dialog.Popup
-            className={ui.dialogPopup}
-            style={{ width: "min(440px, calc(100vw - 28px))" }}
-          >
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div>
-                <Dialog.Title className={ui.dialogTitle}>Delete task permanently?</Dialog.Title>
-                <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
-                  Permanently deletes this task, its conversation history, runs, and attachments.
-                  {hasActiveWorktreeMount
-                    ? " Temporary worktrees and task branches will also be removed."
-                    : ""}
-                  {hasActiveDirectMount
-                    ? " Local direct repository checkouts and branches will not be touched."
-                    : ""}
-                </Dialog.Description>
-              </div>
-              {deleteError && (
-                <div style={{ fontSize: 12.5, color: "var(--status-failed)" }}>{deleteError}</div>
-              )}
-              <div className={ui.row} style={{ justifyContent: "flex-end", gap: 8 }}>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  disabled={deleting}
-                  onClick={() => setDeleteConfirmOpen(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnDanger}`}
-                  disabled={deleting}
-                  onClick={() => void handleDeleteTask()}
-                >
-                  <Trash2 size={13} />
-                  <span>{deleting ? "Deleting..." : "Delete permanently"}</span>
-                </button>
-              </div>
-            </div>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+        title="Delete task permanently?"
+        description={
+          <>
+            Permanently deletes this task, its conversation history, runs, and attachments.
+            {hasActiveWorktreeMount
+              ? " Temporary worktrees and task branches will also be removed."
+              : ""}
+            {hasActiveDirectMount
+              ? " Local direct repository checkouts and branches will not be touched."
+              : ""}
+          </>
+        }
+        error={deleteError}
+        tone="danger"
+        confirmLabel="Delete permanently"
+        busy={deleting}
+        busyLabel="Deleting…"
+        onConfirm={() => void handleDeleteTask()}
+      />
 
       {/* Rewind & Code Snapshot Confirmation Dialog */}
       <Dialog.Root
@@ -6097,13 +6036,13 @@ export function TaskDetailView({
 
                 {pendingRewindConfirm.preview.checkpointId &&
                   pendingRewindConfirm.preview.hasCodeChanges && (
-                    <label className={styles.rewindCheckboxRow}>
-                      <input
-                        type="checkbox"
+                    <label htmlFor="rewind-restore-code" className={styles.rewindCheckboxRow}>
+                      <Checkbox
+                        id="rewind-restore-code"
                         checked={pendingRewindConfirm.restoreCode}
-                        onChange={(e) =>
+                        onCheckedChange={(checked) =>
                           setPendingRewindConfirm((prev) =>
-                            prev ? { ...prev, restoreCode: e.target.checked } : null,
+                            prev ? { ...prev, restoreCode: checked } : null,
                           )
                         }
                       />

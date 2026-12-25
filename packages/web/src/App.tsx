@@ -46,7 +46,14 @@ import {
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
-import { AlertDialog, Button, Tooltip, toast } from "./ui/index.js";
+import {
+  type ActionMenuItem,
+  AlertDialog,
+  Button,
+  FloatingActionMenu,
+  Tooltip,
+  toast,
+} from "./ui/index.js";
 
 const UiKitShowcase = lazy(() =>
   import("./components/UiKitShowcase.js").then((m) => ({ default: m.UiKitShowcase })),
@@ -531,7 +538,6 @@ export function App() {
     x: number;
     y: number;
   } | null>(null);
-  const taskMenuRef = useRef<HTMLDivElement | null>(null);
   const [sidebarActionError, setSidebarActionError] = useState<string | null>(null);
   const [pendingSidebarDeleteTask, setPendingSidebarDeleteTask] = useState<TaskDetail | null>(null);
   const [sidebarDeleting, setSidebarDeleting] = useState(false);
@@ -665,29 +671,6 @@ export function App() {
       return next;
     });
   }, [selectedTaskId, isViewingTaskDetail]);
-
-  // Dismiss task context menu on outside click, Escape, or window resize/scroll
-  useEffect(() => {
-    if (!taskContextMenu) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (taskMenuRef.current?.contains(e.target as Node)) return;
-      setTaskContextMenu(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTaskContextMenu(null);
-    };
-    const onDismiss = () => setTaskContextMenu(null);
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onDismiss);
-    window.addEventListener("scroll", onDismiss, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", onDismiss);
-      window.removeEventListener("scroll", onDismiss, true);
-    };
-  }, [taskContextMenu]);
 
   const setTaskBusy = useCallback((taskId: string, busy: boolean) => {
     setBusyTaskIds((prev) => {
@@ -2520,103 +2503,74 @@ export function App() {
         />
       )}
 
-      {taskContextMenu && activeMenuTask && (
-        <div
-          ref={taskMenuRef}
-          className={layout.taskContextMenu}
-          role="menu"
-          aria-label={`Actions for ${activeMenuTask.title}`}
-          style={{
-            left: Math.max(
-              8,
-              Math.min(
-                taskContextMenu.x,
-                typeof window !== "undefined" ? window.innerWidth - 196 : taskContextMenu.x,
-              ),
-            ),
-            top: Math.max(
-              8,
-              Math.min(
-                taskContextMenu.y,
-                typeof window !== "undefined" ? window.innerHeight - 220 : taskContextMenu.y,
-              ),
-            ),
-          }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className={layout.taskContextItem}
-            onClick={() => {
-              setTaskContextMenu(null);
-              setRenamingTaskId(activeMenuTask.id);
-            }}
-          >
-            <Pencil size={13} />
-            <span>Rename</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={layout.taskContextItem}
-            onClick={() => handleSidebarCopyLink(activeMenuTask)}
-          >
-            <Link2 size={13} />
-            <span>Copy task link</span>
-          </button>
-          {activeMenuDisplay?.tone === "active" && (
-            <button
-              type="button"
-              role="menuitem"
-              className={layout.taskContextItem}
-              disabled={busyTaskIds.has(activeMenuTask.id)}
-              onClick={() => void handleSidebarStopTask(activeMenuTask)}
-            >
-              <Square size={11} fill="currentColor" />
-              <span>Stop active run</span>
-            </button>
-          )}
-          {activeMenuIsArchived ? (
-            <button
-              type="button"
-              role="menuitem"
-              className={layout.taskContextItem}
-              disabled={busyTaskIds.has(activeMenuTask.id)}
-              onClick={() => void handleSidebarReopenTask(activeMenuTask)}
-            >
-              <RotateCcw size={13} />
-              <span>Reopen task</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              role="menuitem"
-              className={layout.taskContextItem}
-              disabled={busyTaskIds.has(activeMenuTask.id)}
-              onClick={() => void handleSidebarArchiveTask(activeMenuTask, false)}
-            >
-              <Archive size={13} />
-              <span>Archive task</span>
-            </button>
-          )}
-          <div className={layout.taskContextDivider} />
-          <button
-            type="button"
-            role="menuitem"
-            className={layout.taskContextItem}
-            data-danger="true"
-            disabled={busyTaskIds.has(activeMenuTask.id)}
-            onClick={() => {
-              setTaskContextMenu(null);
-              setSidebarDeleteError(null);
-              setPendingSidebarDeleteTask(activeMenuTask);
-            }}
-          >
-            <Trash2 size={13} />
-            <span>Delete task</span>
-          </button>
-        </div>
-      )}
+      <FloatingActionMenu
+        open={taskContextMenu !== null && activeMenuTask !== null}
+        onOpenChange={(open) => {
+          if (!open) setTaskContextMenu(null);
+        }}
+        anchorPoint={taskContextMenu ? { x: taskContextMenu.x, y: taskContextMenu.y } : null}
+        ariaLabel={activeMenuTask ? `Actions for ${activeMenuTask.title}` : "Task actions"}
+        items={
+          activeMenuTask
+            ? ([
+                {
+                  id: "rename",
+                  label: "Rename",
+                  icon: <Pencil size={13} />,
+                  onSelect: () => {
+                    setTaskContextMenu(null);
+                    setRenamingTaskId(activeMenuTask.id);
+                  },
+                },
+                {
+                  id: "copy-link",
+                  label: "Copy task link",
+                  icon: <Link2 size={13} />,
+                  onSelect: () => handleSidebarCopyLink(activeMenuTask),
+                },
+                ...(activeMenuDisplay?.tone === "active"
+                  ? [
+                      {
+                        id: "stop",
+                        label: "Stop active run",
+                        icon: <Square size={11} fill="currentColor" />,
+                        disabled: busyTaskIds.has(activeMenuTask.id),
+                        onSelect: () => void handleSidebarStopTask(activeMenuTask),
+                      } satisfies ActionMenuItem,
+                    ]
+                  : []),
+                activeMenuIsArchived
+                  ? {
+                      id: "reopen",
+                      label: "Reopen task",
+                      icon: <RotateCcw size={13} />,
+                      disabled: busyTaskIds.has(activeMenuTask.id),
+                      onSelect: () => void handleSidebarReopenTask(activeMenuTask),
+                    }
+                  : {
+                      id: "archive",
+                      label: "Archive task",
+                      icon: <Archive size={13} />,
+                      disabled: busyTaskIds.has(activeMenuTask.id),
+                      onSelect: () => void handleSidebarArchiveTask(activeMenuTask, false),
+                    },
+                { type: "separator", id: "danger-sep" },
+                {
+                  id: "delete",
+                  label: "Delete task",
+                  icon: <Trash2 size={13} />,
+                  tone: "danger",
+                  disabled: busyTaskIds.has(activeMenuTask.id),
+                  onSelect: () => {
+                    setTaskContextMenu(null);
+                    setSidebarDeleteError(null);
+                    setPendingSidebarDeleteTask(activeMenuTask);
+                  },
+                },
+              ] satisfies ActionMenuItem[])
+            : []
+        }
+      />
 
       <AlertDialog
         open={pendingForceArchive !== null}
