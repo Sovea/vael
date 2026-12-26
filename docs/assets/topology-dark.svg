@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 320" width="880" height="320" fill="none" role="img" aria-labelledby="vael-arch-title vael-arch-desc">
+  <title id="vael-arch-title">Vael Architecture Topology</title>
+  <desc id="vael-arch-desc">Clients connect via HTTP and WebSocket JSON-RPC to the vaeld Control Plane, which orchestrates local and remote vael-node execution machines running ACP coding agents.</desc>
+  <defs>
+    <linearGradient id="canvas-bg" x1="0" y1="0" x2="880" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#11121A" />
+      <stop offset="100%" stop-color="#0B0C12" />
+    </linearGradient>
+    <radialGradient id="rift-ambient" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#8287F7" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#B38CFA" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0E0F14" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="core-stroke" x1="330" y1="48" x2="550" y2="272" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8287F7" stop-opacity="0.65" />
+      <stop offset="50%" stop-color="#B38CFA" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#8287F7" stop-opacity="0.22" />
+    </linearGradient>
+    <linearGradient id="rift-line" x1="330" y1="48" x2="550" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8287F7" stop-opacity="0" />
+      <stop offset="35%" stop-color="#8287F7" />
+      <stop offset="50%" stop-color="#F3F2FC" />
+      <stop offset="65%" stop-color="#B38CFA" />
+      <stop offset="100%" stop-color="#B38CFA" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="flow-indigo" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8287F7" stop-opacity="0.35" />
+      <stop offset="50%" stop-color="#8287F7" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#B38CFA" stop-opacity="0.55" />
+    </linearGradient>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.85" fill="#F2F0FF" fill-opacity="0.06" />
+    </pattern>
+    <linearGradient id="mark-d-bg" x1="4" y1="0" x2="28" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191B30" />
+      <stop offset="100%" stop-color="#0B0C17" />
+    </linearGradient>
+    <radialGradient id="mark-d-glow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#C89EFF" stop-opacity="0.78" />
+      <stop offset="52%" stop-color="#8287F7" stop-opacity="0.36" />
+      <stop offset="100%" stop-color="#8287F7" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="mark-d-wl" x1="5" y1="7" x2="15" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECECFA" />
+      <stop offset="100%" stop-color="#9CA0C6" />
+    </linearGradient>
+    <linearGradient id="mark-d-wr" x1="27" y1="25" x2="17" y2="7" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D2D3F0" />
+      <stop offset="100%" stop-color="#7B7FA8" />
+    </linearGradient>
+    <linearGradient id="mark-d-rift" x1="20" y1="7" x2="12" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8287F7" />
+      <stop offset="50%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#C89EFF" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer ledger canvas -->
+  <rect x="0.5" y="0.5" width="879" height="319" rx="14" fill="url(#canvas-bg)" stroke="#F2F0FF" stroke-opacity="0.1" />
+  <rect x="1" y="1" width="878" height="318" rx="13.5" fill="url(#dot-grid)" />
+  <ellipse cx="440" cy="160" rx="280" ry="145" fill="url(#rift-ambient)" />
+
+  <!-- Subtle architectural column guides -->
+  <line x1="274" y1="24" x2="274" y2="296" stroke="#F2F0FF" stroke-opacity="0.05" stroke-dasharray="3 4" />
+  <line x1="606" y1="24" x2="606" y2="296" stroke="#F2F0FF" stroke-opacity="0.05" stroke-dasharray="3 4" />
+
+  <!-- Column headers (sentence case, quiet muted ink) -->
+  <text x="36" y="34" fill="#6D6B85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11" font-weight="500">Clients</text>
+  <text x="330" y="34" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11" font-weight="500">Control plane</text>
+  <text x="634" y="34" fill="#6D6B85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11" font-weight="500">Execution &amp; agents</text>
+
+  <!-- Connection paths: Left -> Center -->
+  <path d="M236 116 C272 116, 282 142, 326 142" stroke="url(#flow-indigo)" stroke-width="1.5" />
+  <path d="M236 226 C272 226, 282 192, 326 192" stroke="#F2F0FF" stroke-opacity="0.22" stroke-width="1.25" />
+  <circle cx="326" cy="142" r="3" fill="#8287F7" />
+  <circle cx="326" cy="192" r="2.5" fill="#A2A0B8" />
+
+  <!-- Protocol label left -->
+  <rect x="242" y="154" width="76" height="20" rx="5" fill="#14151C" stroke="#F2F0FF" stroke-opacity="0.1" />
+  <text x="280" y="167.5" text-anchor="middle" fill="#A2A0B8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">JSON-RPC WS</text>
+
+  <!-- Connection paths: Center -> Right -->
+  <path d="M554 134 C590 134, 598 106, 634 106" stroke="url(#flow-indigo)" stroke-width="1.5" />
+  <path d="M554 196 C590 196, 598 228, 634 228" stroke="#B38CFA" stroke-opacity="0.65" stroke-width="1.5" />
+  <circle cx="634" cy="106" r="3" fill="#8287F7" />
+  <circle cx="634" cy="228" r="3" fill="#B38CFA" />
+
+  <!-- Protocol label right -->
+  <rect x="556" y="154" width="74" height="20" rx="5" fill="#14151C" stroke="#F2F0FF" stroke-opacity="0.1" />
+  <text x="593" y="167.5" text-anchor="middle" fill="#A2A0B8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">WS Tunnel</text>
+
+  <!-- LEFT CARD 1: Mission Control PWA -->
+  <g>
+    <rect x="36" y="56" width="200" height="118" rx="10" fill="#161720" stroke="#F2F0FF" stroke-opacity="0.11" />
+    <circle cx="52" cy="75" r="3.5" fill="#4EC49C" />
+    <text x="63" y="79" fill="#F3F2FC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">Mission Control</text>
+    <text x="50" y="97" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11">Browser &amp; desktop PWA</text>
+    <line x1="50" y1="109" x2="222" y2="109" stroke="#F2F0FF" stroke-opacity="0.07" />
+    <text x="50" y="128" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Living Ledger · Queue &amp; Steer</text>
+    <text x="50" y="145" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Diffs · HTML Preview · Push</text>
+    <text x="50" y="162" fill="#6D6B85" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">same-origin · WCO · mobile</text>
+  </g>
+
+  <!-- LEFT CARD 2: CLI -->
+  <g>
+    <rect x="36" y="190" width="200" height="82" rx="10" fill="#14151C" stroke="#F2F0FF" stroke-opacity="0.09" />
+    <text x="50" y="213" fill="#F3F2FC" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">vael</text>
+    <text x="88" y="213" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11">CLI &amp; automation</text>
+    <text x="50" y="234" fill="#A2A0B8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">daemon · node · task · run</text>
+    <text x="50" y="253" fill="#6D6B85" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">inbox · decide · update</text>
+  </g>
+
+  <!-- CENTER FOCAL MONOLITH: vaeld Control Plane -->
+  <g>
+    <rect x="326" y="48" width="228" height="224" rx="12" fill="#181924" stroke="url(#core-stroke)" stroke-width="1.25" />
+    <!-- Top starlight rift highlight -->
+    <line x1="342" y1="48.5" x2="538" y2="48.5" stroke="url(#rift-line)" stroke-width="1.5" />
+
+    <!-- Header inside core (official Astral Veil mark) -->
+    <svg x="342" y="63" width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <title>Vael</title>
+      <rect width="32" height="32" rx="8" fill="url(#mark-d-bg)" />
+      <circle cx="16" cy="16" r="13.5" fill="url(#mark-d-glow)" />
+      <path d="M5.6 10.6 C5.1 11.4 5.1 12.4 5.5 13.6 L8.4 23.0 C8.9 24.6 10.9 24.9 11.6 23.4 C12.9 19.2 14.9 13.6 16.5 7.9 C16.9 6.5 15.5 5.4 14.2 6.0 L6.7 9.7 C6.2 9.9 5.9 10.2 5.6 10.6 Z" fill="url(#mark-d-wl)" />
+      <path d="M26.4 21.4 C26.9 20.6 26.9 19.6 26.5 18.4 L23.6 9.0 C23.1 7.4 21.1 7.1 20.4 8.6 C19.1 12.8 17.1 18.4 15.5 24.1 C15.1 25.5 16.5 26.6 17.8 26.0 L25.3 22.3 C25.8 22.1 26.1 21.8 26.4 21.4 Z" fill="url(#mark-d-wr)" />
+      <path d="M19.8 8.2 L12.2 23.8" stroke="url(#mark-d-rift)" stroke-width="2.5" stroke-linecap="round" />
+      <circle cx="16" cy="16" r="2.2" fill="#FFFFFF" />
+      <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" stroke="#8287F7" stroke-opacity="0.32" />
+    </svg>
+
+    <text x="377" y="75" fill="#F3F2FC" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="600">vaeld</text>
+    <text x="377" y="90" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Durable hub · :7420</text>
+
+    <!-- Core internal layers -->
+    <rect x="342" y="106" width="196" height="42" rx="7" fill="#12131A" stroke="#F2F0FF" stroke-opacity="0.08" />
+    <text x="354" y="124" fill="#F3F2FC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11.5" font-weight="500">Task ledger &amp; outbox</text>
+    <text x="354" y="139" fill="#8287F7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">SQLite WAL · atomic seq · fence</text>
+
+    <rect x="342" y="156" width="196" height="42" rx="7" fill="#12131A" stroke="#F2F0FF" stroke-opacity="0.08" />
+    <text x="354" y="174" fill="#F3F2FC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11.5" font-weight="500">Orchestrator &amp; routing</text>
+    <text x="354" y="189" fill="#B38CFA" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">@presets · fan-out · decisions</text>
+
+    <rect x="342" y="206" width="196" height="48" rx="7" fill="#12131A" stroke="#F2F0FF" stroke-opacity="0.08" />
+    <text x="354" y="224" fill="#F3F2FC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="11.5" font-weight="500">Security &amp; MCP bridge</text>
+    <text x="354" y="241" fill="#A2A0B8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">vael-mcp · ephemeral run tokens</text>
+  </g>
+
+  <!-- RIGHT CARD 1: Local & Remote Nodes -->
+  <g>
+    <rect x="634" y="56" width="210" height="106" rx="10" fill="#161720" stroke="#F2F0FF" stroke-opacity="0.11" />
+    <circle cx="650" cy="75" r="3.5" fill="#4EC49C" />
+    <text x="661" y="79" fill="#F3F2FC" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">vael-node</text>
+    <text x="742" y="79" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Local &amp; remote</text>
+    <line x1="648" y1="92" x2="830" y2="92" stroke="#F2F0FF" stroke-opacity="0.07" />
+    <text x="648" y="110" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Direct checkout &amp; worktrees</text>
+    <text x="648" y="127" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Cross-repo skills &amp; port slots</text>
+    <text x="648" y="146" fill="#6D6B85" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">macOS · Linux · Windows · NAT</text>
+  </g>
+
+  <!-- RIGHT CARD 2: ACP Agents -->
+  <g>
+    <rect x="634" y="178" width="210" height="94" rx="10" fill="#161720" stroke="#B38CFA" stroke-opacity="0.28" />
+    <text x="648" y="200" fill="#F3F2FC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="600">ACP agents</text>
+    <text x="648" y="218" fill="#A2A0B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10.5">Official ACP Registry · cached</text>
+    <line x1="648" y1="230" x2="830" y2="230" stroke="#F2F0FF" stroke-opacity="0.07" />
+    <text x="648" y="248" fill="#B38CFA" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">claude · codex · antigravity</text>
+    <text x="648" y="263" fill="#8287F7" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">gemini · opencode · cursor</text>
+  </g>
+
+  <!-- Subtle node-to-agent link -->
+  <line x1="739" y1="162" x2="739" y2="178" stroke="#B38CFA" stroke-opacity="0.45" stroke-width="1.25" />
+
+  <!-- Bottom caption bar -->
+  <text x="36" y="301" fill="#6D6B85" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="10">Credentials stay on nodes · runs receive ephemeral scoped tokens</text>
+  <text x="844" y="301" text-anchor="end" fill="#6D6B85" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">Orchestrator, not harness</text>
+</svg>

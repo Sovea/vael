@@ -1,14 +1,38 @@
-# Vael
+<p align="center">
+  <img src="packages/web/public/icons/icon-512.png" width="96" height="96" alt="Vael icon" />
+</p>
 
-**Vael** is a task-centric, multi-device AI engineering orchestrator.
+<h1 align="center">Vael</h1>
 
-Instead of wrapping a single IDE or repository, Vael separates the durable task ledger (`vaeld`), swappable coding agents via ACP, and local or remote execution machines (`vael-node`)—supporting repo-less task launch, cross-repository Git worktrees, multi-model handoff, cross-family reviews, and asynchronous human decisions.
+<p align="center">
+  Task-centric AI engineering orchestrator.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> &nbsp;/&nbsp;
+  <a href="#connect-a-remote-machine">Remote machines</a> &nbsp;/&nbsp;
+  <a href="#what-vael-does">Capabilities</a> &nbsp;/&nbsp;
+  <a href="#development--packaging">Development</a> &nbsp;/&nbsp;
+  <a href="#documentation">Docs</a>
+</p>
+
+<br />
+
+Vael separates the durable task ledger (`vaeld`), interchangeable coding agents over [ACP](https://agentclientprotocol.com), and local or remote execution machines (`vael-node`). Start work from plain intent on any device, mount one or many repositories on demand, switch models mid-task without losing prompt cache, and steer active runs in real time.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/topology-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/topology-light.svg" />
+    <img src="docs/assets/topology-dark.svg" width="880" alt="Vael architecture: Browser PWA and CLI connect over WebSocket JSON-RPC to the vaeld control plane, which orchestrates local and remote vael-node hosts running ACP agents." />
+  </picture>
+</p>
 
 ---
 
-## Quick Start
+## Quick start
 
-Requires **Node.js `>= 22`** (tested on Node 24 LTS), **pnpm**, and **git**.
+Requires **Node.js `>= 22`** (tested on Node 24 LTS), **pnpm**, and **git**. Runs on macOS, Linux, and Windows.
 
 ```bash
 pnpm install
@@ -16,57 +40,74 @@ pnpm build
 pnpm vael daemon start
 ```
 
-Open **`http://127.0.0.1:7420`** in your browser. `vael daemon start` includes a built-in local execution host and runs persistently in the background (`systemd --user`, `launchd`, or detached).
+Open **`http://127.0.0.1:7420`** in your browser. `vael daemon start` bundles a built-in local execution node and registers a background service (`launchd`, `systemd --user`, Windows Task Scheduler, or detached).
 
-- **Remote Hub access** (LAN / Tailscale / VPS): start with `pnpm vael daemon start --host 0.0.0.0` and read the generated login token with `pnpm vael daemon token`.
-- **Manage the daemon**: `pnpm vael daemon status | logs -f | restart | stop` (pass `--foreground` in containers).
+- **Expose across LAN / Tailscale / VPS**: start with `pnpm vael daemon start --host 0.0.0.0` and print the generated login token with `pnpm vael daemon token`.
+- **Operate the hub**: `pnpm vael daemon status | logs -f | restart | stop` (pass `--foreground` in containers).
+- **Upgrade a global install**: run `vael update` to install from npm and restart active services cleanly.
 
 ---
 
-## Add a Remote Machine
+## Connect a remote machine
 
-On any VPS, GPU box, or Tailscale machine:
+On any VPS, GPU workstation, or Tailscale host:
 
 ```bash
 pnpm vael node serve
 ```
 
-It starts `vael-node` in the background and prints a machine URL, a one-time pairing code, and a `vael-pair://...` string. In the Hub UI, open **Settings → Machines → Connect machine** and paste it (or run `pnpm vael node connect <vael-pair://...>`).
+This starts `vael-node` in the background and prints a machine URL, a one-time pairing code, and a `vael-pair://...` URI. Open **Settings → Machines → Connect machine** in the Hub UI and paste it—or run:
 
-- **Machine behind NAT**: generate a one-time code in **Settings → Machines → Connect machine → Behind NAT**, then run `pnpm vael node join <hubUrl> --code <CODE>` on the remote machine.
-- **Manage a node**: `pnpm vael node pair | status | logs -f | stop | leave`.
+```bash
+pnpm vael node connect <vael-pair://...>
+```
 
----
-
-## Core Capabilities
-
-- **Task-First & Repo-Less Launch**: Start a task from plain intent and mount repositories on demand into isolated Git worktrees with per-repo locks and port slots.
-- **Multi-Repo Context & Skills**: Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and skills across mounted repos, projecting collision-free `<repo>--<skill>` symlinks.
-- **46+ ACP Agents**: Integrates coding agents (`claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, etc.) via `@agentclientprotocol/sdk` and the Official ACP Registry.
-- **Multi-Model Handoff, Review & Counsel**: Preserves prompt caches across model switches, runs automatic cross-family commit reviews, and lets you ask up to two other model families for independent counsel.
-- **Fault-Tolerant & Secure**: Atomic SQLite transactions with a Transactional Outbox, scoped per-machine pairing credentials, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens.
-- **Browser-Native Mission Control**: React 19 + `@base-ui/react` + CSS Modules PWA served same-origin by `vaeld` with browser notifications, badges, and Web Push.
+- **Machine behind NAT**: generate an outbound join code in **Settings → Machines → Connect machine → Behind NAT**, then run `pnpm vael node join <hubUrl> --code <CODE>` on the remote host.
+- **Manage a node**: `pnpm vael node pair | status | logs -f | restart | stop | leave`.
 
 ---
 
-## Workspace & Development
+## What Vael does
+
+| Area                            | Capabilities                                                                                                                                                                                                                                                                          |
+| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Task-first workspaces**       | Start tasks without picking a repo first. Mount one or multiple repositories on demand—defaulting to direct local checkouts with automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                                            |
+| **Multi-repo context & skills** | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills automatically, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                                        |
+| **ACP agents & routing**        | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other agents from the Official ACP Registry via `@agentclientprotocol/sdk`. Route work with `@preset` chips, live schedulability filtering, parallel fan-out, and cache-preserving model handoffs. |
+| **Live run control**            | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, and preview workspace diffs, images, and sandboxed HTML deliverables.                     |
+| **Browser-native PWA**          | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld`, with Desktop Window Controls Overlay (WCO), browser badges, Web Push, and curated or custom OKLCH themes.                                                                                   |
+| **Fault-tolerant & isolated**   | Synchronous SQLite WAL transactions with a Transactional Outbox, dispatch fencing, timestamped migrations with atomic pre-migration backups, per-machine outbound proxies, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens so credentials never enter the sandbox.       |
+
+> **Experimental:** Cross-family **Counsel** (querying independent model families side-by-side on a Lead answer) can be enabled in **Settings → Experimental**.
+
+---
+
+## Development & packaging
 
 ```text
 packages/
-├── shared/   # Zod schemas, domain types, pairing helpers, JSON-RPC contracts
-├── node/     # Worktree engine, workspace projection, ACP runner, node server/client
+├── shared/   # Zod schemas, domain contracts, branding, pairing & JSON-RPC types
+├── node/     # Repo mounts & worktrees, workspace projection, ACP runner, node client/server
 ├── mcp/      # vael-mcp stdio bridge for agent orchestration tools
 ├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP + WS)
-├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent)
-└── web/      # React 19 + Vite Mission Control UI
+├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent, update)
+└── web/      # React 19 + Vite Mission Control PWA
 ```
+
+Run the full verification suite before submitting changes:
 
 ```bash
 pnpm format     # Biome format
-pnpm typecheck  # TypeScript strict check
+pnpm build      # Build core packages and Web UI
+pnpm typecheck  # Strict TypeScript check
 pnpm lint       # Biome lint
 pnpm test       # Deterministic zero-token Vitest suite
 ```
+
+- **Isolated dev instance**: `pnpm dev:isolated` runs a separate hub on port `7421` against `~/.vael-dev`.
+- **Single-package npm build & rebranding**: `pnpm pack:npm` bundles the CLI, daemon, node, MCP bridge, and Web UI into `dist-pkg/`. Copy [`brand.example.json`](brand.example.json) to `brand.json` (with optional `iconsDir`) to produce a white-labeled distribution without editing source code.
+
+---
 
 ## Documentation
 
