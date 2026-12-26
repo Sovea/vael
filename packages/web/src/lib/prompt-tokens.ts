@@ -8,7 +8,17 @@ import {
   type TaskRepoRecord,
 } from "@vael/shared";
 
-export type PromptReferenceKind = "skill" | "repo" | "command" | "task" | "preset";
+export type PromptReferenceKind = "skill" | "repo" | "command" | "task" | "preset" | "attachment";
+
+export interface PromptAttachmentCatalogEntry {
+  id?: string | null;
+  localId?: string;
+  name: string;
+  kind: "image" | "file";
+  mimeType: string;
+  sizeBytes: number;
+  workspaceRelPath?: string | null;
+}
 
 export interface PromptTextSegment {
   kind: "text";
@@ -32,6 +42,12 @@ export interface PromptReferenceSegment {
   taskId?: string;
   /** Referenced Orchestrator preset ID when clickable to inspect in Settings */
   presetId?: string;
+  /** Referenced attachment ID (server `att_...` or staged `loc_...`) */
+  attachmentId?: string;
+  /** Attachment media kind for choosing linear icon */
+  attachmentKind?: "image" | "file";
+  /** Attachment MIME type for video/audio/file icon precision */
+  attachmentMimeType?: string;
 }
 
 export type PromptSegment = PromptTextSegment | PromptReferenceSegment;
@@ -44,6 +60,7 @@ export interface PromptReferenceCatalog {
   profiles?: AgentProfile[];
   slashCommands?: AgentSlashCommand[];
   builtinCommands?: Array<{ name: string; description: string }>;
+  attachments?: PromptAttachmentCatalogEntry[];
 }
 
 const DEFAULT_BUILTIN_COMMANDS: Array<{ name: string; description: string }> = [
@@ -124,6 +141,12 @@ export function tokenizePromptReferences(
     if (clean && !commandMap.has(clean)) {
       commandMap.set(clean, cmd.description || "Agent slash command");
     }
+  }
+
+  const attachmentMap = new Map<string, PromptAttachmentCatalogEntry>();
+  for (const att of catalog.attachments ?? []) {
+    if (att.id) attachmentMap.set(att.id.toLowerCase(), att);
+    if (att.localId) attachmentMap.set(att.localId.toLowerCase(), att);
   }
 
   // Match $, @, or line-start / tokens without capturing trailing sentence punctuation
@@ -208,57 +231,77 @@ export function tokenizePromptReferences(
       if (charBefore && /[a-zA-Z0-9._%+-]/.test(charBefore)) {
         continue;
       }
-      const repo = repoMap.get(lower);
-      const isMounted = mountedSlugSet.has(lower);
-      if (repo || isMounted) {
-        const slug = repo?.slug ?? trimmedBody;
+      const matchedAttachment = attachmentMap.get(lower);
+      if (matchedAttachment) {
         resolved = {
-          kind: "repo",
+          kind: "attachment",
           start: startIdx,
           raw,
           sigil: "@",
-          name: trimmedBody,
-          label: slug,
-          tooltip: repo?.summary || (isMounted ? `Mounted at repos/${slug}` : `Repository ${slug}`),
-          mountedRepoSlug: isMounted ? slug : undefined,
-        };
-      } else if (/^tsk_\d{8}_[a-z0-9]{6,16}$/i.test(trimmedBody)) {
-        const matchedTask = taskMap.get(lower);
-        const taskId = matchedTask?.id ?? trimmedBody;
-        resolved = {
-          kind: "task",
-          start: startIdx,
-          raw,
-          sigil: "@",
-          name: matchedTask ? matchedTask.title : trimmedBody,
-          label: matchedTask ? matchedTask.title : trimmedBody,
-          tooltip: matchedTask
-            ? `Task: ${matchedTask.title} (${matchedTask.id} · ${matchedTask.status})`
-            : `Task ${taskId}`,
-          taskId,
+          name: matchedAttachment.name,
+          label: matchedAttachment.name,
+          tooltip: matchedAttachment.workspaceRelPath
+            ? `${matchedAttachment.name} (${matchedAttachment.workspaceRelPath})`
+            : matchedAttachment.name,
+          workspaceFilePath: matchedAttachment.workspaceRelPath ?? undefined,
+          attachmentId: matchedAttachment.id ?? matchedAttachment.localId ?? trimmedBody,
+          attachmentKind: matchedAttachment.kind,
+          attachmentMimeType: matchedAttachment.mimeType,
         };
       } else {
-        const matchedProfile = profileById.get(lower) ?? profileByName.get(lower);
-        if (matchedProfile) {
-          const specParts = [
-            matchedProfile.model === "default"
-              ? matchedProfile.agentId
-              : `${matchedProfile.agentId}/${matchedProfile.model}`,
-            matchedProfile.readOnly ? "read-only" : null,
-          ].filter(Boolean);
-          const desc = matchedProfile.description.trim();
+        const repo = repoMap.get(lower);
+        const isMounted = mountedSlugSet.has(lower);
+        if (repo || isMounted) {
+          const slug = repo?.slug ?? trimmedBody;
           resolved = {
-            kind: "preset",
+            kind: "repo",
             start: startIdx,
             raw,
             sigil: "@",
-            name: matchedProfile.name,
-            label: matchedProfile.name,
-            tooltip: desc
-              ? `Preset: ${matchedProfile.name} (${specParts.join(" · ")}) — ${desc}`
-              : `Preset: ${matchedProfile.name} (${specParts.join(" · ")})`,
-            presetId: matchedProfile.id,
+            name: trimmedBody,
+            label: slug,
+            tooltip:
+              repo?.summary || (isMounted ? `Mounted at repos/${slug}` : `Repository ${slug}`),
+            mountedRepoSlug: isMounted ? slug : undefined,
           };
+        } else if (/^tsk_\d{8}_[a-z0-9]{6,16}$/i.test(trimmedBody)) {
+          const matchedTask = taskMap.get(lower);
+          const taskId = matchedTask?.id ?? trimmedBody;
+          resolved = {
+            kind: "task",
+            start: startIdx,
+            raw,
+            sigil: "@",
+            name: matchedTask ? matchedTask.title : trimmedBody,
+            label: matchedTask ? matchedTask.title : trimmedBody,
+            tooltip: matchedTask
+              ? `Task: ${matchedTask.title} (${matchedTask.id} · ${matchedTask.status})`
+              : `Task ${taskId}`,
+            taskId,
+          };
+        } else {
+          const matchedProfile = profileById.get(lower) ?? profileByName.get(lower);
+          if (matchedProfile) {
+            const specParts = [
+              matchedProfile.model === "default"
+                ? matchedProfile.agentId
+                : `${matchedProfile.agentId}/${matchedProfile.model}`,
+              matchedProfile.readOnly ? "read-only" : null,
+            ].filter(Boolean);
+            const desc = matchedProfile.description.trim();
+            resolved = {
+              kind: "preset",
+              start: startIdx,
+              raw,
+              sigil: "@",
+              name: matchedProfile.name,
+              label: matchedProfile.name,
+              tooltip: desc
+                ? `Preset: ${matchedProfile.name} (${specParts.join(" · ")}) — ${desc}`
+                : `Preset: ${matchedProfile.name} (${specParts.join(" · ")})`,
+              presetId: matchedProfile.id,
+            };
+          }
         }
       }
     } else if (sigil === "/") {
@@ -295,4 +338,47 @@ export function tokenizePromptReferences(
   }
 
   return segments;
+}
+
+/**
+ * Return the set of attachment IDs (and/or localIds) explicitly cited inline via `@att_...`
+ * or `@loc_...` tokens inside a prompt string.
+ */
+export function extractCitedAttachmentIds(
+  text: string,
+  attachments: ReadonlyArray<{ id?: string | null; localId?: string }>,
+): Set<string> {
+  const cited = new Set<string>();
+  if (!text || attachments.length === 0) return cited;
+
+  const lookup = new Map<string, string[]>();
+  for (const att of attachments) {
+    const keys: string[] = [];
+    if (att.id) keys.push(att.id);
+    if (att.localId) keys.push(att.localId);
+    for (const key of keys) {
+      lookup.set(key.toLowerCase(), keys);
+    }
+  }
+
+  const regex = /(?<![a-zA-Z0-9._%+-])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+  for (const match of text.matchAll(regex)) {
+    const rawId = (match[1] ?? "").replace(/[._-]+$/, "").toLowerCase();
+    const matchedKeys = lookup.get(rawId);
+    if (matchedKeys) {
+      for (const k of matchedKeys) cited.add(k);
+    }
+  }
+  return cited;
+}
+
+/**
+ * Replace an inline attachment token (`@fromId`) with `@toId` in a prompt string
+ * (used when a staged `loc_...` upload finishes and receives its durable `att_...` ID).
+ */
+export function rewriteInlineAttachmentToken(text: string, fromId: string, toId: string): string {
+  if (!text || !fromId || !toId || fromId === toId) return text;
+  const escaped = fromId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![a-zA-Z0-9._%+-])@${escaped}(?![a-zA-Z0-9_-])`, "g");
+  return text.replace(re, `@${toId}`);
 }

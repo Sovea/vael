@@ -3,6 +3,8 @@ import {
   type DefaultBaseStrategy,
   defaultHubUrl,
   isNewerVersion,
+  MAX_ATTACHMENT_SIZE_MB,
+  MIN_ATTACHMENT_SIZE_MB,
   type MountMode,
   type OrchestratorReadyAgent,
   type PushStatus,
@@ -26,6 +28,7 @@ import {
   KeyRound,
   LogOut,
   PanelRight,
+  Paperclip,
   RefreshCw,
   RotateCcw,
   Rows2,
@@ -53,7 +56,7 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
-import { OptionCardGroup, SegmentedControl, Select } from "../ui/index.js";
+import { Input, OptionCardGroup, SegmentedControl, Select } from "../ui/index.js";
 import { PwaInstallGeneralRow } from "./PwaInstallPrompt.js";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
@@ -136,6 +139,21 @@ const MOUNT_MODE_OPTIONS: Array<{
     description:
       "Always create a dedicated Git worktree and task branch for every task, keeping your local checkout untouched.",
   },
+];
+
+const ATTACHMENT_SIZE_PRESETS = [
+  { value: "25", label: "25 MB" },
+  { value: "100", label: "100 MB" },
+  { value: "250", label: "250 MB" },
+  { value: "500", label: "500 MB" },
+  { value: "1024", label: "1 GB" },
+];
+
+const ATTACHMENT_COUNT_PRESETS = [
+  { value: "20", label: "20" },
+  { value: "50", label: "50" },
+  { value: "100", label: "100" },
+  { value: "200", label: "200" },
 ];
 
 const BASE_STRATEGY_OPTIONS: Array<{
@@ -514,6 +532,42 @@ export function GeneralView() {
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingGitDefaults(false);
+    }
+  }
+
+  const [savingAttachments, setSavingAttachments] = useState(false);
+  const [customMaxMbDraft, setCustomMaxMbDraft] = useState(() =>
+    String(settings.maxAttachmentSizeMb),
+  );
+
+  useEffect(() => {
+    setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
+  }, [settings.maxAttachmentSizeMb]);
+
+  async function updateMaxAttachmentSizeMb(nextMb: number) {
+    const clamped = Math.max(
+      MIN_ATTACHMENT_SIZE_MB,
+      Math.min(MAX_ATTACHMENT_SIZE_MB, Math.round(nextMb)),
+    );
+    setCustomMaxMbDraft(String(clamped));
+    if (clamped === settings.maxAttachmentSizeMb) return;
+    setSavingAttachments(true);
+    try {
+      const res = await vaelApi.updateSettings({ maxAttachmentSizeMb: clamped });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingAttachments(false);
+    }
+  }
+
+  async function updateMaxAttachmentsPerTurn(nextCount: number) {
+    if (nextCount === settings.maxAttachmentsPerTurn) return;
+    setSavingAttachments(true);
+    try {
+      const res = await vaelApi.updateSettings({ maxAttachmentsPerTurn: nextCount });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingAttachments(false);
     }
   }
 
@@ -1089,6 +1143,84 @@ export function GeneralView() {
                 >
                   {settings.fetchRemoteOnMount ? "Enabled" : "Disabled"}
                 </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 3.5 Attachments & Uploads */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Attachments &amp; Uploads</h3>
+              <span className={styles.sectionScope}>Server-wide</span>
+            </div>
+
+            <div className={styles.ledger}>
+              <div className={styles.rowStack}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <Paperclip size={14} color="var(--text-muted)" />
+                  <strong className={styles.rowTitle}>Maximum attachment size</strong>
+                </div>
+                <span className={styles.rowDesc}>
+                  Per-file size ceiling enforced both before browser upload and during streaming
+                  ingest on the daemon. Streaming I/O writes directly to disk without buffering in
+                  RAM.
+                </span>
+                <div className={ui.row} style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                  <SegmentedControl<string>
+                    value={String(settings.maxAttachmentSizeMb)}
+                    options={ATTACHMENT_SIZE_PRESETS}
+                    disabled={savingAttachments}
+                    onChange={(val) => void updateMaxAttachmentSizeMb(Number(val))}
+                  />
+                  <div className={ui.row} style={{ gap: 6, alignItems: "center" }}>
+                    <span className={styles.rowDesc}>Custom (1–2048 MB)</span>
+                    <Input
+                      type="number"
+                      size="sm"
+                      mono
+                      min={MIN_ATTACHMENT_SIZE_MB}
+                      max={MAX_ATTACHMENT_SIZE_MB}
+                      disabled={savingAttachments}
+                      wrapperClassName={styles.inlineNumberInput}
+                      style={{ width: 84, textAlign: "right" }}
+                      value={customMaxMbDraft}
+                      onChange={(e) => setCustomMaxMbDraft(e.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(customMaxMbDraft);
+                        if (Number.isFinite(parsed) && parsed >= MIN_ATTACHMENT_SIZE_MB) {
+                          void updateMaxAttachmentSizeMb(parsed);
+                        } else {
+                          setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const parsed = Number(customMaxMbDraft);
+                          if (Number.isFinite(parsed) && parsed >= MIN_ATTACHMENT_SIZE_MB) {
+                            void updateMaxAttachmentSizeMb(parsed);
+                          }
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <strong className={styles.rowTitle}>Attachments per turn</strong>
+                  <span className={styles.rowDesc}>
+                    Maximum number of files attached in one message. Turns with more than 12 files
+                    automatically write <code>.vael/attachments/_manifest.json</code> for compact
+                    agent context.
+                  </span>
+                </div>
+                <SegmentedControl<string>
+                  value={String(settings.maxAttachmentsPerTurn)}
+                  options={ATTACHMENT_COUNT_PRESETS}
+                  disabled={savingAttachments}
+                  onChange={(val) => void updateMaxAttachmentsPerTurn(Number(val))}
+                />
               </div>
             </div>
           </section>

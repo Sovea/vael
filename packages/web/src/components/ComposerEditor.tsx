@@ -62,6 +62,8 @@ export interface ComposerReferencePayload {
   sigil: "$" | "@" | "/";
   name: string;
   tooltip?: string;
+  attachmentKind?: "image" | "file";
+  attachmentMimeType?: string;
 }
 
 export const LONG_PASTE_CHAR_THRESHOLD = 8_000;
@@ -75,7 +77,10 @@ export interface ComposerEditorHandle {
   insertText: (text: string) => void;
   removeTrigger: (match: ComposerTriggerMatch) => void;
   insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
+  insertReferenceAtCursor: (ref: ComposerReferencePayload) => void;
+  replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) => void;
   removeReference: (kind: PromptReferenceKind, name: string) => void;
+  removeReferenceByRaw: (raw: string) => void;
 }
 
 type SerializedReferenceNode = Spread<
@@ -85,6 +90,8 @@ type SerializedReferenceNode = Spread<
     sigil: "$" | "@" | "/";
     name: string;
     tooltip: string;
+    attachmentKind?: "image" | "file";
+    attachmentMimeType?: string;
   },
   SerializedLexicalNode
 >;
@@ -94,14 +101,27 @@ function EditorReferenceToken({
   kind,
   name,
   tooltip,
+  attachmentKind,
+  attachmentMimeType,
 }: {
   nodeKey: NodeKey;
   kind: PromptReferenceKind;
   name: string;
   tooltip?: string;
+  attachmentKind?: "image" | "file";
+  attachmentMimeType?: string;
 }) {
   const [isSelected] = useLexicalNodeSelection(nodeKey);
-  return <ReferenceToken kind={kind} name={name} tooltip={tooltip} selected={isSelected} />;
+  return (
+    <ReferenceToken
+      kind={kind}
+      name={name}
+      tooltip={tooltip}
+      selected={isSelected}
+      attachmentKind={attachmentKind}
+      attachmentMimeType={attachmentMimeType}
+    />
+  );
 }
 
 export class ReferenceNode extends DecoratorNode<ReactNode> {
@@ -110,6 +130,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
   __sigil: "$" | "@" | "/";
   __name: string;
   __tooltip: string;
+  __attachmentKind?: "image" | "file";
+  __attachmentMimeType?: string;
 
   static getType(): string {
     return "vael-reference";
@@ -122,6 +144,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       node.__sigil,
       node.__name,
       node.__tooltip,
+      node.__attachmentKind,
+      node.__attachmentMimeType,
       node.__key,
     );
   }
@@ -133,6 +157,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       serialized.sigil,
       serialized.name,
       serialized.tooltip,
+      serialized.attachmentKind,
+      serialized.attachmentMimeType,
     );
   }
 
@@ -142,6 +168,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
     sigil: "$" | "@" | "/",
     name: string,
     tooltip = "",
+    attachmentKind?: "image" | "file",
+    attachmentMimeType?: string,
     key?: NodeKey,
   ) {
     super(key);
@@ -150,6 +178,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
     this.__sigil = sigil;
     this.__name = name;
     this.__tooltip = tooltip;
+    this.__attachmentKind = attachmentKind;
+    this.__attachmentMimeType = attachmentMimeType;
   }
 
   exportJSON(): SerializedReferenceNode {
@@ -161,6 +191,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       sigil: this.__sigil,
       name: this.__name,
       tooltip: this.__tooltip,
+      attachmentKind: this.__attachmentKind,
+      attachmentMimeType: this.__attachmentMimeType,
     };
   }
 
@@ -193,6 +225,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
         kind={this.__refKind}
         name={this.__name}
         tooltip={this.__tooltip}
+        attachmentKind={this.__attachmentKind}
+        attachmentMimeType={this.__attachmentMimeType}
       />
     );
   }
@@ -205,6 +239,8 @@ function $createReferenceNode(payload: ComposerReferencePayload): ReferenceNode 
     payload.sigil,
     payload.name,
     payload.tooltip ?? "",
+    payload.attachmentKind,
+    payload.attachmentMimeType,
   );
 }
 
@@ -238,6 +274,8 @@ function hydrateRootFromPrompt(
             sigil: seg.sigil,
             name: seg.name,
             tooltip: seg.tooltip,
+            attachmentKind: seg.attachmentKind,
+            attachmentMimeType: seg.attachmentMimeType,
           }),
         );
       }
@@ -405,6 +443,87 @@ function ComposerBridgePlugin({
         });
         editor.focus();
       },
+      insertReferenceAtCursor: (refPayload: ComposerReferencePayload) => {
+        editor.update(() => {
+          const refNode = $createReferenceNode(refPayload);
+          const trailingSpace = $createTextNode(" ");
+          const selection = $getSelection();
+          if ($isRangeSelection(selection)) {
+            selection.insertNodes([refNode, trailingSpace]);
+            trailingSpace.select(1, 1);
+            return;
+          }
+          const root = $getRoot();
+          let targetParagraph = root.getLastChild();
+          if (!targetParagraph || !("append" in targetParagraph)) {
+            targetParagraph = $createParagraphNode();
+            root.append(targetParagraph);
+          }
+          const paragraph = targetParagraph as ReturnType<typeof $createParagraphNode>;
+          const lastChild = paragraph.getLastChild();
+          if (lastChild && !/\s$/.test(lastChild.getTextContent())) {
+            paragraph.append($createTextNode(" "));
+          }
+          paragraph.append(refNode, trailingSpace);
+          trailingSpace.select(1, 1);
+        });
+        editor.focus();
+      },
+      replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (child instanceof ReferenceNode && child.__raw === oldRaw) {
+                const replacement = new ReferenceNode(
+                  child.__refKind,
+                  nextRaw,
+                  child.__sigil,
+                  nextName ?? child.__name,
+                  child.__tooltip,
+                  child.__attachmentKind,
+                  child.__attachmentMimeType,
+                );
+                child.replace(replacement);
+              }
+            }
+          }
+        });
+      },
+      removeReferenceByRaw: (raw: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (child instanceof ReferenceNode && child.__raw === raw) {
+                const prev = child.getPreviousSibling();
+                const next = child.getNextSibling();
+                if (
+                  $isTextNode(next) &&
+                  next.getTextContent().startsWith(" ") &&
+                  (!prev || prev.getTextContent().length === 0 || /\s$/.test(prev.getTextContent()))
+                ) {
+                  const rest = next.getTextContent().slice(1);
+                  if (rest.length === 0) {
+                    next.remove();
+                  } else {
+                    next.setTextContent(rest);
+                  }
+                }
+                child.remove();
+              }
+            }
+          }
+        });
+      },
       removeReference: (kind: PromptReferenceKind, name: string) => {
         editor.update(() => {
           const root = $getRoot();
@@ -524,6 +643,8 @@ function ComposerBridgePlugin({
                 sigil: seg.sigil,
                 name: seg.name,
                 tooltip: seg.tooltip,
+                attachmentKind: seg.attachmentKind,
+                attachmentMimeType: seg.attachmentMimeType,
               }),
             );
           }
@@ -758,8 +879,13 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
           editorHandleRef.current?.removeTrigger(match),
         insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) =>
           editorHandleRef.current?.insertReference(match, refPayload),
+        insertReferenceAtCursor: (refPayload: ComposerReferencePayload) =>
+          editorHandleRef.current?.insertReferenceAtCursor(refPayload),
+        replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) =>
+          editorHandleRef.current?.replaceReferenceRaw(oldRaw, nextRaw, nextName),
         removeReference: (kind: PromptReferenceKind, name: string) =>
           editorHandleRef.current?.removeReference(kind, name),
+        removeReferenceByRaw: (raw: string) => editorHandleRef.current?.removeReferenceByRaw(raw),
       }),
       [],
     );

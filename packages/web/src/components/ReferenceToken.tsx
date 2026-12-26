@@ -1,6 +1,65 @@
 import type { PromptReferenceKind } from "../lib/prompt-tokens.js";
 import styles from "../styles/composer.module.css";
 
+function AttachmentInlineGlyph({
+  attachmentKind,
+  mimeType,
+}: {
+  attachmentKind?: "image" | "file";
+  mimeType?: string;
+}) {
+  if (attachmentKind === "image") {
+    return (
+      <svg
+        className={styles.vrefAttachmentGlyph}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="2" y="2.5" width="12" height="11" rx="1.8" />
+        <circle cx="5.7" cy="6.1" r="1" />
+        <path d="M14 10.7 10.9 7.6a1 1 0 0 0-1.4 0L4.4 13.5" />
+      </svg>
+    );
+  }
+  if (mimeType?.startsWith("video/")) {
+    return (
+      <svg
+        className={styles.vrefAttachmentGlyph}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="1.8" y="3.5" width="8.8" height="9" rx="1.5" />
+        <path d="m14.2 5-3.6 2.3v1.4L14.2 11V5Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      className={styles.vrefAttachmentGlyph}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 2h6l3 3v9h-9z" />
+      <path d="M9.5 2v3h3" />
+    </svg>
+  );
+}
+
 export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
   if (kind === "skill") {
     return (
@@ -78,14 +137,49 @@ export function ReferenceToken({
   name,
   tooltip,
   selected = false,
+  attachmentKind,
+  attachmentMimeType,
   onClick,
 }: {
   kind: PromptReferenceKind;
   name: string;
   tooltip?: string;
   selected?: boolean;
+  attachmentKind?: "image" | "file";
+  attachmentMimeType?: string;
   onClick?: () => void;
 }) {
+  if (kind === "attachment") {
+    const inner = (
+      <>
+        <AttachmentInlineGlyph attachmentKind={attachmentKind} mimeType={attachmentMimeType} />
+        <span>{name}</span>
+      </>
+    );
+    if (onClick) {
+      return (
+        <button
+          type="button"
+          className={`${styles.vrefAttachment} ${styles.vrefClickable}`}
+          data-selected={selected ? "true" : undefined}
+          title={tooltip}
+          onClick={onClick}
+        >
+          {inner}
+        </button>
+      );
+    }
+    return (
+      <span
+        className={styles.vrefAttachment}
+        data-selected={selected ? "true" : undefined}
+        title={tooltip}
+      >
+        {inner}
+      </span>
+    );
+  }
+
   const content =
     kind === "command" ? (
       <>

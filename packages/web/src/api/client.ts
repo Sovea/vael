@@ -1007,27 +1007,110 @@ export const vaelApi = {
     ),
   uploadAttachment: async (
     file: File | Blob,
-    options?: { name?: string; source?: AttachmentSource },
+    options?: {
+      name?: string;
+      source?: AttachmentSource;
+      onProgress?: (percent: number) => void;
+      signal?: AbortSignal;
+    },
   ): Promise<{ attachment: AttachmentRecord }> => {
     const token = getSavedAuthToken();
-    const form = new FormData();
     const filename =
       options?.name || (file instanceof File && file.name ? file.name : "attachment");
-    form.append("file", file, filename);
-    form.append("name", filename);
-    if (options?.source) {
-      form.append("source", options.source);
+    const mimeType = file.type || "application/octet-stream";
+
+    // Prefer streaming raw binary upload over XMLHttpRequest in browsers so large files
+    // report accurate upload progress and support instant AbortController cancellation.
+    if (typeof XMLHttpRequest !== "undefined") {
+      return await new Promise<{ attachment: AttachmentRecord }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/attachments", true);
+        xhr.responseType = "json";
+        xhr.setRequestHeader("Accept", "application/json");
+        xhr.setRequestHeader("Content-Type", mimeType);
+        xhr.setRequestHeader("X-Vael-Filename", encodeURIComponent(filename));
+        if (options?.source) {
+          xhr.setRequestHeader("X-Vael-Source", options.source);
+        }
+        if (token) {
+          xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        }
+
+        const onAbort = () => {
+          xhr.abort();
+        };
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            reject(new DOMException("Upload aborted", "AbortError"));
+            return;
+          }
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        const cleanup = () => {
+          options?.signal?.removeEventListener("abort", onAbort);
+        };
+
+        xhr.upload.addEventListener("progress", (evt) => {
+          if (!evt.lengthComputable || evt.total <= 0) return;
+          const pct = Math.min(99, Math.max(1, Math.round((evt.loaded / evt.total) * 100)));
+          options?.onProgress?.(pct);
+        });
+
+        xhr.addEventListener("load", () => {
+          cleanup();
+          const payload = (xhr.response ??
+            (() => {
+              try {
+                return JSON.parse(xhr.responseText);
+              } catch {
+                return null;
+              }
+            })()) as {
+            attachment?: AttachmentRecord;
+            error?: { code?: string; message?: string };
+          } | null;
+
+          if (xhr.status >= 200 && xhr.status < 300 && payload?.attachment) {
+            options?.onProgress?.(100);
+            resolve({ attachment: payload.attachment });
+            return;
+          }
+          reject(
+            new Error(payload?.error?.message ?? `Upload failed (HTTP ${xhr.status || "error"})`),
+          );
+        });
+
+        xhr.addEventListener("error", () => {
+          cleanup();
+          reject(new Error("Network error while uploading attachment"));
+        });
+
+        xhr.addEventListener("abort", () => {
+          cleanup();
+          reject(new DOMException("Upload aborted", "AbortError"));
+        });
+
+        xhr.send(file);
+      });
     }
+
     const headers: Record<string, string> = {
       Accept: "application/json",
+      "Content-Type": mimeType,
+      "X-Vael-Filename": encodeURIComponent(filename),
     };
+    if (options?.source) {
+      headers["X-Vael-Source"] = options.source;
+    }
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
     const res = await fetch("/api/attachments", {
       method: "POST",
       headers,
-      body: form,
+      body: file,
+      signal: options?.signal,
     });
     const payload = (await res.json()) as {
       attachment: AttachmentRecord;
@@ -1036,12 +1119,19 @@ export const vaelApi = {
     if (!res.ok) {
       throw new Error(payload.error?.message ?? `Upload failed (HTTP ${res.status})`);
     }
+    options?.onProgress?.(100);
     return payload;
   },
   discardAttachment: (attachmentId: string) =>
     apiFetch<{ removed: boolean }>(
       "DELETE",
       `/api/attachments/${encodeURIComponent(attachmentId)}`,
+    ),
+  discardAttachmentsBatch: (ids: string[]) =>
+    apiFetch<{ removedIds: string[]; skippedIds: string[] }>(
+      "POST",
+      "/api/attachments/batch-discard",
+      { ids },
     ),
   cancelRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),

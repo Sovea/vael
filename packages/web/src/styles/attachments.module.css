@@ -1,497 +1,325 @@
 /*
- * Vael Attachment Staging Tray & Visual-First Media Gallery
- * Grounded in Vael's semantic OKLCH palette tokens across all presets & light/dark modes.
+ * Vael Compact Chip Attachments, Ordered Composer Staging Grid & Obsidian Lightbox
+ * Grounded in Vael's semantic palette tokens across all presets & light/dark modes.
  */
 
-/* --- Composer Staging Tray (frameless 64px gallery baseline inside Composer) --- */
+/* --- Shared Matte Optical Checkerboard (never upscales small raster assets) --- */
 
-.composerStrip {
+.matteWell {
+  --matte-checker: rgba(242, 240, 255, 0.05);
+  --matte-bg: #111219;
+  background-color: var(--matte-bg);
+  background-image:
+    linear-gradient(45deg, var(--matte-checker) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--matte-checker) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--matte-checker) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--matte-checker) 75%);
+  background-size: 8px 8px;
+  background-position:
+    0 0,
+    0 4px,
+    4px -4px,
+    -4px 0;
+}
+
+:global([data-theme="light"]) .matteWell {
+  --matte-checker: rgba(22, 18, 42, 0.05);
+  --matte-bg: #f5f4fb;
+}
+
+/* --- Composer Staging Area (Whisper-Quiet Batch Strip + Ordered Equal-Width Grid) --- */
+
+.composerStaging {
   display: flex;
-  flex-wrap: wrap;
-  align-items: stretch;
-  gap: 10px;
-  padding: 13px 14px 0;
-  background: transparent;
+  flex-direction: column;
 }
 
-.specimen {
-  position: relative;
-  height: 64px;
-  border-radius: 11px;
-  color: var(--text-primary);
-  display: flex;
-  align-items: stretch;
-  overflow: visible;
-  animation: specimenEnter 170ms var(--ease-out);
-}
-
-@keyframes specimenEnter {
-  from {
-    opacity: 0;
-    transform: translateY(3px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.specimenFrame {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border-radius: inherit;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  display: flex;
-  align-items: stretch;
-  overflow: hidden;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
-  transition:
-    border-color 150ms var(--ease-out),
-    background-color 150ms var(--ease-out),
-    box-shadow 150ms var(--ease-out);
-}
-
-:global([data-theme="light"]) .specimenFrame {
-  box-shadow: 0 1px 2px rgba(22, 18, 42, 0.045);
-}
-
-.specimen:hover .specimenFrame {
-  border-color: var(--border-strong);
-}
-
-.specimen[data-state="error"] .specimenFrame {
-  border-color: color-mix(in srgb, var(--status-failed) 65%, transparent);
-  background: var(--status-failed-bg);
-}
-
-/* Image specimen: crisp 64x64 gallery tile */
-.imageSpecimen {
-  width: 64px;
-  flex-shrink: 0;
-}
-
-.imageSpecimenBtn {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  background: var(--bg-surface-hover);
-  cursor: pointer;
-  display: block;
-  overflow: hidden;
-}
-
-.imageSpecimenBtn:focus-visible {
-  outline: 2px solid var(--accent-interactive);
-  outline-offset: -2px;
-}
-
-.imageSpecimenImg {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-  transition:
-    transform 220ms var(--ease-out),
-    opacity 180ms var(--ease-out);
-}
-
-.specimen[data-state="uploading"] .imageSpecimenImg {
-  opacity: 0.62;
-}
-
-.imageSpecimen:hover .imageSpecimenImg {
-  transform: scale(1.05);
-}
-
-.imageSpecimenPlaceholder {
-  width: 100%;
-  height: 100%;
+.batchStrip {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 7px 14px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.batchStripLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.batchStripCount {
+  font-weight: 580;
+  color: var(--text-primary);
+}
+
+.batchStripStatus {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   color: var(--text-muted);
 }
 
-.specimen[data-state="error"] .imageSpecimenPlaceholder {
+.batchStripStatus[data-tone="uploading"] {
+  color: var(--accent-theme);
+}
+
+.batchStripStatus[data-tone="error"] {
   color: var(--status-failed);
 }
 
-.imageSpecimenHoverCue {
-  position: absolute;
-  left: 5px;
-  bottom: 5px;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: rgba(12, 13, 18, 0.72);
-  backdrop-filter: blur(6px);
-  color: #f3f2fc;
+.batchStripActions {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  opacity: 0;
-  transform: scale(0.9);
-  pointer-events: none;
-  transition:
-    opacity 140ms var(--ease-out),
-    transform 140ms var(--ease-out);
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.imageSpecimen:hover .imageSpecimenHoverCue,
-.imageSpecimen:focus-within .imageSpecimenHoverCue {
-  opacity: 1;
-  transform: scale(1);
-}
-
-.uploadVeil {
-  position: absolute;
-  inset: 0;
-  background: color-mix(in srgb, var(--bg-canvas) 36%, transparent);
-  backdrop-filter: blur(1.5px);
-  pointer-events: none;
-}
-
-/* Archival pasted-text clipping specimen */
-.clippingSpecimen {
-  width: 224px;
-  max-width: 100%;
-}
-
-.clippingFrame {
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 7px 10px 6px 12px;
-  gap: 3px;
-}
-
-.clippingFrame::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 7px;
-  bottom: 7px;
-  width: 2.5px;
-  border-radius: 0 2px 2px 0;
-  background: color-mix(in srgb, var(--accent-theme) 62%, var(--border-strong));
-}
-
-.specimen[data-state="error"] .clippingFrame::before {
-  background: var(--status-failed);
-}
-
-.clippingPreviewBtn {
+.quietStripBtn {
   appearance: none;
   border: 0;
   background: transparent;
   padding: 0;
-  margin: 0;
-  text-align: left;
-  cursor: pointer;
-  display: block;
-  width: 100%;
-  min-width: 0;
-}
-
-.clippingPreviewBtn:disabled {
-  cursor: default;
-}
-
-.clippingPreviewBtn:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 2px;
-  border-radius: 3px;
-}
-
-.clippingExcerpt {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  white-space: pre-wrap;
-  word-break: break-word;
-  transition: color 130ms var(--ease-out);
-}
-
-.clippingPreviewBtn:hover:not(:disabled) .clippingExcerpt {
-  color: var(--text-primary);
-}
-
-.clippingFoot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.clippingMeta {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 540;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.clippingExpandBtn {
-  border: 1px solid transparent;
-  background: color-mix(in srgb, var(--bg-surface-hover) 85%, transparent);
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-family: var(--font-sans);
-  font-size: 10.5px;
-  font-weight: 560;
-  color: var(--text-secondary);
   cursor: pointer;
-  flex-shrink: 0;
-  transition:
-    background-color 120ms var(--ease-out),
-    color 120ms var(--ease-out),
-    border-color 120ms var(--ease-out);
+  transition: color 120ms var(--ease-out);
 }
 
-.clippingExpandBtn:hover {
-  background: var(--bg-surface-raised);
-  border-color: var(--border-subtle);
+.quietStripBtn:hover {
   color: var(--text-primary);
 }
 
-.clippingExpandBtn:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 1px;
+.quietStripBtn[data-tone="accent"] {
+  color: var(--accent-theme);
 }
 
-/* Sculpted file specimen card */
-.fileSpecimen {
-  min-width: 176px;
-  max-width: 244px;
-}
-
-.fileFrame {
-  align-items: center;
-  gap: 10px;
-  padding: 0 12px 0 10px;
-}
-
-.fileIconTile,
-.turnFileIconTile {
-  --tile-accent: var(--text-secondary);
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--tile-accent) 22%, var(--border-subtle));
-  background: color-mix(in srgb, var(--tile-accent) 10%, var(--bg-surface-hover));
-  color: var(--tile-accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.fileIconTile {
-  width: 40px;
-  height: 40px;
-}
-
-.turnFileIconTile {
-  width: 36px;
-  height: 36px;
-}
-
-.fileIconTile[data-category="code"],
-.turnFileIconTile[data-category="code"] {
-  --tile-accent: var(--accent-theme);
-}
-
-.fileIconTile[data-category="data"],
-.turnFileIconTile[data-category="data"] {
-  --tile-accent: var(--status-review);
-}
-
-.fileIconTile[data-category="doc"],
-.turnFileIconTile[data-category="doc"] {
-  --tile-accent: var(--accent-companion);
-}
-
-.fileIconTile[data-category="media"],
-.turnFileIconTile[data-category="media"] {
-  --tile-accent: var(--accent-companion);
-}
-
-.fileIconTile[data-category="archive"],
-.turnFileIconTile[data-category="archive"],
-.fileIconTile[data-category="generic"],
-.turnFileIconTile[data-category="generic"] {
-  --tile-accent: var(--text-secondary);
-}
-
-.fileSpecimenBody {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 3px;
-  min-width: 0;
-  flex: 1;
-}
-
-.fileSpecimenName {
-  font-size: 12.5px;
-  font-weight: 550;
-  letter-spacing: -0.008em;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.28;
-}
-
-.fileSpecimenMeta {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.fileSpecimenExt,
-.turnFileExt {
-  font-weight: 600;
-  color: var(--text-secondary);
-  letter-spacing: 0.02em;
-}
-
-.fileSpecimenErrorRow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.fileSpecimenError {
-  font-size: 10.5px;
+.quietStripBtn[data-tone="danger"]:hover {
   color: var(--status-failed);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.fileRetryBtn {
-  border: 0;
-  background: transparent;
-  padding: 0 3px;
-  font-size: 10.5px;
-  font-weight: 600;
+/* Ordered equal-width Compact Chip grid — caps at 2 tidy rows inside Composer */
+.composerStrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 6px;
+  padding: 10px 12px 4px;
+  max-height: 86px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.stageChip {
+  position: relative;
+  height: 32px;
+  padding: 0 7px 0 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-rail);
   color: var(--text-primary);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-/* Floating circular corner remove pill */
-.specimenRemoveBtn {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  z-index: 3;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface-raised);
-  color: var(--text-secondary);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  padding: 0;
-  opacity: 0;
-  transform: scale(0.86);
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
   transition:
-    opacity 130ms var(--ease-out),
-    transform 130ms var(--ease-out),
-    color 120ms var(--ease-out),
     border-color 120ms var(--ease-out),
     background-color 120ms var(--ease-out);
 }
 
-.specimenRemoveBtn:hover {
-  color: var(--status-failed);
-  border-color: color-mix(in srgb, var(--status-failed) 48%, var(--border-strong));
-  background: var(--bg-surface);
+.stageChip:hover,
+.stageChip:focus-within {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface-hover);
 }
 
-.specimenRemoveBtn:focus-visible {
-  opacity: 1;
-  transform: scale(1);
-  outline: 1.5px solid var(--accent-interactive);
+.stageChip[data-state="queued"] {
+  border-style: dashed;
+  opacity: 0.74;
 }
 
-:global([data-theme="light"]) .specimenRemoveBtn {
-  background: var(--bg-surface);
-  box-shadow: 0 2px 6px rgba(22, 18, 42, 0.14);
+.stageChip[data-state="uploading"] {
+  border-color: color-mix(in srgb, var(--accent-theme) 36%, var(--border-subtle));
 }
 
-.specimen:hover .specimenRemoveBtn,
-.specimen:focus-within .specimenRemoveBtn,
-.specimen[data-state="error"] .specimenRemoveBtn {
-  opacity: 1;
-  transform: scale(1);
+.stageChip[data-state="error"] {
+  border-color: color-mix(in srgb, var(--status-failed) 45%, transparent);
 }
 
-@media (pointer: coarse) {
-  .specimenRemoveBtn {
-    opacity: 1;
-    transform: scale(1);
-    width: 22px;
-    height: 22px;
-  }
-}
-
-/* Active upload progress hairline (Theme -> Companion gradient sweep) */
-.uploadHairline {
+.stageProgressLine {
   position: absolute;
   left: 0;
-  right: 0;
   bottom: 0;
-  height: 2.5px;
-  background: var(--border-hairline);
-  overflow: hidden;
+  height: 1.5px;
+  background: var(--accent-theme);
+  transition: width 150ms linear;
   pointer-events: none;
 }
 
-.uploadHairlineBar {
-  width: 48%;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent-theme), var(--accent-companion));
-  animation: vaelUploadSweep 1.15s var(--ease-out) infinite;
+.stageProgressIndeterminate {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 38%;
+  height: 1.5px;
+  background: var(--accent-theme);
+  animation: uploadSweep 1.15s ease-in-out infinite;
+  pointer-events: none;
 }
 
-@keyframes vaelUploadSweep {
+@keyframes uploadSweep {
   0% {
-    transform: translateX(-110%);
+    transform: translateX(-100%);
   }
   100% {
-    transform: translateX(250%);
+    transform: translateX(300%);
   }
+}
+
+.stageWellBtn {
+  appearance: none;
+  padding: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.stageWellBtn[data-state="error"] {
+  color: var(--status-failed);
+  background: var(--status-failed-bg);
+  border-color: transparent;
+}
+
+.stageWellImg {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  display: block;
+}
+
+.citedDot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent-theme);
+  flex-shrink: 0;
+}
+
+.stageNameBtn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.stageRight {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.stageMetaReadout {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity 100ms var(--ease-out);
+}
+
+.stageChip[data-state="uploading"] .stageMetaReadout {
+  color: var(--accent-theme);
+}
+
+.stageChip[data-state="error"] .stageMetaReadout {
+  color: var(--status-failed);
+}
+
+.stageHoverActions {
+  position: absolute;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  background: var(--bg-surface-hover);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms var(--ease-out);
+}
+
+.stageChip:hover .stageMetaReadout,
+.stageChip:focus-within .stageMetaReadout {
+  opacity: 0;
+}
+
+.stageChip:hover .stageHoverActions,
+.stageChip:focus-within .stageHoverActions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.stageIconAct {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.stageIconAct:hover {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.stageIconAct[data-tone="accent"]:hover {
+  color: var(--accent-theme);
+  background: var(--accent-theme-soft);
+}
+
+.stageIconAct[data-tone="danger"]:hover {
+  color: var(--status-failed);
+  background: var(--status-failed-bg);
 }
 
 /* Composer Attach Icon Trigger */
@@ -604,13 +432,13 @@
   line-height: 1.3;
 }
 
-/* --- Sent Turn Attachment Gallery (visual-first images + archival clippings + sculpted files) --- */
+/* --- Sent Turn Vertical Compact Chip Stack (Zero Upscaling + Overflow Folding) --- */
 
 .turnShelf {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
 }
@@ -623,432 +451,357 @@
   margin-top: 8px;
 }
 
-/* Raster Image Gallery */
-.turnImageGrid {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: flex-start;
-  gap: 6px;
+.turnChipWrap {
+  position: relative;
+  display: inline-flex;
   max-width: 100%;
 }
 
-.turnImageGrid[data-align="end"] {
-  justify-content: flex-end;
-}
-
-.turnImageTile {
+.turnChip {
   appearance: none;
   position: relative;
-  padding: 0;
-  margin: 0;
-  border-radius: 12px;
+  width: 312px;
+  max-width: 100%;
+  height: 36px;
+  padding: 3px 10px 3px 4px;
+  border-radius: 10px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-hover);
-  overflow: hidden;
-  cursor: pointer;
+  background: var(--bg-surface);
+  color: var(--text-primary);
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  gap: 8px;
+  cursor: pointer;
+  overflow: hidden;
   transition:
-    border-color 150ms var(--ease-out),
-    box-shadow 150ms var(--ease-out),
-    transform 160ms var(--ease-out);
+    border-color 130ms var(--ease-out),
+    background-color 130ms var(--ease-out);
 }
 
-.turnImageTile:hover {
+.turnChip:hover {
   border-color: var(--border-strong);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  background: var(--bg-surface-hover);
 }
 
-.turnImageTile:focus-visible {
-  outline: 2px solid var(--accent-interactive);
+.turnChip:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
   outline-offset: 2px;
 }
 
-:global([data-theme="light"]) .turnImageTile {
-  box-shadow: 0 2px 8px rgba(22, 18, 42, 0.065);
+.turnChipOverflow {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-rail);
+  padding: 3px 10px;
 }
 
-:global([data-theme="light"]) .turnImageTile:hover {
-  box-shadow: 0 4px 14px rgba(22, 18, 42, 0.1);
+.turnChipOverflow:hover {
+  border-style: solid;
+  border-color: var(--accent-theme-border);
+  background: var(--accent-theme-soft);
 }
 
-.turnImageImg {
-  filter: brightness(0.96);
-  transition:
-    transform 240ms var(--ease-out),
-    filter 160ms var(--ease-out);
+.turnChipWell {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  color: var(--text-muted);
 }
 
-/* Single image preserves natural screenshot aspect ratio within graceful bounds */
-.turnImageTile[data-layout="single"] {
-  border-radius: 13px;
-  min-width: 108px;
-  min-height: 76px;
-  max-width: 280px;
-  max-height: 204px;
-}
-
-.turnImageTile[data-layout="single"] .turnImageImg {
-  display: block;
+.turnChipWellImg {
+  max-width: 100%;
+  max-height: 100%;
   width: auto;
   height: auto;
-  max-width: 280px;
-  max-height: 204px;
-  min-width: 108px;
-  min-height: 76px;
-  object-fit: cover;
-}
-
-/* Two images sit side by side as balanced framed prints */
-.turnImageTile[data-layout="pair"] {
-  width: 156px;
-  height: 116px;
-  border-radius: 12px;
-}
-
-/* Three or more images form a crisp contact sheet */
-.turnImageTile[data-layout="grid"] {
-  width: 108px;
-  height: 108px;
-  border-radius: 11px;
-}
-
-.turnImageTile[data-layout="pair"] .turnImageImg,
-.turnImageTile[data-layout="grid"] .turnImageImg {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 
-.turnImageTile:hover .turnImageImg {
-  filter: brightness(1);
-  transform: scale(1.025);
-}
-
-:global([data-theme="light"]) .turnImageImg {
-  filter: none;
-}
-
-.turnImageSkeleton {
-  width: 140px;
-  height: 96px;
+.turnChipIconWell {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-rail);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-muted);
-  background: var(--bg-surface-hover);
+  flex-shrink: 0;
 }
 
-.turnImageTile[data-layout="pair"] .turnImageSkeleton,
-.turnImageTile[data-layout="grid"] .turnImageSkeleton {
-  width: 100%;
-  height: 100%;
+.turnChipIconWell[data-category="code"] {
+  color: var(--accent-theme);
+  background: var(--accent-theme-soft);
+  border-color: color-mix(in srgb, var(--accent-theme) 22%, transparent);
 }
 
-/* Quiet frosted bottom caption revealed on pointer hover */
-.turnImageOverlay {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  padding: 18px 8px 6px;
-  background: linear-gradient(to top, rgba(10, 11, 16, 0.78) 0%, rgba(10, 11, 16, 0) 100%);
-  color: #f3f2fc;
+.turnChipIconWell[data-category="data"] {
+  color: var(--accent-companion);
+  background: var(--accent-companion-soft);
+  border-color: color-mix(in srgb, var(--accent-companion) 22%, transparent);
+}
+
+.turnChipIconWell[data-category="media"] {
+  color: var(--status-review);
+  background: var(--status-review-bg);
+  border-color: color-mix(in srgb, var(--status-review) 22%, transparent);
+}
+
+.turnChipIconWell[data-category="error"] {
+  color: var(--status-failed);
+  background: var(--status-failed-bg);
+  border-color: color-mix(in srgb, var(--status-failed) 28%, transparent);
+}
+
+.turnChipText {
+  flex: 1;
+  min-width: 0;
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.22;
+  gap: 1px;
+}
+
+.turnChipName {
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 530;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turnChipOverflowName {
+  color: var(--accent-theme);
+}
+
+.turnChipMeta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
+}
+
+.turnChipCue {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  opacity: 0.6;
+  transition:
+    opacity 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.turnChip:hover .turnChipCue {
+  opacity: 1;
+  color: var(--text-primary);
+}
+
+.turnOverflowActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* --- Floating Optical 1:1 Hover Peek (shared by Turn Chips & Inline Image Refs) --- */
+
+.inlinePeekHost {
+  position: relative;
+  display: inline;
+}
+
+.peekCard {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 65;
+  min-width: 192px;
+  max-width: 300px;
+  padding: 7px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popup);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 150ms var(--ease-out);
-}
-
-.turnImageTile:hover .turnImageOverlay,
-.turnImageTile:focus-visible .turnImageOverlay {
-  opacity: 1;
-}
-
-@media (hover: none) {
-  .turnImageOverlay {
-    display: none;
-  }
-}
-
-.turnImageOverlayName {
-  font-size: 11px;
-  font-weight: 520;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.turnImageOverlayIcon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  opacity: 0.9;
-}
-
-.turnImageErrorCard {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  height: 52px;
-  min-width: min(184px, 100%);
-  max-width: min(260px, 100%);
-  padding: 7px 12px 7px 9px;
-  border-radius: 11px;
-  border: 1px solid color-mix(in srgb, var(--status-failed) 55%, var(--border-subtle));
-  background: var(--status-failed-bg);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-}
-
-.turnImageErrorIcon {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--status-failed) 14%, transparent);
-  color: var(--status-failed);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-/* Non-image files & pasted-text clippings row */
-.turnFileRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: stretch;
-  justify-content: flex-start;
-  gap: 7px;
-  max-width: 100%;
-}
-
-.turnFileRow[data-align="end"] {
-  justify-content: flex-end;
-}
-
-/* Sent Pasted-Text Archival Snippet Card */
-.turnClippingCard {
-  appearance: none;
-  position: relative;
-  width: 244px;
-  max-width: 100%;
-  padding: 8px 11px 7px 13px;
-  border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 6px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-  transition:
-    border-color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
-}
-
-.turnClippingCard::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2.5px;
-  border-radius: 0 2px 2px 0;
-  background: color-mix(in srgb, var(--accent-theme) 62%, var(--border-strong));
-}
-
-.turnClippingCard:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-surface-hover);
-}
-
-.turnClippingCard:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 2px;
-}
-
-:global([data-theme="light"]) .turnClippingCard {
-  box-shadow: 0 1px 2px rgba(22, 18, 42, 0.04);
-}
-
-.turnClippingExcerpt {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.turnClippingCard:hover .turnClippingExcerpt {
-  color: var(--text-primary);
-}
-
-.turnClippingFoot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.turnClippingMeta {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Sent Sculpted File Card */
-.turnFileCard {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  height: 52px;
-  min-width: min(176px, 100%);
-  max-width: min(268px, 100%);
-  padding: 7px 11px 7px 8px;
-  border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-  transition:
-    border-color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
-}
-
-.turnFileCard:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-surface-hover);
-}
-
-.turnFileCard:focus-visible {
-  outline: 1.5px solid var(--accent-interactive);
-  outline-offset: 2px;
-}
-
-:global([data-theme="light"]) .turnFileCard {
-  box-shadow: 0 1px 2px rgba(22, 18, 42, 0.04);
-}
-
-.turnFileText {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  min-width: 0;
-  flex: 1;
-  gap: 2px;
-}
-
-.turnFileName {
-  font-size: 12.5px;
-  font-weight: 550;
-  letter-spacing: -0.008em;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.28;
-}
-
-.turnFileMeta {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 1.25;
-}
-
-.turnCardCue {
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  opacity: 0.55;
+  transform: translateY(4px) scale(0.98);
   transition:
     opacity 130ms var(--ease-out),
-    color 130ms var(--ease-out);
+    transform 130ms var(--ease-out);
 }
 
-.turnFileCard:hover .turnCardCue,
-.turnClippingCard:hover .turnCardCue {
+.inlinePeekHost .peekCard {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%) translateY(4px) scale(0.98);
+}
+
+.turnChipWrap:hover .peekCard,
+.turnChipWrap:focus-within .peekCard {
   opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.inlinePeekHost:hover .peekCard,
+.inlinePeekHost:focus-within .peekCard {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+.peekStage {
+  min-height: 60px;
+  max-height: 176px;
+  padding: 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.peekStageImg {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 158px;
+  object-fit: contain;
+  border-radius: 3px;
+  display: block;
+}
+
+.peekFoot {
+  margin-top: 6px;
+  padding: 0 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Batch Attachment Manager Dialog Content --- */
+
+.batchDialogControls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.batchDialogSearch {
+  width: 210px;
+  max-width: 100%;
+}
+
+.batchDialogList {
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  padding: 4px;
+  background: var(--bg-rail);
+}
+
+.batchDialogRow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  transition: background-color 110ms var(--ease-out);
+}
+
+.batchDialogRow:hover {
+  background: var(--bg-surface-hover);
+}
+
+.batchDialogRow[data-selected="true"] {
+  background: var(--accent-theme-soft);
+}
+
+.batchDialogRowMain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.batchDialogRowName {
+  font-size: 12px;
+  font-weight: 520;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-@media (max-width: 640px) {
-  .composerStrip {
-    padding: 12px 14px 0;
-    gap: 8px;
-  }
-
-  .dropScrimFrame {
-    border-radius: 16px;
-  }
-
-  .turnImageTile[data-layout="single"],
-  .turnImageTile[data-layout="single"] .turnImageImg {
-    max-width: min(260px, 82vw);
-    max-height: 190px;
-  }
-
-  .turnImageTile[data-layout="pair"] {
-    width: min(150px, calc(50vw - 26px));
-    height: 108px;
-  }
-
-  .turnImageTile[data-layout="grid"] {
-    width: 92px;
-    height: 92px;
-  }
-
-  .turnFileCard {
-    min-width: 156px;
-    max-width: 100%;
-  }
-
-  .turnClippingCard {
-    width: min(244px, 100%);
-  }
+.batchDialogRowMeta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
-/* --- Image Lightbox Modal (Obsidian Glass) --- */
+.batchDialogRowMeta[data-error="true"] {
+  color: var(--status-failed);
+}
+
+.batchDialogEmpty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.batchDialogFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+.batchDialogFooterInfo {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.batchDialogFooterBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* --- Image Lightbox Modal (Obsidian Glass + 1:1 / Fit + Gallery Strip) --- */
 
 .lightboxBackdrop {
   position: fixed;
@@ -1061,7 +814,7 @@
   align-items: center;
   justify-content: center;
   padding: max(20px, calc(12px + var(--wco-height, 0px))) 20px 20px;
-  gap: 14px;
+  gap: 12px;
   animation: modalFadeIn 150ms var(--ease-out);
 }
 
@@ -1076,11 +829,12 @@
 
 .lightboxStage {
   max-width: min(92vw, 1180px);
-  max-height: calc(100vh - 116px);
+  max-height: calc(100vh - 168px);
+  padding: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  overflow: auto;
   border-radius: 12px;
   border: 1px solid rgba(243, 242, 252, 0.14);
   background: #12131a;
@@ -1089,8 +843,61 @@
 
 .lightboxImg {
   display: block;
-  max-width: min(92vw, 1180px);
-  max-height: calc(100vh - 116px);
+  border-radius: 4px;
+}
+
+.lightboxStage[data-zoom="fit"] .lightboxImg {
+  max-width: min(88vw, 1140px);
+  max-height: calc(100vh - 204px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.lightboxStage[data-zoom="native"] .lightboxImg {
+  max-width: none;
+  max-height: none;
+  width: auto;
+  height: auto;
+}
+
+.lightboxStrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  max-width: min(92vw, 760px);
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 1px solid rgba(243, 242, 252, 0.13);
+  background: rgba(20, 21, 28, 0.88);
+}
+
+.lightboxThumbBtn {
+  appearance: none;
+  width: 38px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1.5px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.lightboxThumbBtn[aria-current="true"] {
+  border-color: var(--accent-theme);
+  background: rgba(130, 135, 247, 0.22);
+}
+
+.lightboxThumbImg {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
   object-fit: contain;
 }
 
@@ -1100,7 +907,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 14px;
-  width: min(92vw, 720px);
+  width: min(92vw, 760px);
   padding: 8px 12px;
   border-radius: 11px;
   border: 1px solid rgba(243, 242, 252, 0.13);
@@ -1131,11 +938,20 @@
   flex-shrink: 0;
 }
 
+.lightboxCounter {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #8287f7;
+  flex-shrink: 0;
+}
+
 .lightboxActions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .lightboxActionBtn {
@@ -1156,6 +972,12 @@
 
 .lightboxActionBtn:hover {
   background: rgba(243, 242, 252, 0.15);
+}
+
+.lightboxActionBtn[aria-pressed="true"] {
+  background: #f3f2fc;
+  color: #0e0f14;
+  border-color: transparent;
 }
 
 /* --- Text & Pasted-Clipping Preview Modal (Theme-Aware Semantic Tokens) --- */
@@ -1287,19 +1109,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .specimen,
   .lightboxBackdrop {
     animation: none;
   }
 
-  .uploadHairlineBar {
+  .stageProgressIndeterminate {
     width: 100%;
     animation: none;
     opacity: 0.72;
-  }
-
-  .imageSpecimen:hover .imageSpecimenImg,
-  .turnImageTile:hover .turnImageImg {
-    transform: none;
   }
 }

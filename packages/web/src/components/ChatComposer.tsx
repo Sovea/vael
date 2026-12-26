@@ -69,6 +69,7 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
+import { extractDroppedFiles } from "../lib/folder-drop.js";
 import {
   focusIfFinePointer,
   getSendShortcutLabels,
@@ -91,8 +92,10 @@ import {
   summarizeReposForMachine,
 } from "../lib/machines.js";
 import {
+  extractCitedAttachmentIds,
   type PromptReferenceCatalog,
   type PromptReferenceKind,
+  rewriteInlineAttachmentToken,
   tokenizePromptReferences,
 } from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
@@ -108,7 +111,11 @@ import { toast } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
-import { type ComposerAttachmentItem, ComposerAttachmentStrip } from "./AttachmentGallery.js";
+import {
+  type ComposerAttachmentItem,
+  ComposerAttachmentStrip,
+  formatAttachmentSize,
+} from "./AttachmentGallery.js";
 import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
 import {
   ComposerEditor,
@@ -475,7 +482,15 @@ export interface ChatComposerSubmitPayload {
 
 interface TriggerCandidate {
   section: string;
-  kind: "repo" | "task" | "profile" | "vael_cmd" | "acp_cmd" | "repo_skill" | "global_skill";
+  kind:
+    | "attachment"
+    | "repo"
+    | "task"
+    | "profile"
+    | "vael_cmd"
+    | "acp_cmd"
+    | "repo_skill"
+    | "global_skill";
   key: string;
   token: string;
   title: string;
@@ -484,8 +499,11 @@ interface TriggerCandidate {
   repoSlugs?: string[];
   taskTitle?: string;
   profile?: AgentProfile;
+  attachment?: ComposerAttachmentItem;
   vaelAction?: "model" | "mount" | "diff" | "new";
 }
+
+const MAX_CONCURRENT_UPLOADS = 3;
 
 export function ChatComposer({
   mode,
@@ -889,6 +907,13 @@ export function ChatComposer({
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
   attachmentsRef.current = attachments;
+  const activeUploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pendingUploadQueueRef = useRef<
+    Array<{ localId: string; file: File; source: AttachmentSource }>
+  >([]);
+  const maxAttachmentSizeMb = settings.maxAttachmentSizeMb ?? 100;
+  const maxAttachmentBytes = maxAttachmentSizeMb * 1024 * 1024;
+  const maxAttachmentsPerTurn = settings.maxAttachmentsPerTurn ?? 50;
 
   // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers
   useEffect(() => {
@@ -925,28 +950,51 @@ export function ChatComposer({
     onPrefillAttachmentsConsumed?.();
   }, [prefillAttachments, onPrefillAttachmentsConsumed, setAttachments]);
 
-  const uploadItem = useCallback(
+  const applyAttachmentUpdate = useCallback(
+    (updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[]) => {
+      if (draftKey) {
+        updateComposerDraftAttachments(draftKey, updater);
+      } else if (mountedRef.current) {
+        setLocalAttachments(updater);
+      }
+    },
+    [draftKey],
+  );
+
+  const pumpUploadQueueRef = useRef<() => void>(() => {});
+
+  const startSingleUpload = useCallback(
     async (localId: string, file: File, source: AttachmentSource) => {
-      const targetDraftKey = draftKey;
-      const applyUpdate = (
-        updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[],
-      ) => {
-        if (targetDraftKey) {
-          updateComposerDraftAttachments(targetDraftKey, updater);
-        } else if (mountedRef.current) {
-          setLocalAttachments(updater);
-        }
-      };
+      const controller = new AbortController();
+      activeUploadControllersRef.current.set(localId, controller);
+
+      applyAttachmentUpdate((prev) =>
+        prev.map((item) =>
+          item.localId === localId
+            ? { ...item, status: "uploading", progress: 1, error: null }
+            : item,
+        ),
+      );
 
       try {
         const { attachment } = await vaelApi.uploadAttachment(file, {
           name: file.name || undefined,
           source,
+          signal: controller.signal,
+          onProgress: (pct) => {
+            applyAttachmentUpdate((prev) =>
+              prev.map((item) =>
+                item.localId === localId && item.status === "uploading"
+                  ? { ...item, progress: pct }
+                  : item,
+              ),
+            );
+          },
         });
         if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
           seedAttachmentBlobUrl(attachment.id, file);
         }
-        applyUpdate((prev) =>
+        applyAttachmentUpdate((prev) =>
           prev.map((item) =>
             item.localId === localId
               ? {
@@ -958,40 +1006,105 @@ export function ChatComposer({
                   lineCount: attachment.lineCount ?? item.lineCount,
                   previewText: attachment.previewText ?? item.previewText,
                   status: "ready",
+                  progress: 100,
                   record: attachment,
                   error: null,
                 }
               : item,
           ),
         );
+        // Upgrade any inline `@loc_...` token in the Lexical editor to the durable `@att_...` ID
+        if (mountedRef.current) {
+          editorRef.current?.replaceReferenceRaw(
+            `@${localId}`,
+            `@${attachment.id}`,
+            attachment.name,
+          );
+        }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Upload failed";
-        applyUpdate((prev) =>
-          prev.map((item) =>
-            item.localId === localId ? { ...item, status: "error", error: message } : item,
-          ),
-        );
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError");
+        if (!isAbort) {
+          const message = err instanceof Error ? err.message : "Upload failed";
+          applyAttachmentUpdate((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", progress: 0, error: message }
+                : item,
+            ),
+          );
+        }
+      } finally {
+        activeUploadControllersRef.current.delete(localId);
+        pumpUploadQueueRef.current();
       }
     },
-    [draftKey],
+    [applyAttachmentUpdate],
   );
+
+  const pumpUploadQueue = useCallback(() => {
+    while (
+      activeUploadControllersRef.current.size < MAX_CONCURRENT_UPLOADS &&
+      pendingUploadQueueRef.current.length > 0
+    ) {
+      const next = pendingUploadQueueRef.current.shift();
+      if (!next) break;
+      const stillPresent = attachmentsRef.current.some(
+        (item) => item.localId === next.localId && item.status === "queued",
+      );
+      if (!stillPresent) continue;
+      void startSingleUpload(next.localId, next.file, next.source);
+    }
+  }, [startSingleUpload]);
+
+  pumpUploadQueueRef.current = pumpUploadQueue;
 
   const enqueueFiles = useCallback(
     (incoming: File[], source: AttachmentSource) => {
       if (incoming.length === 0) return;
       setError(null);
-      const remainingSlots = Math.max(0, 20 - attachmentsRef.current.length);
+
+      // Deduplicate named files already staged with the exact same size
+      const existingKeys = new Set(
+        attachmentsRef.current
+          .filter((a) => a.source !== "paste")
+          .map((a) => `${a.name.toLowerCase()}:${a.sizeBytes}`),
+      );
+      const deduped: File[] = [];
+      let skippedDuplicates = 0;
+      for (const f of incoming) {
+        const key = f.name ? `${f.name.toLowerCase()}:${f.size}` : "";
+        if (source !== "paste" && key && existingKeys.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        if (key) existingKeys.add(key);
+        deduped.push(f);
+      }
+
+      if (skippedDuplicates > 0) {
+        toast.info(
+          `Skipped ${skippedDuplicates} duplicate ${skippedDuplicates === 1 ? "file" : "files"}.`,
+        );
+      }
+      if (deduped.length === 0) return;
+
+      const remainingSlots = Math.max(0, maxAttachmentsPerTurn - attachmentsRef.current.length);
       if (remainingSlots === 0) {
-        setError("You can attach up to 20 files per turn.");
+        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
         return;
       }
-      const accepted = incoming.slice(0, remainingSlots);
-      if (incoming.length > remainingSlots) {
-        setError("Attached the first 20 files (maximum per turn).");
+      const accepted = deduped.slice(0, remainingSlots);
+      if (deduped.length > remainingSlots) {
+        setError(
+          `Attached the first ${remainingSlots} files (limit is ${maxAttachmentsPerTurn} per turn).`,
+        );
       }
 
       const newItems: ComposerAttachmentItem[] = [];
-      const toUpload: Array<{ localId: string; file: File; source: AttachmentSource }> = [];
+      const toQueue: Array<{ localId: string; file: File; source: AttachmentSource }> = [];
 
       for (const file of accepted) {
         const localId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1008,6 +1121,15 @@ export function ChatComposer({
           isImage && file.type !== "image/svg+xml" ? URL.createObjectURL(normalizedFile) : null;
 
         saveComposerRetryFile(localId, normalizedFile, source);
+
+        const isEmpty = normalizedFile.size === 0;
+        const isOversized = normalizedFile.size > maxAttachmentBytes;
+        const preflightError = isEmpty
+          ? "Attachment cannot be empty"
+          : isOversized
+            ? `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(normalizedFile.size)})`
+            : null;
+
         newItems.push({
           localId,
           name: displayName,
@@ -1019,19 +1141,42 @@ export function ChatComposer({
           rawPastedText: null,
           lineCount: null,
           previewText: null,
-          status: "uploading",
+          status: preflightError ? "error" : "queued",
+          progress: 0,
           record: null,
-          error: null,
+          error: preflightError,
         });
-        toUpload.push({ localId, file: normalizedFile, source });
+
+        if (!preflightError) {
+          toQueue.push({ localId, file: normalizedFile, source });
+        }
       }
 
       setAttachments((prev) => [...prev, ...newItems]);
-      for (const job of toUpload) {
-        void uploadItem(job.localId, job.file, job.source);
+
+      // Auto-cite 1–2 pasted screenshots/files directly at the cursor (t3-style inline binding)
+      if (source === "paste" && newItems.length <= 2) {
+        for (const item of newItems) {
+          if (item.status === "error") continue;
+          editorRef.current?.insertReferenceAtCursor({
+            kind: "attachment",
+            raw: `@${item.localId}`,
+            sigil: "@",
+            name: item.name,
+            tooltip: `${item.name} (${formatAttachmentSize(item.sizeBytes)})`,
+            attachmentKind: item.kind,
+            attachmentMimeType: item.mimeType,
+          });
+        }
+      }
+
+      if (toQueue.length > 0) {
+        pendingUploadQueueRef.current.push(...toQueue);
+        // Pump on next microtask so `attachmentsRef.current` reflects newly queued items
+        queueMicrotask(() => pumpUploadQueueRef.current());
       }
     },
-    [uploadItem, setAttachments, setError],
+    [maxAttachmentBytes, maxAttachmentSizeMb, maxAttachmentsPerTurn, setAttachments, setError],
   );
 
   const handlePasteFiles = useCallback(
@@ -1044,8 +1189,8 @@ export function ChatComposer({
   const handlePasteLongText = useCallback(
     (text: string, lineCount: number) => {
       setError(null);
-      if (attachmentsRef.current.length >= 20) {
-        setError("You can attach up to 20 files per turn.");
+      if (attachmentsRef.current.length >= maxAttachmentsPerTurn) {
+        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
         return;
       }
       const existingPastedCount = attachmentsRef.current.filter(
@@ -1079,28 +1224,63 @@ export function ChatComposer({
           rawPastedText: text,
           lineCount,
           previewText: previewText || filename,
-          status: "uploading",
+          status: "queued",
+          progress: 0,
           record: null,
           error: null,
         },
       ]);
-      void uploadItem(localId, file, "pasted_text");
+      pendingUploadQueueRef.current.push({ localId, file, source: "pasted_text" });
+      queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [uploadItem, setAttachments, setError],
+    [maxAttachmentsPerTurn, setAttachments, setError],
+  );
+
+  const handleRemoveManyAttachments = useCallback(
+    (localIds: string[]) => {
+      if (localIds.length === 0) return;
+      const idSet = new Set(localIds);
+      const targets = attachmentsRef.current.filter((a) => idSet.has(a.localId));
+      if (targets.length === 0) return;
+
+      pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+        (job) => !idSet.has(job.localId),
+      );
+      const discardIds: string[] = [];
+      for (const target of targets) {
+        const controller = activeUploadControllersRef.current.get(target.localId);
+        if (controller) {
+          controller.abort();
+          activeUploadControllersRef.current.delete(target.localId);
+        }
+        if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+        deleteComposerRetryFile(target.localId);
+        editorRef.current?.removeReferenceByRaw(`@${target.localId}`);
+        if (target.record) {
+          editorRef.current?.removeReferenceByRaw(`@${target.record.id}`);
+          if (target.record.taskId === null && target.record.runId === null) {
+            discardIds.push(target.record.id);
+          }
+        }
+      }
+
+      setAttachments((prev) => prev.filter((a) => !idSet.has(a.localId)));
+
+      if (discardIds.length === 1 && discardIds[0]) {
+        void vaelApi.discardAttachment(discardIds[0]).catch(() => {});
+      } else if (discardIds.length > 1) {
+        void vaelApi.discardAttachmentsBatch(discardIds).catch(() => {});
+      }
+      queueMicrotask(() => pumpUploadQueueRef.current());
+    },
+    [setAttachments],
   );
 
   const handleRemoveAttachment = useCallback(
     (localId: string) => {
-      const target = attachmentsRef.current.find((a) => a.localId === localId);
-      if (!target) return;
-      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-      deleteComposerRetryFile(localId);
-      setAttachments((prev) => prev.filter((a) => a.localId !== localId));
-      if (target.record && target.record.taskId === null && target.record.runId === null) {
-        void vaelApi.discardAttachment(target.record.id).catch(() => {});
-      }
+      handleRemoveManyAttachments([localId]);
     },
-    [setAttachments],
+    [handleRemoveManyAttachments],
   );
 
   const handleExpandPastedText = useCallback(
@@ -1117,15 +1297,63 @@ export function ChatComposer({
     (localId: string) => {
       const saved = getComposerRetryFile(localId);
       if (!saved) return;
-      setAttachments((prev) =>
+      if (saved.file.size > maxAttachmentBytes) {
+        applyAttachmentUpdate((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: "error",
+                  error: `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(saved.file.size)})`,
+                }
+              : item,
+          ),
+        );
+        return;
+      }
+      applyAttachmentUpdate((prev) =>
         prev.map((item) =>
-          item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+          item.localId === localId ? { ...item, status: "queued", progress: 0, error: null } : item,
         ),
       );
-      void uploadItem(localId, saved.file, saved.source);
+      pendingUploadQueueRef.current.push({
+        localId,
+        file: saved.file,
+        source: saved.source,
+      });
+      queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [uploadItem, setAttachments],
+    [applyAttachmentUpdate, maxAttachmentBytes, maxAttachmentSizeMb],
   );
+
+  const handleRetryFailedAttachments = useCallback(() => {
+    const failedIds = attachmentsRef.current
+      .filter((a) => a.status === "error")
+      .map((a) => a.localId);
+    for (const id of failedIds) {
+      handleRetryAttachment(id);
+    }
+  }, [handleRetryAttachment]);
+
+  const handleCancelActiveUploads = useCallback(() => {
+    const activeIds = attachmentsRef.current
+      .filter((a) => a.status === "uploading" || a.status === "queued")
+      .map((a) => a.localId);
+    handleRemoveManyAttachments(activeIds);
+  }, [handleRemoveManyAttachments]);
+
+  const handleCiteAttachment = useCallback((item: ComposerAttachmentItem) => {
+    const tokenId = item.record?.id ?? item.localId;
+    editorRef.current?.insertReferenceAtCursor({
+      kind: "attachment",
+      raw: `@${tokenId}`,
+      sigil: "@",
+      name: item.name,
+      tooltip: `${item.name} (${formatAttachmentSize(item.sizeBytes)})`,
+      attachmentKind: item.kind,
+      attachmentMimeType: item.mimeType,
+    });
+  }, []);
 
   useEffect(() => {
     if (preferredCwdScope) {
@@ -1255,8 +1483,34 @@ export function ChatComposer({
       profiles: enabledProfiles,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
+      attachments: attachments.map((a) => ({
+        id: a.record?.id ?? null,
+        localId: a.localId,
+        name: a.name,
+        kind: a.kind,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+        workspaceRelPath: a.record?.workspaceRelPath ?? null,
+      })),
     }),
-    [mountedRepos, repos, tasks, enabledProfiles, globalSkills, activeProvider?.commands],
+    [
+      mountedRepos,
+      repos,
+      tasks,
+      enabledProfiles,
+      globalSkills,
+      activeProvider?.commands,
+      attachments,
+    ],
+  );
+
+  const citedAttachmentIds = useMemo(
+    () =>
+      extractCitedAttachmentIds(
+        prompt,
+        attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+      ),
+    [prompt, attachments],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -1694,6 +1948,21 @@ export function ChatComposer({
     }
 
     if (triggerState.trigger === "@") {
+      const attachmentItems: TriggerCandidate[] = attachments
+        .filter((a) => a.status !== "error")
+        .filter((a) => !q || a.name.toLowerCase().includes(q))
+        .slice(0, 6)
+        .map((a) => ({
+          section: "Staged attachments",
+          kind: "attachment" as const,
+          key: `att:${a.localId}`,
+          token: `@${a.record?.id ?? a.localId}`,
+          title: a.name,
+          subtitle: `${formatAttachmentSize(a.sizeBytes)} · inline citation`,
+          badge: a.kind === "image" ? "image" : "file",
+          attachment: a,
+        }));
+
       const repoItems: TriggerCandidate[] = repos
         .filter(
           (r) =>
@@ -1781,7 +2050,7 @@ export function ChatComposer({
           };
         });
 
-      return [...repoItems, ...taskItems, ...profileItems].slice(0, 14);
+      return [...attachmentItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -1856,6 +2125,7 @@ export function ChatComposer({
     return [...vaelCmdItems, ...acpCmdItems, ...skillItems].slice(0, 14);
   }, [
     triggerState,
+    attachments,
     mountedRepos,
     globalSkills,
     repos,
@@ -1926,6 +2196,22 @@ export function ChatComposer({
       }
     }
 
+    if (candidate.kind === "attachment" && candidate.attachment) {
+      const att = candidate.attachment;
+      const tokenId = att.record?.id ?? att.localId;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "attachment",
+        raw: `@${tokenId}`,
+        sigil: "@",
+        name: att.name,
+        tooltip: `${att.name} (${formatAttachmentSize(att.sizeBytes)})`,
+        attachmentKind: att.kind,
+        attachmentMimeType: att.mimeType,
+      });
+      requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
+
     if (candidate.kind === "profile" && candidate.profile) {
       const p = candidate.profile;
       editorRef.current?.insertReference(currentMatch, {
@@ -1993,8 +2279,18 @@ export function ChatComposer({
     intent: "default" | "queue" | "steer" = "default",
     source: SubmitTriggerSource = "pointer",
   ) {
-    const trimmed = prompt.trim();
-    const hasUploading = attachments.some((a) => a.status === "uploading");
+    let normalizedPrompt = prompt.trim();
+    for (const att of attachments) {
+      if (att.record) {
+        normalizedPrompt = rewriteInlineAttachmentToken(
+          normalizedPrompt,
+          att.localId,
+          att.record.id,
+        );
+      }
+    }
+    const trimmed = normalizedPrompt;
+    const hasUploading = attachments.some((a) => a.status === "uploading" || a.status === "queued");
     const hasFailed = attachments.some((a) => a.status === "error");
     const readyAttachments = attachments
       .filter((a): a is ComposerAttachmentItem & { record: AttachmentRecord } =>
@@ -2274,7 +2570,9 @@ export function ChatComposer({
         ? `${selectedAgentId} (disabled)`
         : "Select model";
 
-  const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
+  const hasUploadingAttachments = attachments.some(
+    (a) => a.status === "uploading" || a.status === "queued",
+  );
   const hasErroredAttachments = attachments.some((a) => a.status === "error");
   const hasReadyAttachments = attachments.some((a) => a.status === "ready" && a.record !== null);
   const hasDraftContent = prompt.trim().length > 0 || hasReadyAttachments;
@@ -2630,10 +2928,13 @@ export function ChatComposer({
           e.preventDefault();
           dragDepthRef.current = 0;
           setIsDraggingFiles(false);
-          const droppedFiles = Array.from(e.dataTransfer.files ?? []);
-          if (droppedFiles.length > 0) {
-            enqueueFiles(droppedFiles, "upload");
-          }
+          void extractDroppedFiles(e.dataTransfer, maxAttachmentsPerTurn + 50).then(
+            (droppedFiles) => {
+              if (droppedFiles.length > 0) {
+                enqueueFiles(droppedFiles, "upload");
+              }
+            },
+          );
         }}
       >
         {isDraggingFiles && (
@@ -2926,9 +3227,14 @@ export function ChatComposer({
 
         <ComposerAttachmentStrip
           items={attachments}
+          citedIds={citedAttachmentIds}
           onRemove={handleRemoveAttachment}
+          onRemoveMany={handleRemoveManyAttachments}
           onExpandPastedText={handleExpandPastedText}
           onRetry={handleRetryAttachment}
+          onRetryFailed={handleRetryFailedAttachments}
+          onCancelActive={handleCancelActiveUploads}
+          onCite={handleCiteAttachment}
         />
 
         <ComposerEditor

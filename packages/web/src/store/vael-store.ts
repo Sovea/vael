@@ -853,6 +853,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       agentId: null,
       model: null,
     },
+    maxAttachmentSizeMb: 100,
+    maxAttachmentsPerTurn: 50,
   },
   systemUpdate: null,
   serverVersion: null,

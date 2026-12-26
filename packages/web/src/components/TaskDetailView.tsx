@@ -88,7 +88,7 @@ import {
   nodeHasCapability,
 } from "../lib/machines.js";
 import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
-import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
+import { extractCitedAttachmentIds, type PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
@@ -1687,22 +1687,33 @@ const RunTurn = memo(function RunTurn({
               <div className={styles.routingReason}>{run.routingReason}</div>
             )}
             <div className={styles.delegationBrief}>
-              {run.prompt.trim().length > 0 && (
-                <PromptRichText
-                  text={run.prompt}
-                  catalog={promptCatalog}
-                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                  onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                />
-              )}
-              {(run.attachments?.length ?? 0) > 0 && (
-                <RunAttachmentGallery
-                  attachments={run.attachments ?? []}
-                  hasPromptText={run.prompt.trim().length > 0}
-                  align="start"
-                  onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                />
-              )}
+              {(() => {
+                const allAtts = run.attachments ?? [];
+                const citedIds = extractCitedAttachmentIds(run.prompt, allAtts);
+                const unreferencedAtts = allAtts.filter((a) => !citedIds.has(a.id));
+                return (
+                  <>
+                    {run.prompt.trim().length > 0 && (
+                      <PromptRichText
+                        text={run.prompt}
+                        catalog={promptCatalog}
+                        attachments={allAtts}
+                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                        onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                      />
+                    )}
+                    {unreferencedAtts.length > 0 && (
+                      <RunAttachmentGallery
+                        attachments={unreferencedAtts}
+                        allTurnAttachments={allAtts}
+                        hasPromptText={run.prompt.trim().length > 0}
+                        align="start"
+                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                      />
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <RunTranscriptTimeline
@@ -1876,7 +1887,12 @@ const RunTurn = memo(function RunTurn({
           const hasUserPromptBubble = Boolean(
             handedReview || weighedCounsel || run.prompt.trim().length > 0,
           );
-          const hasUserAttachments = (run.attachments?.length ?? 0) > 0;
+          const allUserAttachments = run.attachments ?? [];
+          const citedAttachmentIds = extractCitedAttachmentIds(run.prompt, allUserAttachments);
+          const unreferencedUserAttachments = allUserAttachments.filter(
+            (a) => !citedAttachmentIds.has(a.id),
+          );
+          const hasUserAttachments = unreferencedUserAttachments.length > 0;
           return (
             <div className={styles.userTurnBlock}>
               {hasUserAttachments && (
@@ -1885,7 +1901,8 @@ const RunTurn = memo(function RunTurn({
                   data-editing={isEditingThisTurn && !hasUserPromptBubble ? "true" : undefined}
                 >
                   <RunAttachmentGallery
-                    attachments={run.attachments ?? []}
+                    attachments={unreferencedUserAttachments}
+                    allTurnAttachments={allUserAttachments}
                     align="end"
                     onOpenFile={(filePath) => onOpenFile({ path: filePath })}
                   />
@@ -1926,6 +1943,7 @@ const RunTurn = memo(function RunTurn({
                         <PromptRichText
                           text={run.prompt}
                           catalog={promptCatalog}
+                          attachments={allUserAttachments}
                           onOpenFile={(filePath) => onOpenFile({ path: filePath })}
                           onOpenRepoFiles={() => onOpenInspectorTool("files")}
                         />
