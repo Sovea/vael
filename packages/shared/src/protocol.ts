@@ -707,12 +707,76 @@ export type NodeExecuteRunRequest = z.infer<typeof NodeExecuteRunRequestSchema>;
 
 export const ConnectNodeInputSchema = z.object({
   url: z.string().min(1),
+  alternateUrls: z.array(z.string().min(1)).max(8).optional(),
   pairingCode: z.string().min(1),
   name: z.string().trim().min(1).max(80).optional(),
   tags: z.array(z.string().trim().min(1)).optional(),
   sshHost: z.string().trim().nullable().optional(),
 });
 export type ConnectNodeInput = z.infer<typeof ConnectNodeInputSchema>;
+
+export const TransportSecurityKindSchema = z.enum([
+  "https",
+  "loopback",
+  "tailscale",
+  "lan_http",
+  "public_http",
+]);
+
+export const ProbeNodeEndpointsInputSchema = z.object({
+  urls: z.array(z.string().min(1)).min(1).max(8),
+});
+export type ProbeNodeEndpointsInput = z.infer<typeof ProbeNodeEndpointsInputSchema>;
+
+export const ProbeNodeEndpointResultSchema = z.object({
+  url: z.string(),
+  reachable: z.boolean(),
+  latencyMs: z.number().int().nonnegative().nullable(),
+  nodeId: z.string().nullable(),
+  appVersion: z.string().nullable(),
+  paired: z.boolean().nullable(),
+  transportKind: TransportSecurityKindSchema.nullable(),
+  encrypted: z.boolean(),
+  error: z.string().nullable(),
+});
+export type ProbeNodeEndpointResult = z.infer<typeof ProbeNodeEndpointResultSchema>;
+
+export const ProbeNodeEndpointsResponseSchema = z.object({
+  recommendedUrl: z.string().nullable(),
+  results: z.array(ProbeNodeEndpointResultSchema),
+});
+export type ProbeNodeEndpointsResponse = z.infer<typeof ProbeNodeEndpointsResponseSchema>;
+
+export const NetworkAddressKindSchema = z.enum([
+  "configured",
+  "tailscale",
+  "lan_default",
+  "lan",
+  "public",
+  "cgnat",
+  "loopback",
+]);
+export type NetworkAddressKind = z.infer<typeof NetworkAddressKindSchema>;
+
+export const NetworkAddressCandidateSchema = z.object({
+  url: z.string(),
+  host: z.string(),
+  iface: z.string().nullable(),
+  kind: NetworkAddressKindSchema,
+  label: z.string(),
+  defaultRoute: z.boolean(),
+  encrypted: z.boolean(),
+});
+export type NetworkAddressCandidate = z.infer<typeof NetworkAddressCandidateSchema>;
+
+export const HubAddressesResponseSchema = z.object({
+  listenHost: z.string(),
+  listenPort: z.number().int(),
+  loopbackOnly: z.boolean(),
+  candidates: z.array(NetworkAddressCandidateSchema),
+  skippedInterfaces: z.array(z.string()),
+});
+export type HubAddressesResponse = z.infer<typeof HubAddressesResponseSchema>;
 
 export const UpdateNodeInputSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),

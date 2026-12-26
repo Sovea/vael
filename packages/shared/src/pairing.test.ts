@@ -45,12 +45,28 @@ describe("pairing helpers", () => {
     );
   });
 
-  it("builds and parses combined pairing URIs and URL+code pairs", () => {
+  it("builds and parses combined pairing URIs, multi-candidate alt URIs, and URL+code pairs", () => {
     const code = "ABCD-EFGH-JKLM";
     const httpUri = buildPairingUri("http://100.64.12.3:7421", code);
     expect(httpUri).toBe(`${BRAND.pairScheme}://100.64.12.3:7421#ABCD-EFGH-JKLM`);
     expect(parsePairingInput(httpUri)).toEqual({
       url: "http://100.64.12.3:7421",
+      urls: ["http://100.64.12.3:7421"],
+      code,
+      matchedCombined: true,
+    });
+
+    const multiUri = buildPairingUri("http://100.64.12.3:7421", code, [
+      "http://192.168.1.42:7421",
+      "http://100.64.12.3:7421",
+      "https://gpu.example.com:7421",
+    ]);
+    expect(multiUri).toBe(
+      `${BRAND.pairScheme}://100.64.12.3:7421?alt=192.168.1.42:7421,https://gpu.example.com:7421#ABCD-EFGH-JKLM`,
+    );
+    expect(parsePairingInput(multiUri)).toEqual({
+      url: "http://100.64.12.3:7421",
+      urls: ["http://100.64.12.3:7421", "http://192.168.1.42:7421", "https://gpu.example.com:7421"],
       code,
       matchedCombined: true,
     });
@@ -59,17 +75,20 @@ describe("pairing helpers", () => {
     expect(httpsUri).toBe(`${BRAND.pairScheme}s://gpu.example.com:7421#ABCD-EFGH-JKLM`);
     expect(parsePairingInput(httpsUri)).toEqual({
       url: "https://gpu.example.com:7421",
+      urls: ["https://gpu.example.com:7421"],
       code,
       matchedCombined: true,
     });
 
     expect(parsePairingInput("http://10.0.0.5:7421\nABCD-EFGH-JKLM")).toEqual({
       url: "http://10.0.0.5:7421",
+      urls: ["http://10.0.0.5:7421"],
       code,
       matchedCombined: true,
     });
 
     expect(parsePairingInput("ABCD-EFGH-JKLM")).toEqual({
+      urls: [],
       code,
       matchedCombined: false,
     });

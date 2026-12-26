@@ -18,10 +18,13 @@ import type {
   NodeRecord,
   NodeSelfUpdateRequest,
   NodeSelfUpdateResult,
+  ProbeNodeEndpointResult,
+  ProbeNodeEndpointsResponse,
   UpdateNodeInput,
   UpdateStrategy,
 } from "@vael/shared";
 import {
+  assessTransportSecurity,
   buildNodeProxyChildEnv,
   createPrefixedId,
   DEFAULT_MAX_PORT_SLOTS,
@@ -55,6 +58,24 @@ import { parseJsonArray } from "./support.js";
 
 const HUB_INSTANCE_ID_KEY = "hub_instance_id";
 const PAIR_EXCHANGE_TIMEOUT_MS = 15_000;
+const ENDPOINT_PROBE_TIMEOUT_MS = 2_500;
+
+function transportPreferenceRank(kind: ProbeNodeEndpointResult["transportKind"]): number {
+  switch (kind) {
+    case "https":
+      return 0;
+    case "tailscale":
+      return 1;
+    case "loopback":
+      return 2;
+    case "lan_http":
+      return 3;
+    case "public_http":
+      return 4;
+    default:
+      return 5;
+  }
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
@@ -437,10 +458,136 @@ export class NodeRegistry extends ControlPlaneService {
    * Server-initiated pairing (T3-style): dials `<url>/pair/exchange` on a listening `vael-node`,
    * exchanges the one-time pairing code for a per-node token, and persists the link atomically.
    */
+  /**
+   * Probes one or more candidate `vael-node` URLs in parallel via `GET /health`
+   * and selects the best reachable route (preferring encrypted transports, then lowest latency).
+   */
+  async probeNodeEndpoints(
+    rawUrls: readonly string[],
+    options?: { timeoutMs?: number },
+  ): Promise<ProbeNodeEndpointsResponse> {
+    const normalizedUrls: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawUrls) {
+      try {
+        const normalized = normalizeNodeHttpUrl(raw);
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          normalizedUrls.push(normalized);
+        }
+      } catch {
+        // Skip invalid URL entries; validated if list ends up empty
+      }
+    }
+    if (normalizedUrls.length === 0) {
+      throw new VaelError("VALIDATION_ERROR", "At least one valid machine URL is required");
+    }
+
+    const timeoutMs = Math.max(
+      300,
+      Math.min(10_000, options?.timeoutMs ?? ENDPOINT_PROBE_TIMEOUT_MS),
+    );
+
+    const results = await Promise.all(
+      normalizedUrls.map(async (url): Promise<ProbeNodeEndpointResult> => {
+        const security = assessTransportSecurity(url);
+        const startedAt = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        timer.unref();
+        try {
+          const res = await fetch(`${url}/health`, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+          });
+          const latencyMs = Math.max(0, Date.now() - startedAt);
+          if (!res.ok) {
+            return {
+              url,
+              reachable: false,
+              latencyMs: null,
+              nodeId: null,
+              appVersion: null,
+              paired: null,
+              transportKind: security?.kind ?? null,
+              encrypted: Boolean(security?.encrypted),
+              error: `HTTP ${res.status}`,
+            };
+          }
+          const payload = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            mode?: string;
+            nodeId?: string;
+            appVersion?: string | null;
+            paired?: boolean;
+          } | null;
+          if (payload?.ok !== true || payload.mode !== "node_server" || !payload.nodeId) {
+            return {
+              url,
+              reachable: false,
+              latencyMs: null,
+              nodeId: null,
+              appVersion: null,
+              paired: null,
+              transportKind: security?.kind ?? null,
+              encrypted: Boolean(security?.encrypted),
+              error: "Not a pairable node server",
+            };
+          }
+          return {
+            url,
+            reachable: true,
+            latencyMs,
+            nodeId: payload.nodeId,
+            appVersion: typeof payload.appVersion === "string" ? payload.appVersion : null,
+            paired: typeof payload.paired === "boolean" ? payload.paired : null,
+            transportKind: security?.kind ?? null,
+            encrypted: Boolean(security?.encrypted),
+            error: null,
+          };
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.name === "AbortError"
+              ? "Timed out"
+              : err instanceof Error
+                ? err.message
+                : String(err);
+          return {
+            url,
+            reachable: false,
+            latencyMs: null,
+            nodeId: null,
+            appVersion: null,
+            paired: null,
+            transportKind: security?.kind ?? null,
+            encrypted: Boolean(security?.encrypted),
+            error: msg,
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    );
+
+    const reachable = results.filter((r) => r.reachable);
+    reachable.sort((a, b) => {
+      const rankDiff =
+        transportPreferenceRank(a.transportKind) - transportPreferenceRank(b.transportKind);
+      if (rankDiff !== 0) return rankDiff;
+      return (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER);
+    });
+
+    return {
+      recommendedUrl: reachable[0]?.url ?? null,
+      results,
+    };
+  }
+
   async connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {
-    let endpointUrl: string;
+    let primaryUrl: string;
     try {
-      endpointUrl = normalizeNodeHttpUrl(input.url);
+      primaryUrl = normalizeNodeHttpUrl(input.url);
     } catch (err) {
       throw new VaelError(
         "VALIDATION_ERROR",
@@ -454,6 +601,35 @@ export class NodeRegistry extends ControlPlaneService {
         "VALIDATION_ERROR",
         "Pairing code must be 12 characters (for example ABCD-EFGH-JKLM).",
       );
+    }
+
+    const candidateUrls: string[] = [primaryUrl];
+    const seenCandidates = new Set<string>([primaryUrl]);
+    for (const alt of input.alternateUrls ?? []) {
+      try {
+        const normAlt = normalizeNodeHttpUrl(alt);
+        if (!seenCandidates.has(normAlt)) {
+          seenCandidates.add(normAlt);
+          candidateUrls.push(normAlt);
+        }
+      } catch {
+        // Ignore malformed alternate candidate
+      }
+    }
+
+    let endpointUrl = primaryUrl;
+    if (candidateUrls.length > 1) {
+      const probed = await this.probeNodeEndpoints(candidateUrls);
+      if (probed.recommendedUrl) {
+        endpointUrl = probed.recommendedUrl;
+      } else {
+        const tried = candidateUrls.join(", ");
+        throw new VaelError(
+          "NODE_OFFLINE",
+          `Could not reach machine across ${candidateUrls.length} candidate addresses (${tried}). Verify 'vael node serve' is running and reachable from this hub.`,
+          { endpointUrl: primaryUrl, candidateUrls },
+        );
+      }
     }
 
     const hubId = this.getOrCreateHubId();

@@ -83,6 +83,7 @@ import {
   stopManagedProcess,
   viewManagedLogs,
 } from "./runtime-manager.js";
+import { renderTerminalQr } from "./terminal-qr.js";
 
 const require = createRequire(import.meta.url);
 const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), BRAND.dataDirName);
@@ -179,7 +180,7 @@ async function isNodeServerHealthy(
 async function requestNodeServerPairCode(
   port: number,
   controlToken: string,
-  options?: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string },
+  options?: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string; iface?: string },
 ): Promise<IssuedNodePairingCode> {
   const res = await fetch(`${nodeServerLocalBase(port)}/control/pair-code`, {
     method: "POST",
@@ -198,6 +199,57 @@ async function requestNodeServerPairCode(
     throw new Error(payload.error?.message ?? `Failed to issue pairing code (HTTP ${res.status})`);
   }
   return payload;
+}
+
+function printPairingInstructions(
+  issued: IssuedNodePairingCode,
+  options: { ttlSeconds: number; showQr: boolean; showHubHint?: boolean },
+): void {
+  if (issued.alreadyPaired && !issued.rebind) {
+    const hubLabel = issued.pairedHubLabel ? `"${issued.pairedHubLabel}"` : "another hub";
+    console.log("");
+    console.log(
+      `Note: Already paired with ${hubLabel}. Re-run with --rebind if moving this machine to a different hub.`,
+    );
+  }
+
+  if (options.showQr && process.stdout.isTTY) {
+    try {
+      const qr = renderTerminalQr(issued.pairingUri, { ansi: !process.env.NO_COLOR });
+      console.log("");
+      console.log(`Scan with ${BRAND.name} mobile PWA (or paste the string below):`);
+      console.log(qr);
+    } catch {
+      // Ignore QR rendering failures on exotic terminals
+    }
+  }
+
+  console.log("");
+  console.log(`Machine URL:  ${issued.url}`);
+  console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(options.ttlSeconds / 60)}m)`);
+  console.log(`Quick paste:  ${issued.pairingUri}`);
+
+  const candidates = issued.candidates ?? [];
+  if (candidates.length > 0) {
+    console.log("");
+    console.log("Candidate endpoints (ranked):");
+    candidates.forEach((cand, idx) => {
+      console.log(`  ${idx + 1}. ${cand.url.padEnd(28)} ${cand.label}`);
+    });
+  }
+  const skipped = issued.skippedInterfaces ?? [];
+  if (skipped.length > 0) {
+    const preview = skipped.slice(0, 4).join(", ");
+    const extra = skipped.length > 4 ? ` (+${skipped.length - 4} more)` : "";
+    console.log(`Skipped virtual/proxy NICs: ${preview}${extra}`);
+  }
+
+  if (options.showHubHint) {
+    console.log("");
+    console.log(
+      `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
+    );
+  }
 }
 
 async function fetchNodeServerControlStatus(
@@ -901,6 +953,8 @@ function createProgram(): Command {
       "--advertise-url <url>",
       "Reachable URL shown in pairing output (e.g. https://box.ts.net:7421)",
     )
+    .option("--iface <name>", "Prefer a specific network interface (e.g. en0, eth0, tailscale0)")
+    .option("--no-qr", "Suppress terminal QR code output")
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
@@ -923,6 +977,8 @@ function createProgram(): Command {
         host: string;
         port: string;
         advertiseUrl?: string;
+        iface?: string;
+        qr: boolean;
         id?: string;
         name: string;
         tags: string;
@@ -971,6 +1027,7 @@ function createProgram(): Command {
             host: opts.host,
             port,
             advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            preferredInterface: opts.iface?.trim() || undefined,
             initialPairing: existingCfg?.pairing ?? null,
             controlToken,
             keepProcessAlive: true,
@@ -1020,17 +1077,20 @@ function createProgram(): Command {
             startedAt: Date.now(),
           });
 
-          const issued = server.issuePairingCode({
+          const issued = await server.issuePairingCodeAsync({
             ttlMs: ttlSeconds * 1000,
             rebind: opts.rebind,
             advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            preferredInterface: opts.iface?.trim() || undefined,
           });
           console.log(
             `${BRAND.nodeBin} listening on ${bound.url} (${nodeId}, ${opts.name}) (foreground)`,
           );
-          console.log(`Machine URL:  ${issued.url}`);
-          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
-          console.log(`Quick paste:  ${issued.pairingUri}`);
+          printPairingInstructions(issued, {
+            ttlSeconds,
+            showQr: opts.qr,
+            showHubHint: true,
+          });
           console.log(`Config saved: ${configPath} (0600)`);
 
           const shutdown = async () => {
@@ -1059,6 +1119,7 @@ function createProgram(): Command {
               ttlSeconds,
               rebind: opts.rebind,
               advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+              iface: opts.iface?.trim() || undefined,
             });
           } catch {
             // Fall through; user can run `vael node pair`
@@ -1087,16 +1148,11 @@ function createProgram(): Command {
               `Started ${BRAND.nodeBin} server (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — listening" : " — starting..."}`,
             );
             if (issued) {
-              console.log("");
-              console.log(`Machine URL:  ${issued.url}`);
-              console.log(
-                `Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`,
-              );
-              console.log(`Quick paste:  ${issued.pairingUri}`);
-              console.log("");
-              console.log(
-                `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
-              );
+              printPairingInstructions(issued, {
+                ttlSeconds,
+                showQr: opts.qr,
+                showHubHint: true,
+              });
             } else {
               console.log(
                 `Run '${BRAND.cli} node pair' once ready to print a one-time pairing code.`,
@@ -1118,13 +1174,22 @@ function createProgram(): Command {
     .option("--ttl <seconds>", "Code lifetime in seconds", "600")
     .option("--rebind", `Allow pairing with a different ${BRAND.name} hub`, false)
     .option("--advertise-url <url>", "Override the advertised machine URL")
+    .option("--iface <name>", "Prefer a specific network interface (e.g. en0, eth0, tailscale0)")
+    .option("--no-qr", "Suppress terminal QR code output")
     .option(
       "--data-dir <dir>",
       "Local node data directory",
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
-      async (opts: { ttl: string; rebind: boolean; advertiseUrl?: string; dataDir: string }) => {
+      async (opts: {
+        ttl: string;
+        rebind: boolean;
+        advertiseUrl?: string;
+        iface?: string;
+        qr: boolean;
+        dataDir: string;
+      }) => {
         const cfg = await readNodeConfig(opts.dataDir);
         if (cfg?.mode !== "serve" || !cfg.controlToken) {
           throw new Error(
@@ -1137,11 +1202,13 @@ function createProgram(): Command {
           ttlSeconds,
           rebind: opts.rebind,
           advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+          iface: opts.iface?.trim() || undefined,
         });
         printOutput(issued, () => {
-          console.log(`Machine URL:  ${issued.url}`);
-          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
-          console.log(`Quick paste:  ${issued.pairingUri}`);
+          printPairingInstructions(issued, {
+            ttlSeconds,
+            showQr: opts.qr,
+          });
         });
       },
     );
@@ -1165,6 +1232,7 @@ function createProgram(): Command {
       ) => {
         const parsed = parsePairingInput(urlOrPairingUri);
         const url = parsed.url ?? urlOrPairingUri;
+        const alternateUrls = parsed.urls.slice(1);
         const pairingCode = opts.code?.trim() || parsed.code;
         if (!pairingCode) {
           throw new Error(
@@ -1179,6 +1247,7 @@ function createProgram(): Command {
           : undefined;
         const res = await getClient().request<{ node: NodeRecord }>("POST", "/api/nodes/connect", {
           url,
+          ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
           pairingCode,
           ...(opts.name ? { name: opts.name } : {}),
           ...(tags ? { tags } : {}),

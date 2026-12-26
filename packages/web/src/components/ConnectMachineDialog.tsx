@@ -5,27 +5,36 @@ import {
   BRAND,
   defaultHubUrl,
   formatPairingCodeInput,
+  type HubAddressesResponse,
   type HubPairingCodeRecord,
   type NodeRecord,
+  type ProbeNodeEndpointResult,
   parsePairingInput,
 } from "@vael/shared";
 import {
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   KeyRound,
   Link2,
+  QrCode,
   RefreshCw,
   ShieldAlert,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/machines.module.css";
 import ui from "../styles/ui.module.css";
+import { Select, type SelectOption } from "../ui/index.js";
+import { QrScannerPanel, supportsLiveCameraQrScan } from "./QrScannerPanel.js";
 
 export type ConnectDialogTab = "direct" | "nat";
+
+const CUSTOM_HUB_VALUE = "__custom__";
 
 function formatRemaining(expiresAt: number, now: number): string {
   const diffSec = Math.max(0, Math.floor((expiresAt - now) / 1000));
@@ -33,6 +42,37 @@ function formatRemaining(expiresAt: number, now: number): string {
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return `Expires in ${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function isLoopbackOrigin(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function formatEndpointHost(url: string): string {
+  return url.replace(/^https?:\/\//i, "");
+}
+
+function transportBadgeLabel(kind: ProbeNodeEndpointResult["transportKind"]): string | null {
+  switch (kind) {
+    case "https":
+      return "HTTPS";
+    case "tailscale":
+      return "Tailscale";
+    case "loopback":
+      return "Loopback";
+    case "lan_http":
+      return "LAN";
+    case "public_http":
+      return "HTTP";
+    default:
+      return null;
+  }
 }
 
 export function ConnectMachineDialog({
@@ -46,34 +86,112 @@ export function ConnectMachineDialog({
   onOpenChange: (open: boolean) => void;
   onConnected: (node: NodeRecord) => void;
 }) {
+  const storeNodes = useVaelStore((s) => s.nodes);
+  const liveCameraSupported = useMemo(() => supportsLiveCameraQrScan(), []);
+
   const [tab, setTab] = useState<ConnectDialogTab>(initialTab);
 
   // Direct link state (Hub -> Node)
-  const [machineUrl, setMachineUrl] = useState("");
+  const [smartInput, setSmartInput] = useState("");
+  const [candidateUrls, setCandidateUrls] = useState<string[]>([]);
+  const [selectedUrl, setSelectedUrl] = useState("");
   const [pairingCode, setPairingCode] = useState("");
-  const [smartPasteHit, setSmartPasteHit] = useState(false);
+  const [showManual, setShowManual] = useState(false);
+  const [showScanner, setShowScanner] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeResults, setProbeResults] = useState<ProbeNodeEndpointResult[] | null>(null);
   const [showOptional, setShowOptional] = useState(false);
   const [alias, setAlias] = useState("");
   const [tagsText, setTagsText] = useState("");
   const [sshHost, setSshHost] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [directError, setDirectError] = useState<string | null>(null);
+  const probeSeqRef = useRef(0);
 
   // Behind NAT state (Node -> Hub via one-time pairing code)
+  const [hubAddresses, setHubAddresses] = useState<HubAddressesResponse | null>(null);
+  const [selectedHubOption, setSelectedHubOption] = useState<string>("");
+  const [customHubUrl, setCustomHubUrl] = useState<string>("");
   const [issuedCode, setIssuedCode] = useState<HubPairingCodeRecord | null>(null);
   const [issuingCode, setIssuingCode] = useState(false);
   const [natError, setNatError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [joinedNode, setJoinedNode] = useState<NodeRecord | null>(null);
+  const baselineNodeIdsRef = useRef<Set<string>>(new Set());
+  const issuedAtRef = useRef<number>(0);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const browserOrigin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
+
+  // Build deduplicated Hub address options for Behind NAT
+  const hubAddressOptions = useMemo<SelectOption[]>(() => {
+    const opts: SelectOption[] = [];
+    const seen = new Set<string>();
+
+    if (!isLoopbackOrigin(browserOrigin)) {
+      const sec = assessTransportSecurity(browserOrigin);
+      seen.add(browserOrigin);
+      opts.push({
+        value: browserOrigin,
+        label: browserOrigin,
+        description:
+          sec?.kind === "https" ? "Current browser origin (HTTPS)" : "Current browser origin",
+        mono: true,
+      });
+    }
+
+    for (const cand of hubAddresses?.candidates ?? []) {
+      if (cand.kind === "loopback" || seen.has(cand.url)) continue;
+      seen.add(cand.url);
+      opts.push({
+        value: cand.url,
+        label: cand.url,
+        description: cand.label,
+        badge: cand.encrypted ? "Encrypted" : null,
+        mono: true,
+      });
+    }
+
+    opts.push({
+      value: CUSTOM_HUB_VALUE,
+      label: "Custom URL / reverse proxy…",
+      description: "Enter a public domain or tunnel URL",
+    });
+
+    return opts;
+  }, [browserOrigin, hubAddresses]);
 
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
     setDirectError(null);
     setNatError(null);
-    setSmartPasteHit(false);
+    setShowScanner(false);
+    setJoinedNode(null);
+
+    let cancelled = false;
+    void vaelApi
+      .getHubAddresses()
+      .then((res) => {
+        if (!cancelled) setHubAddresses(res);
+      })
+      .catch(() => {
+        // Non-fatal: fallback cleanly to browserOrigin
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, initialTab]);
+
+  // Keep selectedHubOption synced to the best available reachable option
+  useEffect(() => {
+    if (!open) return;
+    const validValues = new Set(hubAddressOptions.map((o) => o.value));
+    if (selectedHubOption && validValues.has(selectedHubOption)) return;
+    const firstPreferred = hubAddressOptions[0]?.value ?? CUSTOM_HUB_VALUE;
+    setSelectedHubOption(firstPreferred);
+  }, [open, hubAddressOptions, selectedHubOption]);
 
   useEffect(() => {
     if (!open || !issuedCode) return;
@@ -82,18 +200,39 @@ export function ConnectMachineDialog({
     return () => window.clearInterval(id);
   }, [open, issuedCode]);
 
-  const transportCheck = useMemo(() => {
-    if (!machineUrl.trim()) return null;
-    return assessTransportSecurity(machineUrl);
-  }, [machineUrl]);
+  // Live join detection while waiting for a Behind NAT machine to connect
+  useEffect(() => {
+    if (!open || !issuedCode || joinedNode) return;
+    const newlyConnected = storeNodes.find((n) => {
+      if (n.id === "local") return false;
+      if (!baselineNodeIdsRef.current.has(n.id)) return true;
+      return n.status === "online" && n.updatedAt >= issuedAtRef.current;
+    });
+    if (newlyConnected) {
+      setJoinedNode(newlyConnected);
+      onConnected(newlyConnected);
+    }
+  }, [open, issuedCode, joinedNode, storeNodes, onConnected]);
 
-  const hubOrigin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
+  const effectiveUrl = selectedUrl.trim();
+  const transportCheck = useMemo(() => {
+    if (!effectiveUrl) return null;
+    return assessTransportSecurity(effectiveUrl);
+  }, [effectiveUrl]);
+
+  const effectiveHubUrl =
+    selectedHubOption === CUSTOM_HUB_VALUE
+      ? customHubUrl.trim() || browserOrigin
+      : selectedHubOption || browserOrigin;
 
   const natJoinCommand = issuedCode
-    ? `${BRAND.cli} node join ${hubOrigin} --code ${issuedCode.code}`
+    ? `${BRAND.cli} node join ${effectiveHubUrl} --code ${issuedCode.code}`
     : null;
 
   const isIssuedExpired = issuedCode ? issuedCode.expiresAt <= nowTick : false;
+  const showLoopbackWarning = Boolean(
+    hubAddresses?.loopbackOnly && isLoopbackOrigin(browserOrigin),
+  );
 
   async function copyText(key: string, text: string) {
     try {
@@ -107,41 +246,102 @@ export function ConnectMachineDialog({
     }
   }
 
-  function applySmartInput(raw: string, sourceField: "url" | "code"): boolean {
+  const runCandidateProbe = useCallback((urls: string[]) => {
+    const unique = [...new Set(urls.map((u) => u.trim()).filter(Boolean))];
+    if (unique.length === 0) {
+      setProbeResults(null);
+      setProbing(false);
+      return;
+    }
+    const seq = ++probeSeqRef.current;
+    setProbing(true);
+    setProbeResults(null);
+
+    void vaelApi
+      .probeNodeEndpoints(unique)
+      .then((res) => {
+        if (probeSeqRef.current !== seq) return;
+        setProbeResults(res.results);
+        if (res.recommendedUrl) {
+          setSelectedUrl(res.recommendedUrl);
+        }
+      })
+      .catch(() => {
+        if (probeSeqRef.current !== seq) return;
+        setProbeResults(null);
+      })
+      .finally(() => {
+        if (probeSeqRef.current === seq) {
+          setProbing(false);
+        }
+      });
+  }, []);
+
+  function applySmartPairingText(raw: string) {
+    setSmartInput(raw);
+    setDirectError(null);
     const parsed = parsePairingInput(raw);
     if (parsed.matchedCombined && parsed.url && parsed.code) {
-      setMachineUrl(parsed.url);
+      const urls = parsed.urls.length > 0 ? parsed.urls : [parsed.url];
+      setCandidateUrls(urls);
+      setSelectedUrl(parsed.url);
       setPairingCode(parsed.code);
-      setSmartPasteHit(true);
-      setDirectError(null);
-      return true;
+      setShowScanner(false);
+      runCandidateProbe(urls);
+      return;
     }
-    if (sourceField === "url") {
-      setMachineUrl(raw);
-    } else {
-      setPairingCode(formatPairingCodeInput(raw));
+
+    if (!raw.trim()) {
+      probeSeqRef.current += 1;
+      setCandidateUrls([]);
+      setSelectedUrl("");
+      setPairingCode("");
+      setProbeResults(null);
+      setProbing(false);
+      return;
     }
-    setSmartPasteHit(false);
-    return false;
+
+    if (parsed.code) {
+      setPairingCode(parsed.code);
+      return;
+    }
+
+    // Raw URL typed/pasted without a code
+    setCandidateUrls([raw.trim()]);
+    setSelectedUrl(raw.trim());
+    setProbeResults(null);
+    setProbing(false);
+  }
+
+  function handleQrDecoded(rawText: string) {
+    setShowScanner(false);
+    applySmartPairingText(rawText);
+    const parsed = parsePairingInput(rawText);
+    if (!parsed.matchedCombined) {
+      setDirectError(
+        `Scanned QR does not look like a ${BRAND.name} pairing string. Expected '${BRAND.pairScheme}://...#CODE'.`,
+      );
+    }
   }
 
   async function handleConnectSubmit(e: React.FormEvent) {
     e.preventDefault();
     setDirectError(null);
 
-    const parsedCombined = parsePairingInput(machineUrl);
-    const effectiveUrl = (parsedCombined.url ?? machineUrl).trim();
-    const effectiveCode = (pairingCode || parsedCombined.code || "").trim();
+    const parsedCombined = parsePairingInput(smartInput);
+    const urlToUse = (selectedUrl || parsedCombined.url || smartInput).trim();
+    const codeToUse = (pairingCode || parsedCombined.code || "").trim();
 
-    if (!effectiveUrl) {
-      setDirectError(`Enter the machine URL printed by ${BRAND.cli} node serve.`);
+    if (!urlToUse) {
+      setDirectError(`Paste the pairing string or URL printed by ${BRAND.cli} node serve.`);
       return;
     }
-    if (!effectiveCode) {
+    if (!codeToUse) {
       setDirectError("Enter the 12-character pairing code from the remote machine.");
       return;
     }
 
+    const alternateUrls = candidateUrls.filter((u) => u !== urlToUse);
     const tags = tagsText
       .split(",")
       .map((t) => t.trim())
@@ -150,19 +350,26 @@ export function ConnectMachineDialog({
     setConnecting(true);
     try {
       const { node } = await vaelApi.connectNode({
-        url: effectiveUrl,
-        pairingCode: effectiveCode,
+        url: urlToUse,
+        ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
+        pairingCode: codeToUse,
         ...(alias.trim() ? { name: alias.trim() } : {}),
         ...(tags.length > 0 ? { tags } : {}),
         ...(sshHost.trim() ? { sshHost: sshHost.trim() } : {}),
       });
-      setMachineUrl("");
+      probeSeqRef.current += 1;
+      setSmartInput("");
+      setCandidateUrls([]);
+      setSelectedUrl("");
       setPairingCode("");
+      setProbeResults(null);
+      setProbing(false);
       setAlias("");
       setTagsText("");
       setSshHost("");
       setShowOptional(false);
-      setSmartPasteHit(false);
+      setShowManual(false);
+      setShowScanner(false);
       onConnected(node);
       onOpenChange(false);
     } catch (err) {
@@ -175,7 +382,10 @@ export function ConnectMachineDialog({
   async function handleGenerateNatCode() {
     setIssuingCode(true);
     setNatError(null);
+    setJoinedNode(null);
     try {
+      baselineNodeIdsRef.current = new Set(storeNodes.map((n) => n.id));
+      issuedAtRef.current = Date.now();
       const { pairingCode: created } = await vaelApi.createHubPairingCode(600);
       setIssuedCode(created);
       setNowTick(Date.now());
@@ -186,6 +396,20 @@ export function ConnectMachineDialog({
     }
   }
 
+  const reachableCount = useMemo(
+    () => (probeResults ? probeResults.filter((r) => r.reachable).length : 0),
+    [probeResults],
+  );
+  const probeState: "probing" | "ready" | "unreachable" = probing
+    ? "probing"
+    : probeResults && reachableCount === 0
+      ? "unreachable"
+      : "ready";
+
+  const showProbeLedger = Boolean(
+    pairingCode && (probing || probeResults || candidateUrls.length > 0),
+  );
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -195,7 +419,7 @@ export function ConnectMachineDialog({
             <div>
               <Dialog.Title className={ui.dialogTitle}>Connect machine</Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
-                Pair a remote execution host with this hub using a one-time pairing code.
+                Pair a remote workstation with this hub using a one-time code or QR.
               </Dialog.Description>
             </div>
             <button
@@ -212,7 +436,7 @@ export function ConnectMachineDialog({
           <Tabs.Root value={tab} onValueChange={(v) => setTab(v as ConnectDialogTab)}>
             <Tabs.List className={ui.tabsList}>
               <Tabs.Tab value="direct" className={ui.tabTrigger}>
-                Direct link
+                Connect to machine
               </Tabs.Tab>
               <Tabs.Tab value="nat" className={ui.tabTrigger}>
                 Behind NAT
@@ -222,8 +446,8 @@ export function ConnectMachineDialog({
             <Tabs.Panel value="direct" className={ui.tabPanel}>
               <div className={styles.prepStrip}>
                 <span className={styles.prepLabel}>
-                  On the remote machine, start the node service to print its URL and one-time code.
-                  If it is already running, run <span className="mono">{BRAND.cli} node pair</span>.
+                  Run on the remote machine to print its QR code and pairing string. Already
+                  running? Run <span className="mono">{BRAND.cli} node pair</span>.
                 </span>
                 <div className={styles.commandRow}>
                   <pre className={styles.commandCode}>{BRAND.cli} node serve</pre>
@@ -243,45 +467,169 @@ export function ConnectMachineDialog({
                 style={{ display: "flex", flexDirection: "column", gap: 12 }}
               >
                 <div className={ui.field}>
-                  <label className={ui.fieldLabel} htmlFor="vael-machine-url">
-                    Machine URL or pairing string
+                  <label className={ui.fieldLabel} htmlFor="vael-smart-pair">
+                    Pairing string or QR
                   </label>
-                  <input
-                    id="vael-machine-url"
-                    type="text"
-                    className={ui.input}
-                    placeholder={`http://gpu-box.ts.net:${BRAND.defaultNodePort} or ${BRAND.pairScheme}://...`}
-                    value={machineUrl}
-                    autoComplete="off"
-                    spellCheck={false}
-                    onChange={(e) => applySmartInput(e.target.value, "url")}
-                  />
-                  <span className={styles.fieldHint}>
-                    Paste the full <span className="mono">{BRAND.pairScheme}://</span> string into
-                    either field to fill both automatically.
-                  </span>
+                  <div className={styles.inputActionRow}>
+                    <input
+                      id="vael-smart-pair"
+                      type="text"
+                      className={styles.smartPairInput}
+                      placeholder={`Paste ${BRAND.pairScheme}://... or scan QR`}
+                      value={smartInput}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(e) => applySmartPairingText(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${styles.qrTriggerBtn}`}
+                      onClick={() => setShowScanner((v) => !v)}
+                    >
+                      {liveCameraSupported ? <QrCode size={14} /> : <Camera size={14} />}
+                      {showScanner ? "Close" : liveCameraSupported ? "Scan QR" : "QR photo"}
+                    </button>
+                  </div>
                 </div>
 
-                <div className={ui.field}>
-                  <label className={ui.fieldLabel} htmlFor="vael-pairing-code">
-                    Pairing code
-                  </label>
-                  <input
-                    id="vael-pairing-code"
-                    type="text"
-                    className={styles.codeInput}
-                    placeholder="XXXX-XXXX-XXXX"
-                    value={pairingCode}
-                    autoComplete="off"
-                    spellCheck={false}
-                    onChange={(e) => applySmartInput(e.target.value, "code")}
+                {showScanner && (
+                  <QrScannerPanel
+                    onScanned={handleQrDecoded}
+                    onClose={() => setShowScanner(false)}
                   />
-                  {smartPasteHit && (
-                    <span className={styles.smartPasteNotice}>
-                      <Check size={13} /> Filled URL and pairing code from pasted string
-                    </span>
-                  )}
-                </div>
+                )}
+
+                {showProbeLedger && (
+                  <div className={styles.probeLedger} data-state={probeState}>
+                    <div className={styles.probeHead}>
+                      <span className={styles.probeTitle}>
+                        {probing
+                          ? `Probing ${candidateUrls.length} candidate address${candidateUrls.length === 1 ? "" : "es"}…`
+                          : probeResults
+                            ? reachableCount > 0
+                              ? `Route verified · ${transportCheck?.encrypted ? "encrypted" : "direct"}`
+                              : "No candidate addresses responded"
+                            : "Ready to connect"}
+                      </span>
+                      <span className={styles.probeCodeChip}>{pairingCode}</span>
+                    </div>
+
+                    <div className={styles.routeList}>
+                      {(
+                        probeResults ??
+                        candidateUrls.map((url) => ({
+                          url,
+                          reachable: false,
+                          latencyMs: null,
+                          nodeId: null,
+                          appVersion: null,
+                          paired: null,
+                          transportKind: assessTransportSecurity(url)?.kind ?? null,
+                          encrypted: Boolean(assessTransportSecurity(url)?.encrypted),
+                          error: null,
+                        }))
+                      ).map((entry) => {
+                        const isSelected = entry.url === selectedUrl;
+                        const status = probing
+                          ? "probing"
+                          : !probeResults
+                            ? isSelected
+                              ? "selected"
+                              : "standby"
+                            : !entry.reachable
+                              ? "dead"
+                              : isSelected
+                                ? "selected"
+                                : "standby";
+                        const transportTag = transportBadgeLabel(entry.transportKind);
+                        const badgeText = probing
+                          ? "Probing…"
+                          : !probeResults
+                            ? (transportTag ?? "Candidate")
+                            : !entry.reachable
+                              ? (entry.error ?? "Unreachable")
+                              : isSelected
+                                ? `${entry.latencyMs ?? 0}ms · Selected`
+                                : `${entry.latencyMs ?? 0}ms · Standby`;
+
+                        return (
+                          <button
+                            key={entry.url}
+                            type="button"
+                            className={styles.routeRow}
+                            data-status={status}
+                            disabled={Boolean(probeResults && !entry.reachable)}
+                            onClick={() => setSelectedUrl(entry.url)}
+                          >
+                            <span className={styles.routeDot} />
+                            <span className={styles.routeHost}>
+                              {formatEndpointHost(entry.url)}
+                              {transportTag ? ` (${transportTag})` : ""}
+                            </span>
+                            <span className={styles.routeBadge} data-tone={status}>
+                              {badgeText}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {probeResults && reachableCount > 1 && (
+                      <span className={styles.fieldHint}>
+                        Click another reachable address above to override the automatic selection.
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className={styles.disclosureBtn}
+                  onClick={() => setShowManual((v) => !v)}
+                >
+                  {showManual ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  Enter URL and code separately
+                </button>
+
+                {showManual && (
+                  <div className={styles.optionalGroup}>
+                    <div className={ui.field}>
+                      <label className={ui.fieldLabel} htmlFor="vael-machine-url">
+                        Machine URL
+                      </label>
+                      <input
+                        id="vael-machine-url"
+                        type="text"
+                        className={ui.input}
+                        placeholder={`http://gpu-box.ts.net:${BRAND.defaultNodePort}`}
+                        value={selectedUrl}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setSelectedUrl(next);
+                          setCandidateUrls(next.trim() ? [next.trim()] : []);
+                          setProbeResults(null);
+                        }}
+                      />
+                    </div>
+                    <div className={ui.field}>
+                      <label className={ui.fieldLabel} htmlFor="vael-pairing-code">
+                        Pairing code
+                      </label>
+                      <input
+                        id="vael-pairing-code"
+                        type="text"
+                        className={styles.codeInput}
+                        placeholder="XXXX-XXXX-XXXX"
+                        value={pairingCode}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => setPairingCode(formatPairingCodeInput(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {transportCheck?.shouldWarn && (
                   <div className={styles.securityCallout}>
@@ -369,7 +717,7 @@ export function ConnectMachineDialog({
                   <button
                     type="submit"
                     className={`${ui.btn} ${ui.btnPrimary}`}
-                    disabled={connecting || !machineUrl.trim() || !pairingCode.trim()}
+                    disabled={connecting || !effectiveUrl || !pairingCode.trim()}
                   >
                     <Link2 size={14} />
                     {connecting ? "Connecting..." : "Connect machine"}
@@ -384,6 +732,46 @@ export function ConnectMachineDialog({
                 accept incoming connections. The one-time code exchanges for a scoped machine
                 credential without exposing this hub&apos;s master token.
               </p>
+
+              {showLoopbackWarning && (
+                <div className={styles.loopbackCallout}>
+                  <strong>This hub is listening on 127.0.0.1 only</strong>
+                  <span>
+                    Remote machines cannot reach <span className="mono">127.0.0.1</span>. Restart
+                    with <span className="mono">{BRAND.cli} daemon start --host 0.0.0.0</span> or
+                    enter a reverse-proxy URL below.
+                  </span>
+                </div>
+              )}
+
+              <div className={ui.field}>
+                <span className={ui.fieldLabel}>Hub address for the remote machine</span>
+                <Select
+                  value={selectedHubOption}
+                  options={hubAddressOptions}
+                  onChange={setSelectedHubOption}
+                  mono={selectedHubOption !== CUSTOM_HUB_VALUE}
+                  ariaLabel="Hub address for remote machine"
+                />
+              </div>
+
+              {selectedHubOption === CUSTOM_HUB_VALUE && (
+                <div className={ui.field}>
+                  <label className={ui.fieldLabel} htmlFor="vael-custom-hub-url">
+                    Custom hub URL
+                  </label>
+                  <input
+                    id="vael-custom-hub-url"
+                    type="text"
+                    className={ui.input}
+                    placeholder={`https://hub.example.com or http://100.x.x.x:${BRAND.defaultHubPort}`}
+                    value={customHubUrl}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(e) => setCustomHubUrl(e.target.value)}
+                  />
+                </div>
+              )}
 
               {!issuedCode ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -404,11 +792,11 @@ export function ConnectMachineDialog({
                   </span>
                 </div>
               ) : (
-                <div className={styles.issuedCodeBox}>
+                <div className={styles.issuedCodeBox} data-joined={Boolean(joinedNode)}>
                   <div className={styles.issuedHeader}>
                     <span className={styles.issuedCodeValue}>{issuedCode.code}</span>
                     <span className={styles.countdown} data-expired={isIssuedExpired}>
-                      {formatRemaining(issuedCode.expiresAt, nowTick)}
+                      {joinedNode ? "Paired" : formatRemaining(issuedCode.expiresAt, nowTick)}
                     </span>
                   </div>
 
@@ -427,12 +815,18 @@ export function ConnectMachineDialog({
                     </div>
                   )}
 
-                  <div className={ui.rowBetween}>
-                    <span className={styles.hintText}>
-                      Saves a per-machine credential in{" "}
-                      <span className="mono">~/{BRAND.nodeDataDirName}</span> and starts
-                      persistently in the background.
-                    </span>
+                  <div className={styles.waitStrip}>
+                    {joinedNode ? (
+                      <span className={styles.joinedNotice}>
+                        <Check size={14} />
+                        Connected · {joinedNode.name}
+                      </span>
+                    ) : (
+                      <span>
+                        <span className={styles.waitDot} />
+                        Waiting for machine to join…
+                      </span>
+                    )}
                     <button
                       type="button"
                       className={`${ui.btn} ${ui.btnGhost}`}

@@ -55,6 +55,8 @@ import type {
   OrchestratorStats,
   OutboxCommandRecord,
   PendingPermissionRequest,
+  ProbeNodeEndpointsInput,
+  ProbeNodeEndpointsResponse,
   ProcessGroupRecord,
   ProviderSessionRecord,
   PublishArtifactInput,
@@ -358,6 +360,10 @@ export class VaelControlPlane {
 
   updateRemoteNode(nodeId: string, input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult> {
     return this.services.nodes.updateRemoteNode(nodeId, input);
+  }
+
+  probeNodeEndpoints(input: ProbeNodeEndpointsInput): Promise<ProbeNodeEndpointsResponse> {
+    return this.services.nodes.probeNodeEndpoints(input.urls);
   }
 
   connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {

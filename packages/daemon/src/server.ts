@@ -6,6 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
+import { discoverHostAddresses } from "@vael/node";
 import {
   AgentConfigInputSchema,
   type AgentSetupProgress,
@@ -48,6 +49,7 @@ import {
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
+  ProbeNodeEndpointsInputSchema,
   PublishArtifactInputSchema,
   PushSubscribeInputSchema,
   PushUnsubscribeInputSchema,
@@ -390,6 +392,29 @@ export class VaelServer {
     });
 
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
+
+    app.get("/api/hub/addresses", async (c) => {
+      const addr = this.httpServer?.address();
+      const listenPort =
+        addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : this.port;
+      const discovered = await discoverHostAddresses({
+        boundHost: this.host,
+        port: listenPort,
+      });
+      return c.json({
+        listenHost: this.host,
+        listenPort,
+        loopbackOnly: discovered.loopbackOnly,
+        candidates: discovered.candidates,
+        skippedInterfaces: discovered.skippedInterfaces,
+      });
+    });
+
+    app.post("/api/nodes/probe", async (c) => {
+      const body = ProbeNodeEndpointsInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.probeNodeEndpoints(body);
+      return c.json(result, 200);
+    });
 
     app.post("/api/nodes/connect", async (c) => {
       const body = ConnectNodeInputSchema.parse(await c.req.json());

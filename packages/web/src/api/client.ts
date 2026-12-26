@@ -15,6 +15,7 @@ import type {
   EnqueueMessageInput,
   GlobalSettings,
   GlobalSkillRecord,
+  HubAddressesResponse,
   HubAuthStatus,
   HubPairingCodeRecord,
   InitialRepoMountSpec,
@@ -31,6 +32,7 @@ import type {
   OrchestratorPreview,
   OrchestratorStats,
   PendingPermissionRequest,
+  ProbeNodeEndpointsResponse,
   PushStatus,
   PushSubscribeInput,
   PushSubscriptionSummary,
@@ -578,6 +580,9 @@ export const vaelApi = {
     apiFetch<{ stats: OrchestratorStats }>("GET", `/api/orchestrator/stats?days=${days}`),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
+  getHubAddresses: () => apiFetch<HubAddressesResponse>("GET", "/api/hub/addresses"),
+  probeNodeEndpoints: (urls: string[]) =>
+    apiFetch<ProbeNodeEndpointsResponse>("POST", "/api/nodes/probe", { urls }),
   connectNode: (input: ConnectNodeInput) =>
     apiFetch<{ node: NodeRecord }>("POST", "/api/nodes/connect", input),
   updateNode: (nodeId: string, input: UpdateNodeInput) =>

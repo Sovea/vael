@@ -17,6 +17,7 @@
     "@vael/node": "workspace:*",
     "@vael/shared": "workspace:*",
     "commander": "^15.1.0",
+    "uqr": "^0.1.3",
     "ws": "^8.23.1"
   },
   "devDependencies": {

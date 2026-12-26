@@ -20,6 +20,7 @@
     "@wterm/ghostty": "^0.6.1",
     "@wterm/react": "^0.6.1",
     "@xyflow/react": "^13.0.3",
+    "jsqr": "^1.4.0",
     "lexical": "^0.54.0",
     "lucide-react": "^1.88.0",
     "motion": "^15.0.3",
