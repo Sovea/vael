@@ -8,6 +8,7 @@ import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/folder-browser.module.css";
 import ui from "../styles/ui.module.css";
+import { Select } from "../ui/index.js";
 import { FolderBrowser } from "./FolderBrowser.js";
 
 const LAST_BROWSE_DIR_KEY = "vael.lastRepoBrowseDir";
@@ -195,7 +196,11 @@ export function AddRepoDialog({
       await refreshRepos();
       const parentOfAdded = currentDir?.parentPath ?? currentDir?.currentPath ?? "";
       if (parentOfAdded) saveBrowseDir(parentOfAdded, targetNodeId);
-      onAdded?.(repo, `Added repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Added repository ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -222,7 +227,11 @@ export function AddRepoDialog({
       setCloneFolderName("");
       setCloneFolderEdited(false);
       setShowCloneBrowser(false);
-      onAdded?.(repo, `Cloned and added ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Cloned and added ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -246,7 +255,11 @@ export function AddRepoDialog({
       await refreshRepos();
       setCreateName("");
       setShowCreateBrowser(false);
-      onAdded?.(repo, `Created Git repository ${repo.slug} (${repo.defaultBranch}).`, targetNodeId);
+      const label =
+        repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
+          ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
+          : `${repo.slug} (${repo.defaultBranch})`;
+      onAdded?.(repo, `Created Git repository ${label}.`, targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -280,16 +293,24 @@ export function AddRepoDialog({
           </div>
 
           {nodes.length > 1 && (
-            <label className={ui.field}>
+            <div className={ui.field}>
               <span className={ui.fieldLabel}>
                 <Server size={11} style={{ marginRight: 4, verticalAlign: "middle" }} />
                 Target machine
               </span>
-              <select
-                className={ui.select}
+              <Select
+                ariaLabel="Target machine"
+                placeholder="Select machine"
                 value={targetNodeId ?? ""}
-                onChange={(e) => {
-                  const nextId = e.target.value || undefined;
+                options={nodes.map((n) => ({
+                  value: n.id,
+                  label: n.name,
+                  badge: `${n.os}/${n.arch}`,
+                  description: n.status !== "online" ? `Status: ${n.status}` : undefined,
+                  disabled: n.status !== "online",
+                }))}
+                onChange={(nextVal) => {
+                  const nextId = nextVal || undefined;
                   const saved = getSavedBrowseDir(nextId, nextId === defaultOnlineNodeId);
                   setTargetNodeId(nextId);
                   setOfflineFallbackNotice(null);
@@ -298,14 +319,8 @@ export function AddRepoDialog({
                   setCloneParentDir(saved);
                   setCreateParentDir(saved);
                 }}
-              >
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id} disabled={n.status !== "online"}>
-                    {n.name} ({n.os}/{n.arch}){n.status !== "online" ? ` — ${n.status}` : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
           )}
 
           {offlineFallbackNotice && (

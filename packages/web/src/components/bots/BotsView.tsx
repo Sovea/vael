@@ -362,11 +362,7 @@ export function BotsView() {
   const [selected, setSelected] = useState<string | null>();
   const [initial, setInitial] = useState<Parameters<ManageConnection>[1]>();
   const tasks = useVaelStore((s) => s.tasks);
-  const permissions = useVaelStore((s) => s.pendingPermissions);
-  const { chats, count } = useMemo(
-    () => botConversations(tasks, permissions),
-    [tasks, permissions],
-  );
+  const { chats, count } = useMemo(() => botConversations(tasks), [tasks]);
   const inbox = useVaelStore((s) => s.botInbox);
   const reviewTarget = useVaelStore((s) => s.botReviewTarget);
   const openInbox = useVaelStore((s) => s.openBotInbox);

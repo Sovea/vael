@@ -134,35 +134,115 @@ export function httpUrlToNodeWsUrl(httpBaseUrl: string): string {
   return `${wsBase}/ws/node`;
 }
 
+function formatAltEntry(normalizedUrl: string): string {
+  return normalizedUrl.startsWith("http://")
+    ? normalizedUrl.slice("http://".length)
+    : normalizedUrl;
+}
+
 /**
  * Builds a single-line pasteable pairing string (`vael-pair://...` or `vael-pairs://...`)
- * containing both the reachable machine endpoint and the one-time pairing code.
+ * containing the primary machine endpoint, optional alternate candidate endpoints (`?alt=...`),
+ * and the one-time pairing code.
  */
-export function buildPairingUri(httpBaseUrl: string, code: string): string {
+export function buildPairingUri(
+  httpBaseUrl: string,
+  code: string,
+  alternateUrls?: readonly string[],
+): string {
   const normalizedUrl = normalizeNodeHttpUrl(httpBaseUrl);
   const normalizedCode = normalizePairingCode(code) ?? code.trim().toUpperCase();
   const isHttps = normalizedUrl.startsWith("https://");
   const rest = normalizedUrl.replace(/^https?:\/\//i, "");
-  return `${isHttps ? `${BRAND.pairScheme}s` : BRAND.pairScheme}://${rest}#${normalizedCode}`;
+
+  const dedupedAlts: string[] = [];
+  const seen = new Set<string>([normalizedUrl]);
+  for (const rawAlt of alternateUrls ?? []) {
+    try {
+      const normalizedAlt = normalizeNodeHttpUrl(rawAlt);
+      if (seen.has(normalizedAlt)) continue;
+      seen.add(normalizedAlt);
+      dedupedAlts.push(formatAltEntry(normalizedAlt));
+      if (dedupedAlts.length >= 3) break;
+    } catch {
+      // Skip malformed alternate URLs
+    }
+  }
+
+  const query = dedupedAlts.length > 0 ? `?alt=${dedupedAlts.join(",")}` : "";
+  return `${isHttps ? `${BRAND.pairScheme}s` : BRAND.pairScheme}://${rest}${query}#${normalizedCode}`;
 }
 
 export interface ParsedPairingInput {
   url?: string;
+  /** Primary URL followed by any deduplicated `?alt=` candidate URLs. */
+  urls: string[];
   code?: string;
   matchedCombined: boolean;
+}
+
+function parseNodeUrlWithAlternates(raw: string): { url: string; urls: string[] } {
+  const primary = normalizeNodeHttpUrl(raw);
+  const urls: string[] = [primary];
+  const seen = new Set<string>([primary]);
+
+  let candidate = raw.trim();
+  const pairPrefix = `${BRAND.pairScheme}://`;
+  const pairSecurePrefix = `${BRAND.pairScheme}s://`;
+  const lower = candidate.toLowerCase();
+  if (/^ws:\/\//i.test(candidate)) {
+    candidate = `http://${candidate.slice(5)}`;
+  } else if (/^wss:\/\//i.test(candidate)) {
+    candidate = `https://${candidate.slice(6)}`;
+  } else if (lower.startsWith(pairPrefix)) {
+    candidate = `http://${candidate.slice(pairPrefix.length)}`;
+  } else if (lower.startsWith(pairSecurePrefix)) {
+    candidate = `https://${candidate.slice(pairSecurePrefix.length)}`;
+  } else if (/^vael-pair:\/\//i.test(candidate)) {
+    candidate = `http://${candidate.slice("vael-pair://".length)}`;
+  } else if (/^vael-pairs:\/\//i.test(candidate)) {
+    candidate = `https://${candidate.slice("vael-pairs://".length)}`;
+  } else if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `http://${candidate}`;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    const altParam = parsed.searchParams.get("alt");
+    if (altParam) {
+      for (const token of altParam.split(",")) {
+        const trimmed = token.trim();
+        if (!trimmed) continue;
+        try {
+          const altUrl = normalizeNodeHttpUrl(trimmed);
+          if (!seen.has(altUrl)) {
+            seen.add(altUrl);
+            urls.push(altUrl);
+          }
+        } catch {
+          // Ignore invalid alt token
+        }
+      }
+    }
+  } catch {
+    // Primary already parsed cleanly above
+  }
+
+  return { url: primary, urls };
 }
 
 /**
  * Parses a pasted pairing string, URL+code pair, or single field.
  * Accepts:
  * - `vael-pair://host:7421#XXXX-XXXX-XXXX`
+ * - `vael-pair://host:7421?alt=lan:7421,other:7421#XXXX-XXXX-XXXX`
  * - `vael-pairs://host:7421#XXXX-XXXX-XXXX`
  * - `https://host:7421#XXXX-XXXX-XXXX`
  * - `http://host:7421 XXXX-XXXX-XXXX` (whitespace or newline separated)
  */
 export function parsePairingInput(raw: string): ParsedPairingInput {
   const trimmed = raw.trim();
-  if (!trimmed) return { matchedCombined: false };
+  if (!trimmed) return { urls: [], matchedCombined: false };
 
   // URI with fragment `#CODE`
   const hashIdx = trimmed.indexOf("#");
@@ -172,8 +252,8 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const code = normalizePairingCode(right);
     if (code) {
       try {
-        const url = normalizeNodeHttpUrl(left);
-        return { url, code, matchedCombined: true };
+        const { url, urls } = parseNodeUrlWithAlternates(left);
+        return { url, urls, code, matchedCombined: true };
       } catch {
         // Fall through
       }
@@ -188,7 +268,8 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const codeSecond = normalizePairingCode(second);
     if (codeSecond) {
       try {
-        return { url: normalizeNodeHttpUrl(first), code: codeSecond, matchedCombined: true };
+        const { url, urls } = parseNodeUrlWithAlternates(first);
+        return { url, urls, code: codeSecond, matchedCombined: true };
       } catch {
         // Fall through
       }
@@ -196,7 +277,8 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const codeFirst = normalizePairingCode(first);
     if (codeFirst) {
       try {
-        return { url: normalizeNodeHttpUrl(second), code: codeFirst, matchedCombined: true };
+        const { url, urls } = parseNodeUrlWithAlternates(second);
+        return { url, urls, code: codeFirst, matchedCombined: true };
       } catch {
         // Fall through
       }
@@ -205,10 +287,10 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
 
   const directCode = normalizePairingCode(trimmed);
   if (directCode) {
-    return { code: directCode, matchedCombined: false };
+    return { urls: [], code: directCode, matchedCombined: false };
   }
 
-  return { matchedCombined: false };
+  return { urls: [], matchedCombined: false };
 }
 
 export type TransportSecurityKind = "https" | "loopback" | "tailscale" | "lan_http" | "public_http";

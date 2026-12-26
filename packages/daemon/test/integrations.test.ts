@@ -486,6 +486,20 @@ describe("Scoped integration HTTP API", () => {
     return { base, emit, finish };
   }
 
+  it("preserves the grant's approval policy during a writable integration run", async () => {
+    cp.integrations.updatePolicy("pilot", { readOnly: false, initialRepos: [] });
+    const { base, finish } = await startLiveRun("antigravity-acp");
+    try {
+      expect(cp.getRun(base.runId)).toMatchObject({ readOnly: false, permissionModeLocked: true });
+      await expect(
+        cp.updateRunPermissionMode(base.runId, { permissionMode: "full_auto" }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(cp.getRun(base.runId).permissionMode).toBe("ask");
+    } finally {
+      await finish();
+    }
+  });
+
   it("limits opt-in activity to recent public categories and states on live and completed replies", async () => {
     const { emit, finish } = await startLiveRun("antigravity-acp");
     const read = async () =>

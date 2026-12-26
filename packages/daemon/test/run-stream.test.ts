@@ -189,7 +189,7 @@ describe("Live run stream + run journal", () => {
 
     const send = (seq: number, text: string) =>
       cp.handleNodeRunEvent(
-        "node_local",
+        cp.localNodeId,
         run.id,
         dispatchId,
         { kind: "delta", channel: "assistant", text },
@@ -215,7 +215,7 @@ describe("Live run stream + run journal", () => {
     // Tool events are journaled and acked immediately, after the deltas before them.
     await send(3, "gamma ");
     await cp.handleNodeRunEvent(
-      "node_local",
+      cp.localNodeId,
       run.id,
       dispatchId,
       { kind: "tool_use", toolCallId: "t9", name: "bash", input: { cmd: "ls" } },

@@ -3,6 +3,7 @@ import {
   type NodeExecuteRunRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
@@ -38,6 +39,10 @@ export interface AgentRuntimeAdapter {
     requestId: string,
     response: RespondPermissionInput,
   ): Promise<void>;
+  updatePermissionMode?(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }>;
   cancel(runId: string): Promise<void>;
 }
 

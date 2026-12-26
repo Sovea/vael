@@ -37,6 +37,8 @@ export interface WorkspaceShellProps {
   onInspectorWidthChange: (nextWidth: number | null) => void;
   /** Top banners rendered above the stage (errors, update notice, attention bar). */
   banners?: ReactNode;
+  /** Whether a visible top banner currently occupies the window top edge. */
+  hasTopBanner?: boolean;
   /** Full-page mode (e.g. Settings view) bypasses the task/inspector split stage grid. */
   fullPage?: ReactNode;
   /** Primary task or draft stage rendered in the main column. */
@@ -51,21 +53,33 @@ export interface WorkspaceShellProps {
   overlays?: ReactNode;
 }
 
-function DesktopWorkspaceShell({
+/**
+ * Adaptive top-level application shell with a single stable React tree.
+ *
+ * Keeping one consistent element structure across compact (phone / folded) and
+ * expanded (unfolded tri-fold / tablet / desktop) viewports ensures that
+ * live folding/unfolding or window resizing across the 900px threshold never
+ * unmounts `TaskDetailView`, active PTY terminals, or scroll positions.
+ */
+export function WorkspaceShell({
   sidebar,
   desktopSidebarCollapsed,
+  mobileDrawerOpen,
+  onCloseMobileDrawer,
   sidebarWidth,
   onSidebarWidthChange,
   inspectorWidth,
   onInspectorWidthChange,
   banners,
+  hasTopBanner = false,
   fullPage,
   stage,
   bottomTerminal,
   terminalBottomHeight,
   inspector,
   overlays,
-}: Omit<WorkspaceShellProps, "mobileDrawerOpen" | "onCloseMobileDrawer">) {
+}: WorkspaceShellProps) {
+  const { isCompact } = useViewport();
   const shellRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const stageGridRef = useRef<HTMLDivElement>(null);
@@ -73,18 +87,32 @@ function DesktopWorkspaceShell({
   const [sidebarResizing, setSidebarResizing] = useState(false);
 
   const hasInspector = Boolean(inspector);
+  const desktopInspectorShowing = hasInspector && !isCompact;
+
+  useEffect(() => {
+    if (!isCompact || !mobileDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onCloseMobileDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isCompact, mobileDrawerOpen, onCloseMobileDrawer]);
 
   const handleSidebarDragStart = useCallback(() => {
     const shellWidth = shellRef.current?.getBoundingClientRect().width ?? window.innerWidth;
     const currentWidth = Math.round(railRef.current?.getBoundingClientRect().width ?? sidebarWidth);
-    const availableForSidebar = hasInspector ? shellWidth - INSPECTOR_MIN_WIDTH : shellWidth;
+    const availableForSidebar = desktopInspectorShowing
+      ? shellWidth - INSPECTOR_MIN_WIDTH
+      : shellWidth;
     const max = clampSidebarWidth(SIDEBAR_MAX_WIDTH, availableForSidebar);
     return {
       startWidth: Math.max(SIDEBAR_MIN_WIDTH, Math.min(max, currentWidth)),
       min: SIDEBAR_MIN_WIDTH,
       max,
     };
-  }, [sidebarWidth, hasInspector]);
+  }, [sidebarWidth, desktopInspectorShowing]);
 
   const handleSidebarDrag = useCallback((nextWidth: number) => {
     shellRef.current?.style.setProperty("--sidebar-width", `${nextWidth}px`);
@@ -103,12 +131,14 @@ function DesktopWorkspaceShell({
       const currentWidth = Math.round(
         railRef.current?.getBoundingClientRect().width ?? sidebarWidth,
       );
-      const availableForSidebar = hasInspector ? shellWidth - INSPECTOR_MIN_WIDTH : shellWidth;
+      const availableForSidebar = desktopInspectorShowing
+        ? shellWidth - INSPECTOR_MIN_WIDTH
+        : shellWidth;
       const next = clampSidebarWidth(currentWidth + delta, availableForSidebar);
       shellRef.current?.style.setProperty("--sidebar-width", `${next}px`);
       onSidebarWidthChange(next);
     },
-    [sidebarWidth, hasInspector, onSidebarWidthChange],
+    [sidebarWidth, desktopInspectorShowing, onSidebarWidthChange],
   );
 
   const handleSidebarReset = useCallback(() => {
@@ -161,31 +191,39 @@ function DesktopWorkspaceShell({
   }, [onInspectorWidthChange]);
 
   const shellStyle = useMemo(
-    () => ({ "--sidebar-width": `${sidebarWidth}px` }) as CSSProperties,
-    [sidebarWidth],
+    () => (isCompact ? undefined : ({ "--sidebar-width": `${sidebarWidth}px` } as CSSProperties)),
+    [isCompact, sidebarWidth],
   );
 
   const stageGridStyle = useMemo(
     () =>
-      inspectorWidth !== null
+      !isCompact && inspectorWidth !== null
         ? ({ "--inspector-width": `${inspectorWidth}px` } as CSSProperties)
         : undefined,
-    [inspectorWidth],
+    [isCompact, inspectorWidth],
   );
+
+  const railAriaHidden = isCompact ? !mobileDrawerOpen : desktopSidebarCollapsed;
 
   return (
     <div
       ref={shellRef}
       className={layout.shell}
       style={shellStyle}
-      data-resizing={sidebarResizing ? "true" : "false"}
-      data-sidebar-collapsed={desktopSidebarCollapsed}
+      data-shell={isCompact ? "compact" : "expanded"}
+      data-resizing={!isCompact && sidebarResizing ? "true" : "false"}
+      data-sidebar-collapsed={isCompact ? true : desktopSidebarCollapsed}
+      data-mobile-drawer-open={isCompact && mobileDrawerOpen}
     >
-      <aside ref={railRef} className={layout.rail} aria-hidden={desktopSidebarCollapsed}>
+      {isCompact && mobileDrawerOpen && (
+        <div className={layout.drawerBackdrop} aria-hidden="true" onClick={onCloseMobileDrawer} />
+      )}
+
+      <aside ref={railRef} className={layout.rail} aria-hidden={railAriaHidden}>
         <div className={layout.railClip}>
           <div className={layout.railInner}>{sidebar}</div>
         </div>
-        {!desktopSidebarCollapsed && (
+        {!isCompact && !desktopSidebarCollapsed && (
           <SplitSash
             edge="right"
             ariaLabel="Resize sidebar"
@@ -202,7 +240,7 @@ function DesktopWorkspaceShell({
         )}
       </aside>
 
-      <main className={layout.main}>
+      <main className={layout.main} data-has-top-banner={hasTopBanner ? "true" : "false"}>
         {banners}
         {fullPage ? (
           fullPage
@@ -218,7 +256,7 @@ function DesktopWorkspaceShell({
               {bottomTerminal && (
                 <div
                   style={{
-                    height: terminalBottomHeight,
+                    height: isCompact ? "min(44vh, 320px)" : terminalBottomHeight,
                     flexShrink: 0,
                     display: "flex",
                     flexDirection: "column",
@@ -231,18 +269,20 @@ function DesktopWorkspaceShell({
 
             {hasInspector && (
               <div ref={inspectorSlotRef} className={layout.inspectorSlot}>
-                <SplitSash
-                  edge="left"
-                  ariaLabel="Resize inspector panel"
-                  valueNow={inspectorWidth ?? 480}
-                  valueMin={INSPECTOR_MIN_WIDTH}
-                  valueMax={INSPECTOR_STORED_MAX_WIDTH}
-                  onDragStart={handleInspectorDragStart}
-                  onDrag={handleInspectorDrag}
-                  onDragEnd={handleInspectorDragEnd}
-                  onStep={handleInspectorStep}
-                  onReset={handleInspectorReset}
-                />
+                {!isCompact && (
+                  <SplitSash
+                    edge="left"
+                    ariaLabel="Resize inspector panel"
+                    valueNow={inspectorWidth ?? 480}
+                    valueMin={INSPECTOR_MIN_WIDTH}
+                    valueMax={INSPECTOR_STORED_MAX_WIDTH}
+                    onDragStart={handleInspectorDragStart}
+                    onDrag={handleInspectorDrag}
+                    onDragEnd={handleInspectorDragEnd}
+                    onStep={handleInspectorStep}
+                    onReset={handleInspectorReset}
+                  />
+                )}
                 {inspector}
               </div>
             )}
@@ -253,112 +293,4 @@ function DesktopWorkspaceShell({
       {overlays}
     </div>
   );
-}
-
-function MobileWorkspaceShell({
-  sidebar,
-  mobileDrawerOpen,
-  onCloseMobileDrawer,
-  banners,
-  fullPage,
-  stage,
-  bottomTerminal,
-  inspector,
-  overlays,
-}: Pick<
-  WorkspaceShellProps,
-  | "sidebar"
-  | "mobileDrawerOpen"
-  | "onCloseMobileDrawer"
-  | "banners"
-  | "fullPage"
-  | "stage"
-  | "bottomTerminal"
-  | "inspector"
-  | "overlays"
->) {
-  useEffect(() => {
-    if (!mobileDrawerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onCloseMobileDrawer();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileDrawerOpen, onCloseMobileDrawer]);
-
-  const hasInspector = Boolean(inspector);
-
-  return (
-    <div
-      className={layout.shell}
-      data-sidebar-collapsed="true"
-      data-mobile-drawer-open={mobileDrawerOpen}
-    >
-      {mobileDrawerOpen && (
-        <div className={layout.drawerBackdrop} aria-hidden="true" onClick={onCloseMobileDrawer} />
-      )}
-
-      <aside className={layout.rail} aria-hidden={!mobileDrawerOpen}>
-        <div className={layout.railClip}>
-          <div className={layout.railInner}>{sidebar}</div>
-        </div>
-      </aside>
-
-      <main className={layout.main}>
-        {banners}
-        {fullPage ? (
-          fullPage
-        ) : (
-          <div className={layout.stageGrid} data-inspector-open={hasInspector}>
-            <section className={layout.detailCol}>
-              {stage}
-              {bottomTerminal && (
-                <div
-                  style={{
-                    height: "min(44vh, 320px)",
-                    flexShrink: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                  }}
-                >
-                  {bottomTerminal}
-                </div>
-              )}
-            </section>
-
-            {hasInspector && <div className={layout.inspectorSlot}>{inspector}</div>}
-          </div>
-        )}
-      </main>
-
-      {overlays}
-    </div>
-  );
-}
-
-/**
- * Adaptive top-level application shell.
- * Splits desktop split-pane + sash ergonomics from mobile drawer + full-screen
- * overlay ergonomics at the shell boundary so shared views stay viewport-agnostic.
- */
-export function WorkspaceShell(props: WorkspaceShellProps) {
-  const { isCompact } = useViewport();
-  if (isCompact) {
-    return (
-      <MobileWorkspaceShell
-        sidebar={props.sidebar}
-        mobileDrawerOpen={props.mobileDrawerOpen}
-        onCloseMobileDrawer={props.onCloseMobileDrawer}
-        banners={props.banners}
-        fullPage={props.fullPage}
-        stage={props.stage}
-        bottomTerminal={props.bottomTerminal}
-        inspector={props.inspector}
-        overlays={props.overlays}
-      />
-    );
-  }
-  return <DesktopWorkspaceShell {...props} />;
 }

@@ -1,4 +1,4 @@
-import type { AttachmentSource, MountMode } from "@vael/shared";
+import type { AttachmentSource, MountMode, PermissionMode } from "@vael/shared";
 import type { ComposerAttachmentItem } from "../components/AttachmentGallery.js";
 
 export const NEW_TASK_DRAFT_KEY = "__new__";
@@ -12,6 +12,23 @@ export interface DraftRepoBaseOverride {
   fetchRemote?: boolean;
 }
 
+/**
+ * Explicit per-task composer configuration overrides chosen by the user before sending.
+ * Stored in memory keyed by draftKey (taskId or `__new__`) and cleared on submit so:
+ * 1. Background task/agent snapshot refreshes never reset the user's explicit selection.
+ * 2. Switching between tasks preserves each task's pending override.
+ * 3. Per-task permission/read-only overrides never leak into browser-global localStorage.
+ */
+export interface ComposerConfigOverride {
+  agentId?: string;
+  model?: string;
+  permissionMode?: PermissionMode;
+  readOnly?: boolean;
+  providerOptions?: Record<string, string>;
+}
+
+export const EMPTY_COMPOSER_CONFIG_OVERRIDE: ComposerConfigOverride = Object.freeze({});
+
 export interface ComposerDraftSnapshot {
   prompt: string;
   attachments: ComposerAttachmentItem[];
@@ -19,6 +36,7 @@ export interface ComposerDraftSnapshot {
   selectedRepos: string[];
   selectedRepoBases: Record<string, DraftRepoBaseOverride>;
   selectedNodeId: string;
+  configOverride: ComposerConfigOverride;
 }
 
 export interface ComposerDraftState extends ComposerDraftSnapshot {
@@ -43,6 +61,7 @@ export const EMPTY_COMPOSER_DRAFT: ComposerDraftState = Object.freeze({
   selectedRepos: [],
   selectedRepoBases: {},
   selectedNodeId: "",
+  configOverride: EMPTY_COMPOSER_CONFIG_OVERRIDE,
   submitting: false,
   error: null,
   updatedAt: 0,
@@ -63,9 +82,20 @@ function hasSerializableContent(entry: ComposerDraftState): boolean {
   );
 }
 
+function hasConfigOverride(override: ComposerConfigOverride): boolean {
+  return (
+    override.agentId !== undefined ||
+    override.model !== undefined ||
+    override.permissionMode !== undefined ||
+    override.readOnly !== undefined ||
+    (override.providerOptions !== undefined && Object.keys(override.providerOptions).length > 0)
+  );
+}
+
 function isCompletelyEmpty(entry: ComposerDraftState): boolean {
   return (
     !hasSerializableContent(entry) &&
+    !hasConfigOverride(entry.configOverride) &&
     entry.attachments.length === 0 &&
     !entry.submitting &&
     !entry.error
@@ -126,6 +156,7 @@ function ensureHydrated(): void {
         selectedRepos,
         selectedRepoBases,
         selectedNodeId,
+        configOverride: EMPTY_COMPOSER_CONFIG_OVERRIDE,
         submitting: false,
         error: null,
         updatedAt,
@@ -229,6 +260,7 @@ export function patchComposerDraft(
       next.selectedRepos === prev.selectedRepos &&
       next.selectedRepoBases === prev.selectedRepoBases &&
       next.selectedNodeId === prev.selectedNodeId &&
+      next.configOverride === prev.configOverride &&
       next.submitting === prev.submitting &&
       next.error === prev.error
     ) {
@@ -293,6 +325,7 @@ export function beginOptimisticComposerSubmit(
     selectedRepos: prev.selectedRepos,
     selectedRepoBases: prev.selectedRepoBases,
     selectedNodeId: prev.selectedNodeId,
+    configOverride: prev.configOverride,
   };
   updateComposerDraft(key, (curr) => ({
     ...curr,
@@ -300,6 +333,7 @@ export function beginOptimisticComposerSubmit(
     attachments: [],
     selectedRepos: options?.clearRepos ? [] : curr.selectedRepos,
     selectedRepoBases: options?.clearRepos ? {} : curr.selectedRepoBases,
+    configOverride: EMPTY_COMPOSER_CONFIG_OVERRIDE,
     submitting: true,
     error: null,
     updatedAt: Date.now(),
@@ -322,6 +356,7 @@ export function restoreComposerSubmitFailure(
   updateComposerDraft(key, (curr) => {
     const canRestoreTextAndAttachments = curr.prompt.length === 0 && curr.attachments.length === 0;
     const canRestoreRepos = Boolean(options?.restoreRepos) && curr.selectedRepos.length === 0;
+    const canRestoreConfigOverride = !hasConfigOverride(curr.configOverride);
     restored = canRestoreTextAndAttachments;
     return {
       ...curr,
@@ -329,6 +364,7 @@ export function restoreComposerSubmitFailure(
       attachments: canRestoreTextAndAttachments ? snapshot.attachments : curr.attachments,
       selectedRepos: canRestoreRepos ? snapshot.selectedRepos : curr.selectedRepos,
       selectedRepoBases: canRestoreRepos ? snapshot.selectedRepoBases : curr.selectedRepoBases,
+      configOverride: canRestoreConfigOverride ? snapshot.configOverride : curr.configOverride,
       submitting: false,
       error: errorMessage,
       updatedAt: Date.now(),

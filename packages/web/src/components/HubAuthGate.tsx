@@ -1,6 +1,7 @@
 import { BRAND, defaultHubUrl } from "@vael/shared";
-import { Check, Copy, Eye, EyeOff } from "lucide-react";
+import { Check, ChevronRight, Copy, Eye, EyeOff, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { isCoarsePointerDevice } from "../lib/input-device.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/auth-gate.module.css";
 import ui from "../styles/ui.module.css";
@@ -31,7 +32,9 @@ export function HubAuthGate() {
   const cliCmd = `${BRAND.cli} daemon token`;
 
   useEffect(() => {
-    inputRef.current?.focus();
+    if (!isCoarsePointerDevice()) {
+      inputRef.current?.focus();
+    }
   }, []);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -109,9 +112,15 @@ export function HubAuthGate() {
                   ref={inputRef}
                   id="vael-hub-token-input"
                   className={styles.tokenInput}
-                  type={revealed ? "text" : "password"}
+                  type="text"
+                  data-masked={revealed ? "false" : "true"}
                   autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
                   placeholder={`${BRAND.tokenPrefix}...`}
                   value={token}
                   onChange={(e) => {
@@ -138,7 +147,8 @@ export function HubAuthGate() {
               <div className={styles.actions}>
                 <button
                   type="submit"
-                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  className={`${ui.btn} ${ui.btnPrimary} ${styles.submitBtn}`}
+                  data-loading={submitting ? "true" : undefined}
                   disabled={submitting || !token.trim()}
                 >
                   {verified ? (
@@ -146,7 +156,9 @@ export function HubAuthGate() {
                       <Check size={14} /> Connected
                     </>
                   ) : submitting ? (
-                    "Verifying..."
+                    <>
+                      <Loader2 size={14} className={styles.spinIcon} /> Verifying...
+                    </>
                   ) : (
                     "Verify and connect"
                   )}
@@ -178,7 +190,7 @@ export function HubAuthGate() {
               <pre className={styles.cmdCode}>{catCmd}</pre>
               <button
                 type="button"
-                className={ui.btn}
+                className={`${ui.btn} ${styles.copyBtn}`}
                 onClick={() => void copyCommand("cat", catCmd)}
               >
                 {copiedCmd === "cat" ? <Check size={13} /> : <Copy size={13} />}
@@ -189,7 +201,7 @@ export function HubAuthGate() {
               <pre className={styles.cmdCode}>{cliCmd}</pre>
               <button
                 type="button"
-                className={ui.btn}
+                className={`${ui.btn} ${styles.copyBtn}`}
                 onClick={() => void copyCommand("cli", cliCmd)}
               >
                 {copiedCmd === "cli" ? <Check size={13} /> : <Copy size={13} />}
@@ -203,8 +215,11 @@ export function HubAuthGate() {
             </p>
 
             <details className={styles.disclosure}>
-              <summary>
-                Started with {BRAND.envPrefix}AUTH_TOKEN, --token, or a custom data directory?
+              <summary className={styles.disclosureSummary}>
+                <ChevronRight size={14} className={styles.disclosureChevron} aria-hidden="true" />
+                <span>
+                  Started with {BRAND.envPrefix}AUTH_TOKEN, --token, or a custom data directory?
+                </span>
               </summary>
               <div className={styles.disclosureBody}>
                 <span>

@@ -2,8 +2,11 @@ import {
   createPrefixedId,
   type NodeCompleteTextRequest,
   type NodeCompleteTextResult,
+  type PermissionMode,
+  type RespondPermissionInput,
+  VaelError,
 } from "@vael/shared";
-import { formatAttachedFilesPromptBlock } from "../attachments.js";
+import { formatAttachedFilesPromptBlock, resolveInlineAttachmentTokens } from "../attachments.js";
 import type {
   AgentRunExecutionContext,
   AgentRuntimeAdapter,
@@ -44,9 +47,21 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
   readonly id = "mock";
   readonly traces: MockSessionTrace[] = [];
   readonly completeTextTraces: MockCompleteTextTrace[] = [];
+  readonly permissionModeUpdates: Array<{ runId: string; permissionMode: PermissionMode }> = [];
   private handler: MockRunHandler | null = null;
   private completeTextHandler: MockCompleteTextHandler | null = null;
   private readonly cancelled = new Set<string>();
+  private readonly activeRuns = new Map<
+    string,
+    {
+      readOnly: boolean;
+      permissionMode: PermissionMode;
+      pendingPermissions: Map<
+        string,
+        { toolKind: string; resolve: (resp: RespondPermissionInput) => void }
+      >;
+    }
+  >();
 
   setHandler(handler: MockRunHandler | null): void {
     this.handler = handler;
@@ -84,11 +99,12 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
 
     const materialized = ctx.materializedAttachments ?? [];
     const attachmentsBlock = formatAttachedFilesPromptBlock(materialized);
+    const resolvedPrompt = resolveInlineAttachmentTokens(ctx.request.prompt, materialized);
     const effectivePrompt = attachmentsBlock
-      ? ctx.request.prompt.trim().length > 0
-        ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+      ? resolvedPrompt.trim().length > 0
+        ? `${attachmentsBlock}\n\n${resolvedPrompt}`
         : `${attachmentsBlock}\n\nInspect the attached files above.`
-      : ctx.request.prompt;
+      : resolvedPrompt;
 
     this.traces.push({
       providerSessionId,
@@ -120,32 +136,154 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
       return;
     }
 
-    if (this.handler) {
-      await this.handler(ctx);
-      return;
-    }
+    const runState = {
+      readOnly: Boolean(ctx.request.readOnly),
+      permissionMode: ctx.request.permissionMode ?? ("auto_edits" as PermissionMode),
+      pendingPermissions: new Map<
+        string,
+        { toolKind: string; resolve: (resp: RespondPermissionInput) => void }
+      >(),
+    };
+    this.activeRuns.set(ctx.request.runId, runState);
 
-    // Default echo behavior if no custom handler is attached
-    const optEntries = Object.entries(ctx.request.providerOptions ?? {});
-    const optSuffix =
-      optEntries.length > 0
-        ? ` | options: ${optEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`
-        : "";
-    const summary = `[mock:${ctx.request.model}] Executed in ${ctx.resolvedCwd} (resumed=${resumed}${optSuffix})`;
-    await ctx.onEvent({
-      kind: "delta",
-      channel: "assistant",
-      text: summary,
+    try {
+      if (this.handler) {
+        await this.handler(ctx);
+        return;
+      }
+
+      // Default echo behavior if no custom handler is attached
+      const optEntries = Object.entries(ctx.request.providerOptions ?? {});
+      const optSuffix =
+        optEntries.length > 0
+          ? ` | options: ${optEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`
+          : "";
+      const summary = `[mock:${ctx.request.model}] Executed in ${ctx.resolvedCwd} (resumed=${resumed}${optSuffix})`;
+      await ctx.onEvent({
+        kind: "delta",
+        channel: "assistant",
+        text: summary,
+      });
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "end_turn",
+        summary,
+        providerSessionId,
+      });
+    } finally {
+      for (const entry of runState.pendingPermissions.values()) {
+        entry.resolve({ decision: "reject" });
+      }
+      runState.pendingPermissions.clear();
+      this.activeRuns.delete(ctx.request.runId);
+    }
+  }
+
+  /** Helper for zero-token tests to block a mock run on a permission request. */
+  async requestMockPermission(
+    ctx: AgentRunExecutionContext,
+    input: { toolTitle: string; toolKind?: string; rawInput?: unknown },
+  ): Promise<RespondPermissionInput> {
+    const active = this.activeRuns.get(ctx.request.runId);
+    const toolKind = (input.toolKind ?? "").toLowerCase();
+    if (!active) {
+      return { decision: "reject" };
+    }
+    if (active.readOnly) {
+      return { decision: "reject" };
+    }
+    if (active.permissionMode === "full_auto") {
+      return { decision: "allow_always" };
+    }
+    if (
+      active.permissionMode === "auto_edits" &&
+      ["read", "search", "edit", "write", "think", "fetch"].includes(toolKind)
+    ) {
+      return { decision: "allow_once" };
+    }
+    const requestId = createPrefixedId("perm");
+    return await new Promise<RespondPermissionInput>((resolve) => {
+      active.pendingPermissions.set(requestId, { toolKind, resolve });
+      void Promise.resolve(
+        ctx.onPermissionRequest?.({
+          requestId,
+          taskId: ctx.request.taskId,
+          runId: ctx.request.runId,
+          nodeId: ctx.nodeId,
+          toolTitle: input.toolTitle,
+          toolKind: toolKind || null,
+          rawInput: input.rawInput,
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+          createdAt: Date.now(),
+        }),
+      ).catch(() => {
+        if (active.pendingPermissions.delete(requestId)) {
+          resolve({ decision: "reject" });
+        }
+      });
     });
-    await ctx.onEvent({
-      kind: "finished",
-      stopReason: "end_turn",
-      summary,
-      providerSessionId,
-    });
+  }
+
+  async respondPermission(
+    runId: string,
+    requestId: string,
+    response: RespondPermissionInput,
+  ): Promise<void> {
+    const active = this.activeRuns.get(runId);
+    const entry = active?.pendingPermissions.get(requestId);
+    if (!active || !entry) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending permission request '${requestId}' for run '${runId}'`,
+      );
+    }
+    active.pendingPermissions.delete(requestId);
+    entry.resolve(response);
+  }
+
+  async updatePermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    const active = this.activeRuns.get(runId);
+    if (!active) {
+      return { autoApprovedRequestIds: [] };
+    }
+    if (active.readOnly) {
+      throw new VaelError("CONFLICT", "Cannot change permission mode on a read-only run");
+    }
+    active.permissionMode = permissionMode;
+    this.permissionModeUpdates.push({ runId, permissionMode });
+    const autoApprovedRequestIds: string[] = [];
+    for (const [requestId, entry] of [...active.pendingPermissions.entries()]) {
+      if (permissionMode === "full_auto") {
+        active.pendingPermissions.delete(requestId);
+        entry.resolve({ decision: "allow_always" });
+        autoApprovedRequestIds.push(requestId);
+      } else if (
+        permissionMode === "auto_edits" &&
+        ["read", "search", "edit", "write", "think", "fetch"].includes(entry.toolKind)
+      ) {
+        active.pendingPermissions.delete(requestId);
+        entry.resolve({ decision: "allow_once" });
+        autoApprovedRequestIds.push(requestId);
+      }
+    }
+    return { autoApprovedRequestIds };
   }
 
   async cancel(runId: string): Promise<void> {
     this.cancelled.add(runId);
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      for (const entry of active.pendingPermissions.values()) {
+        entry.resolve({ decision: "reject" });
+      }
+      active.pendingPermissions.clear();
+    }
   }
 }

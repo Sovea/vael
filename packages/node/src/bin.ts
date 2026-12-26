@@ -4,6 +4,7 @@ import path from "node:path";
 import { BRAND, DEFAULT_NODE_LISTEN_PORT, readBrandEnv, VaelError } from "@vael/shared";
 import pino from "pino";
 import { type LocalControlServerHandle, startLocalControlServer } from "./control-ipc.js";
+import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
 import {
   type NodeRuntimeMode,
   readNodeConfig,
@@ -136,8 +137,11 @@ async function runServeMode(
   persisted: Awaited<ReturnType<typeof readNodeConfig>>,
   logger: pino.Logger,
 ): Promise<void> {
-  const resolvedNodeId = cli.nodeId ?? persisted?.nodeId ?? "node_local";
   const resolvedName = cli.name ?? persisted?.name ?? os.hostname();
+  const resolvedNodeId =
+    cli.nodeId ??
+    persisted?.nodeId ??
+    resolveOrCreateMachineIdentitySync({ dataDir: cli.dataDir, hostname: resolvedName }).nodeId;
   const resolvedSshHost = cli.sshHost !== undefined ? cli.sshHost : (persisted?.sshHost ?? null);
   const resolvedTags = cli.tags ?? persisted?.tags ?? [process.platform, "remote"];
   const resolvedHost = cli.listenHost ?? persisted?.listenHost ?? "0.0.0.0";
@@ -314,8 +318,11 @@ async function main(): Promise<void> {
 
   const resolvedHubWsUrl =
     cli.hubWsUrl ?? persisted?.hubWsUrl ?? `ws://${defaultHost}:${defaultPort}/ws/node`;
-  const resolvedNodeId = cli.nodeId ?? persisted?.nodeId ?? "node_local";
   const resolvedName = cli.name ?? persisted?.name ?? os.hostname();
+  const resolvedNodeId =
+    cli.nodeId ??
+    persisted?.nodeId ??
+    resolveOrCreateMachineIdentitySync({ dataDir: cli.dataDir, hostname: resolvedName }).nodeId;
   const resolvedSshHost = cli.sshHost !== undefined ? cli.sshHost : (persisted?.sshHost ?? null);
   const resolvedTags = cli.tags ?? persisted?.tags ?? ["local"];
   const resolvedAuthToken = cli.authToken ?? persisted?.authToken;

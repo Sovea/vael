@@ -1,0 +1,104 @@
+/* Vael Design System — ActionMenu & FloatingActionMenu (Base UI Menu) */
+
+.positioner {
+  z-index: 95;
+  outline: none;
+}
+
+.popup {
+  min-width: 184px;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popup);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  outline: none;
+  transform-origin: var(--transform-origin, top left);
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    transform var(--motion-normal) var(--ease-out);
+}
+
+.popup[data-starting-style],
+.popup[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.965) translateY(-2px);
+}
+
+.item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 6.5px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  font-weight: 490;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition:
+    background-color 85ms var(--ease-out),
+    color 85ms var(--ease-out);
+}
+
+.item[data-danger="true"] {
+  color: var(--status-failed);
+}
+
+.item[data-disabled] {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.item[data-highlighted]:not([data-disabled]) {
+  background: var(--bg-surface-hover);
+}
+
+.item[data-danger="true"][data-highlighted]:not([data-disabled]) {
+  background: var(--status-failed-bg);
+}
+
+.itemMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.itemIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.item[data-danger="true"] .itemIcon {
+  color: var(--status-failed);
+}
+
+.itemShortcut {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-hairline);
+}

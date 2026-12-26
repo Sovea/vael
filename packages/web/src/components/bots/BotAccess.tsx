@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { Checkbox, Select } from "../../ui/index.js";
 
 export function AccessSummary({
   policy,
@@ -72,57 +73,55 @@ export function AccessEditor({
         All paired chats share this access. Tasks and approvals stay separate.
         {managed && " Start a new task with /new to use updated mounts."}
       </p>
-      <label className={ui.field}>
+      <div className={ui.field}>
         <span className={ui.fieldLabel}>Machine</span>
-        <select
-          className={ui.select}
+        <Select
+          ariaLabel="Machine"
           value={draft.nodeId ?? ""}
-          onChange={(e) => setDraft({ ...draft, nodeId: e.target.value || undefined })}
-        >
-          <option value="">Automatic</option>
-          {draft.nodeId && !nodes.some((n) => n.id === draft.nodeId) && (
-            <option value={draft.nodeId}>{draft.nodeId} (unavailable)</option>
-          )}
-          {nodes.map((n) => (
-            <option key={n.id} value={n.id}>
-              {n.name} ({n.status})
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className={ui.field}>
+          onChange={(nodeId) => setDraft({ ...draft, nodeId: nodeId || undefined })}
+          options={[
+            { value: "", label: "Automatic" },
+            ...(draft.nodeId && !nodes.some((n) => n.id === draft.nodeId)
+              ? [{ value: draft.nodeId, label: `${draft.nodeId} (unavailable)` }]
+              : []),
+            ...nodes.map((n) => ({ value: n.id, label: `${n.name} (${n.status})` })),
+          ]}
+        />
+      </div>
+      <div className={ui.field}>
         <span className={ui.fieldLabel}>Agent preset</span>
-        <select
-          className={ui.select}
+        <Select
+          ariaLabel="Agent preset"
           value={draft.profileId ?? ""}
-          onChange={(e) => setDraft({ ...draft, profileId: e.target.value || undefined })}
-        >
-          <option value="">Default lead</option>
-          {draft.profileId && !profiles.some((p) => p.id === draft.profileId) && (
-            <option value={draft.profileId}>{draft.profileId} (unavailable)</option>
-          )}
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id} disabled={!p.enabled}>
-              {p.name} ({p.agentId})
-            </option>
-          ))}
-        </select>
-      </label>
+          onChange={(profileId) => setDraft({ ...draft, profileId: profileId || undefined })}
+          options={[
+            { value: "", label: "Default lead" },
+            ...(draft.profileId && !profiles.some((p) => p.id === draft.profileId)
+              ? [{ value: draft.profileId, label: `${draft.profileId} (unavailable)` }]
+              : []),
+            ...profiles.map((p) => ({
+              value: p.id,
+              label: `${p.name} (${p.agentId})`,
+              disabled: !p.enabled,
+            })),
+          ]}
+        />
+      </div>
       <fieldset className={styles.repos}>
         <legend className={ui.fieldLabel}>Repositories on new tasks ({selected.length}/12)</legend>
         {repos.length + unknown.length === 0 && <p>No repositories registered.</p>}
         {[...repos, ...unknown.map((id) => ({ id, slug: `${id} (unavailable)` }))].map((repo) => {
           const mounted = selected.includes(repo.id);
           return (
-            <label key={repo.id}>
-              <input
-                type="checkbox"
+            <label key={repo.id} htmlFor={`bot-repo-${repo.id}`}>
+              <Checkbox
+                id={`bot-repo-${repo.id}`}
                 checked={mounted}
                 disabled={!mounted && selected.length >= 12}
-                onChange={() =>
+                onCheckedChange={(checked) =>
                   setDraft({
                     ...draft,
-                    initialRepos: mounted
+                    initialRepos: !checked
                       ? selected.filter((id) => id !== repo.id)
                       : [...selected, repo.id],
                   })
@@ -133,17 +132,18 @@ export function AccessEditor({
           );
         })}
       </fieldset>
-      <label className={ui.field}>
+      <div className={ui.field}>
         <span className={ui.fieldLabel}>File access</span>
-        <select
-          className={ui.select}
+        <Select
+          ariaLabel="File access"
           value={draft.readOnly ? "read" : "ask"}
-          onChange={(e) => setDraft({ ...draft, readOnly: e.target.value === "read" })}
-        >
-          <option value="read">Read-only</option>
-          <option value="ask">Ask before edits</option>
-        </select>
-      </label>
+          onChange={(value) => setDraft({ ...draft, readOnly: value === "read" })}
+          options={[
+            { value: "read", label: "Read-only" },
+            { value: "ask", label: "Ask before edits" },
+          ]}
+        />
+      </div>
       {!draft.readOnly && (
         <p className={styles.warning}>
           File edits require approval. Enable this only in trusted chats.

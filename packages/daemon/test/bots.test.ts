@@ -178,7 +178,7 @@ describe("Managed bot connections", () => {
     cp.sqlite.exec(`
       UPDATE bot_connections SET state_json = json_remove(state_json, '$.preferences');
       ALTER TABLE tasks DROP COLUMN bot_instructions;
-      DELETE FROM _vael_migrations WHERE version = 37;
+      DELETE FROM _vael_migrations WHERE id = '202612240917_task_bot_instructions';
     `);
     cp.stop();
     start();
@@ -457,7 +457,7 @@ describe("Managed bot connections", () => {
     // Reopen the real persisted pairing and turns as a v35 database.
     cp.sqlite.exec(`
       ALTER TABLE tasks DROP COLUMN bot_origin_json;
-      DELETE FROM _vael_migrations WHERE version = 36;
+      DELETE FROM _vael_migrations WHERE id = '202612240754_task_bot_origin';
     `);
     cp.stop();
     start();

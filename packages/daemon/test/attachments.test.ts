@@ -357,4 +357,172 @@ describe("Two-stage attachments, workspace materialization, remote WS pull, and 
       await cp.stop();
     }
   });
+
+  it("streams uploads with configurable size & turn limits, supports HTTP Range, batch-discard, inline citation resolution, and >12 file manifests", async () => {
+    const dir = path.join(tmpRoot, "stream-hub");
+    const mock = new MockProviderAdapter();
+    const cp = new VaelControlPlane({
+      dataDir: dir,
+      localNode: new LocalInProcessNode({
+        dataDir: dir,
+        mockAdapter: mock,
+        registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+        enableMockAgent: true,
+      }),
+    });
+    await cp.start();
+
+    const server = new VaelServer(cp, {
+      host: "127.0.0.1",
+      port: 0,
+      webDistDir: null,
+    });
+    const { url: baseUrl } = await server.start();
+
+    try {
+      // 1. Default settings expose configurable attachment ceilings
+      expect(cp.getSettings().maxAttachmentSizeMb).toBe(100);
+      expect(cp.getSettings().maxAttachmentsPerTurn).toBe(50);
+
+      // 2. Lower maxAttachmentSizeMb to 1 MB and verify streaming guard rejects > 1 MB payloads
+      cp.updateSettings({ maxAttachmentSizeMb: 1 });
+      const oversizedPayload = Buffer.alloc(1024 * 1024 + 512, 0x41);
+      const rejectRes = await fetch(`${baseUrl}/api/attachments`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Vael-Filename": encodeURIComponent("too-big.bin"),
+        },
+        body: oversizedPayload,
+      });
+      expect(rejectRes.status).toBe(400);
+
+      // 3. Stream upload a 10-byte file and test HTTP Range (206 Partial Content + 416)
+      const streamRes = await fetch(`${baseUrl}/api/attachments`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "X-Vael-Filename": encodeURIComponent("range-sample.txt"),
+        },
+        body: Buffer.from("0123456789"),
+      });
+      expect(streamRes.status).toBe(201);
+      const { attachment: rangeAtt } = (await streamRes.json()) as {
+        attachment: { id: string; sizeBytes: number };
+      };
+      expect(rangeAtt.sizeBytes).toBe(10);
+
+      const partialRes = await fetch(`${baseUrl}/api/attachments/${rangeAtt.id}`, {
+        headers: { Range: "bytes=2-5" },
+      });
+      expect(partialRes.status).toBe(206);
+      expect(partialRes.headers.get("content-range")).toBe("bytes 2-5/10");
+      expect(await partialRes.text()).toBe("2345");
+
+      const badRangeRes = await fetch(`${baseUrl}/api/attachments/${rangeAtt.id}`, {
+        headers: { Range: "bytes=99-120" },
+      });
+      expect(badRangeRes.status).toBe(416);
+
+      // 4. Batch discard unbound attachments in a single call
+      const extraA = await cp.createAttachment({
+        buffer: Buffer.from("a"),
+        name: "a.txt",
+        mimeType: "text/plain",
+      });
+      const extraB = await cp.createAttachment({
+        buffer: Buffer.from("b"),
+        name: "b.txt",
+        mimeType: "text/plain",
+      });
+      const batchDiscardRes = await fetch(`${baseUrl}/api/attachments/batch-discard`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [rangeAtt.id, extraA.id, extraB.id, "att_missing"] }),
+      });
+      expect(batchDiscardRes.status).toBe(200);
+      const batchResult = (await batchDiscardRes.json()) as {
+        removedIds: string[];
+        skippedIds: string[];
+      };
+      expect(batchResult.removedIds.sort()).toEqual([extraA.id, extraB.id, rangeAtt.id].sort());
+      expect(batchResult.skippedIds).toEqual(["att_missing"]);
+
+      // 5. High-volume turn (14 attachments > 12 threshold) generates _manifest.json AND resolves inline @att_... citations
+      cp.updateSettings({ maxAttachmentsPerTurn: 14 });
+      const createdIds: string[] = [];
+      for (let i = 0; i < 14; i += 1) {
+        const att = await cp.createAttachment({
+          buffer: Buffer.from(`file-content-${i}`),
+          name: `artifact-${String(i + 1).padStart(2, "0")}.txt`,
+          mimeType: "text/plain",
+        });
+        createdIds.push(att.id);
+      }
+
+      const task = await cp.createTask({
+        title: "High-volume manifest & inline citation test",
+        specMd: "",
+        providerOptions: {},
+        initialRepos: [],
+        autoStart: false,
+        cwdScope: ".",
+      });
+
+      // Exceeding maxAttachmentsPerTurn (15 > 14) is rejected
+      const fifteenth = await cp.createAttachment({
+        buffer: Buffer.from("overflow"),
+        name: "overflow.txt",
+        mimeType: "text/plain",
+      });
+      await expect(
+        cp.startRun(task.id, {
+          alias: "lead",
+          role: "lead",
+          agentId: "mock",
+          model: "alpha",
+          cwdScope: ".",
+          prompt: "Too many files",
+          attachmentIds: [...createdIds, fifteenth.id],
+          providerOptions: {},
+          reuseSession: true,
+        }),
+      ).rejects.toThrow(/maximum is 14 per turn/i);
+
+      // Exactly 14 succeeds, resolves inline @att_... citation, and writes _manifest.json
+      const citedId = createdIds[0] ?? "";
+      const run = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "alpha",
+        cwdScope: ".",
+        prompt: `Inspect @${citedId} first among this batch.`,
+        attachmentIds: createdIds,
+        providerOptions: {},
+        reuseSession: true,
+      });
+      const done = await cp.waitForRun(run.id);
+      expect(done.status, done.errorMessage ?? undefined).toBe("completed");
+
+      const trace = mock.traces[0];
+      expect(trace?.attachments).toHaveLength(14);
+      expect(trace?.effectivePrompt).toContain(".vael/attachments/_manifest.json");
+      expect(trace?.effectivePrompt).toContain(
+        `Inspect \`artifact-01.txt\` (\`.vael/attachments/${citedId.slice(0, 14)}-artifact-01.txt\`) first among this batch.`,
+      );
+
+      const firstAbs = trace?.attachments[0]?.absolutePath ?? "";
+      const manifestPath = path.resolve(path.dirname(firstAbs), "_manifest.json");
+      const manifestRaw = JSON.parse(await readFile(manifestPath, "utf8")) as {
+        totalCount: number;
+        files: Array<{ id: string }>;
+      };
+      expect(manifestRaw.totalCount).toBe(14);
+      expect(manifestRaw.files).toHaveLength(14);
+    } finally {
+      await server.stop();
+      await cp.stop();
+    }
+  });
 });

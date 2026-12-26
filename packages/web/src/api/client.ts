@@ -21,8 +21,10 @@ import type {
   EnqueueMessageInput,
   GlobalSettings,
   GlobalSkillRecord,
+  HubAddressesResponse,
   HubAuthStatus,
   HubPairingCodeRecord,
+  HubTlsStatus,
   InitialRepoMountSpec,
   MountGitStatus,
   MountMode,
@@ -37,6 +39,7 @@ import type {
   OrchestratorPreview,
   OrchestratorStats,
   PendingPermissionRequest,
+  ProbeNodeEndpointsResponse,
   PushStatus,
   PushSubscribeInput,
   PushSubscriptionSummary,
@@ -248,8 +251,37 @@ export interface CachedTaskImageEntry {
   resolvedPath: string;
   mimeType: string;
   sizeBytes: number;
+  mountSlug?: string | null;
+  repoRelativePath?: string | null;
   width?: number;
   height?: number;
+}
+
+const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".ico",
+  ".avif",
+]);
+
+export function isPreviewableImagePath(filePath: string): boolean {
+  const stripped = filePath.trim().split("#")[0]?.split("?")[0] ?? "";
+  const dotIdx = stripped.lastIndexOf(".");
+  if (dotIdx === -1) return false;
+  return PREVIEWABLE_IMAGE_EXTENSIONS.has(stripped.slice(dotIdx).toLowerCase());
+}
+
+function decodeHeaderValue(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 export interface TaskImageDimensions {
@@ -299,27 +331,6 @@ function storeTaskImageEntry(
   }
 
   return entry;
-}
-
-function dataUrlToBlobUrl(dataUrl: string, fallbackMime: string): string {
-  const commaIdx = dataUrl.indexOf(",");
-  if (commaIdx === -1) {
-    throw new Error("Invalid image data payload");
-  }
-  const header = dataUrl.slice(0, commaIdx);
-  const body = dataUrl.slice(commaIdx + 1);
-  const mimeMatch = /^data:([^;,]+)/i.exec(header);
-  const mimeType = mimeMatch?.[1] || fallbackMime || "application/octet-stream";
-  const isBase64 = /;base64$/i.test(header);
-  if (isBase64) {
-    const binary = atob(body);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-  }
-  return URL.createObjectURL(new Blob([decodeURIComponent(body)], { type: mimeType }));
 }
 
 export function getCachedTaskImage(
@@ -399,41 +410,83 @@ export function invalidateTaskImageCache(taskId?: string, filePath?: string): vo
 export async function fetchTaskImage(
   taskId: string,
   candidates: readonly string[],
+  options?: { forceReload?: boolean },
 ): Promise<CachedTaskImageEntry> {
   if (candidates.length === 0) {
     throw new Error("No image path provided");
   }
-  const existing = getCachedTaskImage(taskId, candidates);
-  if (existing) return existing;
+  const forceReload = Boolean(options?.forceReload);
+  if (!forceReload) {
+    const existing = getCachedTaskImage(taskId, candidates);
+    if (existing) return existing;
+  }
 
   const candidateKey = candidates.join("|");
   const inflightKey = taskImageKey(taskId, candidateKey);
-  const inflight = taskImageInflight.get(inflightKey);
-  if (inflight) return inflight;
+  if (!forceReload) {
+    const inflight = taskImageInflight.get(inflightKey);
+    if (inflight) return inflight;
+  }
 
   const job = (async () => {
     let lastError: Error | null = null;
+    const token = getSavedAuthToken();
     for (const filePath of candidates) {
       try {
-        const { file } = await vaelApi.readTaskFile(taskId, { filePath });
-        if (file.kind === "image" && file.content) {
-          const blobUrl = dataUrlToBlobUrl(file.content, file.mimeType);
-          const resolvedPath = file.displayPath || filePath;
-          return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
-            blobUrl,
-            resolvedPath,
-            mimeType: file.mimeType,
-            sizeBytes: file.sizeBytes,
-          });
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
         }
-        throw new Error(
-          file.kind === "binary"
-            ? `Image exceeds inline preview limit or is not previewable (${file.mimeType})`
-            : `File is not an image (${file.mimeType})`,
-        );
+        const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}`;
+        const res = await fetch(url, {
+          method: "GET",
+          headers,
+          credentials: "same-origin",
+          cache: forceReload ? "reload" : "default",
+        });
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
+          };
+          const apiErr = new ApiError(
+            errBody.error?.message ?? `HTTP ${res.status}`,
+            undefined,
+            res.status,
+            errBody.error?.code,
+          );
+          if (res.status === 404 || apiErr.code === "NOT_FOUND") {
+            lastError = apiErr;
+            continue;
+          }
+          throw apiErr;
+        }
+
+        const contentType = res.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+        if (!contentType.startsWith("image/")) {
+          throw new Error(`File is not an image (${contentType || "unknown"})`);
+        }
+
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const resolvedPath = decodeHeaderValue(res.headers.get("x-vael-display-path")) ?? filePath;
+        const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
+        const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
+        const mountSlug = decodeHeaderValue(res.headers.get("x-vael-mount-slug"));
+        const repoRelativePath = decodeHeaderValue(res.headers.get("x-vael-repo-relative-path"));
+
+        return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
+          blobUrl,
+          resolvedPath,
+          mimeType: contentType || blob.type || "image/png",
+          sizeBytes,
+          mountSlug,
+          repoRelativePath,
+        });
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
-        const isNotFound = err instanceof ApiError && err.code === "NOT_FOUND";
+        const isNotFound =
+          err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND");
         if (!isNotFound) {
           throw lastError;
         }
@@ -442,12 +495,86 @@ export async function fetchTaskImage(
     throw lastError ?? new Error(`Image not found: ${candidates[0]}`);
   })();
 
-  taskImageInflight.set(inflightKey, job);
+  if (!forceReload) {
+    taskImageInflight.set(inflightKey, job);
+  }
   try {
     return await job;
   } finally {
-    taskImageInflight.delete(inflightKey);
+    if (taskImageInflight.get(inflightKey) === job) {
+      taskImageInflight.delete(inflightKey);
+    }
   }
+}
+
+function triggerBrowserDownload(href: string, filename: string): void {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+/**
+ * Downloads a task workspace/repo/artifact file via `GET /api/tasks/:id/files/raw?download=1`.
+ * Streams directly via browser navigation for large unauthenticated local files (>25 MB), and
+ * uses authenticated `fetch` + `Blob` otherwise so Bearer auth and HTTP error toasts work cleanly.
+ */
+export async function downloadTaskFile(
+  taskId: string,
+  filePath: string,
+  options?: { filename?: string; sizeBytes?: number | null },
+): Promise<{ filename: string; sizeBytes: number | null }> {
+  const fallbackName =
+    options?.filename?.trim() || filePath.trim().split(/[\\/]/).filter(Boolean).pop() || "download";
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  const token = getSavedAuthToken();
+
+  if (!token && typeof options?.sizeBytes === "number" && options.sizeBytes > 25_000_000) {
+    triggerBrowserDownload(url, fallbackName);
+    return { filename: fallbackName, sizeBytes: options.sizeBytes };
+  }
+
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, {
+    method: "GET",
+    headers,
+    credentials: "same-origin",
+    cache: "no-cache",
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as {
+      error?: { code?: string; message?: string };
+    };
+    throw new ApiError(
+      errBody.error?.message ?? `Failed to download file (HTTP ${res.status})`,
+      undefined,
+      res.status,
+      errBody.error?.code,
+    );
+  }
+
+  const displayPath = decodeHeaderValue(res.headers.get("x-vael-display-path"));
+  const resolvedName =
+    options?.filename?.trim() || displayPath?.split(/[\\/]/).filter(Boolean).pop() || fallbackName;
+  const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
+  const blob = await res.blob();
+  const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
+
+  const blobUrl = URL.createObjectURL(blob);
+  triggerBrowserDownload(blobUrl, resolvedName);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 60_000);
+
+  return { filename: resolvedName, sizeBytes };
 }
 
 export async function fetchAttachmentTextPreview(
@@ -534,11 +661,26 @@ export const vaelApi = {
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    const res = await fetch("/api/auth/status", { method: "GET", headers });
-    if (!res.ok) {
-      throw new ApiError(`HTTP ${res.status}`, undefined, res.status);
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch("/api/auth/status", {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new ApiError(`HTTP ${res.status}`, undefined, res.status);
+      }
+      return (await res.json()) as HubAuthStatus;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new Error("Connection timed out after 15s.");
+      }
+      throw err;
+    } finally {
+      globalThis.clearTimeout(timer);
     }
-    return (await res.json()) as HubAuthStatus;
   },
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   undoAutomaticLead: () =>
@@ -606,6 +748,9 @@ export const vaelApi = {
     apiFetch<{ stats: OrchestratorStats }>("GET", `/api/orchestrator/stats?days=${days}`),
 
   listNodes: () => apiFetch<{ nodes: NodeRecord[] }>("GET", "/api/nodes"),
+  getHubAddresses: () => apiFetch<HubAddressesResponse>("GET", "/api/hub/addresses"),
+  probeNodeEndpoints: (urls: string[]) =>
+    apiFetch<ProbeNodeEndpointsResponse>("POST", "/api/nodes/probe", { urls }),
   connectNode: (input: ConnectNodeInput) =>
     apiFetch<{ node: NodeRecord }>("POST", "/api/nodes/connect", input),
   updateNode: (nodeId: string, input: UpdateNodeInput) =>
@@ -649,6 +794,8 @@ export const vaelApi = {
   getSystemUpdate: () => apiFetch<{ update: SystemUpdateStatus }>("GET", "/api/system/update"),
   checkSystemUpdate: () =>
     apiFetch<{ update: SystemUpdateStatus }>("POST", "/api/system/update/check", {}),
+  getSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("GET", "/api/system/tls"),
+  reloadSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("POST", "/api/system/tls/reload", {}),
   applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
     apiFetch<{
       result: {
@@ -872,11 +1019,16 @@ export const vaelApi = {
       `/api/tasks/${encodeURIComponent(taskId)}/files/list`,
       input ?? {},
     ),
-  readTaskFile: (taskId: string, input: { filePath: string; maxBytes?: number; nodeId?: string }) =>
+  readTaskFile: (
+    taskId: string,
+    input: { filePath: string; maxBytes?: number; nodeId?: string },
+    options?: { signal?: AbortSignal },
+  ) =>
     apiFetch<{ file: NodeReadTaskFileResult }>(
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/files/read`,
       input,
+      options,
     ),
   listTaskTerminals: (taskId: string) =>
     apiFetch<{ terminals: TerminalSessionRecord[] }>(
@@ -913,6 +1065,12 @@ export const vaelApi = {
       `/api/runs/${encodeURIComponent(runId)}/permissions/${encodeURIComponent(requestId)}/respond`,
       input,
     ),
+  updateRunPermissionMode: (runId: string, permissionMode: "ask" | "auto_edits" | "full_auto") =>
+    apiFetch<{ run: RunRecord; autoApprovedCount: number }>(
+      "PATCH",
+      `/api/runs/${encodeURIComponent(runId)}/permission-mode`,
+      { permissionMode },
+    ),
   createTask: (input: {
     title?: string;
     prompt?: string;
@@ -927,7 +1085,9 @@ export const vaelApi = {
     initialRepos?: InitialRepoMountSpec[];
     attachmentIds?: string[];
     autoStart?: boolean;
+    asyncStart?: boolean;
     cwdScope?: string;
+    clientRequestId?: string;
   }) => apiFetch<{ task: TaskDetail }>("POST", "/api/tasks", input),
   updateTask: (
     taskId: string,
@@ -985,6 +1145,7 @@ export const vaelApi = {
       readOnly?: boolean;
       providerOptions?: Record<string, string>;
       reuseSession?: boolean;
+      clientRequestId?: string;
     },
   ) => apiFetch<{ run: RunRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/runs`, input),
   enqueueMessage: (taskId: string, input: EnqueueMessageInput) =>
@@ -1026,27 +1187,110 @@ export const vaelApi = {
     ),
   uploadAttachment: async (
     file: File | Blob,
-    options?: { name?: string; source?: AttachmentSource },
+    options?: {
+      name?: string;
+      source?: AttachmentSource;
+      onProgress?: (percent: number) => void;
+      signal?: AbortSignal;
+    },
   ): Promise<{ attachment: AttachmentRecord }> => {
     const token = getSavedAuthToken();
-    const form = new FormData();
     const filename =
       options?.name || (file instanceof File && file.name ? file.name : "attachment");
-    form.append("file", file, filename);
-    form.append("name", filename);
-    if (options?.source) {
-      form.append("source", options.source);
+    const mimeType = file.type || "application/octet-stream";
+
+    // Prefer streaming raw binary upload over XMLHttpRequest in browsers so large files
+    // report accurate upload progress and support instant AbortController cancellation.
+    if (typeof XMLHttpRequest !== "undefined") {
+      return await new Promise<{ attachment: AttachmentRecord }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/attachments", true);
+        xhr.responseType = "json";
+        xhr.setRequestHeader("Accept", "application/json");
+        xhr.setRequestHeader("Content-Type", mimeType);
+        xhr.setRequestHeader("X-Vael-Filename", encodeURIComponent(filename));
+        if (options?.source) {
+          xhr.setRequestHeader("X-Vael-Source", options.source);
+        }
+        if (token) {
+          xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        }
+
+        const onAbort = () => {
+          xhr.abort();
+        };
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            reject(new DOMException("Upload aborted", "AbortError"));
+            return;
+          }
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+
+        const cleanup = () => {
+          options?.signal?.removeEventListener("abort", onAbort);
+        };
+
+        xhr.upload.addEventListener("progress", (evt) => {
+          if (!evt.lengthComputable || evt.total <= 0) return;
+          const pct = Math.min(99, Math.max(1, Math.round((evt.loaded / evt.total) * 100)));
+          options?.onProgress?.(pct);
+        });
+
+        xhr.addEventListener("load", () => {
+          cleanup();
+          const payload = (xhr.response ??
+            (() => {
+              try {
+                return JSON.parse(xhr.responseText);
+              } catch {
+                return null;
+              }
+            })()) as {
+            attachment?: AttachmentRecord;
+            error?: { code?: string; message?: string };
+          } | null;
+
+          if (xhr.status >= 200 && xhr.status < 300 && payload?.attachment) {
+            options?.onProgress?.(100);
+            resolve({ attachment: payload.attachment });
+            return;
+          }
+          reject(
+            new Error(payload?.error?.message ?? `Upload failed (HTTP ${xhr.status || "error"})`),
+          );
+        });
+
+        xhr.addEventListener("error", () => {
+          cleanup();
+          reject(new Error("Network error while uploading attachment"));
+        });
+
+        xhr.addEventListener("abort", () => {
+          cleanup();
+          reject(new DOMException("Upload aborted", "AbortError"));
+        });
+
+        xhr.send(file);
+      });
     }
+
     const headers: Record<string, string> = {
       Accept: "application/json",
+      "Content-Type": mimeType,
+      "X-Vael-Filename": encodeURIComponent(filename),
     };
+    if (options?.source) {
+      headers["X-Vael-Source"] = options.source;
+    }
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
     const res = await fetch("/api/attachments", {
       method: "POST",
       headers,
-      body: form,
+      body: file,
+      signal: options?.signal,
     });
     const payload = (await res.json()) as {
       attachment: AttachmentRecord;
@@ -1055,12 +1299,19 @@ export const vaelApi = {
     if (!res.ok) {
       throw new Error(payload.error?.message ?? `Upload failed (HTTP ${res.status})`);
     }
+    options?.onProgress?.(100);
     return payload;
   },
   discardAttachment: (attachmentId: string) =>
     apiFetch<{ removed: boolean }>(
       "DELETE",
       `/api/attachments/${encodeURIComponent(attachmentId)}`,
+    ),
+  discardAttachmentsBatch: (ids: string[]) =>
+    apiFetch<{ removedIds: string[]; skippedIds: string[] }>(
+      "POST",
+      "/api/attachments/batch-discard",
+      { ids },
     ),
   cancelRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("POST", `/api/runs/${encodeURIComponent(runId)}/cancel`),

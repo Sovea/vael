@@ -15,17 +15,20 @@ import {
   DefaultBaseStrategySchema,
   DiscoveredSkillSchema,
   type GlobalSkillRecord,
+  MAX_ATTACHMENTS_PER_TURN,
   MAX_COUNSEL_ADVISERS,
   type MountGitStatus,
   MountModeSchema,
   type PendingPermissionRequest,
   PendingPermissionRequestSchema,
+  type PermissionMode,
   PermissionModeSchema,
   type RepoRefsResult,
   RepoSourceModeSchema,
   RetargetMountModeSchema,
   RewindRepoPreviewSchema,
   RunCheckpointRepoSnapshotSchema,
+  type RunRecord,
   RunRoleSchema,
   RunTriggerKindSchema,
   type TaskRepoDiff,
@@ -181,8 +184,9 @@ export const CreateTaskInputSchema = z
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     autoStart: z.boolean().default(false),
+    asyncStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
     clientRequestId: z.string().min(1).optional(),
   })
@@ -191,6 +195,11 @@ export const CreateTaskInputSchema = z
     "Either title, prompt, or at least one attachment must be provided",
   );
 export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+
+export const BatchDiscardAttachmentsInputSchema = z.object({
+  ids: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN),
+});
+export type BatchDiscardAttachmentsInput = z.infer<typeof BatchDiscardAttachmentsInputSchema>;
 
 export const UpdateTaskInputSchema = z.object({
   title: z.string().min(1).optional(),
@@ -285,11 +294,12 @@ export const StartRunInputSchema = z
     model: z.string().min(1).optional(),
     cwdScope: z.string().min(1).default("."),
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     permissionMode: PermissionModeSchema.optional(),
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     reuseSession: z.boolean().default(true),
+    clientRequestId: z.string().min(1).max(128).optional(),
   })
   .refine(
     (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
@@ -300,7 +310,7 @@ export type StartRunInput = z.infer<typeof StartRunInputSchema>;
 export const EnqueueMessageInputSchema = z
   .object({
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     profileId: z.string().min(1).optional(),
     agentId: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -309,6 +319,7 @@ export const EnqueueMessageInputSchema = z
     permissionMode: PermissionModeSchema.optional(),
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
+    clientRequestId: z.string().min(1).max(128).optional(),
   })
   .refine(
     (v) => v.prompt.trim().length > 0 || (v.attachmentIds?.length ?? 0) > 0,
@@ -319,7 +330,7 @@ export type EnqueueMessageInput = z.infer<typeof EnqueueMessageInputSchema>;
 export const UpdateQueuedMessageInputSchema = z
   .object({
     prompt: z.string().optional(),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     profileId: z.string().min(1).nullable().optional(),
     agentId: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -505,7 +516,7 @@ export const NodeMountRepoRequestSchema = z.object({
   defaultBranch: z.string(),
   baseRef: z.string().optional(),
   existingBranchName: z.string().min(1).optional(),
-  baseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  baseStrategy: DefaultBaseStrategySchema.default("local_head"),
   envCopyPatterns: z.array(z.string()).default([]),
   fetchRemote: z.boolean().default(false),
   portSlot: z.object({
@@ -709,12 +720,76 @@ export type NodeExecuteRunRequest = z.infer<typeof NodeExecuteRunRequestSchema>;
 
 export const ConnectNodeInputSchema = z.object({
   url: z.string().min(1),
+  alternateUrls: z.array(z.string().min(1)).max(8).optional(),
   pairingCode: z.string().min(1),
   name: z.string().trim().min(1).max(80).optional(),
   tags: z.array(z.string().trim().min(1)).optional(),
   sshHost: z.string().trim().nullable().optional(),
 });
 export type ConnectNodeInput = z.infer<typeof ConnectNodeInputSchema>;
+
+export const TransportSecurityKindSchema = z.enum([
+  "https",
+  "loopback",
+  "tailscale",
+  "lan_http",
+  "public_http",
+]);
+
+export const ProbeNodeEndpointsInputSchema = z.object({
+  urls: z.array(z.string().min(1)).min(1).max(8),
+});
+export type ProbeNodeEndpointsInput = z.infer<typeof ProbeNodeEndpointsInputSchema>;
+
+export const ProbeNodeEndpointResultSchema = z.object({
+  url: z.string(),
+  reachable: z.boolean(),
+  latencyMs: z.number().int().nonnegative().nullable(),
+  nodeId: z.string().nullable(),
+  appVersion: z.string().nullable(),
+  paired: z.boolean().nullable(),
+  transportKind: TransportSecurityKindSchema.nullable(),
+  encrypted: z.boolean(),
+  error: z.string().nullable(),
+});
+export type ProbeNodeEndpointResult = z.infer<typeof ProbeNodeEndpointResultSchema>;
+
+export const ProbeNodeEndpointsResponseSchema = z.object({
+  recommendedUrl: z.string().nullable(),
+  results: z.array(ProbeNodeEndpointResultSchema),
+});
+export type ProbeNodeEndpointsResponse = z.infer<typeof ProbeNodeEndpointsResponseSchema>;
+
+export const NetworkAddressKindSchema = z.enum([
+  "configured",
+  "tailscale",
+  "lan_default",
+  "lan",
+  "public",
+  "cgnat",
+  "loopback",
+]);
+export type NetworkAddressKind = z.infer<typeof NetworkAddressKindSchema>;
+
+export const NetworkAddressCandidateSchema = z.object({
+  url: z.string(),
+  host: z.string(),
+  iface: z.string().nullable(),
+  kind: NetworkAddressKindSchema,
+  label: z.string(),
+  defaultRoute: z.boolean(),
+  encrypted: z.boolean(),
+});
+export type NetworkAddressCandidate = z.infer<typeof NetworkAddressCandidateSchema>;
+
+export const HubAddressesResponseSchema = z.object({
+  listenHost: z.string(),
+  listenPort: z.number().int(),
+  loopbackOnly: z.boolean(),
+  candidates: z.array(NetworkAddressCandidateSchema),
+  skippedInterfaces: z.array(z.string()),
+});
+export type HubAddressesResponse = z.infer<typeof HubAddressesResponseSchema>;
 
 export const UpdateNodeInputSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),
@@ -832,6 +907,16 @@ export const RespondPermissionInputSchema = z.object({
 });
 export type RespondPermissionInput = z.infer<typeof RespondPermissionInputSchema>;
 
+export const UpdateRunPermissionModeInputSchema = z.object({
+  permissionMode: PermissionModeSchema,
+});
+export type UpdateRunPermissionModeInput = z.infer<typeof UpdateRunPermissionModeInputSchema>;
+
+export interface UpdateRunPermissionModeResult {
+  run: RunRecord;
+  autoApprovedCount: number;
+}
+
 export const NodeGetMountGitStatusRequestSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
@@ -899,6 +984,29 @@ export const NodeReadTaskFileResultSchema = z.object({
   content: z.string().nullable(),
 });
 export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema>;
+
+export const NodeReadTaskFileRawRequestSchema = z.object({
+  taskId: z.string(),
+  filePath: z.string().min(1),
+  maxBytes: z.number().int().positive().max(250_000_000).optional(),
+  ifNoneMatch: z.string().optional(),
+});
+export type NodeReadTaskFileRawRequest = z.infer<typeof NodeReadTaskFileRawRequestSchema>;
+
+export const NodeReadTaskFileRawResultSchema = z.object({
+  taskId: z.string(),
+  displayPath: z.string(),
+  absolutePath: z.string(),
+  mountSlug: z.string().nullable(),
+  repoRelativePath: z.string().nullable(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  etag: z.string(),
+  notModified: z.boolean(),
+  localFilePath: z.string().nullable().optional(),
+  contentBase64: z.string().nullable().optional(),
+});
+export type NodeReadTaskFileRawResult = z.infer<typeof NodeReadTaskFileRawResultSchema>;
 
 export const NodeBufferedRunEventSchema = z.object({
   seq: z.number().int().positive(),
@@ -1020,7 +1128,7 @@ export type NodeTerminalExitEvent = z.infer<typeof NodeTerminalExitEventSchema>;
 export const RewindRunInputSchema = z
   .object({
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     restoreCode: z.boolean().default(true),
     profileId: z.string().min(1).max(64).optional(),
     agentId: z.string().min(1).optional(),
@@ -1179,6 +1287,7 @@ export interface NodeExecutor {
   getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;
   listTaskFiles?(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult>;
   readTaskFile?(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult>;
+  readTaskFileRaw?(input: NodeReadTaskFileRawRequest): Promise<NodeReadTaskFileRawResult>;
   captureCheckpoint?(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult>;
   inspectCheckpointDiff?(
     input: NodeInspectCheckpointDiffRequest,
@@ -1200,6 +1309,10 @@ export interface NodeExecutor {
     requestId: string,
     response: RespondPermissionInput,
   ): Promise<void>;
+  updateRunPermissionMode?(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }>;
   cancelRun(runId: string): Promise<void>;
   openTerminal?(input: NodeOpenTerminalRequest): Promise<TerminalSessionRecord>;
   listTerminals?(taskId?: string): Promise<TerminalSessionRecord[]>;

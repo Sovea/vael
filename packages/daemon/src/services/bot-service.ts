@@ -142,13 +142,21 @@ export class BotService extends ControlPlaneService {
   private readonly vault: BotVault;
   private readonly lock = new KeyedAsyncLock();
   private endpoint?: string;
+  private hubCertificate?: string;
   constructor(ctx: ControlPlaneContext) {
     super(ctx);
     this.vault = new BotVault(ctx.dataDir);
   }
 
-  start(endpoint: string) {
+  updateHubCertificate(certificate: string) {
+    if (!this.endpoint || certificate === this.hubCertificate) return;
+    this.hubCertificate = certificate;
+    for (const { runtime } of this.sessions.values()) runtime.syncIfRunning();
+  }
+
+  start(endpoint: string, certificate?: string) {
     this.endpoint = endpoint;
+    this.hubCertificate = certificate;
     for (const row of this.ctx.db.select().from(botConnections).all()) {
       this.open(stateOf(row));
     }
@@ -213,6 +221,7 @@ export class BotService extends ControlPlaneService {
       );
       config.active = {
         hubUrl: this.endpoint,
+        ...(this.hubCertificate && { hubCertificate: this.hubCertificate }),
         token: credentials.token,
         identityOrigin,
         database: this.vault.database(id, credentials),

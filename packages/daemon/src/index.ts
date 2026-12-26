@@ -6,4 +6,5 @@ export * from "./remote-node.js";
 export * from "./runtime-security.js";
 export * from "./server.js";
 export * from "./services/update-service.js";
+export * from "./tls.js";
 export * from "./ws-liveness.js";

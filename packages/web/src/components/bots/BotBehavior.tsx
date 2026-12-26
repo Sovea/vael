@@ -1,4 +1,3 @@
-import { Switch } from "@base-ui/react/switch";
 import {
   type BotAction,
   type BotConnection,
@@ -10,6 +9,7 @@ import { useEffect, useId, useState } from "react";
 import styles from "../../styles/bot-behavior.module.css";
 import common from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { Select, Switch } from "../../ui/index.js";
 import type { PairedChat } from "./BotElements.js";
 
 type EditorProps = {
@@ -111,16 +111,15 @@ function Choice<T extends string>({
   change: (value: T) => void;
 }) {
   return (
-    <label className={ui.field}>
+    <div className={ui.field}>
       <span className={ui.fieldLabel}>{label}</span>
-      <select className={ui.select} value={value} onChange={(e) => change(e.target.value as T)}>
-        {(Object.keys(items) as T[]).map((key) => (
-          <option key={key} value={key}>
-            {items[key]}
-          </option>
-        ))}
-      </select>
-    </label>
+      <Select
+        ariaLabel={label}
+        value={value}
+        onChange={(key) => change(key as T)}
+        options={(Object.keys(items) as T[]).map((key) => ({ value: key, label: items[key] }))}
+      />
+    </div>
   );
 }
 
@@ -298,17 +297,14 @@ export function BehaviorEditor({ bot, busy, onAction }: EditorProps) {
                   : "Include recent tool activity on result cards."}
               </small>
             </span>
-            <Switch.Root
+            <Switch
               id={switchId}
-              className={ui.switchRoot}
               disabled={!canShowProgress || busy}
               checked={canShowProgress && response.progress}
               onCheckedChange={(progress) =>
                 setDraft({ ...draft, response: { ...response, progress } })
               }
-            >
-              <Switch.Thumb className={ui.switchThumb} />
-            </Switch.Root>
+            />
           </label>
         </fieldset>
         <Preview key={JSON.stringify(response)} settings={draft} bot={bot} />

@@ -15,6 +15,7 @@ import type {
   NodeCleanupTaskRequest,
   NodeExecutor,
   NodeListTaskFilesResult,
+  NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRetargetMountResult,
   NodeTerminalAttachResult,
@@ -38,7 +39,14 @@ import type {
   TerminalSessionRecord,
   UpdateTaskInput,
 } from "@vael/shared";
-import { createPrefixedId, createTaskId, portRangeForSlot, slugify, VaelError } from "@vael/shared";
+import {
+  createPrefixedId,
+  createTaskId,
+  portRangeForSlot,
+  slugify,
+  taskNeedsAttention,
+  VaelError,
+} from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { readBotOrigin } from "../bot-origin.js";
@@ -195,6 +203,131 @@ export class TaskService extends ControlPlaneService {
     const executor = this.services.nodes.getOnlineExecutor(nodeId);
     const taskId = internal?.taskId ?? createTaskId();
     const now = Date.now();
+    const initialRepos = input.initialRepos ?? [];
+    const effectiveCwdScope = input.cwdScope ?? ".";
+    const canAsyncStart = Boolean(input.autoStart && input.asyncStart && effectiveCwdScope === ".");
+
+    const settings = input.autoStart ? this.services.agents.getSettings() : null;
+    const autoStartRunInput = input.autoStart
+      ? {
+          profileId: initialProfile?.id,
+          role: "lead" as const,
+          alias: initialProfile?.id ?? "lead",
+          nodeId: effectiveCwdScope === "." ? nodeId : undefined,
+          agentId:
+            input.defaultAgentId ?? initialProfile?.agentId ?? settings?.defaultLeadAgentId ?? "",
+          model:
+            input.defaultModel ?? initialProfile?.model ?? settings?.defaultLeadModel ?? "default",
+          cwdScope: effectiveCwdScope,
+          prompt: launchPrompt,
+          attachmentIds: input.attachmentIds,
+          permissionMode: input.permissionMode,
+          readOnly: input.readOnly,
+          providerOptions: input.providerOptions ?? {},
+          reuseSession: true,
+          clientRequestId: input.clientRequestId,
+        }
+      : null;
+
+    if (canAsyncStart && autoStartRunInput) {
+      // Validate registry repo references synchronously before admitting the task so
+      // invalid slugs fail fast instead of failing asynchronously after navigation.
+      for (const repoSpec of initialRepos) {
+        const repoRef = typeof repoSpec === "string" ? repoSpec : repoSpec.repoRef;
+        const isRemoteUrlRef = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef);
+        const isLocalPathRef =
+          path.isAbsolute(repoRef) || repoRef.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(repoRef);
+        if (!isRemoteUrlRef && !isLocalPathRef) {
+          const found =
+            this.ctx.db.select({ id: repos.id }).from(repos).where(eq(repos.id, repoRef)).get() ??
+            this.ctx.db.select({ id: repos.id }).from(repos).where(eq(repos.slug, repoRef)).get() ??
+            this.ctx.db
+              .select({ id: repos.id })
+              .from(repos)
+              .where(eq(repos.remoteUrl, normalizeRemoteUrl(repoRef) ?? ""))
+              .get();
+          if (!found) {
+            throw new VaelError("NOT_FOUND", `Repo '${repoRef}' not found in registry`);
+          }
+        }
+      }
+
+      const draftTaskRow = {
+        id: taskId,
+        title: resolvedTitle,
+        status: "active" as const,
+        preferredNodeId: input.preferredNodeId ?? nodeId,
+        defaultAgentId: input.defaultAgentId ?? initialProfile?.agentId ?? null,
+        defaultModel: input.defaultModel ?? initialProfile?.model ?? null,
+      };
+      const preparedRun = this.services.runs.prepareRunAdmission(draftTaskRow, autoStartRunInput);
+
+      this.ctx.uow.run((tx) => {
+        this.ctx.db
+          .insert(tasks)
+          .values({
+            id: taskId,
+            title: resolvedTitle,
+            titleSource: resolvedTitleSource,
+            titleVersion: 0,
+            titleContextHash: null,
+            specMd: resolvedSpecMd,
+            status: "active",
+            preferredNodeId: draftTaskRow.preferredNodeId,
+            defaultAgentId: draftTaskRow.defaultAgentId,
+            defaultModel: draftTaskRow.defaultModel,
+            createdAt: now,
+            updatedAt: now,
+            closedAt: null,
+          })
+          .run();
+
+        const lease = this.ensurePortLeaseInTx(nodeId, taskId, now);
+
+        if (input.clientRequestId) {
+          this.ctx.db
+            .insert(idempotencyKeys)
+            .values({
+              key: `createTask:${input.clientRequestId}`,
+              responseJson: JSON.stringify({ taskId }),
+              createdAt: now,
+            })
+            .run();
+        }
+
+        tx.event({
+          taskId,
+          nodeId,
+          type: "task.created",
+          payload: {
+            taskId,
+            title: resolvedTitle,
+            nodeId,
+            ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+            portSlot: {
+              slotId: lease.slotId,
+              portBase: lease.portBase,
+              portEnd: lease.portEnd,
+            },
+          },
+          now,
+        });
+
+        // Admit the initial queued run in the same transaction so `task.created` snapshots
+        // already carry the live run (never flashing into Idle) and outbox delivery starts
+        // workspace provisioning + repo mounting + agent launch asynchronously after commit.
+        this.services.runs.admitRunInTx(tx, draftTaskRow, preparedRun, autoStartRunInput, {
+          initialRepos,
+          skipTaskTransition: true,
+        });
+      });
+
+      if (resolvedTitleSource === "heuristic") {
+        this.services.titles.scheduleInitialTitle(taskId);
+      }
+
+      return this.getTask(taskId);
+    }
 
     let lease!: PortLease;
 
@@ -242,6 +375,7 @@ export class TaskService extends ControlPlaneService {
           taskId,
           title: resolvedTitle,
           nodeId,
+          ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
           portSlot: {
             slotId: lease.slotId,
             portBase: lease.portBase,
@@ -252,42 +386,44 @@ export class TaskService extends ControlPlaneService {
       });
     });
 
-    await executor.ensureTaskWorkspace({
-      taskId,
-      specMd: resolvedSpecMd,
-      portSlot: {
-        slotId: lease.slotId,
-        portBase: lease.portBase,
-        portEnd: lease.portEnd,
-      },
-    });
-
-    // The task's preferred node is a fallback, not an explicit location for every repo.
-    for (const repoSpec of input.initialRepos ?? []) {
-      await this.mountTaskRepoDetailed(
-        taskId,
-        typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
-        { skipTitleRefinement: true },
+    // Mount initial repositories in parallel; each distinct repo runs git fetch/worktree
+    // concurrently while per-repo and per-task workspace projection locks preserve safety.
+    let workspaceEnsuredOnPrimaryNode = false;
+    if (initialRepos.length > 0) {
+      const batchMountedAt = Date.now();
+      const mountResults = await Promise.all(
+        initialRepos.map((repoSpec, idx) =>
+          this.mountTaskRepoDetailed(
+            taskId,
+            typeof repoSpec === "string" ? { repoRef: repoSpec } : repoSpec,
+            { skipTitleRefinement: true, mountedAt: batchMountedAt + idx },
+          ),
+        ),
       );
+      workspaceEnsuredOnPrimaryNode = mountResults.some((m) => m.mount.nodeId === nodeId);
     }
 
-    if (input.autoStart) {
-      const settings = this.services.agents.getSettings();
-      await this.services.runs.startRun(taskId, {
-        profileId: initialProfile?.id,
-        role: "lead",
-        alias: initialProfile?.id ?? "lead",
-        nodeId: !input.cwdScope || input.cwdScope === "." ? nodeId : undefined,
-        agentId: input.defaultAgentId ?? initialProfile?.agentId ?? settings.defaultLeadAgentId,
-        model: input.defaultModel ?? initialProfile?.model ?? settings.defaultLeadModel,
-        cwdScope: input.cwdScope ?? ".",
-        prompt: launchPrompt,
-        attachmentIds: input.attachmentIds,
-        permissionMode: input.permissionMode,
-        readOnly: input.readOnly,
-        providerOptions: input.providerOptions ?? {},
-        reuseSession: true,
+    if (!workspaceEnsuredOnPrimaryNode) {
+      await executor.ensureTaskWorkspace({
+        taskId,
+        specMd: resolvedSpecMd,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
       });
+      workspaceEnsuredOnPrimaryNode = true;
+    }
+
+    if (autoStartRunInput) {
+      await this.services.runs.startRun(
+        taskId,
+        autoStartRunInput,
+        workspaceEnsuredOnPrimaryNode && effectiveCwdScope === "."
+          ? { workspaceReady: true }
+          : undefined,
+      );
     }
 
     if (resolvedTitleSource === "heuristic") {
@@ -389,6 +525,7 @@ export class TaskService extends ControlPlaneService {
       .all();
     const totalRuns = allRunRows.length;
     const taskDecisions = this.services.decisions.listDecisions(taskId);
+    const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
     const activeRewinds = options?.summary
       ? []
       : this.services.rewind.listActiveTaskRewinds(taskId);
@@ -396,7 +533,14 @@ export class TaskService extends ControlPlaneService {
     if (options?.summary) {
       const activeOrLatestIds = new Set<string>();
       for (const r of allRunRows) {
-        if (r.status === "running" || r.status === "starting" || r.status === "waiting_decision") {
+        if (
+          r.status === "queued" ||
+          r.status === "running" ||
+          r.status === "starting" ||
+          r.status === "waiting_decision" ||
+          r.status === "waiting_children" ||
+          r.status === "waiting_node"
+        ) {
           activeOrLatestIds.add(r.id);
         }
       }
@@ -417,6 +561,7 @@ export class TaskService extends ControlPlaneService {
         portLeases: leases,
         runs: summaryRuns,
         decisions: taskDecisions.filter((d) => d.status === "pending"),
+        pendingPermissions,
         artifacts: [],
         rewinds: [],
         reviews: [],
@@ -477,6 +622,7 @@ export class TaskService extends ControlPlaneService {
       portLeases: leases,
       runs: taskRuns,
       decisions: taskDecisions,
+      pendingPermissions,
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
@@ -502,15 +648,18 @@ export class TaskService extends ControlPlaneService {
   }
 
   getInbox(): {
+    needsAttention: TaskDetail[];
     needsDecision: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];
   } {
     const all = this.listTasks();
+    const needsAttention = all.filter((t) => taskNeedsAttention(t));
     return {
+      needsAttention,
       needsDecision: all.filter((t) => t.status === "needs_decision"),
-      failed: all.filter((t) => t.status === "failed"),
-      active: all.filter((t) => t.status === "active"),
+      failed: all.filter((t) => t.status === "failed" && !taskNeedsAttention(t)),
+      active: all.filter((t) => t.status === "active" && !taskNeedsAttention(t)),
     };
   }
 
@@ -522,9 +671,13 @@ export class TaskService extends ControlPlaneService {
       preferredMountMode?: MountMode;
       existingBranchName?: string;
       skipTitleRefinement?: boolean;
+      mountedAt?: number;
     } = {},
   ): Promise<MountTaskRepoDetailedResult> {
-    return this.ctx.withTaskLock(taskId, async () => {
+    // Phase 1 (short task lock): validate task state, resolve repo/node, and lease port slot.
+    // Releasing the task lock before `executor.mountRepo` allows multiple large repositories on
+    // the same task to fetch and check out worktrees concurrently without blocking each other.
+    const prepared = await this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
@@ -583,7 +736,7 @@ export class TaskService extends ControlPlaneService {
       const executor = this.services.nodes.getOnlineExecutor(targetNodeId);
 
       const nodeLoc = repo.locations.find((l) => l.nodeId === targetNodeId);
-      const sourceMode =
+      const sourceMode: "local" | "bare_pool" =
         nodeLoc?.sourceMode === "local" && nodeLoc.localPath ? "local" : "bare_pool";
       const mountSlug = slugify(input.mountSlug ?? repo.slug);
 
@@ -599,109 +752,165 @@ export class TaskService extends ControlPlaneService {
       const preferredMode: MountMode =
         requestedMode ?? refs.preferredMountMode ?? settings.defaultMountMode;
 
-      const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
-        let effectiveMountMode: MountMode = preferredMode;
-        let mountModeFallbackReason: string | undefined;
+      return {
+        specMd: task.specMd,
+        repo,
+        targetNodeId,
+        executor,
+        nodeLoc,
+        sourceMode,
+        mountSlug,
+        lease,
+        settings,
+        shouldFetchRemote,
+        requestedMode,
+        preferredMode,
+      };
+    });
 
-        if (preferredMode === "direct") {
-          const supportsDirect = this.services.nodes.hasNodeCapability(
-            targetNodeId,
-            "mounts.direct.v1",
-          );
-          const hasLocalCheckout = sourceMode === "local" && Boolean(nodeLoc?.localPath);
-          const hasExplicitBaseRef = Boolean(input.baseRef?.trim());
+    const {
+      specMd,
+      repo,
+      targetNodeId,
+      executor,
+      nodeLoc,
+      sourceMode,
+      mountSlug,
+      lease,
+      settings,
+      shouldFetchRemote,
+      requestedMode,
+      preferredMode,
+    } = prepared;
 
-          const conflictingDirect = this.ctx.db
-            .select({
-              taskId: taskRepos.taskId,
-              mountSlug: taskRepos.mountSlug,
-              taskTitle: tasks.title,
-            })
-            .from(taskRepos)
-            .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
-            .where(
-              and(
-                eq(taskRepos.nodeId, targetNodeId),
-                eq(taskRepos.repoId, repo.id),
-                eq(taskRepos.status, "mounted"),
-                eq(taskRepos.mountMode, "direct"),
-                inArray(tasks.status, ACTIVE_TASK_STATUSES),
-              ),
-            )
-            .all()
-            .find((row) => row.taskId !== taskId || row.mountSlug !== mountSlug);
+    // Phase 2 (outside task lock): perform git fetch / worktree checkout on the target node,
+    // then re-acquire the short task lock for atomic DB commit + event broadcast.
+    const executeMount = async (): Promise<MountTaskRepoDetailedResult> => {
+      let effectiveMountMode: MountMode = preferredMode;
+      let mountModeFallbackReason: string | undefined;
 
-          if (!supportsDirect) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "CAPABILITY_UNSUPPORTED",
-                `Node '${targetNodeId}' does not support direct local directory mounts. Upgrade the node or mount as a worktree.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "node_unsupported";
-          } else if (!hasLocalCheckout) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "VALIDATION_ERROR",
-                `Repository '${repo.slug}' has no local checkout on node '${targetNodeId}'. Mount as a worktree instead.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "no_local_checkout";
-          } else if (hasExplicitBaseRef) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "VALIDATION_ERROR",
-                `Cannot specify baseRef '${input.baseRef?.trim()}' with local directory mount mode. Omit baseRef or mount as a worktree.`,
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "custom_base_ref";
-          } else if (conflictingDirect) {
-            if (requestedMode === "direct") {
-              throw new VaelError(
-                "CONFLICT",
-                `Repository '${repo.slug}' is already mounted in local mode by active task '${conflictingDirect.taskTitle}' (${conflictingDirect.taskId}). Mount as a worktree instead.`,
-                {
-                  conflictingTaskId: conflictingDirect.taskId,
-                  conflictingTaskTitle: conflictingDirect.taskTitle,
-                },
-              );
-            }
-            effectiveMountMode = "worktree";
-            mountModeFallbackReason = "local_mount_in_use";
+      if (preferredMode === "direct") {
+        const supportsDirect = this.services.nodes.hasNodeCapability(
+          targetNodeId,
+          "mounts.direct.v1",
+        );
+        const hasLocalCheckout = sourceMode === "local" && Boolean(nodeLoc?.localPath);
+        const hasExplicitBaseRef = Boolean(input.baseRef?.trim());
+
+        const conflictingDirect = this.ctx.db
+          .select({
+            taskId: taskRepos.taskId,
+            mountSlug: taskRepos.mountSlug,
+            taskTitle: tasks.title,
+          })
+          .from(taskRepos)
+          .innerJoin(tasks, eq(taskRepos.taskId, tasks.id))
+          .where(
+            and(
+              eq(taskRepos.nodeId, targetNodeId),
+              eq(taskRepos.repoId, repo.id),
+              eq(taskRepos.status, "mounted"),
+              eq(taskRepos.mountMode, "direct"),
+              inArray(tasks.status, ACTIVE_TASK_STATUSES),
+            ),
+          )
+          .all()
+          .find((row) => row.taskId !== taskId || row.mountSlug !== mountSlug);
+
+        if (!supportsDirect) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "CAPABILITY_UNSUPPORTED",
+              `Node '${targetNodeId}' does not support direct local directory mounts. Upgrade the node or mount as a worktree.`,
+            );
           }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "node_unsupported";
+        } else if (!hasLocalCheckout) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              `Repository '${repo.slug}' has no local checkout on node '${targetNodeId}'. Mount as a worktree instead.`,
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "no_local_checkout";
+        } else if (hasExplicitBaseRef) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              `Cannot specify baseRef '${input.baseRef?.trim()}' with local directory mount mode. Omit baseRef or mount as a worktree.`,
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "custom_base_ref";
+        } else if (conflictingDirect) {
+          if (requestedMode === "direct") {
+            throw new VaelError(
+              "CONFLICT",
+              `Repository '${repo.slug}' is already mounted in local mode by active task '${conflictingDirect.taskTitle}' (${conflictingDirect.taskId}). Mount as a worktree instead.`,
+              {
+                conflictingTaskId: conflictingDirect.taskId,
+                conflictingTaskTitle: conflictingDirect.taskTitle,
+              },
+            );
+          }
+          effectiveMountMode = "worktree";
+          mountModeFallbackReason = "local_mount_in_use";
+        }
+      }
+
+      const mountResult = await executor.mountRepo({
+        taskId,
+        specMd,
+        repoId: repo.id,
+        repoSlug: repo.slug,
+        mountSlug,
+        mountMode: effectiveMountMode,
+        sourceMode,
+        localPath: nodeLoc?.localPath ?? null,
+        barePath: nodeLoc?.barePath ?? null,
+        remoteUrl: repo.remoteUrl,
+        defaultBranch: repo.defaultBranch,
+        baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
+        existingBranchName: effectiveMountMode === "direct" ? undefined : refs.existingBranchName,
+        baseStrategy: settings.defaultBaseStrategy,
+        envCopyPatterns: repo.envCopyPatterns,
+        fetchRemote: shouldFetchRemote,
+        portSlot: {
+          slotId: lease.slotId,
+          portBase: lease.portBase,
+          portEnd: lease.portEnd,
+        },
+      });
+
+      const resolvedMountMode: MountMode =
+        mountResult.mountMode === "direct" ? "direct" : "worktree";
+
+      // Phase 3 (short task lock): verify task remained open during IO, then commit atomically.
+      return this.ctx.withTaskLock(taskId, async () => {
+        const freshTask = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+        if (!freshTask || freshTask.status === "completed" || freshTask.status === "killed") {
+          const sourceGitDir =
+            sourceMode === "local" && nodeLoc?.localPath
+              ? nodeLoc.localPath
+              : (mountResult.barePath ?? nodeLoc?.barePath ?? mountResult.worktreePath);
+          await executor
+            .unmountRepo({
+              taskId,
+              repoId: repo.id,
+              sourceGitDir,
+              worktreePath: mountResult.worktreePath,
+              mountMode: resolvedMountMode,
+              branchName: mountResult.branchName,
+              deleteBranch: resolvedMountMode === "worktree",
+            })
+            .catch(() => {});
+          throw new VaelError("CONFLICT", `Cannot mount repo on closed task '${taskId}'`);
         }
 
-        const mountResult = await executor.mountRepo({
-          taskId,
-          specMd: task.specMd,
-          repoId: repo.id,
-          repoSlug: repo.slug,
-          mountSlug,
-          mountMode: effectiveMountMode,
-          sourceMode,
-          localPath: nodeLoc?.localPath ?? null,
-          barePath: nodeLoc?.barePath ?? null,
-          remoteUrl: repo.remoteUrl,
-          defaultBranch: repo.defaultBranch,
-          baseRef: effectiveMountMode === "direct" ? undefined : input.baseRef,
-          existingBranchName: effectiveMountMode === "direct" ? undefined : refs.existingBranchName,
-          baseStrategy: settings.defaultBaseStrategy,
-          envCopyPatterns: repo.envCopyPatterns,
-          fetchRemote: shouldFetchRemote,
-          portSlot: {
-            slotId: lease.slotId,
-            portBase: lease.portBase,
-            portEnd: lease.portEnd,
-          },
-        });
-
-        const resolvedMountMode: MountMode =
-          mountResult.mountMode === "direct" ? "direct" : "worktree";
         let mountId = createPrefixedId("mnt");
-        const mountedAt = Date.now();
+        const mountedAt = refs.mountedAt ?? Date.now();
 
         this.ctx.uow.run(() => {
           if (mountResult.barePath) {
@@ -831,12 +1040,12 @@ export class TaskService extends ControlPlaneService {
           discoveredSkills: mountResult.discoveredSkills,
           ...(mountModeFallbackReason ? { mountModeFallbackReason } : {}),
         };
-      };
+      });
+    };
 
-      return preferredMode === "direct"
-        ? this.directMountLock.withLock(`${targetNodeId}:${repo.id}`, executeMount)
-        : executeMount();
-    });
+    return preferredMode === "direct"
+      ? this.directMountLock.withLock(`${targetNodeId}:${repo.id}`, executeMount)
+      : executeMount();
   }
 
   private resolveTaskFileNodeIds(
@@ -918,6 +1127,97 @@ export class TaskService extends ControlPlaneService {
           filePath: input.filePath,
           maxBytes: input.maxBytes,
         });
+      } catch (err) {
+        if (err instanceof VaelError && err.code === "NOT_FOUND") {
+          lastNotFoundErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (lastNotFoundErr) {
+      throw lastNotFoundErr;
+    }
+    throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+  }
+
+  async readTaskFileRaw(
+    taskId: string,
+    input: { filePath: string; nodeId?: string; maxBytes?: number; ifNoneMatch?: string },
+  ): Promise<NodeReadTaskFileRawResult> {
+    const candidateNodes = this.resolveTaskFileNodeIds(taskId, input.filePath, input.nodeId);
+    let lastNotFoundErr: unknown = null;
+
+    for (const nodeId of candidateNodes) {
+      const executor = this.ctx.executors.get(nodeId);
+      if (!executor) continue;
+      if (executor.readTaskFileRaw) {
+        try {
+          return await executor.readTaskFileRaw({
+            taskId,
+            filePath: input.filePath,
+            maxBytes: input.maxBytes,
+            ifNoneMatch: input.ifNoneMatch,
+          });
+        } catch (err) {
+          if (err instanceof VaelError && err.code === "NOT_FOUND") {
+            lastNotFoundErr = err;
+            continue;
+          }
+          // Graceful fallback when talking to an older remote node without `node.readTaskFileRaw`
+          const msg = err instanceof Error ? err.message : String(err);
+          const isUnsupportedMethod =
+            /method not found|unknown method|not supported/i.test(msg) &&
+            Boolean(executor.readTaskFile);
+          if (!isUnsupportedMethod) {
+            throw err;
+          }
+        }
+      }
+
+      if (!executor.readTaskFile) continue;
+      try {
+        const legacy = await executor.readTaskFile({
+          taskId,
+          filePath: input.filePath,
+        });
+        if (legacy.kind === "image" && legacy.content) {
+          const commaIdx = legacy.content.indexOf(",");
+          const base64Body = commaIdx !== -1 ? legacy.content.slice(commaIdx + 1) : legacy.content;
+          return {
+            taskId: legacy.taskId,
+            displayPath: legacy.displayPath,
+            absolutePath: legacy.absolutePath,
+            mountSlug: legacy.mountSlug,
+            repoRelativePath: legacy.repoRelativePath,
+            mimeType: legacy.mimeType,
+            sizeBytes: legacy.sizeBytes,
+            etag: `W/"legacy-${legacy.sizeBytes.toString(16)}"`,
+            notModified: false,
+            localFilePath: null,
+            contentBase64: base64Body,
+          };
+        }
+        if (legacy.kind === "text" && legacy.content !== null) {
+          return {
+            taskId: legacy.taskId,
+            displayPath: legacy.displayPath,
+            absolutePath: legacy.absolutePath,
+            mountSlug: legacy.mountSlug,
+            repoRelativePath: legacy.repoRelativePath,
+            mimeType: legacy.mimeType,
+            sizeBytes: legacy.sizeBytes,
+            etag: `W/"legacy-${legacy.sizeBytes.toString(16)}"`,
+            notModified: false,
+            localFilePath: null,
+            contentBase64: Buffer.from(legacy.content, "utf8").toString("base64"),
+          };
+        }
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `File '${legacy.displayPath}' exceeds legacy node preview limit (${legacy.mimeType}).`,
+        );
       } catch (err) {
         if (err instanceof VaelError && err.code === "NOT_FOUND") {
           lastNotFoundErr = err;

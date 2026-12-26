@@ -4,11 +4,20 @@ import { fileURLToPath } from "node:url";
 import { type BrandConfig, type BrandConfigInput, resolveBrandConfig } from "@vael/shared";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
+import {
+  applyBrandIconsToDist,
+  type BrandIconOverrides,
+  renderBrandedIconSvg,
+  renderBrandedIndexHtml,
+  renderBrandedManifest,
+  renderBrandedServiceWorker,
+  resolveBrandIconOverrides,
+} from "./brand-icons.js";
 
 const webDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(webDir, "../..");
 
-function loadBuildBrand(): BrandConfig {
+function loadBuildBrand(): { brand: BrandConfig; brandBaseDir: string | null } {
   const envFile = process.env.VAEL_BRAND_FILE?.trim();
   const candidates = [
     ...(envFile ? [path.resolve(envFile), path.resolve(repoRoot, envFile)] : []),
@@ -17,69 +26,35 @@ function loadBuildBrand(): BrandConfig {
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       const parsed = JSON.parse(readFileSync(candidate, "utf8")) as BrandConfigInput;
-      return resolveBrandConfig(parsed);
+      return {
+        brand: resolveBrandConfig(parsed),
+        brandBaseDir: path.dirname(candidate),
+      };
     }
   }
-  return resolveBrandConfig();
+  return {
+    brand: resolveBrandConfig(),
+    brandBaseDir: null,
+  };
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderBrandedManifest(raw: string, brand: BrandConfig): string {
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
-  parsed.name = brand.name;
-  parsed.short_name = brand.name;
-  parsed.description = brand.description;
-  return `${JSON.stringify(parsed, null, 2)}\n`;
-}
-
-function renderBrandedServiceWorker(raw: string, brand: BrandConfig): string {
-  return raw
-    .replace(/"vael-shell-v(\d+)"/g, (_m, v: string) => JSON.stringify(`${brand.cli}-shell-v${v}`))
-    .replace(/"vael-general"/g, JSON.stringify(`${brand.cli}-general`))
-    .replace(
-      /"You have an update waiting in Vael\."/g,
-      JSON.stringify(`You have an update waiting in ${brand.name}.`),
-    )
-    .replace(/title: "Vael"/g, `title: ${JSON.stringify(brand.name)}`)
-    .replace(/payload\.title \|\| "Vael"/g, `payload.title || ${JSON.stringify(brand.name)}`);
-}
-
-function renderBrandedIconSvg(raw: string, brand: BrandConfig): string {
-  return raw.replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(brand.name)}</title>`);
-}
-
-function brandAssetsPlugin(brand: BrandConfig): Plugin {
+function brandAssetsPlugin(brand: BrandConfig, iconOverrides: BrandIconOverrides): Plugin {
   const outDir = path.join(webDir, "dist");
   const publicDir = path.join(webDir, "public");
 
   return {
     name: "vael-brand-assets",
     transformIndexHtml(html) {
-      const safeName = escapeHtml(brand.name);
-      return html
-        .replace(/<title>[^<]*<\/title>/, `<title>${safeName}</title>`)
-        .replace(/aria-label="Loading Vael"/, `aria-label="Loading ${safeName}"`)
-        .replace(/>Starting Vael…</, `>Starting ${safeName}…<`)
-        .replace(
-          /(<meta\s+name="apple-mobile-web-app-title"\s+content=")[^"]*("\s*\/>)/,
-          `$1${safeName}$2`,
-        );
+      return renderBrandedIndexHtml(html, brand, iconOverrides);
     },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
-        const reqPath = (req.url ?? "").split("?")[0];
+        const reqPath = (req.url ?? "").split("?")[0] ?? "";
         if (reqPath === "/manifest.webmanifest") {
           const src = path.join(publicDir, "manifest.webmanifest");
           if (existsSync(src)) {
             res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
-            res.end(renderBrandedManifest(readFileSync(src, "utf8"), brand));
+            res.end(renderBrandedManifest(readFileSync(src, "utf8"), brand, iconOverrides));
             return;
           }
         }
@@ -87,9 +62,20 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
           const src = path.join(publicDir, "sw.js");
           if (existsSync(src)) {
             res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-            res.end(renderBrandedServiceWorker(readFileSync(src, "utf8"), brand));
+            res.end(renderBrandedServiceWorker(readFileSync(src, "utf8"), brand, iconOverrides));
             return;
           }
+        }
+        const overrideFile = iconOverrides.routeToFile.get(reqPath);
+        if (overrideFile && existsSync(overrideFile)) {
+          if (reqPath.endsWith(".svg")) {
+            res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+            res.end(renderBrandedIconSvg(readFileSync(overrideFile, "utf8"), brand));
+          } else {
+            res.setHeader("Content-Type", "image/png");
+            res.end(readFileSync(overrideFile));
+          }
+          return;
         }
         if (reqPath === "/icons/icon.svg") {
           const src = path.join(publicDir, "icons/icon.svg");
@@ -107,7 +93,7 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
       if (existsSync(manifestOut)) {
         writeFileSync(
           manifestOut,
-          renderBrandedManifest(readFileSync(manifestOut, "utf8"), brand),
+          renderBrandedManifest(readFileSync(manifestOut, "utf8"), brand, iconOverrides),
           "utf8",
         );
       }
@@ -115,28 +101,24 @@ function brandAssetsPlugin(brand: BrandConfig): Plugin {
       if (existsSync(swOut)) {
         writeFileSync(
           swOut,
-          renderBrandedServiceWorker(readFileSync(swOut, "utf8"), brand),
+          renderBrandedServiceWorker(readFileSync(swOut, "utf8"), brand, iconOverrides),
           "utf8",
         );
       }
-      const iconSvgOut = path.join(outDir, "icons/icon.svg");
-      if (existsSync(iconSvgOut)) {
-        writeFileSync(
-          iconSvgOut,
-          renderBrandedIconSvg(readFileSync(iconSvgOut, "utf8"), brand),
-          "utf8",
-        );
-      }
+      applyBrandIconsToDist(outDir, brand, iconOverrides);
     },
   };
 }
 
-const brand = loadBuildBrand();
+const publicDir = path.join(webDir, "public");
+const { brand, brandBaseDir } = loadBuildBrand();
+const iconOverrides = resolveBrandIconOverrides(brand, { repoRoot, brandBaseDir, publicDir });
 
 export default defineConfig({
-  plugins: [react(), brandAssetsPlugin(brand)],
+  plugins: [react(), brandAssetsPlugin(brand, iconOverrides)],
   define: {
     __VAEL_BRAND__: JSON.stringify(brand),
+    __VAEL_BRAND_MARK_URL__: JSON.stringify(iconOverrides.brandMarkUrl),
   },
   server: {
     host: "0.0.0.0",

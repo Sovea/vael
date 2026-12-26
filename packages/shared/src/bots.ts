@@ -163,6 +163,8 @@ export interface BotWorkerConfig {
   clientSecret: string;
   active?: {
     hubUrl: string;
+    /** Public leaf certificate for the managed loopback connection only. */
+    hubCertificate?: string;
     token: string;
     database: string;
     owner: BotOwner;

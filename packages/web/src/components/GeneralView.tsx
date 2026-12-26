@@ -2,7 +2,10 @@ import {
   BRAND,
   type DefaultBaseStrategy,
   defaultHubUrl,
+  type HubTlsStatus,
   isNewerVersion,
+  MAX_ATTACHMENT_SIZE_MB,
+  MIN_ATTACHMENT_SIZE_MB,
   type MountMode,
   type OrchestratorReadyAgent,
   type PushStatus,
@@ -17,14 +20,19 @@ import {
   BellOff,
   Check,
   Columns2,
+  Copy,
   Eye,
   EyeOff,
   FileDiff,
   FolderOpen,
   GitBranch,
+  Keyboard,
   KeyRound,
+  Lock,
+  LockOpen,
   LogOut,
   PanelRight,
+  Paperclip,
   RefreshCw,
   RotateCcw,
   Rows2,
@@ -35,6 +43,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../api/client.js";
+import { isApplePlatformDevice, type SendShortcutMode } from "../lib/input-device.js";
 import { CURATED_PALETTE_PRESETS } from "../lib/palette.js";
 import {
   getExistingPushSubscription,
@@ -51,6 +60,8 @@ import {
 import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
+import { Input, OptionCardGroup, SegmentedControl, Select } from "../ui/index.js";
+import { PwaInstallGeneralRow } from "./PwaInstallPrompt.js";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
 const UTILITY_MODEL_MODE_OPTIONS: Array<{
@@ -134,22 +145,37 @@ const MOUNT_MODE_OPTIONS: Array<{
   },
 ];
 
+const ATTACHMENT_SIZE_PRESETS = [
+  { value: "25", label: "25 MB" },
+  { value: "100", label: "100 MB" },
+  { value: "250", label: "250 MB" },
+  { value: "500", label: "500 MB" },
+  { value: "1024", label: "1 GB" },
+];
+
+const ATTACHMENT_COUNT_PRESETS = [
+  { value: "20", label: "20" },
+  { value: "50", label: "50" },
+  { value: "100", label: "100" },
+  { value: "200", label: "200" },
+];
+
 const BASE_STRATEGY_OPTIONS: Array<{
   value: DefaultBaseStrategy;
   label: string;
   description: string;
 }> = [
   {
+    value: "local_head",
+    label: "Current checked-out branch",
+    description:
+      "Follow whichever Git branch is currently checked out in the local repository (committed state). Falls back to the default branch for remote-only repos.",
+  },
+  {
     value: "remote_default",
     label: "Remote default branch",
     description:
-      "Start every new task worktree from origin's default branch (e.g. origin/main) for a clean, consistent baseline.",
-  },
-  {
-    value: "local_head",
-    label: "Local checked-out branch",
-    description:
-      "Follow whichever Git branch is currently checked out in the local source repository (committed state only).",
+      "Always start new task worktrees from origin's default branch (e.g. origin/main) for a consistent main-line baseline.",
   },
 ];
 
@@ -228,6 +254,21 @@ export function GeneralView() {
   const [pushTesting, setPushTesting] = useState(false);
   const [pushNotice, setPushNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
+  // Native HTTPS & TLS state
+  const [tlsStatus, setTlsStatus] = useState<HubTlsStatus | null>(null);
+  const [reloadingTls, setReloadingTls] = useState(false);
+  const [tlsNotice, setTlsNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [copiedTlsCmd, setCopiedTlsCmd] = useState(false);
+
+  const loadTlsStatus = useCallback(async () => {
+    try {
+      const { tls } = await vaelApi.getSystemTls();
+      setTlsStatus(tls);
+    } catch {
+      // Ignore if older hub does not expose /api/system/tls yet
+    }
+  }, []);
+
   const loadPushState = useCallback(async () => {
     setPushEnv(getPwaEnvironment());
     try {
@@ -242,10 +283,11 @@ export function GeneralView() {
 
   useEffect(() => {
     void loadPushState();
+    void loadTlsStatus();
     if (!systemUpdate) {
       void refreshSystemUpdate();
     }
-  }, [loadPushState, refreshSystemUpdate, systemUpdate]);
+  }, [loadPushState, loadTlsStatus, refreshSystemUpdate, systemUpdate]);
 
   const fleetVersionSummary = useMemo(() => {
     const current = systemUpdate?.currentVersion ?? serverVersion;
@@ -323,6 +365,42 @@ export function GeneralView() {
       });
     } finally {
       setUpdatingServer(false);
+    }
+  }
+
+  async function handleReloadTls() {
+    setReloadingTls(true);
+    setTlsNotice(null);
+    try {
+      const { tls } = await vaelApi.reloadSystemTls();
+      setTlsStatus(tls);
+      setTlsNotice({
+        kind: "ok",
+        text: "Reloaded TLS certificate from disk without dropping active connections.",
+      });
+    } catch (err) {
+      void loadTlsStatus();
+      setTlsNotice({
+        kind: "error",
+        text:
+          err instanceof Error
+            ? `Certificate reload failed (active certificate unchanged): ${err.message}`
+            : "Certificate reload failed; active certificate unchanged.",
+      });
+    } finally {
+      setReloadingTls(false);
+    }
+  }
+
+  const tlsEnableCommand = `${BRAND.cli} daemon start --host 0.0.0.0 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`;
+
+  async function handleCopyTlsCommand() {
+    try {
+      await navigator.clipboard.writeText(tlsEnableCommand);
+      setCopiedTlsCmd(true);
+      window.setTimeout(() => setCopiedTlsCmd(false), 1800);
+    } catch {
+      // Ignore clipboard permission errors
     }
   }
 
@@ -510,6 +588,42 @@ export function GeneralView() {
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingGitDefaults(false);
+    }
+  }
+
+  const [savingAttachments, setSavingAttachments] = useState(false);
+  const [customMaxMbDraft, setCustomMaxMbDraft] = useState(() =>
+    String(settings.maxAttachmentSizeMb),
+  );
+
+  useEffect(() => {
+    setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
+  }, [settings.maxAttachmentSizeMb]);
+
+  async function updateMaxAttachmentSizeMb(nextMb: number) {
+    const clamped = Math.max(
+      MIN_ATTACHMENT_SIZE_MB,
+      Math.min(MAX_ATTACHMENT_SIZE_MB, Math.round(nextMb)),
+    );
+    setCustomMaxMbDraft(String(clamped));
+    if (clamped === settings.maxAttachmentSizeMb) return;
+    setSavingAttachments(true);
+    try {
+      const res = await vaelApi.updateSettings({ maxAttachmentSizeMb: clamped });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingAttachments(false);
+    }
+  }
+
+  async function updateMaxAttachmentsPerTurn(nextCount: number) {
+    if (nextCount === settings.maxAttachmentsPerTurn) return;
+    setSavingAttachments(true);
+    try {
+      const res = await vaelApi.updateSettings({ maxAttachmentsPerTurn: nextCount });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingAttachments(false);
     }
   }
 
@@ -762,9 +876,17 @@ export function GeneralView() {
                   >
                     <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
                       <input
-                        className={`${ui.input} mono`}
+                        className={`${ui.input} mono ${styles.tokenMaskedInput}`}
                         style={{ paddingRight: 34 }}
-                        type={hubTokenRevealed ? "text" : "password"}
+                        type="text"
+                        data-masked={hubTokenRevealed ? "false" : "true"}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        data-1p-ignore="true"
+                        data-lpignore="true"
+                        data-bwignore="true"
                         placeholder={`Paste new bearer token (${BRAND.tokenPrefix}...)`}
                         value={hubTokenDraft}
                         onChange={(e) => setHubTokenDraft(e.target.value)}
@@ -806,6 +928,206 @@ export function GeneralView() {
                   </span>
                 )}
               </div>
+
+              {/* HTTPS & TLS */}
+              {(() => {
+                const isBrowserHttps =
+                  typeof window !== "undefined" && window.location.protocol === "https:";
+                const nativeTls = tlsStatus?.enabled === true;
+                const certExpired = nativeTls && tlsStatus.expired;
+                const certExpiringSoon = nativeTls && !certExpired && tlsStatus.expiringSoon;
+                const tlsBadgeTone = certExpired
+                  ? "failed"
+                  : certExpiringSoon
+                    ? "decision"
+                    : nativeTls || isBrowserHttps
+                      ? "review"
+                      : "decision";
+                const tlsBadgeLabel = certExpired
+                  ? "Expired"
+                  : certExpiringSoon
+                    ? "Expiring soon"
+                    : nativeTls
+                      ? "Native HTTPS"
+                      : isBrowserHttps
+                        ? "HTTPS via proxy"
+                        : "HTTP only";
+
+                const validityPct = (() => {
+                  if (!nativeTls) return 0;
+                  if (certExpired) return 100;
+                  const fromMs = tlsStatus.validFrom ? Date.parse(tlsStatus.validFrom) : Number.NaN;
+                  const toMs = tlsStatus.validTo ? Date.parse(tlsStatus.validTo) : Number.NaN;
+                  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs) {
+                    const remaining = Math.max(0, toMs - Date.now());
+                    return Math.max(
+                      4,
+                      Math.min(100, Math.round((remaining / (toMs - fromMs)) * 100)),
+                    );
+                  }
+                  if (tlsStatus.daysRemaining !== null) {
+                    return Math.max(
+                      4,
+                      Math.min(100, Math.round((tlsStatus.daysRemaining / 90) * 100)),
+                    );
+                  }
+                  return 100;
+                })();
+                const validityTone = certExpired ? "error" : certExpiringSoon ? "warn" : "ok";
+                const validUntilDate = tlsStatus?.validTo ? tlsStatus.validTo.slice(0, 10) : "—";
+                const validUntilText = certExpired
+                  ? `${validUntilDate} · expired`
+                  : tlsStatus?.daysRemaining !== null && tlsStatus?.daysRemaining !== undefined
+                    ? `${validUntilDate} · ${tlsStatus.daysRemaining}d left`
+                    : validUntilDate;
+                const sanSummary =
+                  tlsStatus && tlsStatus.sans.length > 0
+                    ? tlsStatus.sans.join(", ")
+                    : (tlsStatus?.subject ?? "—");
+
+                return (
+                  <div className={styles.rowStack}>
+                    <div className={styles.rowTop}>
+                      <div className={styles.rowCopy}>
+                        <div className={ui.row} style={{ gap: 7 }}>
+                          {nativeTls || isBrowserHttps ? (
+                            <Lock size={14} color="var(--text-muted)" />
+                          ) : (
+                            <LockOpen size={14} color="var(--text-muted)" />
+                          )}
+                          <strong className={styles.rowTitle}>HTTPS &amp; TLS</strong>
+                          <span className={ui.badge} data-tone={tlsBadgeTone}>
+                            {tlsBadgeLabel}
+                          </span>
+                        </div>
+                        <span className={styles.rowDesc}>
+                          {nativeTls
+                            ? "Serving HTTPS and WSS natively from the hub. Certificate paths are managed via CLI and daemon.json."
+                            : isBrowserHttps
+                              ? `Encrypted by your upstream reverse proxy or tunnel. ${BRAND.daemonBin} is listening on plain HTTP locally.`
+                              : `Serving plain HTTP. On LAN hosts, PWA install and Web Push notifications require HTTPS via native TLS or a reverse proxy.`}
+                        </span>
+                      </div>
+
+                      {nativeTls && (
+                        <div className={ui.row} style={{ gap: 8 }}>
+                          <button
+                            type="button"
+                            className={ui.btn}
+                            disabled={reloadingTls}
+                            onClick={() => void handleReloadTls()}
+                          >
+                            <RefreshCw size={13} />
+                            {reloadingTls ? "Reloading..." : "Reload cert"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {nativeTls && tlsStatus && (
+                      <div
+                        className={styles.certStrip}
+                        data-state={certExpired ? "error" : certExpiringSoon ? "warn" : "ok"}
+                      >
+                        <div className={styles.certGrid}>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Domains / SANs</span>
+                            <span className={`${styles.certVal} mono`} title={sanSummary}>
+                              {sanSummary}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Issuer</span>
+                            <span
+                              className={styles.certVal}
+                              title={tlsStatus.issuer ?? "Unknown issuer"}
+                            >
+                              {tlsStatus.issuer ?? "Unknown"}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Valid until</span>
+                            <span
+                              className={`${styles.certVal} mono`}
+                              data-tone={validityTone}
+                              title={tlsStatus.validTo ?? undefined}
+                            >
+                              {validUntilText}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Auto-reload</span>
+                            <span className={styles.certVal}>
+                              {tlsStatus.watching
+                                ? `Watching · ${formatCheckedAt(tlsStatus.reloadedAt)}`
+                                : `Manual · ${formatCheckedAt(tlsStatus.reloadedAt)}`}
+                            </span>
+                          </div>
+                        </div>
+                        <div className={styles.certValidityTrack}>
+                          <div
+                            className={styles.certValidityFill}
+                            data-tone={validityTone}
+                            style={{ width: `${validityPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {!nativeTls && !isBrowserHttps && (
+                      <div className={styles.cliStrip}>
+                        <span className={styles.cliHint}>
+                          Start the hub with your PEM certificate and private key on the host
+                          machine (private keys are never uploaded through the browser):
+                        </span>
+                        <div className={styles.cmdRow}>
+                          <code className={`${styles.cmdCode} mono`}>{tlsEnableCommand}</code>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnGhost}`}
+                            style={{ padding: "4px 8px", fontSize: 12, flexShrink: 0 }}
+                            onClick={() => void handleCopyTlsCommand()}
+                          >
+                            {copiedTlsCmd ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedTlsCmd ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {certExpired && !tlsNotice && (
+                      <span className={styles.noticeLine} data-kind="error">
+                        The active TLS certificate has expired. Renew the PEM files on the hub host
+                        and click Reload cert (or send SIGHUP to {BRAND.daemonBin}).
+                      </span>
+                    )}
+
+                    {certExpiringSoon && !tlsNotice && (
+                      <span className={styles.noticeLine} data-kind="warn">
+                        Certificate expires in {tlsStatus?.daysRemaining} day
+                        {tlsStatus?.daysRemaining === 1 ? "" : "s"}. Renew the PEM files on the hub
+                        host; {BRAND.daemonBin} reloads automatically when watched files change.
+                      </span>
+                    )}
+
+                    {tlsNotice && (
+                      <span className={styles.noticeLine} data-kind={tlsNotice.kind}>
+                        {tlsNotice.text}
+                      </span>
+                    )}
+
+                    {!tlsNotice && tlsStatus?.lastReloadError && (
+                      <span className={styles.noticeLine} data-kind="error">
+                        Last automatic reload failed (active certificate unchanged):{" "}
+                        {tlsStatus.lastReloadError}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Desktop & Mobile App (PWA Install) */}
+              <PwaInstallGeneralRow />
 
               {/* Push Notifications & PWA */}
               <div className={styles.rowStack}>
@@ -867,8 +1189,9 @@ export function GeneralView() {
 
                 {!pushEnv.isSecureContext && (
                   <span className={styles.noticeLine} data-kind="warn">
-                    Web Push requires HTTPS. Open {BRAND.name} via your HTTPS URL (such as
-                    Cloudflare Tunnel or Tailscale Serve) to enable notifications.
+                    Web Push requires HTTPS. Enable native TLS on {BRAND.daemonBin} (see HTTPS &amp;
+                    TLS above) or open {BRAND.name} via an HTTPS reverse proxy to enable
+                    notifications.
                   </span>
                 )}
 
@@ -927,32 +1250,13 @@ export function GeneralView() {
                   </span>
                 </div>
 
-                <div className={styles.optionGrid}>
-                  {UTILITY_MODEL_MODE_OPTIONS.map((opt) => {
-                    const selected = settings.utilityModel.mode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingUtilityModel}
-                        onClick={() => void selectUtilityMode(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{
-                            fontSize: 12,
-                            color: "var(--text-secondary)",
-                            lineHeight: 1.45,
-                          }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  value={settings.utilityModel.mode}
+                  options={UTILITY_MODEL_MODE_OPTIONS}
+                  disabled={savingUtilityModel}
+                  ariaLabel="Utility model mode"
+                  onChange={(mode) => void selectUtilityMode(mode)}
+                />
 
                 {settings.utilityModel.mode === "auto" && (
                   <span className={styles.noticeLine} data-kind="info">
@@ -963,19 +1267,29 @@ export function GeneralView() {
                 )}
 
                 {settings.utilityModel.mode === "custom" && (
-                  <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
-                    <select
-                      aria-label="Utility provider"
-                      className={ui.select}
-                      style={{ minWidth: 200 }}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                      gap: 8,
+                    }}
+                  >
+                    <Select
+                      ariaLabel="Utility provider"
+                      placeholder="No ready providers"
                       disabled={savingUtilityModel || readyUtilityAgents.length === 0}
                       value={
                         settings.utilityModel.agentId
                           ? `${settings.utilityModel.nodeId ?? ""}\0${settings.utilityModel.agentId}`
                           : ""
                       }
-                      onChange={(e) => {
-                        const [nodeId, agentId] = e.target.value.split("\0");
+                      options={readyUtilityAgents.map((a) => ({
+                        value: `${a.nodeId}\0${a.agentId}`,
+                        label: a.name,
+                        badge: a.nodeName,
+                      }))}
+                      onChange={(nextVal) => {
+                        const [nodeId, agentId] = nextVal.split("\0");
                         if (!agentId) return;
                         const match = readyUtilityAgents.find(
                           (a) => a.agentId === agentId && (!nodeId || a.nodeId === nodeId),
@@ -987,19 +1301,7 @@ export function GeneralView() {
                           model: match?.defaultModel ?? match?.models[0] ?? "default",
                         });
                       }}
-                    >
-                      {readyUtilityAgents.length === 0 && (
-                        <option value="">No ready providers</option>
-                      )}
-                      {readyUtilityAgents.map((a) => (
-                        <option
-                          key={`${a.nodeId}:${a.agentId}`}
-                          value={`${a.nodeId}\0${a.agentId}`}
-                        >
-                          {a.name} ({a.nodeName})
-                        </option>
-                      ))}
-                    </select>
+                    />
 
                     {(() => {
                       const activeAgent = readyUtilityAgents.find(
@@ -1017,28 +1319,30 @@ export function GeneralView() {
                         ]),
                       );
                       return (
-                        <select
-                          aria-label="Utility model"
-                          className={ui.select}
-                          style={{ minWidth: 190 }}
+                        <Select
+                          ariaLabel="Utility model"
+                          placeholder="Select model"
+                          searchable
+                          searchPlaceholder="Filter models…"
+                          mono
                           disabled={savingUtilityModel || !activeAgent}
                           value={
                             settings.utilityModel.model ?? activeAgent?.defaultModel ?? "default"
                           }
-                          onChange={(e) =>
+                          options={modelChoices.map((m) => ({
+                            value: m,
+                            label: m,
+                            badge: m === activeAgent?.defaultModel ? "default" : undefined,
+                            mono: true,
+                          }))}
+                          onChange={(nextModel) =>
                             void updateUtilityModel({
                               ...settings.utilityModel,
                               mode: "custom",
-                              model: e.target.value,
+                              model: nextModel,
                             })
                           }
-                        >
-                          {modelChoices.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
+                        />
                       );
                     })()}
                   </div>
@@ -1060,28 +1364,14 @@ export function GeneralView() {
                   <FolderOpen size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default repository mount mode</strong>
                 </div>
-                <div className={styles.optionGridWide}>
-                  {MOUNT_MODE_OPTIONS.map((opt) => {
-                    const selected = settings.defaultMountMode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingGitDefaults}
-                        onClick={() => void updateMountMode(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  className={styles.optionGridWide}
+                  value={settings.defaultMountMode}
+                  options={MOUNT_MODE_OPTIONS}
+                  disabled={savingGitDefaults}
+                  ariaLabel="Default repository mount mode"
+                  onChange={(mode) => void updateMountMode(mode)}
+                />
               </div>
 
               <div className={styles.rowStack}>
@@ -1089,28 +1379,14 @@ export function GeneralView() {
                   <GitBranch size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Default base branch for new worktrees</strong>
                 </div>
-                <div className={styles.optionGridWide}>
-                  {BASE_STRATEGY_OPTIONS.map((opt) => {
-                    const selected = settings.defaultBaseStrategy === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        disabled={savingGitDefaults}
-                        onClick={() => void updateBaseStrategy(opt.value)}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  className={styles.optionGridWide}
+                  value={settings.defaultBaseStrategy}
+                  options={BASE_STRATEGY_OPTIONS}
+                  disabled={savingGitDefaults}
+                  ariaLabel="Default base branch for new worktrees"
+                  onChange={(strategy) => void updateBaseStrategy(strategy)}
+                />
               </div>
 
               <div className={styles.row}>
@@ -1129,6 +1405,84 @@ export function GeneralView() {
                 >
                   {settings.fetchRemoteOnMount ? "Enabled" : "Disabled"}
                 </button>
+              </div>
+            </div>
+          </section>
+
+          {/* 3.5 Attachments & Uploads */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h3 className={styles.sectionTitle}>Attachments &amp; Uploads</h3>
+              <span className={styles.sectionScope}>Server-wide</span>
+            </div>
+
+            <div className={styles.ledger}>
+              <div className={styles.rowStack}>
+                <div className={ui.row} style={{ gap: 8 }}>
+                  <Paperclip size={14} color="var(--text-muted)" />
+                  <strong className={styles.rowTitle}>Maximum attachment size</strong>
+                </div>
+                <span className={styles.rowDesc}>
+                  Per-file size ceiling enforced both before browser upload and during streaming
+                  ingest on the daemon. Streaming I/O writes directly to disk without buffering in
+                  RAM.
+                </span>
+                <div className={ui.row} style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                  <SegmentedControl<string>
+                    value={String(settings.maxAttachmentSizeMb)}
+                    options={ATTACHMENT_SIZE_PRESETS}
+                    disabled={savingAttachments}
+                    onChange={(val) => void updateMaxAttachmentSizeMb(Number(val))}
+                  />
+                  <div className={ui.row} style={{ gap: 6, alignItems: "center" }}>
+                    <span className={styles.rowDesc}>Custom (1–2048 MB)</span>
+                    <Input
+                      type="number"
+                      size="sm"
+                      mono
+                      min={MIN_ATTACHMENT_SIZE_MB}
+                      max={MAX_ATTACHMENT_SIZE_MB}
+                      disabled={savingAttachments}
+                      wrapperClassName={styles.inlineNumberInput}
+                      style={{ width: 84, textAlign: "right" }}
+                      value={customMaxMbDraft}
+                      onChange={(e) => setCustomMaxMbDraft(e.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(customMaxMbDraft);
+                        if (Number.isFinite(parsed) && parsed >= MIN_ATTACHMENT_SIZE_MB) {
+                          void updateMaxAttachmentSizeMb(parsed);
+                        } else {
+                          setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          const parsed = Number(customMaxMbDraft);
+                          if (Number.isFinite(parsed) && parsed >= MIN_ATTACHMENT_SIZE_MB) {
+                            void updateMaxAttachmentSizeMb(parsed);
+                          }
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <strong className={styles.rowTitle}>Attachments per turn</strong>
+                  <span className={styles.rowDesc}>
+                    Maximum number of files attached in one message. Turns with more than 12 files
+                    automatically write <code>.vael/attachments/_manifest.json</code> for compact
+                    agent context.
+                  </span>
+                </div>
+                <SegmentedControl<string>
+                  value={String(settings.maxAttachmentsPerTurn)}
+                  options={ATTACHMENT_COUNT_PRESETS}
+                  disabled={savingAttachments}
+                  onChange={(val) => void updateMaxAttachmentsPerTurn(Number(val))}
+                />
               </div>
             </div>
           </section>
@@ -1188,33 +1542,53 @@ export function GeneralView() {
                 />
               </div>
 
+              {/* Send Message Shortcut */}
+              <div className={styles.rowStack}>
+                <div className={styles.rowCopy}>
+                  <div className={ui.row} style={{ gap: 7 }}>
+                    <Keyboard size={14} color="var(--text-muted)" />
+                    <strong className={styles.rowTitle}>Send message shortcut</strong>
+                  </div>
+                  <span className={styles.rowDesc}>
+                    Choose how the Enter key behaves in the desktop composer. Touch keyboards always
+                    insert a new line on Enter.
+                  </span>
+                </div>
+                <OptionCardGroup<SendShortcutMode>
+                  value={uiPreferences.sendShortcut}
+                  ariaLabel="Send message shortcut"
+                  options={[
+                    {
+                      value: "mod_enter",
+                      label: isApplePlatformDevice() ? "⌘ + Enter" : "Ctrl + Enter",
+                      description: isApplePlatformDevice()
+                        ? "Press ⌘+Enter to send, Enter for a new line, and ⌘+Shift+Enter to steer."
+                        : "Press Ctrl+Enter to send, Enter for a new line, and Ctrl+Shift+Enter to steer.",
+                    },
+                    {
+                      value: "enter",
+                      label: "Enter",
+                      description: isApplePlatformDevice()
+                        ? "Press Enter to send, Shift+Enter for a new line, and ⌘+Enter to steer."
+                        : "Press Enter to send, Shift+Enter for a new line, and Ctrl+Enter to steer.",
+                    },
+                  ]}
+                  onChange={(shortcut) => setUiPreferences({ sendShortcut: shortcut })}
+                />
+              </div>
+
               {/* Diff Default Expansion */}
               <div className={styles.rowStack}>
                 <div className={ui.row} style={{ gap: 8 }}>
                   <FileDiff size={14} color="var(--text-muted)" />
                   <strong className={styles.rowTitle}>Diff default file expansion</strong>
                 </div>
-                <div className={styles.optionGrid}>
-                  {EXPAND_OPTIONS.map((opt) => {
-                    const selected = uiPreferences.diffDefaultExpand === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={ui.optionBtn}
-                        data-selected={selected}
-                        onClick={() => setUiPreferences({ diffDefaultExpand: opt.value })}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                        <span
-                          style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}
-                        >
-                          {opt.description}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <OptionCardGroup
+                  value={uiPreferences.diffDefaultExpand}
+                  options={EXPAND_OPTIONS}
+                  ariaLabel="Diff default file expansion"
+                  onChange={(expand) => setUiPreferences({ diffDefaultExpand: expand })}
+                />
               </div>
 
               {/* Diff Default Layout */}
@@ -1225,22 +1599,15 @@ export function GeneralView() {
                     Choose unified or side-by-side patches when opening the Diff tool.
                   </span>
                 </div>
-                <div className={ui.row} style={{ gap: 6 }}>
-                  {STYLE_OPTIONS.map((opt) => {
-                    const active = uiPreferences.diffDefaultStyle === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={active ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                        onClick={() => setUiPreferences({ diffDefaultStyle: opt.value })}
-                      >
-                        {opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />}
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                <SegmentedControl
+                  value={uiPreferences.diffDefaultStyle}
+                  options={STYLE_OPTIONS.map((opt) => ({
+                    value: opt.value,
+                    label: opt.label,
+                    icon: opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />,
+                  }))}
+                  onChange={(style) => setUiPreferences({ diffDefaultStyle: style })}
+                />
               </div>
 
               {/* Side Panel Tabs */}

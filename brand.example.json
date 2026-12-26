@@ -4,5 +4,6 @@
   "packageName": "@acme/forge",
   "publishRegistry": "https://npm.internal.acme.example/",
   "defaultHubPort": 7520,
-  "defaultNodePort": 7521
+  "defaultNodePort": 7521,
+  "iconsDir": null
 }

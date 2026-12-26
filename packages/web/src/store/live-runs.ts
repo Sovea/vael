@@ -99,10 +99,12 @@ export class LiveRunTracker {
   }
 
   /** Re-snapshots every tracked run (stream messages may have been lost while disconnected). */
-  resyncAll(): void {
+  resyncAll(): Promise<void> {
+    const loads: Promise<void>[] = [];
     for (const [runId, entry] of this.entries) {
-      void this.load(entry.taskId, runId, { force: true });
+      loads.push(this.load(entry.taskId, runId, { force: true }));
     }
+    return Promise.all(loads).then(() => undefined);
   }
 
   /** Stops tracking every run of a task (its stream is no longer subscribed). */

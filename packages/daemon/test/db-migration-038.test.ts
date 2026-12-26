@@ -14,8 +14,10 @@ it("adds integrations to a main database without replaying its 034 queue migrati
       DROP TABLE integration_attachments;
       DROP TABLE integration_turns;
       DROP TABLE integration_clients;
-      DELETE FROM _vael_migrations WHERE version BETWEEN 35 AND 38;
-      UPDATE _vael_migrations SET name = '034_task_queue_and_steer' WHERE version = 34;
+      DELETE FROM _vael_migrations WHERE id IN (
+        '202612231945_integration_clients', '202612240550_bot_connections',
+        '202612240754_task_bot_origin', '202612240917_task_bot_instructions'
+      );
       INSERT INTO tasks (id, title, spec_md, status, created_at, updated_at, queue_paused_reason)
         VALUES ('task', 'Existing', '', 'active', 1, 1, 'run_cancelled');
       INSERT INTO task_queued_messages (id, task_id, position, prompt, agent_id, model, created_at, updated_at)
@@ -53,7 +55,9 @@ it("adds Queue & Steer without touching existing bot grants, connections or inst
       DROP TABLE task_queued_messages;
       ALTER TABLE tasks DROP COLUMN queue_paused_reason;
       ALTER TABLE runs DROP COLUMN steered_from_run_id;
-      DELETE FROM _vael_migrations WHERE version = 38;
+      DELETE FROM _vael_migrations WHERE version = 34;
+      UPDATE _vael_migrations SET version = 34, id = '034_integration_clients',
+        name = '034_integration_clients' WHERE id = '202612231945_integration_clients';
       INSERT INTO integration_clients (id, token_hash, config_json, repo_ids_json, created_at)
         VALUES ('grant', 'hash', '{}', '[]', 1);
       INSERT INTO bot_connections (id, installation, grant_id, state_json)

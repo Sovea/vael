@@ -28,6 +28,7 @@ import {
   type NodeOpenTerminalRequest,
   type NodeProxyConfig,
   type NodePruneCheckpointsRequest,
+  type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRequest,
   type NodeReattachRunRequest,
   type NodeReattachRunResult,
@@ -39,6 +40,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
@@ -885,6 +887,11 @@ export class NodeRpcSession {
         return await this.localNode.listTaskFiles(params as NodeListTaskFilesRequest);
       case "node.readTaskFile":
         return await this.localNode.readTaskFile(params as NodeReadTaskFileRequest);
+
+      case "node.readTaskFileRaw":
+        return await this.localNode.readTaskFileRaw(params as NodeReadTaskFileRawRequest, {
+          localStreamOnly: false,
+        });
       case "node.captureCheckpoint":
         return await this.localNode.captureCheckpoint(params as NodeCaptureCheckpointRequest);
       case "node.inspectCheckpointDiff":
@@ -942,6 +949,20 @@ export class NodeRpcSession {
         managed?.pendingPermissions.delete(p.requestId);
         await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
         return { ok: true };
+      }
+      case "node.updateRunPermissionMode": {
+        const p = params as {
+          runId: string;
+          permissionMode: PermissionMode;
+        };
+        const result = await this.localNode.updateRunPermissionMode(p.runId, p.permissionMode);
+        const managed = this.managedRuns.get(p.runId);
+        if (managed) {
+          for (const reqId of result.autoApprovedRequestIds) {
+            managed.pendingPermissions.delete(reqId);
+          }
+        }
+        return result;
       }
       case "node.cancelRun": {
         const p = params as { runId: string };

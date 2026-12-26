@@ -27,12 +27,13 @@ async function initTempGitRepo(dir: string): Promise<void> {
 }
 
 function readyAgent(
+  nodeId: string,
   agentId: string,
   defaultModel: string,
   models: string[],
 ): OrchestratorReadyAgent {
   return {
-    nodeId: "node_local",
+    nodeId,
     nodeName: "local",
     nodeTags: [],
     agentId,
@@ -129,10 +130,10 @@ describe("On-demand cross-family review", () => {
     const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
     const listening = await server.start();
     // The mock agent stands in for two providers: an OpenAI-family Lead and an Anthropic reviewer.
-    mockReadyAgents(cp, [readyAgent("mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
+    mockReadyAgents(cp, [readyAgent(cp.localNodeId, "mock", "gpt-6", ["gpt-6", "claude-opus-5"])]);
 
     try {
-      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
+      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: cp.localNodeId });
       const task = await cp.createTask({
         title: "Feature flag",
         specMd: "",
@@ -276,10 +277,10 @@ describe("On-demand cross-family review", () => {
     });
     const cp = new VaelControlPlane({ dataDir, localNode, outboxPollIntervalMs: 60_000 });
     await cp.start();
-    mockReadyAgents(cp, [readyAgent("mock", "claude-opus-5", ["claude-opus-5"])]);
+    mockReadyAgents(cp, [readyAgent(cp.localNodeId, "mock", "claude-opus-5", ["claude-opus-5"])]);
 
     try {
-      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
+      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: cp.localNodeId });
       const task = await cp.createTask({ title: "B", specMd: "" });
       const mount = await cp.mountTaskRepo(task.id, {
         repoRef: "api",

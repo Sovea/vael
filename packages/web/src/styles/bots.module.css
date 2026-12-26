@@ -232,7 +232,7 @@
 .intro p {
   margin-top: 7px;
 }
-.form :is(input:not([type="checkbox"]), select) {
+.form :is(input:not([type="checkbox"]), [data-variant="field"]) {
   height: 40px;
   border-radius: var(--radius-md);
 }
@@ -589,9 +589,6 @@ p.notice {
   gap: 8px;
   cursor: pointer;
 }
-.repos input {
-  accent-color: var(--accent-interactive);
-}
 .status {
   color: var(--status-decision);
   background: var(--status-decision-bg);
@@ -887,8 +884,8 @@ p.notice {
 }
 @media (max-width: 768px) {
   .form input:not([type="checkbox"]),
-  .form select,
-  .modal select {
+  .form [data-variant="field"],
+  .modal [data-variant="field"] {
     font-size: 16px;
   }
   .modal.modal {

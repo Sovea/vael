@@ -402,9 +402,9 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
     expect(connectRes.status).toBe(201);
     await waitUntil(() => cp?.getNode("node_gpu_target").status === "online");
 
-    // Register both repos on node_local (one has a remoteUrl, one is local-only)
-    await cp.registerLocalOrRemoteRepo({ localPath: localCheckout, nodeId: "node_local" });
-    await cp.registerLocalOrRemoteRepo({ localPath: localOnlyDir, nodeId: "node_local" });
+    // Register both repos on the local node (one has a remoteUrl, one is local-only)
+    await cp.registerLocalOrRemoteRepo({ localPath: localCheckout, nodeId: cp.localNodeId });
+    await cp.registerLocalOrRemoteRepo({ localPath: localOnlyDir, nodeId: cp.localNodeId });
 
     // Task explicitly targeting node_gpu_target should mount remote-backed repo on node_gpu_target via bare_pool
     const gpuTask = await cp.createTask({
@@ -423,6 +423,80 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
       repoRef: "local-only-app",
       fetchRemote: false,
     });
-    expect(fallbackMount.nodeId).toBe("node_local");
+    expect(fallbackMount.nodeId).toBe(cp.localNodeId);
+  });
+
+  it("probes multiple candidate endpoints in parallel, auto-selects a reachable alternate on connect, and exposes /api/hub/addresses", async () => {
+    nodeServer = new VaelNodeServer({
+      nodeId: "node_multi_nic",
+      name: "multi-nic-box",
+      dataDir: remoteDataDir,
+      host: "127.0.0.1",
+      port: 0,
+      tags: ["linux"],
+      enableMockAgent: true,
+    });
+    const boundNode = await nodeServer.start();
+    const issued = await nodeServer.issuePairingCodeAsync();
+
+    const localNode = new LocalInProcessNode({
+      dataDir: hubDataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    cp = new VaelControlPlane({
+      dataDir: hubDataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+    });
+    server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const boundHub = await server.start();
+
+    // 1. /api/hub/addresses reports loopbackOnly accurately when Hub is bound to 127.0.0.1
+    const addrRes = await fetch(`${boundHub.url}/api/hub/addresses`);
+    expect(addrRes.status).toBe(200);
+    const addrBody = (await addrRes.json()) as {
+      listenHost: string;
+      listenPort: number;
+      loopbackOnly: boolean;
+      candidates: Array<{ url: string; kind: string }>;
+    };
+    expect(addrBody.listenHost).toBe("127.0.0.1");
+    expect(addrBody.loopbackOnly).toBe(true);
+    expect(addrBody.candidates[0]?.kind).toBe("loopback");
+
+    // 2. /api/nodes/probe tests an unreachable port and the live node in parallel
+    const unreachableUrl = "http://127.0.0.1:1";
+    const probeRes = await fetch(`${boundHub.url}/api/nodes/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ urls: [unreachableUrl, boundNode.advertiseUrl] }),
+    });
+    expect(probeRes.status).toBe(200);
+    const probeBody = (await probeRes.json()) as {
+      recommendedUrl: string | null;
+      results: Array<{ url: string; reachable: boolean; nodeId: string | null }>;
+    };
+    expect(probeBody.recommendedUrl).toBe(boundNode.advertiseUrl);
+    expect(probeBody.results.find((r) => r.url === unreachableUrl)?.reachable).toBe(false);
+    expect(probeBody.results.find((r) => r.url === boundNode.advertiseUrl)).toMatchObject({
+      reachable: true,
+      nodeId: "node_multi_nic",
+    });
+
+    // 3. /api/nodes/connect succeeds even when primary URL is dead because alternateUrls includes the live endpoint
+    const connectRes = await fetch(`${boundHub.url}/api/nodes/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: unreachableUrl,
+        alternateUrls: [boundNode.advertiseUrl],
+        pairingCode: issued.code,
+      }),
+    });
+    expect(connectRes.status).toBe(201);
+    const connected = (await connectRes.json()) as { node: NodeRecord };
+    expect(connected.node.id).toBe("node_multi_nic");
+    expect(connected.node.endpointUrl).toBe(boundNode.advertiseUrl);
+    await waitUntil(() => cp?.getNode("node_multi_nic").status === "online");
   });
 });

@@ -35,6 +35,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodeReadTaskFileRawRequest,
+  type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReattachRunRequest,
@@ -54,6 +56,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
   type RespondAuthElicitationInput,
@@ -466,6 +469,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.call<NodeReadTaskFileResult>("node.readTaskFile", input, 30_000);
   }
 
+  readTaskFileRaw(input: NodeReadTaskFileRawRequest): Promise<NodeReadTaskFileRawResult> {
+    return this.call<NodeReadTaskFileRawResult>("node.readTaskFileRaw", input, 30_000);
+  }
+
   captureCheckpoint(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult> {
     return this.call<NodeCaptureCheckpointResult>("node.captureCheckpoint", input, 60_000);
   }
@@ -527,6 +534,17 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     response: RespondPermissionInput,
   ): Promise<void> {
     await this.call("node.respondRunPermission", { runId, requestId, response }, 30_000);
+  }
+
+  async updateRunPermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    return this.call<{ autoApprovedRequestIds: string[] }>(
+      "node.updateRunPermissionMode",
+      { runId, permissionMode },
+      30_000,
+    );
   }
 
   async cancelRun(runId: string): Promise<void> {

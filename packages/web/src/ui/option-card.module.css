@@ -1,0 +1,93 @@
+/* Vael Design System — OptionCardGroup (Base UI RadioGroup + quiet elevation) */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  gap: 8px;
+}
+
+.card {
+  position: relative;
+  width: 100%;
+  text-align: left;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--text-primary) 2%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.card:disabled,
+.card[data-disabled] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.card[data-checked] {
+  border-color: var(--surface-selected-border);
+  background: var(--surface-selected-bg);
+  box-shadow: var(--surface-selected-shadow);
+}
+
+.card:focus-visible {
+  border-color: var(--border-focus);
+  box-shadow: var(--shadow-focus-field);
+}
+
+.card:hover:not(:disabled):not([data-disabled]):not([data-checked]) {
+  border-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.label {
+  font-size: 13px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.card[data-checked] .label {
+  font-weight: 620;
+}
+
+.indicator {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-fg);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.card[data-checked] .indicator {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.desc {
+  font-size: 12px;
+  line-height: 1.46;
+  color: var(--text-secondary);
+}

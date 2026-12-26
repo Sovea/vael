@@ -241,7 +241,7 @@ describe("Vael M0 End-to-End Integration", () => {
     const mount = await cp.mountTaskRepo(task.id, { repoRef: "offline-repo", fetchRemote: false });
 
     // Simulate node going offline before task is killed
-    cp.setNodeOffline("node_local");
+    cp.setNodeOffline(cp.localNodeId);
     await cp.closeTask(task.id, { mode: "killed", deleteBranches: true });
 
     const pendingCmds = cp.listOutboxCommands("pending");
@@ -300,7 +300,7 @@ describe("Vael M0 End-to-End Integration", () => {
       .values({
         id: "run_fence_1",
         taskId: task.id,
-        nodeId: "node_local",
+        nodeId: cp.localNodeId,
         parentRunId: null,
         alias: "lead",
         role: "lead",

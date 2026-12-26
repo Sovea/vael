@@ -28,6 +28,7 @@ import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bot-workspace.module.css";
 import common from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { Select } from "../../ui/index.js";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownView } from "../MarkdownView.js";
 import type { ManageConnection } from "./BotChannels.js";
@@ -455,38 +456,26 @@ export function BotConversations({
             />
           </label>
           <div className={styles.filters}>
-            <label className={styles.filter}>
-              <select
-                aria-label="Filter by channel or bot"
-                value={scope ?? ""}
-                onChange={(e) =>
-                  update({
-                    scope: e.target.value || undefined,
-                    query: inbox.query,
-                    pending: inbox.pending,
-                  })
-                }
-              >
-                <option value="">All bots</option>
-                {choices.channels.length > 1 && (
-                  <optgroup label="Channels">
-                    {choices.channels.map((id) => (
-                      <option value={`channel:${id}`} key={id}>
-                        {channelName(id)}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                <optgroup label="Bots">
-                  {Array.from(choices.bots, ([key, label]) => (
-                    <option key={key} value={key}>
-                      {label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
-              <ChevronDown size={14} />
-            </label>
+            <Select
+              className={styles.filter}
+              variant="pill"
+              ariaLabel="Filter by channel or bot"
+              value={scope ?? ""}
+              onChange={(value) =>
+                update({ scope: value || undefined, query: inbox.query, pending: inbox.pending })
+              }
+              options={[
+                { value: "", label: "All bots" },
+                ...(choices.channels.length > 1
+                  ? choices.channels.map((id) => ({
+                      value: `channel:${id}`,
+                      label: channelName(id),
+                      badge: "Channel",
+                    }))
+                  : []),
+                ...Array.from(choices.bots, ([value, label]) => ({ value, label })),
+              ]}
+            />
             <button
               type="button"
               aria-pressed={!!inbox.pending}

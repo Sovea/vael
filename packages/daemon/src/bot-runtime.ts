@@ -36,6 +36,10 @@ export class BotRuntime {
     private readonly chatHealth: (chatId: string, health: BotChatHealth) => void,
   ) {}
 
+  syncIfRunning() {
+    if (this.process) this.sync();
+  }
+
   sync(activating = false) {
     try {
       const config = this.configure();

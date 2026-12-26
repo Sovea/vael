@@ -1,5 +1,14 @@
-import { BRAND, type TaskDetail } from "@vael/shared";
 import {
+  BRAND,
+  deriveTaskAttention,
+  getHighestAttentionKind,
+  pickPriorityAttentionTask,
+  TASK_ATTENTION_META,
+  type TaskDetail,
+  taskNeedsAttention,
+} from "@vael/shared";
+import {
+  Archive,
   ArrowLeft,
   Check,
   ChevronRight,
@@ -8,20 +17,56 @@ import {
   Link2,
   ListFilter,
   MessagesSquare,
+  MoreHorizontal,
   PanelLeftClose,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
   Search,
   Settings,
+  Square,
   SquarePen,
+  Trash2,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  lazy,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { ApiError, vaelApi } from "./api/client.js";
 import { AdaptiveOverlay } from "./components/AdaptiveOverlay.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
 import { StageTopBar } from "./components/PageShell.js";
+import {
+  type PwaGuideTarget,
+  PwaInstallGuideDialog,
+  PwaInstallMobileBanner,
+  PwaInstallSidebarCard,
+} from "./components/PwaInstallPrompt.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
+import {
+  type ActionMenuItem,
+  AlertDialog,
+  Button,
+  FloatingActionMenu,
+  Tooltip,
+  toast,
+} from "./ui/index.js";
+
+const UiKitShowcase = lazy(() =>
+  import("./components/UiKitShowcase.js").then((m) => ({ default: m.UiKitShowcase })),
+);
 
 const AddRepoDialog = lazy(() =>
   import("./components/AddRepoDialog.js").then((m) => ({ default: m.AddRepoDialog })),
@@ -41,7 +86,9 @@ const TaskTerminalWorkbench = lazy(() =>
   })),
 );
 
+import { getHostBridge, installHostDocumentSync } from "./host/index.js";
 import { botConversations, botShortcut, personalTasks } from "./lib/bot-conversations.js";
+import { deleteComposerDraft } from "./lib/composer-drafts.js";
 import {
   getVisibleInspectorTabs,
   shouldCloseInspectorAfterTabClose,
@@ -54,13 +101,15 @@ import {
 } from "./lib/machines.js";
 import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.js";
 import { registerVaelServiceWorker } from "./lib/pwa.js";
-import { formatCompactRelativeTime } from "./lib/sidebar-time.js";
+import { deriveSidebarTaskDisplay, isTaskWorking } from "./lib/sidebar-task-status.js";
+import { formatCompactElapsedDuration, formatCompactRelativeTime } from "./lib/sidebar-time.js";
 import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
 import {
   DESKTOP_COMPACT_SIDEBAR_MAX_PX,
   installViewportSync,
   useViewport,
 } from "./lib/viewport.js";
+import { isOptimisticTaskId } from "./store/event-snapshots.js";
 import {
   type InspectorPreviewPayload,
   type InspectorToolId,
@@ -69,31 +118,13 @@ import {
 import layout from "./styles/layout.module.css";
 import ui from "./styles/ui.module.css";
 
-type TaskTone = "decision" | "active" | "idle" | "failed" | "closed";
-
-function isTaskWorking(task: TaskDetail): boolean {
-  return task.runs.some((r) => r.status === "running" || r.status === "starting");
-}
-
 type SidebarScopeFilter = { kind: "all" } | { kind: "repoless" } | { kind: "repo"; slug: string };
 
 const ARCHIVE_PAGE_SIZE = 20;
 const TASK_SWITCH_GRACE_MS = 100;
 const SIDEBAR_HOVER_PREFETCH_DELAY_MS = 60;
-
-function getTaskTone(task: TaskDetail): TaskTone {
-  switch (task.status) {
-    case "needs_decision":
-      return "decision";
-    case "failed":
-      return "failed";
-    case "completed":
-    case "killed":
-      return "closed";
-    default:
-      return isTaskWorking(task) ? "active" : "idle";
-  }
-}
+const RELOAD_SW_UPDATE_TIMEOUT_MS = 400;
+const RELOAD_STALL_FALLBACK_MS = 6000;
 
 function getRelevantMounts(task: TaskDetail) {
   const isArchived = task.status === "completed" || task.status === "killed";
@@ -117,32 +148,112 @@ function getTaskMountSlugs(task: TaskDetail): string[] {
 function SidebarTaskRow({
   task,
   selected,
-  tone,
+  unreadCompleted = false,
   hideRepoMeta = false,
   showWorkingLabel = true,
+  showFailedLabel = true,
   machineName = null,
   nowMs,
+  liveNowMs,
+  busy = false,
+  renaming = false,
+  menuOpen = false,
   onSelect,
   onPrefetch,
+  onStop,
+  onArchive,
+  onReopen,
+  onOpenMenu,
+  onCommitRename,
+  onCancelRename,
 }: {
   task: TaskDetail;
   selected: boolean;
-  tone: TaskTone;
+  unreadCompleted?: boolean;
   hideRepoMeta?: boolean;
   showWorkingLabel?: boolean;
+  showFailedLabel?: boolean;
   machineName?: string | null;
   nowMs: number;
+  liveNowMs: number;
+  busy?: boolean;
+  renaming?: boolean;
+  menuOpen?: boolean;
   onSelect: () => void;
   onPrefetch?: () => void;
+  onStop?: () => void;
+  onArchive?: () => void;
+  onReopen?: () => void;
+  onOpenMenu?: (coords: { x: number; y: number }) => void;
+  onCommitRename?: (title: string) => void;
+  onCancelRename?: () => void;
 }) {
   const hoverPrefetchTimerRef = useRef<number | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameSettledRef = useRef(false);
+  const [renameDraft, setRenameDraft] = useState(task.title);
+
   const activeMounts = getRelevantMounts(task);
-  const isWorking = isTaskWorking(task);
-  const showWorking = showWorkingLabel && isWorking;
+  const display = deriveSidebarTaskDisplay(task, {
+    unreadCompleted,
+    showWorkingLabel,
+    showFailedLabel,
+  });
+  const isArchived = task.status === "completed" || task.status === "killed";
+  const isOptimistic = isOptimisticTaskId(task.id);
   const showMounts = !hideRepoMeta && activeMounts.length > 0;
   const showMachine = Boolean(machineName);
-  const hasMetaLeft = showWorking || showMounts || showMachine;
-  const relativeTime = formatCompactRelativeTime(task.updatedAt, nowMs);
+
+  const metaParts: Array<{ key: string; node: ReactNode }> = [];
+  if (display.phaseLabel && display.phaseTone) {
+    metaParts.push({
+      key: "phase",
+      node: (
+        <span className={layout.taskRowPhase} data-tone={display.phaseTone}>
+          {display.phaseLabel}
+        </span>
+      ),
+    });
+  }
+  if (display.activeSubagentCount > 0) {
+    metaParts.push({
+      key: "subagents",
+      node: (
+        <span className={layout.taskRowMetaSub}>
+          +{display.activeSubagentCount} {display.activeSubagentCount === 1 ? "agent" : "agents"}
+        </span>
+      ),
+    });
+  }
+  if (display.queuedCount > 0) {
+    metaParts.push({
+      key: "queued",
+      node: <span className={layout.taskRowMetaSub}>{display.queuedCount} queued</span>,
+    });
+  }
+  if (showMounts) {
+    metaParts.push({
+      key: "mounts",
+      node: (
+        <span className={`mono ${layout.taskRowRepo}`}>
+          {activeMounts.map((m) => m.mountSlug).join(", ")}
+        </span>
+      ),
+    });
+  }
+  if (showMachine && machineName) {
+    metaParts.push({
+      key: "machine",
+      node: <span className={layout.taskRowMachine}>{machineName}</span>,
+    });
+  }
+
+  const hasMetaLeft = metaParts.length > 0;
+  const isLiveClock = display.liveElapsedSinceMs !== null;
+  const timeText =
+    display.liveElapsedSinceMs !== null
+      ? formatCompactElapsedDuration(display.liveElapsedSinceMs, liveNowMs)
+      : formatCompactRelativeTime(task.updatedAt, nowMs);
 
   useEffect(() => {
     return () => {
@@ -152,6 +263,17 @@ function SidebarTaskRow({
     };
   }, []);
 
+  useEffect(() => {
+    if (!renaming) return;
+    renameSettledRef.current = false;
+    setRenameDraft(task.title);
+    const frame = window.requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [renaming, task.title]);
+
   const clearHoverPrefetch = () => {
     if (hoverPrefetchTimerRef.current !== null) {
       window.clearTimeout(hoverPrefetchTimerRef.current);
@@ -159,53 +281,184 @@ function SidebarTaskRow({
     }
   };
 
+  const commitRenameOnce = () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === task.title) {
+      onCancelRename?.();
+      return;
+    }
+    onCommitRename?.(trimmed);
+  };
+
+  const handleContextMenu = (e: ReactMouseEvent) => {
+    if (isOptimistic || renaming || !onOpenMenu) return;
+    e.preventDefault();
+    onOpenMenu({ x: e.clientX, y: e.clientY });
+  };
+
   return (
-    <button
-      type="button"
+    <div
       className={layout.taskRow}
       data-selected={selected}
-      data-decision={tone === "decision"}
-      data-tone={tone}
-      onClick={onSelect}
-      onPointerDown={() => {
-        clearHoverPrefetch();
-        onPrefetch?.();
-      }}
-      onMouseEnter={() => {
-        if (!onPrefetch || selected) return;
-        clearHoverPrefetch();
-        hoverPrefetchTimerRef.current = window.setTimeout(() => {
-          hoverPrefetchTimerRef.current = null;
-          onPrefetch();
-        }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
-      }}
-      onMouseLeave={clearHoverPrefetch}
-      onFocus={() => {
-        if (!selected) onPrefetch?.();
-      }}
+      data-decision={display.tone === "decision" || display.tone === "approval"}
+      data-tone={display.tone}
+      data-menu-open={menuOpen ? "true" : undefined}
     >
-      <div className={layout.taskRowTop}>
-        <span className={layout.taskDotWrap} aria-hidden="true">
-          <span className={layout.taskDot} data-tone={tone} />
-        </span>
-        <span className={layout.taskRowTitle}>{task.title}</span>
-        {!hasMetaLeft && relativeTime && <span className={layout.taskRowTime}>{relativeTime}</span>}
-      </div>
-      {hasMetaLeft && (
-        <div className={layout.taskRowMeta}>
-          <span className={layout.taskRowMetaLeft}>
-            {showWorking && <span className={layout.taskRowWorking}>Running</span>}
-            {showMounts && (
-              <span className={`mono ${layout.taskRowRepo}`}>
-                {activeMounts.map((m) => m.mountSlug).join(", ")}
-              </span>
-            )}
-            {showMachine && <span className={layout.taskRowMachine}>{machineName}</span>}
+      {renaming ? (
+        <form
+          className={layout.taskRowRenameForm}
+          onSubmit={(e) => {
+            e.preventDefault();
+            commitRenameOnce();
+          }}
+        >
+          <span className={layout.taskDotWrap} aria-hidden="true">
+            <span className={layout.taskDot} data-tone={display.tone} />
           </span>
-          {relativeTime && <span className={layout.taskRowTime}>{relativeTime}</span>}
-        </div>
+          <input
+            ref={renameInputRef}
+            type="text"
+            className={layout.taskRowRenameInput}
+            aria-label="Rename task"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                renameSettledRef.current = true;
+                onCancelRename?.();
+              }
+            }}
+            onBlur={commitRenameOnce}
+          />
+        </form>
+      ) : (
+        <>
+          <button
+            type="button"
+            className={layout.taskRowMain}
+            onClick={onSelect}
+            onContextMenu={handleContextMenu}
+            onPointerDown={() => {
+              clearHoverPrefetch();
+              onPrefetch?.();
+            }}
+            onMouseEnter={() => {
+              if (!onPrefetch || selected) return;
+              clearHoverPrefetch();
+              hoverPrefetchTimerRef.current = window.setTimeout(() => {
+                hoverPrefetchTimerRef.current = null;
+                onPrefetch();
+              }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
+            }}
+            onMouseLeave={clearHoverPrefetch}
+            onFocus={() => {
+              if (!selected) onPrefetch?.();
+            }}
+          >
+            <div className={layout.taskRowTop}>
+              <span className={layout.taskDotWrap} aria-hidden="true">
+                <span className={layout.taskDot} data-tone={display.tone} />
+              </span>
+              <span className={layout.taskRowTitle}>{task.title}</span>
+              {timeText && (
+                <span className={layout.taskRowTime} data-live={isLiveClock ? "true" : undefined}>
+                  {timeText}
+                </span>
+              )}
+            </div>
+            {hasMetaLeft && (
+              <div className={layout.taskRowMeta}>
+                <span className={layout.taskRowMetaLeft}>
+                  {metaParts.map((part, idx) => (
+                    <Fragment key={part.key}>
+                      {idx > 0 && (
+                        <span className={layout.taskRowMetaSep} aria-hidden="true">
+                          ·
+                        </span>
+                      )}
+                      {part.node}
+                    </Fragment>
+                  ))}
+                </span>
+              </div>
+            )}
+          </button>
+
+          {!isOptimistic && (
+            <div className={layout.taskRowQuickActions}>
+              {isArchived ? (
+                <button
+                  type="button"
+                  className={layout.taskRowIconBtn}
+                  data-intent="archive"
+                  title="Reopen task"
+                  aria-label={`Reopen ${task.title}`}
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onReopen?.();
+                  }}
+                >
+                  <RotateCcw size={12} />
+                </button>
+              ) : display.activeRunIds.length > 0 ? (
+                <button
+                  type="button"
+                  className={layout.taskRowIconBtn}
+                  data-intent="stop"
+                  title="Stop active run"
+                  aria-label={`Stop ${task.title}`}
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStop?.();
+                  }}
+                >
+                  <Square size={10} fill="currentColor" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={layout.taskRowIconBtn}
+                  data-intent="archive"
+                  title="Archive task"
+                  aria-label={`Archive ${task.title}`}
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onArchive?.();
+                  }}
+                >
+                  <Archive size={12} />
+                </button>
+              )}
+
+              {onOpenMenu && (
+                <button
+                  type="button"
+                  className={layout.taskRowIconBtn}
+                  title="More task actions"
+                  aria-label={`More actions for ${task.title}`}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    onOpenMenu({ x: rect.left, y: rect.bottom + 4 });
+                  }}
+                >
+                  <MoreHorizontal size={13} />
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
-    </button>
+    </div>
   );
 }
 
@@ -242,10 +495,9 @@ export function App() {
   const inInbox = useVaelStore(
     (s) => s.nav === "settings" && s.settingsTab === "bots" && !!s.botInbox,
   );
-  const permissions = useVaelStore((s) => s.pendingPermissions);
   const { chats: botChats, count: botPending } = useMemo(
-    () => botConversations(allTasks, permissions),
-    [allTasks, permissions],
+    () => botConversations(allTasks),
+    [allTasks],
   );
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
@@ -264,6 +516,7 @@ export function App() {
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const errorBanner = useVaelStore((s) => s.errorBanner);
   const clearError = useVaelStore((s) => s.clearError);
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const bootstrap = useVaelStore((s) => s.bootstrap);
   const connectWebSocket = useVaelStore((s) => s.connectWebSocket);
 
@@ -280,6 +533,12 @@ export function App() {
   const [archiveLimit, setArchiveLimit] = useState(ARCHIVE_PAGE_SIZE);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addRepoOpen, setAddRepoOpen] = useState(false);
+  const [pwaGuideTarget, setPwaGuideTarget] = useState<PwaGuideTarget | null>(null);
+  const [uiKitOpen, setUiKitOpen] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).has("ui-kit")
+      : false,
+  );
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [taskSearch, setTaskSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<SidebarScopeFilter>({ kind: "all" });
@@ -287,11 +546,296 @@ export function App() {
   const [collapsedRepoGroups, setCollapsedRepoGroups] = useState<Record<string, boolean>>({});
   const [collapsedMachineGroups, setCollapsedMachineGroups] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  const [reloadUiState, setReloadUiState] = useState<"idle" | "reloading" | "stalled">("idle");
+  const reloadStallTimerRef = useRef<number | null>(null);
+
+  const [unreadCompletedTaskIds, setUnreadCompletedTaskIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const prevWorkingByTaskIdRef = useRef<Map<string, boolean>>(new Map());
+  const [busyTaskIds, setBusyTaskIds] = useState<Set<string>>(() => new Set());
+  const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
+  const [taskContextMenu, setTaskContextMenu] = useState<{
+    taskId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [sidebarActionError, setSidebarActionError] = useState<string | null>(null);
+  const [pendingSidebarDeleteTask, setPendingSidebarDeleteTask] = useState<TaskDetail | null>(null);
+  const [sidebarDeleting, setSidebarDeleting] = useState(false);
+  const [sidebarDeleteError, setSidebarDeleteError] = useState<string | null>(null);
+  const [pendingForceArchive, setPendingForceArchive] = useState<{
+    task: TaskDetail;
+    message: string;
+  } | null>(null);
+  const [sidebarForceArchiving, setSidebarForceArchiving] = useState(false);
+
+  const hasAnyWorkingTask = useMemo(() => tasks.some((t) => isTaskWorking(t)), [tasks]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!hasAnyWorkingTask) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyWorkingTask]);
+
+  // Background pre-warm Service Worker update when staleWebUi appears, so Reload clicks feel instant
+  useEffect(() => {
+    if (!staleWebUi) {
+      setReloadUiState("idle");
+      if (reloadStallTimerRef.current !== null) {
+        window.clearTimeout(reloadStallTimerRef.current);
+        reloadStallTimerRef.current = null;
+      }
+      return;
+    }
+    if ("serviceWorker" in window.navigator) {
+      void window.navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.update().catch(() => {}))))
+        .catch(() => {});
+    }
+  }, [staleWebUi]);
+
+  useEffect(() => {
+    return () => {
+      if (reloadStallTimerRef.current !== null) {
+        window.clearTimeout(reloadStallTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleReloadWebUi = useCallback(() => {
+    if (reloadUiState === "reloading") return;
+    setReloadUiState("reloading");
+    if (reloadStallTimerRef.current !== null) {
+      window.clearTimeout(reloadStallTimerRef.current);
+    }
+    reloadStallTimerRef.current = window.setTimeout(() => {
+      reloadStallTimerRef.current = null;
+      setReloadUiState("stalled");
+    }, RELOAD_STALL_FALLBACK_MS);
+
+    const triggerReload = () => {
+      window.location.reload();
+    };
+    if ("serviceWorker" in window.navigator) {
+      const swUpdate = window.navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.update().catch(() => {}))))
+        .catch(() => {});
+      const timeoutGuard = new Promise<void>((resolve) => {
+        window.setTimeout(resolve, RELOAD_SW_UPDATE_TIMEOUT_MS);
+      });
+      void Promise.race([swUpdate, timeoutGuard]).finally(triggerReload);
+    } else {
+      triggerReload();
+    }
+  }, [reloadUiState]);
+
+  // Track background tasks transitioning from working -> idle so the sidebar highlights unread completions
+  const isViewingTaskDetail = nav === "tasks" && !draftMode && Boolean(selectedTaskId);
+  useEffect(() => {
+    const prevMap = prevWorkingByTaskIdRef.current;
+    const nextMap = new Map<string, boolean>();
+    const newlyUnread: string[] = [];
+    const clearedIds: string[] = [];
+
+    for (const t of tasks) {
+      const workingNow = isTaskWorking(t);
+      nextMap.set(t.id, workingNow);
+      const wasWorking = prevMap.get(t.id) === true;
+      if (
+        wasWorking &&
+        !workingNow &&
+        t.status === "active" &&
+        !taskNeedsAttention(t) &&
+        (!isViewingTaskDetail || selectedTaskId !== t.id)
+      ) {
+        newlyUnread.push(t.id);
+      } else if (workingNow || t.status !== "active" || taskNeedsAttention(t)) {
+        clearedIds.push(t.id);
+      }
+    }
+    prevWorkingByTaskIdRef.current = nextMap;
+
+    if (newlyUnread.length > 0 || clearedIds.length > 0) {
+      setUnreadCompletedTaskIds((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const id of newlyUnread) {
+          if (!next.has(id)) {
+            next.add(id);
+            changed = true;
+          }
+        }
+        for (const id of clearedIds) {
+          if (next.delete(id)) {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [tasks, selectedTaskId, isViewingTaskDetail]);
+
+  // Clear unread badge once the user opens that task
+  useEffect(() => {
+    if (!isViewingTaskDetail || !selectedTaskId) return;
+    setUnreadCompletedTaskIds((prev) => {
+      if (!prev.has(selectedTaskId)) return prev;
+      const next = new Set(prev);
+      next.delete(selectedTaskId);
+      return next;
+    });
+  }, [selectedTaskId, isViewingTaskDetail]);
+
+  const setTaskBusy = useCallback((taskId: string, busy: boolean) => {
+    setBusyTaskIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(taskId);
+      else next.delete(taskId);
+      return next;
+    });
+  }, []);
+
+  const handleSidebarStopTask = useCallback(
+    async (task: TaskDetail) => {
+      const display = deriveSidebarTaskDisplay(task);
+      if (display.activeRunIds.length === 0) return;
+      setTaskContextMenu(null);
+      setSidebarActionError(null);
+      setTaskBusy(task.id, true);
+      try {
+        const results = await Promise.allSettled(
+          display.activeRunIds.map((runId) => vaelApi.cancelRun(runId)),
+        );
+        const firstErr = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        await refreshTasks();
+        if (firstErr) {
+          setSidebarActionError(
+            firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason),
+          );
+        }
+      } catch (err) {
+        setSidebarActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTaskBusy(task.id, false);
+      }
+    },
+    [refreshTasks, setTaskBusy],
+  );
+
+  const handleSidebarArchiveTask = useCallback(
+    async (task: TaskDetail, force = false) => {
+      setTaskContextMenu(null);
+      setSidebarActionError(null);
+      setTaskBusy(task.id, true);
+      if (force) setSidebarForceArchiving(true);
+      try {
+        await vaelApi.closeTask(task.id, "completed", false, force);
+        deleteComposerDraft(task.id);
+        setPendingForceArchive(null);
+        if (selectedTaskId === task.id) {
+          setInspectorOpen(false);
+          setBottomTerminalOpen(false);
+        }
+        await refreshTasks();
+        toast.info("Task archived", task.title);
+      } catch (err) {
+        if (!force && err instanceof ApiError && Array.isArray(err.details?.dirtyMounts)) {
+          setPendingForceArchive({
+            task,
+            message: err.message,
+          });
+        } else {
+          setSidebarActionError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setTaskBusy(task.id, false);
+        if (force) setSidebarForceArchiving(false);
+      }
+    },
+    [refreshTasks, selectedTaskId, setTaskBusy],
+  );
+
+  const handleSidebarReopenTask = useCallback(
+    async (task: TaskDetail) => {
+      setTaskContextMenu(null);
+      setSidebarActionError(null);
+      setTaskBusy(task.id, true);
+      try {
+        await vaelApi.reopenTask(task.id);
+        await refreshTasks();
+        toast.success("Task reopened", task.title);
+      } catch (err) {
+        setSidebarActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTaskBusy(task.id, false);
+      }
+    },
+    [refreshTasks, setTaskBusy],
+  );
+
+  const handleSidebarRenameTask = useCallback(
+    async (task: TaskDetail, nextTitle: string) => {
+      setRenamingTaskId(null);
+      setSidebarActionError(null);
+      setTaskBusy(task.id, true);
+      try {
+        await vaelApi.updateTask(task.id, { title: nextTitle });
+        await refreshTasks();
+        toast.success("Task renamed", nextTitle);
+      } catch (err) {
+        setSidebarActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTaskBusy(task.id, false);
+      }
+    },
+    [refreshTasks, setTaskBusy],
+  );
+
+  const handleSidebarCopyLink = useCallback((task: TaskDetail) => {
+    setTaskContextMenu(null);
+    const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
+    if (!navigator.clipboard?.writeText) {
+      toast.error("Clipboard unavailable", "Copy the URL from your address bar instead.");
+      return;
+    }
+    void navigator.clipboard.writeText(url).then(
+      () => toast.success("Task link copied"),
+      () => toast.error("Could not copy task link"),
+    );
+  }, []);
+
+  const handleConfirmSidebarDelete = useCallback(async () => {
+    if (!pendingSidebarDeleteTask || sidebarDeleting) return;
+    const target = pendingSidebarDeleteTask;
+    setSidebarDeleting(true);
+    setSidebarDeleteError(null);
+    try {
+      await vaelApi.deleteTask(target.id, { deleteBranches: true, force: true });
+      deleteComposerDraft(target.id);
+      setPendingSidebarDeleteTask(null);
+      if (selectedTaskId === target.id) {
+        openNewTaskDraft();
+        setInspectorOpen(false);
+        setBottomTerminalOpen(false);
+      }
+      await refreshTasks();
+      toast.info("Task deleted", target.title);
+    } catch (err) {
+      setSidebarDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSidebarDeleting(false);
+    }
+  }, [openNewTaskDraft, pendingSidebarDeleteTask, refreshTasks, selectedTaskId, sidebarDeleting]);
 
   useEffect(() => {
     void bootstrap();
@@ -320,22 +864,19 @@ export function App() {
   }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
 
   useEffect(() => installViewportSync(), []);
+  useEffect(() => installHostDocumentSync(), []);
 
-  // Listen for Service Worker notification click deep-links (focus existing PWA window -> open task)
+  // Listen for host notification / deep-link navigation (Service Worker on web, native shell on desktop)
   useEffect(() => {
-    if (typeof window === "undefined" || !("serviceWorker" in window.navigator)) return;
-    const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; taskId?: string } | null;
-      if (data?.type === "vael:open-task" && typeof data.taskId === "string" && data.taskId) {
-        if (useVaelStore.getState().tasks.some((t) => t.id === data.taskId && t.botOrigin)) {
-          openBotInbox({ topicId: data.taskId, detail: true });
-        } else selectTask(data.taskId);
+    return getHostBridge().subscribeNavigation((event) => {
+      if (event.type === "open-task" && event.taskId) {
+        if (useVaelStore.getState().tasks.some((t) => t.id === event.taskId && t.botOrigin)) {
+          openBotInbox({ topicId: event.taskId, detail: true });
+        } else selectTask(event.taskId);
         setMobileDrawerOpen(false);
         setInspectorOpen(false);
       }
-    };
-    window.navigator.serviceWorker.addEventListener("message", onSwMessage);
-    return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    });
   }, [selectTask, openBotInbox]);
 
   // Reset scope / machine filters if the selected repo or machine was removed
@@ -448,12 +989,12 @@ export function App() {
     };
   }, [handleNewTaskClick, toggleSidebar]);
 
-  const allNeedsDecisionTasks = useMemo(
-    () => tasks.filter((t) => t.status === "needs_decision"),
-    [tasks],
-  );
+  const allNeedsAttentionTasks = useMemo(() => tasks.filter((t) => taskNeedsAttention(t)), [tasks]);
+  const sidebarAlertKind = useMemo(() => getHighestAttentionKind(allTasks), [allTasks]);
+  const sidebarAlertTone = sidebarAlertKind ? TASK_ATTENTION_META[sidebarAlertKind].tone : null;
 
-  const hasSidebarAlert = allNeedsDecisionTasks.length > 0 || botPending > 0 || requests.length > 0;
+  const hasSidebarAlert =
+    allNeedsAttentionTasks.length > 0 || botPending > 0 || requests.length > 0;
 
   // Scope counts across open (non-archived) tasks for the filter popover
   const openTasksAll = useMemo(
@@ -539,18 +1080,22 @@ export function App() {
     });
   }, [tasks, machineFilterId, scopeFilter, normalizedSearch, nodeById]);
 
-  const needsDecisionTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "needs_decision"),
+  const needsAttentionTasks = useMemo(
+    () => filteredTasks.filter((t) => taskNeedsAttention(t)),
     [filteredTasks],
   );
+  const attentionHeaderColor = useMemo(() => {
+    const highest = getHighestAttentionKind(needsAttentionTasks);
+    return highest ? TASK_ATTENTION_META[highest].cssColorVar : "var(--status-decision)";
+  }, [needsAttentionTasks]);
   const activeTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "active"),
+    () => filteredTasks.filter((t) => t.status === "active" && !taskNeedsAttention(t)),
     [filteredTasks],
   );
   const runningTasks = useMemo(() => activeTasks.filter((t) => isTaskWorking(t)), [activeTasks]);
   const idleTasks = useMemo(() => activeTasks.filter((t) => !isTaskWorking(t)), [activeTasks]);
   const failedTasks = useMemo(
-    () => filteredTasks.filter((t) => t.status === "failed"),
+    () => filteredTasks.filter((t) => t.status === "failed" && !taskNeedsAttention(t)),
     [filteredTasks],
   );
   const archivedTasks = useMemo(
@@ -560,7 +1105,7 @@ export function App() {
 
   // Repository-grouped view sections (pinned attention + single-occurrence repo groups)
   const repoGroupedView = useMemo(() => {
-    const attention = [...needsDecisionTasks];
+    const attention = [...needsAttentionTasks];
     const restOpen = [...activeTasks, ...failedTasks];
 
     type RepoGroupBucket = {
@@ -617,10 +1162,10 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsDecisionTasks, activeTasks, failedTasks]);
+  }, [needsAttentionTasks, activeTasks, failedTasks]);
 
   const machineGroupedView = useMemo(() => {
-    const attention = [...needsDecisionTasks];
+    const attention = [...needsAttentionTasks];
     const restOpen = [...activeTasks, ...failedTasks];
 
     type MachineGroupBucket = {
@@ -662,7 +1207,7 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsDecisionTasks, activeTasks, failedTasks, nodeById]);
+  }, [needsAttentionTasks, activeTasks, failedTasks, nodeById]);
 
   const activeScopeChipLabel = useMemo(() => {
     if (scopeFilter.kind === "repoless") return "Repo-less";
@@ -756,7 +1301,7 @@ export function App() {
 
   // Discover any live PTY terminals on vael-node whenever the active task changes
   useEffect(() => {
-    if (!selectedTask?.id) return;
+    if (!selectedTask?.id || isOptimisticTaskId(selectedTask.id)) return;
     void loadTaskTerminals(selectedTask.id);
   }, [selectedTask?.id, loadTaskTerminals]);
 
@@ -892,13 +1437,18 @@ export function App() {
     maybeAutoCollapseSidebarForInspector();
   }
 
-  const nextAttentionTask =
-    allNeedsDecisionTasks.find((t) => t.id !== selectedTask?.id) ??
-    allNeedsDecisionTasks[0] ??
-    null;
+  const nextAttentionTask = useMemo(
+    () => pickPriorityAttentionTask(allNeedsAttentionTasks, selectedTask?.id),
+    [allNeedsAttentionTasks, selectedTask?.id],
+  );
+  const nextAttentionMeta = useMemo(() => {
+    if (!nextAttentionTask) return null;
+    const primary = deriveTaskAttention(nextAttentionTask).primaryKind;
+    return primary ? TASK_ATTENTION_META[primary] : null;
+  }, [nextAttentionTask]);
   const showAttentionBar =
-    allNeedsDecisionTasks.length > 0 &&
-    (allNeedsDecisionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
+    allNeedsAttentionTasks.length > 0 &&
+    (allNeedsAttentionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
 
   const effectiveArchiveOpen =
     archiveOpen || (normalizedSearch.length > 0 && archivedTasks.length > 0);
@@ -923,36 +1473,99 @@ export function App() {
     [setUiPreferences],
   );
 
+  if (uiKitOpen) {
+    return (
+      <Suspense fallback={null}>
+        <UiKitShowcase
+          onExit={() => {
+            setUiKitOpen(false);
+            if (typeof window !== "undefined") {
+              const url = new URL(window.location.href);
+              url.searchParams.delete("ui-kit");
+              window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+            }
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   if (hubAuthStatus === "required" || hubAuthStatus === "mismatch") {
     return <HubAuthGate />;
   }
+
+  const activeMenuTask = taskContextMenu
+    ? (tasks.find((t) => t.id === taskContextMenu.taskId) ?? null)
+    : null;
+  const activeMenuDisplay = activeMenuTask ? deriveSidebarTaskDisplay(activeMenuTask) : null;
+  const activeMenuIsArchived =
+    activeMenuTask !== null &&
+    (activeMenuTask.status === "completed" || activeMenuTask.status === "killed");
+
+  const renderSidebarTaskRow = (
+    t: TaskDetail,
+    opts: {
+      hideRepoMeta?: boolean;
+      showWorkingLabel?: boolean;
+      showFailedLabel?: boolean;
+      machineName?: string | null;
+    } = {},
+  ) => (
+    <SidebarTaskRow
+      key={t.id}
+      task={t}
+      unreadCompleted={unreadCompletedTaskIds.has(t.id)}
+      hideRepoMeta={opts.hideRepoMeta}
+      showWorkingLabel={opts.showWorkingLabel}
+      showFailedLabel={opts.showFailedLabel}
+      machineName={opts.machineName ?? null}
+      nowMs={nowMs}
+      liveNowMs={liveNowMs}
+      busy={busyTaskIds.has(t.id)}
+      renaming={renamingTaskId === t.id}
+      menuOpen={taskContextMenu?.taskId === t.id}
+      selected={!isSettingsView && selectedTask?.id === t.id}
+      onSelect={() => selectTaskAndCloseDrawer(t.id)}
+      onPrefetch={() => prefetchTask(t.id)}
+      onStop={() => void handleSidebarStopTask(t)}
+      onArchive={() => void handleSidebarArchiveTask(t, false)}
+      onReopen={() => void handleSidebarReopenTask(t)}
+      onOpenMenu={({ x, y }) =>
+        setTaskContextMenu((curr) => (curr && curr.taskId === t.id ? null : { taskId: t.id, x, y }))
+      }
+      onCommitRename={(nextTitle) => void handleSidebarRenameTask(t, nextTitle)}
+      onCancelRename={() => setRenamingTaskId((curr) => (curr === t.id ? null : curr))}
+    />
+  );
 
   const sidebarContent = (
     <>
       <div className={layout.brandRow}>
         <div className={layout.brand}>
           <VaelBrandMark size={20} className={layout.brandMark} />
-          <span>{BRAND.name}</span>
+          <span className={layout.brandName}>{BRAND.name}</span>
         </div>
         <div className={layout.brandActions}>
-          <button
-            type="button"
-            className={layout.commandKeyBtn}
-            title="Command palette (⌘K)"
-            aria-label="Open command palette"
-            onClick={() => setPaletteOpen(true)}
-          >
-            ⌘K
-          </button>
-          <button
-            type="button"
-            className={layout.sidebarToggleBtn}
-            title="Hide sidebar (⌘B)"
-            aria-label="Hide sidebar"
-            onClick={toggleSidebar}
-          >
-            <PanelLeftClose size={14} />
-          </button>
+          <Tooltip content="Command palette" shortcut="⌘K">
+            <button
+              type="button"
+              className={layout.commandKeyBtn}
+              aria-label="Open command palette"
+              onClick={() => setPaletteOpen(true)}
+            >
+              ⌘K
+            </button>
+          </Tooltip>
+          <Tooltip content="Hide sidebar" shortcut="⌘B">
+            <button
+              type="button"
+              className={layout.sidebarToggleBtn}
+              aria-label="Hide sidebar"
+              onClick={toggleSidebar}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </Tooltip>
         </div>
       </div>
 
@@ -981,15 +1594,16 @@ export function App() {
             <span className={layout.newTaskShortcut}>⌘N</span>
           </button>
 
-          <button
-            type="button"
-            className={layout.addRepoIconBtn}
-            title="Add repository"
-            aria-label="Add repository"
-            onClick={() => setAddRepoOpen(true)}
-          >
-            <FolderPlus size={14.5} />
-          </button>
+          <Tooltip content="Add repository">
+            <button
+              type="button"
+              className={layout.addRepoIconBtn}
+              aria-label="Add repository"
+              onClick={() => setAddRepoOpen(true)}
+            >
+              <FolderPlus size={14.5} />
+            </button>
+          </Tooltip>
         </div>
 
         <div className={layout.railSearchWell}>
@@ -1309,7 +1923,7 @@ export function App() {
             {machineGroupedView.attention.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
                     {machineGroupedView.attention.length}
                   </span>
@@ -1317,18 +1931,9 @@ export function App() {
                 {machineGroupedView.attention.map((t) => {
                   const nid = getTaskPrimaryNodeId(t);
                   const mName = nid ? (nodeById.get(nid)?.name ?? null) : null;
-                  return (
-                    <SidebarTaskRow
-                      key={t.id}
-                      task={t}
-                      tone={getTaskTone(t)}
-                      machineName={hasMultipleMachines ? mName : null}
-                      nowMs={nowMs}
-                      selected={!isSettingsView && selectedTask?.id === t.id}
-                      onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                      onPrefetch={() => prefetchTask(t.id)}
-                    />
-                  );
+                  return renderSidebarTaskRow(t, {
+                    machineName: hasMultipleMachines ? mName : null,
+                  });
                 })}
               </div>
             )}
@@ -1397,18 +2002,7 @@ export function App() {
                       )}
                     </div>
 
-                    {!collapsed &&
-                      bucket.tasks.map((t) => (
-                        <SidebarTaskRow
-                          key={t.id}
-                          task={t}
-                          tone={getTaskTone(t)}
-                          nowMs={nowMs}
-                          selected={!isSettingsView && selectedTask?.id === t.id}
-                          onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                          onPrefetch={() => prefetchTask(t.id)}
-                        />
-                      ))}
+                    {!collapsed && bucket.tasks.map((t) => renderSidebarTaskRow(t))}
                   </div>
                 );
               })
@@ -1419,23 +2013,14 @@ export function App() {
             {repoGroupedView.attention.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs attention</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
                     {repoGroupedView.attention.length}
                   </span>
                 </div>
-                {repoGroupedView.attention.map((t) => (
-                  <SidebarTaskRow
-                    key={t.id}
-                    task={t}
-                    tone={getTaskTone(t)}
-                    machineName={getRowMachineName(t)}
-                    nowMs={nowMs}
-                    selected={!isSettingsView && selectedTask?.id === t.id}
-                    onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                    onPrefetch={() => prefetchTask(t.id)}
-                  />
-                ))}
+                {repoGroupedView.attention.map((t) =>
+                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
+                )}
               </div>
             )}
 
@@ -1505,19 +2090,12 @@ export function App() {
                     </div>
 
                     {!collapsed &&
-                      bucket.tasks.map((t) => (
-                        <SidebarTaskRow
-                          key={t.id}
-                          task={t}
-                          tone={getTaskTone(t)}
-                          hideRepoMeta={bucket.kind === "repo"}
-                          machineName={getRowMachineName(t)}
-                          nowMs={nowMs}
-                          selected={!isSettingsView && selectedTask?.id === t.id}
-                          onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                          onPrefetch={() => prefetchTask(t.id)}
-                        />
-                      ))}
+                      bucket.tasks.map((t) =>
+                        renderSidebarTaskRow(t, {
+                          hideRepoMeta: bucket.kind === "repo",
+                          machineName: getRowMachineName(t),
+                        }),
+                      )}
                   </div>
                 );
               })
@@ -1525,26 +2103,17 @@ export function App() {
           </>
         ) : (
           <>
-            {needsDecisionTasks.length > 0 && (
+            {needsAttentionTasks.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-decision)" }}>Needs decision</span>
+                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
                   <span className={layout.groupCount} data-alert="true">
-                    {needsDecisionTasks.length}
+                    {needsAttentionTasks.length}
                   </span>
                 </div>
-                {needsDecisionTasks.map((t) => (
-                  <SidebarTaskRow
-                    key={t.id}
-                    task={t}
-                    tone="decision"
-                    machineName={getRowMachineName(t)}
-                    nowMs={nowMs}
-                    selected={!isSettingsView && selectedTask?.id === t.id}
-                    onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                    onPrefetch={() => prefetchTask(t.id)}
-                  />
-                ))}
+                {needsAttentionTasks.map((t) =>
+                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
+                )}
               </div>
             )}
 
@@ -1554,25 +2123,18 @@ export function App() {
                   <span>Running</span>
                   <span className={layout.groupCount}>{runningTasks.length}</span>
                 </div>
-                {runningTasks.map((t) => (
-                  <SidebarTaskRow
-                    key={t.id}
-                    task={t}
-                    tone="active"
-                    showWorkingLabel={false}
-                    machineName={getRowMachineName(t)}
-                    nowMs={nowMs}
-                    selected={!isSettingsView && selectedTask?.id === t.id}
-                    onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                    onPrefetch={() => prefetchTask(t.id)}
-                  />
-                ))}
+                {runningTasks.map((t) =>
+                  renderSidebarTaskRow(t, {
+                    showWorkingLabel: false,
+                    machineName: getRowMachineName(t),
+                  }),
+                )}
               </div>
             )}
 
             {(idleTasks.length > 0 ||
               (runningTasks.length === 0 &&
-                needsDecisionTasks.length === 0 &&
+                needsAttentionTasks.length === 0 &&
                 failedTasks.length === 0)) && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
@@ -1582,19 +2144,12 @@ export function App() {
                 {idleTasks.length === 0 ? (
                   <div className={layout.emptyGroupNote}>No open tasks</div>
                 ) : (
-                  idleTasks.map((t) => (
-                    <SidebarTaskRow
-                      key={t.id}
-                      task={t}
-                      tone="idle"
-                      showWorkingLabel={false}
-                      machineName={getRowMachineName(t)}
-                      nowMs={nowMs}
-                      selected={!isSettingsView && selectedTask?.id === t.id}
-                      onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                      onPrefetch={() => prefetchTask(t.id)}
-                    />
-                  ))
+                  idleTasks.map((t) =>
+                    renderSidebarTaskRow(t, {
+                      showWorkingLabel: false,
+                      machineName: getRowMachineName(t),
+                    }),
+                  )
                 )}
               </div>
             )}
@@ -1605,19 +2160,13 @@ export function App() {
                   <span style={{ color: "var(--status-failed)" }}>Failed</span>
                   <span className={layout.groupCount}>{failedTasks.length}</span>
                 </div>
-                {failedTasks.map((t) => (
-                  <SidebarTaskRow
-                    key={t.id}
-                    task={t}
-                    tone="failed"
-                    showWorkingLabel={false}
-                    machineName={getRowMachineName(t)}
-                    nowMs={nowMs}
-                    selected={!isSettingsView && selectedTask?.id === t.id}
-                    onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                    onPrefetch={() => prefetchTask(t.id)}
-                  />
-                ))}
+                {failedTasks.map((t) =>
+                  renderSidebarTaskRow(t, {
+                    showWorkingLabel: false,
+                    showFailedLabel: false,
+                    machineName: getRowMachineName(t),
+                  }),
+                )}
               </div>
             )}
           </>
@@ -1642,19 +2191,12 @@ export function App() {
             </button>
             {effectiveArchiveOpen && (
               <>
-                {visibleArchivedTasks.map((t) => (
-                  <SidebarTaskRow
-                    key={t.id}
-                    task={t}
-                    tone="closed"
-                    showWorkingLabel={false}
-                    machineName={getRowMachineName(t)}
-                    nowMs={nowMs}
-                    selected={!isSettingsView && selectedTask?.id === t.id}
-                    onSelect={() => selectTaskAndCloseDrawer(t.id)}
-                    onPrefetch={() => prefetchTask(t.id)}
-                  />
-                ))}
+                {visibleArchivedTasks.map((t) =>
+                  renderSidebarTaskRow(t, {
+                    showWorkingLabel: false,
+                    machineName: getRowMachineName(t),
+                  }),
+                )}
                 {remainingArchivedCount > 0 && (
                   <button
                     type="button"
@@ -1702,6 +2244,15 @@ export function App() {
           <span>{requests.length}</span>
         </button>
       )}
+
+      {/* Proactive PWA Install Card (Desktop Rail & Mobile Drawer) */}
+      <PwaInstallSidebarCard
+        isNarrowViewport={isCompactViewport}
+        onOpenGuide={(target) => {
+          setMobileDrawerOpen(false);
+          setPwaGuideTarget(target);
+        }}
+      />
 
       {/* Grounded Utility Footer: Machine Status Left + Settings & Theme Right */}
       <div className={layout.railFooter}>
@@ -1756,56 +2307,73 @@ export function App() {
     </>
   );
 
+  const hasTopBanner = Boolean(
+    errorBanner || sidebarActionError || staleWebUi || (showAttentionBar && nextAttentionTask),
+  );
+
   const bannersContent = (
     <>
-      {errorBanner && (
+      {(errorBanner || sidebarActionError) && (
         <div className={layout.errorBanner}>
-          <span>{errorBanner}</span>
-          <button type="button" className={ui.btn} onClick={clearError}>
+          <span>{errorBanner ?? sidebarActionError}</span>
+          <button
+            type="button"
+            className={ui.btn}
+            onClick={() => {
+              clearError();
+              setSidebarActionError(null);
+            }}
+          >
             Dismiss
           </button>
         </div>
       )}
 
       {staleWebUi && (
-        <div className={layout.attentionBar}>
+        <div className={layout.attentionBar} data-reload-state={reloadUiState} aria-live="polite">
           <span className={ui.row} style={{ gap: 8 }}>
-            <span
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: "50%",
-                background: "var(--brand-gold)",
-              }}
-            />
+            <span className={layout.attentionDot} aria-hidden="true" />
             <strong>
-              {BRAND.name} updated{serverVersion ? ` to v${serverVersion}` : ""}
+              {reloadUiState === "reloading"
+                ? serverVersion
+                  ? `Switching to v${serverVersion}…`
+                  : `Updating ${BRAND.name}…`
+                : reloadUiState === "stalled"
+                  ? "Still waiting for server"
+                  : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
             </strong>
             <span style={{ color: "var(--text-secondary)" }}>
-              Reload to switch to the latest interface.
+              {reloadUiState === "reloading"
+                ? "Loading latest interface…"
+                : reloadUiState === "stalled"
+                  ? "Check connection or retry."
+                  : "Reload to switch to the latest interface."}
             </span>
           </span>
           <button
             type="button"
             className={`${ui.btn} ${ui.btnPrimary}`}
             style={{ padding: "4px 10px", fontSize: 12 }}
-            onClick={() => {
-              if ("serviceWorker" in window.navigator) {
-                void window.navigator.serviceWorker
-                  .getRegistrations()
-                  .then((regs) => Promise.all(regs.map((r) => r.update().catch(() => {}))))
-                  .finally(() => window.location.reload());
-              } else {
-                window.location.reload();
-              }
-            }}
+            disabled={reloadUiState === "reloading"}
+            onClick={handleReloadWebUi}
           >
-            Reload
+            <RefreshCw
+              size={12}
+              className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
+            />
+            {reloadUiState === "reloading"
+              ? "Reloading…"
+              : reloadUiState === "stalled"
+                ? "Retry"
+                : "Reload"}
           </button>
+          <div className={layout.reloadProgressTrack} aria-hidden="true">
+            <div className={layout.reloadProgressBar} />
+          </div>
         </div>
       )}
 
-      {showAttentionBar && nextAttentionTask && (
+      {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
         <div className={layout.attentionBar}>
           <span className={ui.row} style={{ gap: 8 }}>
             <span
@@ -1813,12 +2381,13 @@ export function App() {
                 width: 7,
                 height: 7,
                 borderRadius: "50%",
-                background: "var(--brand-gold)",
+                background: nextAttentionMeta.cssColorVar,
               }}
             />
             <strong>
-              {allNeedsDecisionTasks.length} decision
-              {allNeedsDecisionTasks.length > 1 ? "s" : ""} pending
+              {allNeedsAttentionTasks.length === 1
+                ? nextAttentionMeta.singleBannerTitle
+                : `${allNeedsAttentionTasks.length} tasks need attention`}
             </strong>
             <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
           </span>
@@ -1828,9 +2397,13 @@ export function App() {
             style={{ padding: "4px 10px", fontSize: 12 }}
             onClick={() => selectTask(nextAttentionTask.id)}
           >
-            Review decision
+            {nextAttentionMeta.reviewActionLabel}
           </button>
         </div>
+      )}
+
+      {isCompactViewport && !isSettingsView && (
+        <PwaInstallMobileBanner onOpenGuide={(target) => setPwaGuideTarget(target)} />
       )}
     </>
   );
@@ -1850,6 +2423,7 @@ export function App() {
       <SettingsView
         sidebarCollapsed={effectiveSidebarCollapsed}
         hasSidebarAlert={hasSidebarAlert}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
       />
     </Suspense>
@@ -1890,6 +2464,7 @@ export function App() {
         task={stageTask}
         sidebarCollapsed={effectiveSidebarCollapsed}
         hasSidebarAlert={hasSidebarAlert}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
         inspectorOpen={inspectorOpen}
         onToggleInspector={toggleInspector}
@@ -1910,6 +2485,7 @@ export function App() {
       <StageTopBar
         sidebarCollapsed={effectiveSidebarCollapsed}
         hasSidebarAlert={hasSidebarAlert}
+        sidebarAlertTone={sidebarAlertTone}
         onToggleSidebar={toggleSidebar}
       />
       <div className={layout.stageBootstrapCenter}>
@@ -1935,6 +2511,7 @@ export function App() {
     <DraftTaskView
       sidebarCollapsed={effectiveSidebarCollapsed}
       hasSidebarAlert={hasSidebarAlert}
+      sidebarAlertTone={sidebarAlertTone}
       onToggleSidebar={toggleSidebar}
     />
   );
@@ -2003,6 +2580,143 @@ export function App() {
           />
         </Suspense>
       )}
+
+      {pwaGuideTarget && (
+        <PwaInstallGuideDialog
+          open={pwaGuideTarget !== null}
+          target={pwaGuideTarget}
+          onOpenChange={(open) => {
+            if (!open) setPwaGuideTarget(null);
+          }}
+        />
+      )}
+
+      <FloatingActionMenu
+        open={taskContextMenu !== null && activeMenuTask !== null}
+        onOpenChange={(open) => {
+          if (!open) setTaskContextMenu(null);
+        }}
+        anchorPoint={taskContextMenu ? { x: taskContextMenu.x, y: taskContextMenu.y } : null}
+        ariaLabel={activeMenuTask ? `Actions for ${activeMenuTask.title}` : "Task actions"}
+        items={
+          activeMenuTask
+            ? ([
+                {
+                  id: "rename",
+                  label: "Rename",
+                  icon: <Pencil size={13} />,
+                  onSelect: () => {
+                    setTaskContextMenu(null);
+                    setRenamingTaskId(activeMenuTask.id);
+                  },
+                },
+                {
+                  id: "copy-link",
+                  label: "Copy task link",
+                  icon: <Link2 size={13} />,
+                  onSelect: () => handleSidebarCopyLink(activeMenuTask),
+                },
+                ...(activeMenuDisplay?.tone === "active"
+                  ? [
+                      {
+                        id: "stop",
+                        label: "Stop active run",
+                        icon: <Square size={11} fill="currentColor" />,
+                        disabled: busyTaskIds.has(activeMenuTask.id),
+                        onSelect: () => void handleSidebarStopTask(activeMenuTask),
+                      } satisfies ActionMenuItem,
+                    ]
+                  : []),
+                activeMenuIsArchived
+                  ? {
+                      id: "reopen",
+                      label: "Reopen task",
+                      icon: <RotateCcw size={13} />,
+                      disabled: busyTaskIds.has(activeMenuTask.id),
+                      onSelect: () => void handleSidebarReopenTask(activeMenuTask),
+                    }
+                  : {
+                      id: "archive",
+                      label: "Archive task",
+                      icon: <Archive size={13} />,
+                      disabled: busyTaskIds.has(activeMenuTask.id),
+                      onSelect: () => void handleSidebarArchiveTask(activeMenuTask, false),
+                    },
+                { type: "separator", id: "danger-sep" },
+                {
+                  id: "delete",
+                  label: "Delete task",
+                  icon: <Trash2 size={13} />,
+                  tone: "danger",
+                  disabled: busyTaskIds.has(activeMenuTask.id),
+                  onSelect: () => {
+                    setTaskContextMenu(null);
+                    setSidebarDeleteError(null);
+                    setPendingSidebarDeleteTask(activeMenuTask);
+                  },
+                },
+              ] satisfies ActionMenuItem[])
+            : []
+        }
+      />
+
+      <AlertDialog
+        open={pendingForceArchive !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingForceArchive(null);
+        }}
+        title="Uncommitted changes"
+        description={pendingForceArchive?.message}
+        tone="danger"
+        confirmLabel="Archive anyway"
+        busy={sidebarForceArchiving}
+        busyLabel="Archiving…"
+        onConfirm={() => {
+          if (pendingForceArchive) {
+            void handleSidebarArchiveTask(pendingForceArchive.task, true);
+          }
+        }}
+        extraActions={
+          pendingForceArchive ? (
+            <Button
+              variant="default"
+              disabled={sidebarForceArchiving}
+              onClick={() => {
+                const targetId = pendingForceArchive.task.id;
+                setPendingForceArchive(null);
+                selectTaskAndCloseDrawer(targetId);
+              }}
+            >
+              Open task
+            </Button>
+          ) : null
+        }
+      />
+
+      <AlertDialog
+        open={pendingSidebarDeleteTask !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingSidebarDeleteTask(null);
+            setSidebarDeleteError(null);
+          }
+        }}
+        title="Delete task permanently?"
+        description={
+          pendingSidebarDeleteTask ? (
+            <>
+              This permanently deletes <strong>{pendingSidebarDeleteTask.title}</strong>, its
+              conversation history, temporary worktrees, and task branches. This cannot be undone.
+            </>
+          ) : null
+        }
+        error={sidebarDeleteError}
+        tone="danger"
+        confirmLabel="Delete permanently"
+        busy={sidebarDeleting}
+        busyLabel="Deleting…"
+        onConfirm={() => void handleConfirmSidebarDelete()}
+      />
     </>
   );
 
@@ -2017,6 +2731,7 @@ export function App() {
       inspectorWidth={uiPreferences.inspectorWidth}
       onInspectorWidthChange={handleInspectorWidthChange}
       banners={bannersContent}
+      hasTopBanner={hasTopBanner}
       fullPage={fullPageContent}
       stage={stageContent}
       bottomTerminal={bottomTerminalContent}

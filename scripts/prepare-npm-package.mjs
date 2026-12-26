@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build as rolldownBuild } from "rolldown";
+import { resolveReadmeAssetPlan, rewriteReadmeAssets } from "./readme-assets.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(repoRoot, "dist-pkg");
@@ -13,6 +15,18 @@ const NODE_BUILTINS = new Set(builtinModules);
 
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
+}
+
+function readGitOriginUrl() {
+  try {
+    return execFileSync("git", ["remote", "get-url", "origin"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
 }
 
 async function loadBrandConfig() {
@@ -109,11 +123,13 @@ async function main() {
   // Stage packages/web/dist under dist-pkg/web so daemon's defaultWebDistDir() resolves ../web/index.html
   cpSync(path.join(repoRoot, "packages/web/dist"), path.join(outDir, "web"), { recursive: true });
 
-  // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime
+  // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime.
+  // Clear build-time local iconsDir because custom icons are already baked into dist-pkg/web.
   const stagedBrand = {
     ...brand,
     packageName: pkgName,
     publishRegistry,
+    iconsDir: null,
   };
   writeFileSync(
     path.join(outDir, "brand.json"),
@@ -137,10 +153,30 @@ async function main() {
     binManifest[binName] = `./bin/${binName}.js`;
   }
 
-  // Copy README if present
+  // Stage README and rewrite image asset paths so packaged READMEs render cleanly on both
+  // public npmjs.com and private/rebranded registries.
+  const docsAssetsDir = path.join(repoRoot, "docs/assets");
+  const readmeAssetPlan = resolveReadmeAssetPlan({
+    brand,
+    publishRegistry,
+    env: process.env,
+    originUrl: readGitOriginUrl(),
+    hasDocsAssets: existsSync(docsAssetsDir),
+  });
+  const stagedFiles = ["bin", "brand.json", "dist", "web", "docs/bot.md", "README.md"];
+  if (readmeAssetPlan.includeDocsAssets && existsSync(docsAssetsDir)) {
+    cpSync(docsAssetsDir, path.join(outDir, "docs/assets"), { recursive: true });
+    stagedFiles.splice(3, 0, "docs/assets");
+  }
+
   const readmePath = path.join(repoRoot, "README.md");
   if (existsSync(readmePath)) {
-    cpSync(readmePath, path.join(outDir, "README.md"));
+    const rawReadme = readFileSync(readmePath, "utf8");
+    writeFileSync(
+      path.join(outDir, "README.md"),
+      rewriteReadmeAssets(rawReadme, readmeAssetPlan),
+      "utf8",
+    );
   }
   cpSync(path.join(repoRoot, "docs/bot.md"), path.join(outDir, "docs/bot.md"));
 
@@ -151,7 +187,7 @@ async function main() {
     type: "module",
     engines: rootPkg.engines ?? { node: ">=22.0.0" },
     bin: binManifest,
-    files: ["bin", "brand.json", "dist", "web", "docs/bot.md", "README.md"],
+    files: stagedFiles,
     dependencies: Object.fromEntries(
       Object.entries(mergedDeps).sort(([a], [b]) => a.localeCompare(b)),
     ),
@@ -177,9 +213,15 @@ async function main() {
   console.log(
     `  Brand:    ${brand.name} (cli=${brand.cli}, mcp=${brand.mcpServerName}/${brand.mcpToolPrefix}*)`,
   );
+  if (brand.iconsDir) {
+    console.log(`  Icons:    ${brand.iconsDir}`);
+  }
   console.log(`  Name:     ${pkgName}@${version}`);
   console.log(`  Bins:     ${Object.keys(binManifest).join(", ")}`);
   console.log(`  Registry: ${publishRegistry ?? "https://registry.npmjs.org (default)"}`);
+  console.log(
+    `  README:   ${readmeAssetPlan.baseUrl ? `${readmeAssetPlan.mode} (${readmeAssetPlan.baseUrl})` : `${readmeAssetPlan.mode} (web/icons + docs/assets)`}`,
+  );
   console.log(`  Next:     cd dist-pkg && npm publish`);
 }
 

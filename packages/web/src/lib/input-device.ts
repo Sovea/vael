@@ -4,6 +4,72 @@
  */
 
 export type SubmitTriggerSource = "pointer" | "keyboard";
+export type SendShortcutMode = "mod_enter" | "enter";
+export type ComposerEnterAction = "newline" | "default" | "steer";
+
+export interface SendShortcutLabels {
+  sendKey: string;
+  steerKey: string;
+  newlineKey: string;
+  sendTitle: string;
+  steerTitle: string;
+}
+
+export function isApplePlatformDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? navigator.userAgent ?? "");
+}
+
+export function getSendShortcutLabels(
+  mode: SendShortcutMode,
+  isApplePlatform: boolean,
+): SendShortcutLabels {
+  const modSymbol = isApplePlatform ? "⌘" : "Ctrl";
+  const modWord = isApplePlatform ? "⌘" : "Ctrl";
+  if (mode === "enter") {
+    return {
+      sendKey: "↵",
+      steerKey: `${modSymbol}↵`,
+      newlineKey: "⇧↵",
+      sendTitle: "Enter",
+      steerTitle: `${modWord}+Enter`,
+    };
+  }
+  return {
+    sendKey: `${modSymbol}↵`,
+    steerKey: `${modSymbol}⇧↵`,
+    newlineKey: "↵",
+    sendTitle: `${modWord}+Enter`,
+    steerTitle: `${modWord}+Shift+Enter`,
+  };
+}
+
+/**
+ * Resolves what pressing Enter inside the composer should do given the user's
+ * configured send shortcut preference (`mod_enter` vs `enter`) and pointer type.
+ */
+export function resolveComposerEnterAction(
+  event: {
+    shiftKey: boolean;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey?: boolean;
+    isComposing?: boolean;
+  },
+  mode: SendShortcutMode,
+  isCoarsePointer: boolean,
+): ComposerEnterAction {
+  if (event.isComposing || event.altKey || isCoarsePointer) {
+    return "newline";
+  }
+  const hasMod = event.metaKey || event.ctrlKey;
+  if (mode === "enter") {
+    if (event.shiftKey) return "newline";
+    return hasMod ? "steer" : "default";
+  }
+  if (!hasMod) return "newline";
+  return event.shiftKey ? "steer" : "default";
+}
 
 export function isCoarsePointerDevice(): boolean {
   return (

@@ -7,6 +7,7 @@ import {
   type BotConnectionRequest,
   BotConnectionRequestsSchema,
   BRAND,
+  countAttentionBadge,
   type GlobalSettings,
   type GlobalSkillRecord,
   type NodeRecord,
@@ -34,8 +35,10 @@ import {
   setSavedAuthToken,
   vaelApi,
 } from "../api/client.js";
+import { getHostBridge } from "../host/index.js";
 import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
+import type { SendShortcutMode } from "../lib/input-device.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   applyPaletteToDocument,
@@ -48,7 +51,6 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
-import { isWebPushSubscribedInSession, syncBrowserAppBadge } from "../lib/pwa.js";
 import {
   applyResolvedTheme,
   getSystemTheme,
@@ -61,15 +63,22 @@ import {
 import {
   appendEventBounded,
   appendOptimisticRun,
+  appendOptimisticTask,
   applyEventSnapshot,
+  applyRunUpdate,
   isDetailEventType,
   isOptimisticRunId,
+  isOptimisticTaskId,
   mergeTaskSnapshot,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
+  reconcileOptimisticTask,
   removeOptimisticRun,
+  removeOptimisticTask,
+  removeTaskPermission,
   replaceRun,
   type TaskDetailCache,
+  upsertTaskPermission,
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
@@ -93,10 +102,12 @@ export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
 export type SidebarGroupBy = "status" | "repo" | "machine";
 export type TerminalDockMode = "right" | "bottom";
+export type { SendShortcutMode };
 
 export interface UiPreferences {
   diffDefaultExpand: DiffDefaultExpand;
   diffDefaultStyle: DiffDefaultStyle;
+  sendShortcut: SendShortcutMode;
   sidebarGroupBy: SidebarGroupBy;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
@@ -179,6 +190,7 @@ function loadUiPreferences(): UiPreferences {
   const defaults: UiPreferences = {
     diffDefaultExpand: "auto",
     diffDefaultStyle: "unified",
+    sendShortcut: "mod_enter",
     sidebarGroupBy: "status",
     sidebarCollapsed: false,
     sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
@@ -207,6 +219,10 @@ function loadUiPreferences(): UiPreferences {
         parsed.diffDefaultStyle === "split" || parsed.diffDefaultStyle === "unified"
           ? parsed.diffDefaultStyle
           : defaults.diffDefaultStyle,
+      sendShortcut:
+        parsed.sendShortcut === "enter" || parsed.sendShortcut === "mod_enter"
+          ? parsed.sendShortcut
+          : defaults.sendShortcut,
       sidebarGroupBy:
         parsed.sidebarGroupBy === "repo" ||
         parsed.sidebarGroupBy === "status" ||
@@ -499,6 +515,10 @@ const MAX_STORED_EVENTS = 6000;
 const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
+const PING_RPC_ID_START = 1000;
+const FOREGROUND_RESYNC_MIN_AWAY_MS = 3_000;
+const WS_PROBE_TIMEOUT_MS = 2_200;
+const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
@@ -572,6 +592,10 @@ interface VaelStoreState {
   botReviewTarget?: BotConnectionRequest | "all";
   openBotInbox: (inbox: BotInbox, replace?: boolean) => void;
   connection: ConnectionState;
+  /** True while catching up state after foreground resume or WebSocket reconnect. */
+  syncing: boolean;
+  /** Timestamp (ms) when the current syncing/reconnecting episode began, for anti-flicker timing. */
+  syncStartedAt: number | null;
   hubAuthStatus: HubAuthStatusState;
   hubAuthRequired: boolean;
   bootstrapped: boolean;
@@ -608,7 +632,6 @@ interface VaelStoreState {
   probeResults: Record<string, AgentProbeResult>;
   agentProgress: Record<string, AgentSetupProgress>;
   authSessions: Record<string, AuthSessionState>;
-  pendingPermissions: PendingPermissionRequest[];
   repos: RepoWithLocations[];
   repoEdges: RepoEdgeRecord[];
   globalSkills: GlobalSkillRecord[];
@@ -692,6 +715,12 @@ interface VaelStoreState {
   loadRunDetail: (taskId: string, run: RunRecord, options?: { force?: boolean }) => void;
   /** Refetches one run with its transcript (after it settled). */
   loadRunRecord: (runId: string) => Promise<void>;
+  /** Inserts an optimistic task + selects it immediately at 0ms when launching from New Task. */
+  startOptimisticTask: (task: TaskDetail) => void;
+  /** Reconciles an optimistic task placeholder with the real server TaskDetail. */
+  confirmOptimisticTask: (optimisticTaskId: string, realTask: TaskDetail) => void;
+  /** Removes an optimistic task placeholder if creation failed and returns to New Task draft. */
+  cancelOptimisticTask: (optimisticTaskId: string) => void;
   /** Inserts a client-side optimistic run immediately on send so the timeline updates at 0ms. */
   addOptimisticRun: (taskId: string, run: RunRecord) => void;
   /** Reconciles an optimistic run with the server's created RunRecord and starts live tracking. */
@@ -720,7 +749,10 @@ interface VaelStoreState {
     requestId: string,
     input: RespondPermissionInput,
   ) => Promise<void>;
-  refreshPendingPermissions: () => Promise<void>;
+  updateRunPermissionMode: (
+    runId: string,
+    permissionMode: "ask" | "auto_edits" | "full_auto",
+  ) => Promise<{ run: RunRecord; autoApprovedCount: number }>;
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
@@ -752,6 +784,8 @@ interface VaelStoreState {
   logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   clearAuthSession: (agentId: string, nodeId?: string) => void;
   connectWebSocket: () => () => void;
+  /** Cancels any reconnect backoff and immediately revives WebSocket + resyncs live state. */
+  reconnectNow: () => void;
 }
 
 function maybeNotifyUser(ev: VaelEvent): void {
@@ -767,32 +801,52 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
   if (!title) return;
 
-  if (typeof window === "undefined" || !("Notification" in window)) return;
-  // Avoid duplicate OS notifications when Service Worker Web Push is already subscribed
-  if (isWebPushSubscribedInSession()) return;
-  if (Notification.permission === "granted") {
-    const notification = new Notification(title, { body });
-    const taskId = ev.taskId;
-    if (taskId)
-      notification.onclick = () => {
-        window.focus();
-        const state = useVaelStore.getState();
-        if (state.tasks.some((t) => t.id === taskId && t.botOrigin))
-          state.openBotInbox({ topicId: taskId, detail: true });
-        else state.selectTask(taskId);
-      };
+  void getHostBridge().notify({
+    title,
+    body,
+    ...(ev.taskId ? { taskId: ev.taskId } : {}),
+  });
+}
+
+function syncAppBadge(tasks: readonly TaskDetail[]): void {
+  void getHostBridge().setBadgeCount(countAttentionBadge(tasks));
+}
+
+type LivePermissionDelta =
+  | { kind: "add"; perm: PendingPermissionRequest; at: number }
+  | { kind: "remove"; requestId: string; taskId?: string; at: number };
+
+const PERMISSION_DELTA_WINDOW_MS = 30_000;
+const recentPermissionDeltas: LivePermissionDelta[] = [];
+
+function recordPermissionDelta(delta: LivePermissionDelta): void {
+  const cutoff = delta.at - PERMISSION_DELTA_WINDOW_MS;
+  while (recentPermissionDeltas.length > 0 && (recentPermissionDeltas[0]?.at ?? 0) < cutoff) {
+    recentPermissionDeltas.shift();
   }
+  recentPermissionDeltas.push(delta);
 }
 
-function syncAppBadge(tasks: TaskDetail[], pendingPermissionsCount = 0): void {
-  const needsDecisionCount = tasks.filter((t) => t.status === "needs_decision").length;
-  syncBrowserAppBadge(needsDecisionCount + pendingPermissionsCount);
+/**
+ * Replays any live WebSocket permission events observed since an HTTP task fetch began so a
+ * slower `listTasks` / `getTask` response can never overwrite a fresher transient permission.
+ */
+function replayPermissionDeltasSince(tasks: TaskDetail[], sinceMs: number): TaskDetail[] {
+  let next = tasks;
+  for (const delta of recentPermissionDeltas) {
+    if (delta.at < sinceMs) continue;
+    next =
+      delta.kind === "add"
+        ? upsertTaskPermission(next, delta.perm)
+        : removeTaskPermission(next, delta.requestId, delta.taskId);
+  }
+  return next;
 }
-
-let permissionRefresh = 0;
 
 export const useVaelStore = create<VaelStoreState>((set, get) => ({
   connection: "connecting",
+  syncing: false,
+  syncStartedAt: null,
   hubAuthStatus: "checking",
   hubAuthRequired: false,
   bootstrapped: false,
@@ -825,7 +879,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     autoResumeInterruptedRuns: false,
     delegationPolicy: "auto",
     defaultMountMode: "direct",
-    defaultBaseStrategy: "remote_default",
+    defaultBaseStrategy: "local_head",
     fetchRemoteOnMount: true,
     counselEnabled: false,
     utilityModel: {
@@ -834,6 +888,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       agentId: null,
       model: null,
     },
+    maxAttachmentSizeMb: 100,
+    maxAttachmentsPerTurn: 50,
   },
   systemUpdate: null,
   serverVersion: null,
@@ -847,7 +903,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   probeResults: {},
   agentProgress: {},
   authSessions: {},
-  pendingPermissions: [],
   repos: [],
   repoEdges: [],
   globalSkills: [],
@@ -1110,16 +1165,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   selectTask(taskId, options) {
     const runId = options?.runId ?? null;
-    syncRoute(
-      {
-        nav: "tasks",
-        settingsTab: get().settingsTab,
-        selectedTaskId: taskId,
-        draftMode: taskId === null,
-        runId,
-      },
-      options?.replace ? "replace" : "push",
-    );
+    if (!taskId || !isOptimisticTaskId(taskId)) {
+      syncRoute(
+        {
+          nav: "tasks",
+          settingsTab: get().settingsTab,
+          selectedTaskId: taskId,
+          draftMode: taskId === null,
+          runId,
+        },
+        options?.replace ? "replace" : "push",
+      );
+    }
     set((s) => ({
       nav: "tasks",
       selectedTaskId: taskId,
@@ -1127,7 +1184,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       targetRunId: runId,
       targetRunNonce: runId ? s.targetRunNonce + 1 : s.targetRunNonce,
     }));
-    if (taskId) {
+    if (taskId && !isOptimisticTaskId(taskId)) {
       void get().hydrateTask(taskId, { targetRunId: runId });
     }
   },
@@ -1326,6 +1383,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump),
       // including fast SQLite layout metadata so header/counsel/profile labels never shift after paint.
+      const bootstrapFetchStartedAt = Date.now();
       const [
         tasksRes,
         agentsRes,
@@ -1458,8 +1516,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           ? { ...prevState.loadedTaskEvents, [nextSelected]: true }
           : prevState.loadedTaskEvents;
 
+      const hydratedTasks = replayPermissionDeltasSince(mergedTasks, bootstrapFetchStartedAt);
       set({
-        tasks: mergedTasks,
+        tasks: hydratedTasks,
         hasBotConnections: !!tasksRes.hasBotConnections,
         agents: agentsRes.agents,
         agentsByNode: initialAgentsByNode,
@@ -1479,7 +1538,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
-      syncAppBadge(mergedTasks, get().pendingPermissions.length);
+      syncAppBadge(hydratedTasks);
 
       // Silently hydrate per-node agent catalogs for other online machines so Draft switching is instant
       for (const n of nodesRes.nodes) {
@@ -1506,7 +1565,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       }
 
-      if (get().connection !== "connected") void get().refreshPendingPermissions();
       // Secondary workspace metadata hydrates silently in the background without blocking first paint
       void Promise.all([
         vaelApi.listSkills().catch(() => ({ skills: [] })),
@@ -1564,6 +1622,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async hydrateTask(taskId, options) {
+    if (isOptimisticTaskId(taskId)) return;
     const targetRunId = options?.targetRunId?.trim() || undefined;
     const state = get();
     const existing = state.tasks.find((t) => t.id === taskId);
@@ -1597,6 +1656,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           : INITIAL_RUN_PAGE_SIZE,
       );
 
+      const hydrateFetchStartedAt = Date.now();
       const [detailRes, eventsRes] = await Promise.all([
         needDetail
           ? vaelApi
@@ -1639,12 +1699,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               : detailed.runs,
           );
           const totalRuns = Math.max(detailed.totalRuns ?? mergedRuns.length, mergedRuns.length);
-          const nextTask: TaskDetail = {
+          const baseNextTask: TaskDetail = {
             ...detailed,
             runs: mergedRuns,
             totalRuns,
             hasMoreRuns: totalRuns > mergedRuns.length,
           };
+          const nextTask: TaskDetail =
+            replayPermissionDeltasSince([baseNextTask], hydrateFetchStartedAt)[0] ?? baseNextTask;
           patch.tasks =
             idx >= 0
               ? s.tasks.map((t) => (t.id === taskId ? nextTask : t))
@@ -1750,6 +1812,71 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     } catch {
       // Non-fatal: the next task refresh brings the run back in sync
     }
+  },
+
+  startOptimisticTask(task) {
+    set((s) => ({
+      nav: "tasks",
+      draftMode: false,
+      selectedTaskId: task.id,
+      targetRunId: null,
+      tasks: appendOptimisticTask(s.tasks, task),
+      loadedTaskDetails: { ...s.loadedTaskDetails, [task.id]: true },
+    }));
+  },
+
+  confirmOptimisticTask(optimisticTaskId, realTask) {
+    let shouldSyncRoute = false;
+    set((s) => {
+      const nextLoaded = { ...s.loadedTaskDetails, [realTask.id]: true as const };
+      delete nextLoaded[optimisticTaskId];
+      const nextErrors =
+        realTask.id in s.taskDetailErrors
+          ? (() => {
+              const copy = { ...s.taskDetailErrors };
+              delete copy[realTask.id];
+              return copy;
+            })()
+          : s.taskDetailErrors;
+      const wasSelected = s.selectedTaskId === optimisticTaskId;
+      shouldSyncRoute = wasSelected;
+      return {
+        tasks: reconcileOptimisticTask(s.tasks, optimisticTaskId, realTask),
+        loadedTaskDetails: nextLoaded,
+        taskDetailErrors: nextErrors,
+        ...(wasSelected ? { selectedTaskId: realTask.id, draftMode: false } : {}),
+      };
+    });
+    if (shouldSyncRoute) {
+      syncRoute(
+        {
+          nav: "tasks",
+          settingsTab: get().settingsTab,
+          selectedTaskId: realTask.id,
+          draftMode: false,
+          runId: null,
+        },
+        "push",
+      );
+    }
+    for (const run of realTask.runs) {
+      if (!run.transcript) {
+        get().loadRunDetail(realTask.id, run);
+      }
+    }
+  },
+
+  cancelOptimisticTask(optimisticTaskId) {
+    set((s) => {
+      const nextLoaded = { ...s.loadedTaskDetails };
+      delete nextLoaded[optimisticTaskId];
+      const wasSelected = s.selectedTaskId === optimisticTaskId;
+      return {
+        tasks: removeOptimisticTask(s.tasks, optimisticTaskId),
+        loadedTaskDetails: nextLoaded,
+        ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),
+      };
+    });
   },
 
   addOptimisticRun(_taskId, run) {
@@ -1871,6 +1998,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   async loadTaskTerminals(taskId) {
+    if (isOptimisticTaskId(taskId)) return [];
     try {
       const { terminals } = await vaelApi.listTaskTerminals(taskId);
       set((s) => {
@@ -1943,42 +2071,52 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async respondRunPermission(runId, requestId, input) {
     await vaelApi.respondRunPermission(runId, requestId, input);
+    recordPermissionDelta({ kind: "remove", requestId, at: Date.now() });
     set((s) => ({
-      pendingPermissions: s.pendingPermissions.filter((p) => p.requestId !== requestId),
+      tasks: removeTaskPermission(s.tasks, requestId),
     }));
+    syncAppBadge(get().tasks);
   },
 
-  async refreshPendingPermissions() {
-    // Permission events aren't replayed. Never let a delayed snapshot undo a
-    // resolution or erase a new request received over the live connection.
-    const generation = ++permissionRefresh;
-    while (generation === permissionRefresh) {
-      const before = get().pendingPermissions;
-      const result = await vaelApi.listPendingPermissions().catch(() => null);
-      if (!result || generation !== permissionRefresh) return;
-      if (before !== get().pendingPermissions) continue;
-      set({ pendingPermissions: result.permissions });
-      return;
-    }
+  async updateRunPermissionMode(runId, permissionMode) {
+    const result = await vaelApi.updateRunPermissionMode(runId, permissionMode);
+    set((s) => {
+      let nextTasks = applyRunUpdate(s.tasks, result.run);
+      if (permissionMode === "full_auto") {
+        // Optimistically clear pending permissions for this run while WS events arrive.
+        const owningTask = nextTasks.find((t) => t.id === result.run.taskId);
+        const matchingPerms = owningTask?.pendingPermissions.filter((p) => p.runId === runId) ?? [];
+        for (const perm of matchingPerms) {
+          recordPermissionDelta({ kind: "remove", requestId: perm.requestId, at: Date.now() });
+          nextTasks = removeTaskPermission(nextTasks, perm.requestId);
+        }
+      }
+      return { tasks: nextTasks };
+    });
+    syncAppBadge(get().tasks);
+    return result;
   },
 
   async refreshTasks() {
+    const fetchStartedAt = Date.now();
     const selectedTaskId = get().selectedTaskId;
-    const existingSelected = selectedTaskId
-      ? get().tasks.find((t) => t.id === selectedTaskId)
+    const realSelectedTaskId =
+      selectedTaskId && !isOptimisticTaskId(selectedTaskId) ? selectedTaskId : null;
+    const existingSelected = realSelectedTaskId
+      ? get().tasks.find((t) => t.id === realSelectedTaskId)
       : undefined;
     const selectedRunLimit = Math.max(
       INITIAL_RUN_PAGE_SIZE,
-      selectedTaskId && get().loadedTaskDetails[selectedTaskId]
+      realSelectedTaskId && get().loadedTaskDetails[realSelectedTaskId]
         ? (existingSelected?.runs.length ?? 0)
         : INITIAL_RUN_PAGE_SIZE,
     );
 
     const [summaryRes, selectedDetailRes] = await Promise.all([
       vaelApi.listTasks({ summary: true }),
-      selectedTaskId
+      realSelectedTaskId
         ? vaelApi
-            .getTask(selectedTaskId, { runLimit: selectedRunLimit, includeRunIndex: true })
+            .getTask(realSelectedTaskId, { runLimit: selectedRunLimit, includeRunIndex: true })
             .catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -2015,6 +2153,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
         const prev = prevById.get(summaryTask.id);
         if (prev && s.loadedTaskDetails[summaryTask.id]) {
+          const mergedFromSummary = mergeTaskSnapshot([prev], summaryTask, true)[0] ?? prev;
           if (
             s.loadedTaskDetails[summaryTask.id] === true &&
             prev.updatedAt === summaryTask.updatedAt &&
@@ -2026,24 +2165,31 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 .map((d) => d.id)
                 .join(",") === summaryTask.decisions.map((d) => d.id).join(","))
           ) {
-            return prev;
+            return mergedFromSummary;
           }
           // Keep cached full detail visible (SWR) while marking it stale so re-selecting
           // refreshes in the background without ever downgrading back to a 1-run summary.
           nextLoadedDetails[summaryTask.id] = "stale";
-          return mergeTaskSnapshot([prev], summaryTask, true)[0] ?? prev;
+          return mergedFromSummary;
         }
         return summaryTask;
       });
 
+      const pendingOptimisticTasks = s.tasks.filter((t) => isOptimisticTaskId(t.id));
+      const combinedTasks =
+        pendingOptimisticTasks.length > 0
+          ? [...pendingOptimisticTasks, ...mergedTasks]
+          : mergedTasks;
+      const finalTasks = replayPermissionDeltasSince(combinedTasks, fetchStartedAt);
+
       return {
-        tasks: mergedTasks,
+        tasks: finalTasks,
         loadedTaskDetails: nextLoadedDetails,
         hasBotConnections: summaryRes.hasBotConnections ?? s.hasBotConnections,
       };
     });
     pruneLiveTranscripts(get().tasks, get().liveTranscripts);
-    syncAppBadge(get().tasks, get().pendingPermissions.length);
+    syncAppBadge(get().tasks);
   },
 
   async refreshRepos() {
@@ -2389,11 +2535,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     let socket: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingPingId: number | null = null;
+    let nextPingId = PING_RPC_ID_START;
+    let hiddenAt: number | null = null;
+    let awaitingHello = false;
+    let inFlightResync: Promise<void> | null = null;
+    let lastResyncCompletedAt = 0;
 
     // Detail traffic (tool events, run streams) is scoped to the selected task.
     const desiredScope = (): string[] => {
       const id = get().selectedTaskId;
-      return id ? [id] : [];
+      return id && !isOptimisticTaskId(id) ? [id] : [];
     };
     let scope = desiredScope();
     let tasksAwaitingResync = new Set<string>();
@@ -2450,10 +2603,90 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return s === "required" || s === "mismatch";
     };
 
+    const clearProbe = () => {
+      if (probeTimer) {
+        clearTimeout(probeTimer);
+        probeTimer = null;
+      }
+      pendingPingId = null;
+    };
+
+    const maybeClearSyncing = () => {
+      if (inFlightResync || awaitingHello) return;
+      if (get().connection !== "connected") return;
+      if (get().syncing || get().syncStartedAt !== null) {
+        set({ syncing: false, syncStartedAt: null });
+      }
+    };
+
+    /**
+     * Coalesced catch-up refresh triggered on foreground resume, reconnect, or `resyncRequired`.
+     * Runs task list/detail refresh and live run snapshot resync in parallel so updated output
+     * arrives immediately without waiting for sequential handshakes.
+     */
+    const runResync = (options?: { force?: boolean }): Promise<void> => {
+      if (closedByCleanup || isAuthBlocked()) return Promise.resolve();
+      if (inFlightResync) return inFlightResync;
+      if (!options?.force && Date.now() - lastResyncCompletedAt < RESYNC_COALESCE_COOLDOWN_MS) {
+        return Promise.resolve();
+      }
+      set((s) => ({
+        syncing: true,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
+
+      const job = (async () => {
+        const resyncLivePromise = liveRuns.resyncAll().catch(() => {});
+        const tasksPromise = get()
+          .refreshTasks()
+          .then(async () => {
+            const activeId = get().selectedTaskId;
+            const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
+            if (!activeTask) return;
+            const extraLoads: Promise<void>[] = [];
+            for (const run of activeTask.runs) {
+              if (!run.transcript && isLiveRun(run) && !isOptimisticRunId(run.id)) {
+                void get().loadRunEvents(activeTask.id, run.id, { force: true });
+                if (!liveRuns.isTracking(run.id)) {
+                  extraLoads.push(liveRuns.load(activeTask.id, run.id, { force: true }));
+                }
+              }
+            }
+            if (extraLoads.length > 0) {
+              await Promise.allSettled(extraLoads);
+            }
+          })
+          .catch(() => {});
+        const nodesPromise = get()
+          .refreshNodes()
+          .catch(() => {});
+        const updatePromise = get()
+          .refreshSystemUpdate()
+          .catch(() => {});
+
+        await Promise.allSettled([resyncLivePromise, tasksPromise, nodesPromise, updatePromise]);
+      })().finally(() => {
+        inFlightResync = null;
+        lastResyncCompletedAt = Date.now();
+        maybeClearSyncing();
+      });
+
+      inFlightResync = job;
+      return job;
+    };
+
     const scheduleReconnect = (delayMs: number) => {
       if (closedByCleanup || isAuthBlocked()) return;
       if (retryTimer) clearTimeout(retryTimer);
-      set({ connection: "reconnecting" });
+      const isBrowserOffline =
+        typeof window !== "undefined" &&
+        typeof window.navigator !== "undefined" &&
+        window.navigator.onLine === false;
+      set((s) => ({
+        connection: isBrowserOffline ? "offline" : "reconnecting",
+        syncing: false,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
       retryTimer = setTimeout(() => {
         retryTimer = null;
         void connect();
@@ -2468,7 +2701,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       ) {
         return;
       }
-      set({ connection: get().lastSeq > 0 ? "reconnecting" : "connecting" });
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      clearProbe();
+      set((s) => ({
+        connection: s.lastSeq > 0 ? "reconnecting" : "connecting",
+        syncStartedAt: s.lastSeq > 0 ? (s.syncStartedAt ?? Date.now()) : s.syncStartedAt,
+      }));
       let authParams: Record<string, string>;
       try {
         authParams = await buildWsAuthParams();
@@ -2478,6 +2719,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             hubAuthRequired: true,
             hubAuthStatus: getSavedAuthToken() ? "mismatch" : "required",
             connection: "offline",
+            syncing: false,
+            syncStartedAt: null,
           });
           return;
         }
@@ -2489,14 +2732,23 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       const qs = new URLSearchParams(authParams).toString();
       const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
 
-      socket = new WebSocket(wsUrl);
+      const currentSocket = new WebSocket(wsUrl);
+      socket = currentSocket;
 
-      socket.addEventListener("open", () => {
+      currentSocket.addEventListener("open", () => {
+        if (socket !== currentSocket) return;
         const wasReconnect = get().lastSeq > 0;
-        set({ connection: "connected", errorBanner: null });
+        awaitingHello = wasReconnect;
+        set((s) => ({
+          connection: "connected",
+          errorBanner: null,
+          ...(wasReconnect
+            ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
+            : { syncing: false, syncStartedAt: null }),
+        }));
         // Always handshake: the hub holds live events back until `hello` so they can never
         // overtake the replay of missed events. First connects just join the live stream.
-        socket?.send(
+        currentSocket.send(
           JSON.stringify({
             jsonrpc: "2.0",
             id: HELLO_RPC_ID,
@@ -2504,26 +2756,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params: { lastSeq: get().lastSeq, replay: wasReconnect, taskIds: scope },
           }),
         );
-        void get().refreshPendingPermissions();
         if (wasReconnect) {
-          void get().refreshNodes();
-          void get().refreshSystemUpdate();
-          void get()
-            .refreshTasks()
-            .then(() => {
-              const activeId = get().selectedTaskId;
-              const activeTask = activeId ? get().tasks.find((t) => t.id === activeId) : undefined;
-              if (!activeTask) return;
-              for (const run of activeTask.runs) {
-                if (!run.transcript && isLiveRun(run)) {
-                  get().loadRunDetail(activeTask.id, run, { force: true });
-                }
-              }
-            });
+          void runResync({ force: true });
         }
       });
 
-      socket.addEventListener("message", (msgEv) => {
+      currentSocket.addEventListener("message", (msgEv) => {
+        if (socket !== currentSocket) return;
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2531,6 +2770,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             params?: unknown;
             result?: unknown;
           };
+          if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
+            clearProbe();
+            return;
+          }
           if (parsed.id === SUBSCRIBE_RPC_ID && !parsed.method) {
             const pending = tasksAwaitingResync;
             tasksAwaitingResync = new Set();
@@ -2543,9 +2786,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             return;
           }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
+            awaitingHello = false;
             // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
             // the hub applies this connection's scope.
-            liveRuns.resyncAll();
+            if (!inFlightResync) {
+              void liveRuns.resyncAll();
+            }
             tasksAwaitingResync = new Set();
             const hello = parsed.result as
               | {
@@ -2589,21 +2835,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               }
             }
             if (hello?.resyncRequired) {
-              // Too far behind for an event replay: refetch state and live run streams.
-              void get().refreshNodes();
-              void get()
-                .refreshTasks()
-                .then(() => {
-                  const activeId = get().selectedTaskId;
-                  const activeTask = activeId
-                    ? get().tasks.find((t) => t.id === activeId)
-                    : undefined;
-                  for (const run of activeTask?.runs ?? []) {
-                    if (isLiveRun(run)) {
-                      get().loadRunDetail(activeTask?.id ?? "", run, { force: true });
-                    }
-                  }
-                });
+              // Too far behind for an event replay: coalesce with any active reconnect resync.
+              void runResync();
+            } else {
+              maybeClearSyncing();
             }
             return;
           }
@@ -2664,22 +2899,38 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.permissionRequest" && parsed.params) {
             const perm = parsed.params as PendingPermissionRequest;
+            recordPermissionDelta({ kind: "add", perm, at: Date.now() });
             set((s) => ({
-              pendingPermissions: [
-                ...s.pendingPermissions.filter((p) => p.requestId !== perm.requestId),
-                perm,
-              ],
+              tasks: upsertTaskPermission(s.tasks, perm),
             }));
+            syncAppBadge(get().tasks);
             return;
           }
           if (parsed.method === "vael.permissionResolved" && parsed.params) {
-            const p = parsed.params as { requestId?: string };
+            const p = parsed.params as { requestId?: string; taskId?: string };
             if (p.requestId) {
+              const requestId = p.requestId;
+              recordPermissionDelta({
+                kind: "remove",
+                requestId,
+                ...(p.taskId ? { taskId: p.taskId } : {}),
+                at: Date.now(),
+              });
               set((s) => ({
-                pendingPermissions: s.pendingPermissions.filter(
-                  (item) => item.requestId !== p.requestId,
-                ),
+                tasks: removeTaskPermission(s.tasks, requestId, p.taskId),
               }));
+              syncAppBadge(get().tasks);
+            }
+            return;
+          }
+          if (parsed.method === "vael.runUpdated" && parsed.params) {
+            const p = parsed.params as { run?: RunRecord };
+            if (p.run) {
+              const updatedRun = p.run;
+              set((s) => {
+                const nextTasks = applyRunUpdate(s.tasks, updatedRun);
+                return nextTasks === s.tasks ? s : { tasks: nextTasks };
+              });
             }
             return;
           }
@@ -2703,18 +2954,49 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             // A summary can advance updatedAt and totalRuns without supplying the new
             // run index, decisions or reviews. The next refresh must not reuse that detail.
             const needsRefresh = !isDetailEventType(ev.type) && !applied.complete;
-            set((s) => ({
-              lastSeq: ev.seq,
-              ...(needsRefresh && ev.taskId && s.loadedTaskDetails[ev.taskId] === true
-                ? { loadedTaskDetails: { ...s.loadedTaskDetails, [ev.taskId]: "stale" as const } }
-                : {}),
-              events: appendEventBounded(s.events, ev, {
-                maxEvents: MAX_STORED_EVENTS,
-                maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
-              }),
-              ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
-            }));
-            if (ev.snapshot?.task) syncAppBadge(get().tasks, get().pendingPermissions.length);
+            let syncReconciledRealId: string | null = null;
+            set((s) => {
+              let nextLoaded = s.loadedTaskDetails;
+              let nextSelectedTaskId = s.selectedTaskId;
+              if (applied.reconciledTask) {
+                const { optimisticId, realId } = applied.reconciledTask;
+                nextLoaded = { ...nextLoaded, [realId]: true as const };
+                delete nextLoaded[optimisticId];
+                if (s.selectedTaskId === optimisticId) {
+                  nextSelectedTaskId = realId;
+                  syncReconciledRealId = realId;
+                }
+              } else if (needsRefresh && ev.taskId && nextLoaded[ev.taskId] === true) {
+                nextLoaded = { ...nextLoaded, [ev.taskId]: "stale" as const };
+              }
+              return {
+                lastSeq: ev.seq,
+                ...(nextLoaded !== s.loadedTaskDetails ? { loadedTaskDetails: nextLoaded } : {}),
+                ...(nextSelectedTaskId !== s.selectedTaskId
+                  ? { selectedTaskId: nextSelectedTaskId, draftMode: false }
+                  : {}),
+                events: appendEventBounded(s.events, ev, {
+                  maxEvents: MAX_STORED_EVENTS,
+                  maxEventsPerTask: MAX_STORED_EVENTS_PER_TASK,
+                }),
+                ...(applied.tasks !== s.tasks ? { tasks: applied.tasks } : {}),
+              };
+            });
+            if (syncReconciledRealId) {
+              syncRoute(
+                {
+                  nav: "tasks",
+                  settingsTab: get().settingsTab,
+                  selectedTaskId: syncReconciledRealId,
+                  draftMode: false,
+                  runId: null,
+                },
+                "push",
+              );
+            }
+            if (ev.snapshot?.task) {
+              syncAppBadge(get().tasks);
+            }
 
             maybeNotifyUser(ev);
             if (ev.runId && RUN_SETTLED_EVENT_TYPES.has(ev.type)) {
@@ -2757,7 +3039,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                     ...(wasSelected ? { selectedTaskId: null, draftMode: true } : {}),
                   };
                 });
-                syncAppBadge(get().tasks, get().pendingPermissions.length);
+                syncAppBadge(get().tasks);
               }
               void get().refreshRepos();
             } else if (ev.type.startsWith("node.")) {
@@ -2781,20 +3063,166 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         }
       });
 
-      socket.addEventListener("close", (ev) => {
-        if (closedByCleanup) return;
-        if (ev.target === socket) set({ botConnectionRequests: [] });
+      currentSocket.addEventListener("close", (ev) => {
+        if (closedByCleanup || socket !== currentSocket) return;
+        socket = null;
+        awaitingHello = false;
+        clearProbe();
+        set({ botConnectionRequests: [] });
         if (isAuthBlocked()) {
-          set({ connection: "offline" });
+          set({ connection: "offline", syncing: false, syncStartedAt: null });
           return;
         }
         scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
       });
 
-      socket.addEventListener("error", () => {
-        socket?.close();
+      currentSocket.addEventListener("error", () => {
+        if (socket !== currentSocket) return;
+        currentSocket.close();
       });
     };
+
+    /**
+     * Sends an application-level JSON-RPC `ping` on an apparently-open WebSocket.
+     * Mobile OSes and proxies frequently leave half-open zombie sockets in `OPEN` state
+     * after backgrounding; if no pong arrives within `WS_PROBE_TIMEOUT_MS`, we drop the
+     * dead socket immediately instead of waiting for OS TCP timeout.
+     */
+    const probeSocket = () => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      clearProbe();
+      const probedSocket = socket;
+      const pingId = nextPingId++;
+      pendingPingId = pingId;
+      try {
+        probedSocket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: pingId,
+            method: "ping",
+            params: {},
+          }),
+        );
+      } catch {
+        clearProbe();
+        socket = null;
+        probedSocket.close();
+        void connect();
+        return;
+      }
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        if (closedByCleanup || socket !== probedSocket || pendingPingId !== pingId) return;
+        pendingPingId = null;
+        socket = null;
+        awaitingHello = false;
+        probedSocket.close();
+        void connect();
+      }, WS_PROBE_TIMEOUT_MS);
+    };
+
+    const resumeConnection = (options: {
+      reason: "visibility" | "pageshow" | "online" | "manual";
+      awayMs: number;
+    }) => {
+      if (closedByCleanup || isAuthBlocked()) return;
+      if (options.reason !== "manual" && !get().bootstrapped) return;
+      const isHealthyOpen =
+        socket?.readyState === WebSocket.OPEN && get().connection === "connected";
+      if (
+        options.reason === "visibility" &&
+        isHealthyOpen &&
+        options.awayMs < FOREGROUND_RESYNC_MIN_AWAY_MS
+      ) {
+        return;
+      }
+
+      // Immediately start parallel HTTP + live transcript catch-up without waiting for WS timeout.
+      void runResync({ force: true });
+
+      if (options.reason === "manual") {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        clearProbe();
+        if (socket && socket.readyState !== WebSocket.CLOSED) {
+          const oldSocket = socket;
+          socket = null;
+          awaitingHello = false;
+          oldSocket.close();
+        }
+        void connect();
+        return;
+      }
+
+      if (
+        !socket ||
+        socket.readyState === WebSocket.CLOSED ||
+        socket.readyState === WebSocket.CLOSING
+      ) {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        void connect();
+      } else if (socket.readyState === WebSocket.OPEN) {
+        probeSocket();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+        hiddenAt = null;
+        resumeConnection({ reason: "visibility", awayMs });
+      }
+    };
+
+    const handlePageShow = (ev: PageTransitionEvent) => {
+      if (!ev.persisted) return;
+      hiddenAt = null;
+      resumeConnection({ reason: "pageshow", awayMs: Number.POSITIVE_INFINITY });
+    };
+
+    const handleOnline = () => {
+      hiddenAt = null;
+      resumeConnection({ reason: "online", awayMs: Number.POSITIVE_INFINITY });
+    };
+
+    const handleOffline = () => {
+      if (closedByCleanup || isAuthBlocked()) return;
+      clearProbe();
+      set((s) => ({
+        connection: "offline",
+        syncing: false,
+        syncStartedAt: s.syncStartedAt ?? Date.now(),
+      }));
+    };
+
+    const hasDocListener =
+      typeof document !== "undefined" && typeof document.addEventListener === "function";
+    const hasWinListener =
+      typeof window !== "undefined" && typeof window.addEventListener === "function";
+    if (hasDocListener) {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    if (hasWinListener) {
+      window.addEventListener("pageshow", handlePageShow);
+      window.addEventListener("online", handleOnline);
+      window.addEventListener("offline", handleOffline);
+    }
+
+    set({
+      reconnectNow: () => {
+        resumeConnection({ reason: "manual", awayMs: Number.POSITIVE_INFINITY });
+      },
+    });
 
     const unsubscribeAuth = useVaelStore.subscribe((state, prev) => {
       if (state.hubAuthStatus === prev.hubAuthStatus) return;
@@ -2806,6 +3234,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           clearTimeout(retryTimer);
           retryTimer = null;
         }
+        clearProbe();
+        awaitingHello = false;
         socket?.close();
         socket = null;
       }
@@ -2819,14 +3249,21 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
+      if (hasDocListener) {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (hasWinListener) {
+        window.removeEventListener("pageshow", handlePageShow);
+        window.removeEventListener("online", handleOnline);
+        window.removeEventListener("offline", handleOffline);
+      }
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
+      clearProbe();
+      set({ reconnectNow: () => {}, syncing: false, syncStartedAt: null });
       socket?.close();
     };
   },
-}));
 
-useVaelStore.subscribe((state, previous) => {
-  if (state.pendingPermissions.length !== previous.pendingPermissions.length)
-    syncAppBadge(state.tasks, state.pendingPermissions.length);
-});
+  reconnectNow() {},
+}));

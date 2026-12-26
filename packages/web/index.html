@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Vael" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <link rel="manifest" href="/manifest.webmanifest?v=5" />
+    <link rel="manifest" href="/manifest.webmanifest?v=9" crossorigin="use-credentials" />
     <link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=5" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon-v4.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-v4.png" />
@@ -50,11 +50,17 @@
             }
           }
 
-          let meta = document.querySelector('meta[name="theme-color"]:not([media])');
+          const existingThemeMetas = Array.from(
+            document.querySelectorAll('meta[name="theme-color"]'),
+          );
+          let meta = existingThemeMetas.find((el) => !el.media) ?? null;
+          for (const el of existingThemeMetas) {
+            if (el !== meta) el.remove();
+          }
           if (!meta) {
             meta = document.createElement("meta");
             meta.name = "theme-color";
-            document.head.appendChild(meta);
+            document.head.prepend(meta);
           }
           meta.content = themeColor;
         } catch {}
@@ -116,7 +122,8 @@
         filter: blur(8px);
         pointer-events: none;
       }
-      .vael-boot-mark svg {
+      .vael-boot-mark svg,
+      .vael-boot-mark img {
         position: relative;
         display: block;
         width: 44px;

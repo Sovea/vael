@@ -1,4 +1,10 @@
-import type { BotTaskOrigin, PendingPermissionRequest, TaskDetail } from "@vael/shared";
+import {
+  type BotTaskOrigin,
+  deriveTaskAttention,
+  type PendingPermissionRequest,
+  type TaskDetail,
+  taskNeedsAttention,
+} from "@vael/shared";
 
 export interface BotInbox {
   returnTaskId?: string | null;
@@ -39,21 +45,11 @@ export function personalTasks(tasks: TaskDetail[]) {
 export function defaultPersonalTask(tasks: TaskDetail[]) {
   const personal = personalTasks(tasks);
   return (
-    personal.find((t) => t.status === "needs_decision") ??
-    personal.find((t) => t.status === "active") ??
-    personal[0]
+    personal.find(taskNeedsAttention) ?? personal.find((t) => t.status === "active") ?? personal[0]
   );
 }
 
-// Both summary and full task responses include pending decisions. Permissions
-// are transient and come from the Hub's separately synchronized pending set.
-export function botConversations(tasks: TaskDetail[], permissions: PendingPermissionRequest[]) {
-  const byTask = new Map<string, Map<string, PendingPermissionRequest>>();
-  for (const p of permissions) {
-    const requests = byTask.get(p.taskId) ?? new Map<string, PendingPermissionRequest>();
-    requests.set(p.requestId, p);
-    byTask.set(p.taskId, requests);
-  }
+export function botConversations(tasks: TaskDetail[]) {
   const groups = new Map<string, BotConversation>();
   let count = 0;
   const sorted = tasks
@@ -66,11 +62,14 @@ export function botConversations(tasks: TaskDetail[], permissions: PendingPermis
     if (!origin) continue;
     const key = chatKey(origin.connectionId, origin.conversationId);
     const chat: BotConversation = groups.get(key) ?? { key, origin, topics: [], pending: 0 };
-    const pendingPermissions = Array.from(byTask.get(task.id)?.values() ?? []);
-    const decisions = new Set(
-      task.decisions.filter((d) => d.status === "pending").map((d) => d.id),
+    const pendingPermissions = Array.from(
+      new Map((task.pendingPermissions ?? []).map((p) => [p.requestId, p])).values(),
     );
-    const pending = decisions.size + pendingPermissions.length;
+    const pending = deriveTaskAttention({
+      status: task.status,
+      decisions: task.decisions,
+      pendingPermissions,
+    }).totalCount;
     chat.topics.push({ task, permissions: pendingPermissions, pending });
     chat.pending += pending;
     count += pending;

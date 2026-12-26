@@ -541,6 +541,358 @@
   line-height: 1.4;
 }
 
+.inputActionRow {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.smartPairInput {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-left: 2.5px solid var(--brand-gold);
+  border-radius: var(--radius-sm);
+  padding: 8.5px 11px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  outline: none;
+  transition:
+    border-color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
+}
+
+.smartPairInput::placeholder {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+}
+
+.smartPairInput:focus,
+.smartPairInput:focus-visible {
+  border-color: var(--border-focus);
+  box-shadow: var(--shadow-focus-field);
+}
+
+.qrTriggerBtn {
+  flex-shrink: 0;
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+/* Inline QR scanner panel */
+.qrPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.qrLiveWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.qrViewfinder {
+  position: relative;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: #090a10;
+  border: 1px solid var(--border-subtle);
+  aspect-ratio: 16 / 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qrVideo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.qrReticle {
+  position: relative;
+  z-index: 1;
+  width: 132px;
+  height: 132px;
+  border-radius: 10px;
+  border: 1px solid rgba(243, 242, 252, 0.28);
+  pointer-events: none;
+}
+
+.qrCorner {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border-color: var(--accent-theme);
+  border-style: solid;
+}
+
+.qrCornerTl {
+  top: -1px;
+  left: -1px;
+  border-width: 2.5px 0 0 2.5px;
+  border-top-left-radius: 9px;
+}
+
+.qrCornerTr {
+  top: -1px;
+  right: -1px;
+  border-width: 2.5px 2.5px 0 0;
+  border-top-right-radius: 9px;
+}
+
+.qrCornerBl {
+  bottom: -1px;
+  left: -1px;
+  border-width: 0 0 2.5px 2.5px;
+  border-bottom-left-radius: 9px;
+}
+
+.qrCornerBr {
+  bottom: -1px;
+  right: -1px;
+  border-width: 0 2.5px 2.5px 0;
+  border-bottom-right-radius: 9px;
+}
+
+.qrViewfinderCaption {
+  position: absolute;
+  z-index: 1;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 6px 10px;
+  background: linear-gradient(transparent, rgba(9, 10, 16, 0.78));
+  font-size: 11px;
+  color: #e6e5f5;
+}
+
+.qrPhotoFallback {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface);
+}
+
+.qrFallbackTitle {
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--text-primary);
+}
+
+.qrFooterRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Multi-candidate Happy-Eyeballs Route Probe Ledger */
+.probeLedger {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--accent-theme);
+  background: var(--bg-canvas);
+}
+
+.probeLedger[data-state="ready"] {
+  border-left-color: var(--status-review);
+}
+
+.probeLedger[data-state="unreachable"] {
+  border-left-color: var(--status-failed);
+}
+
+.probeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.probeTitle {
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--text-primary);
+}
+
+.probeCodeChip {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-companion-soft);
+  color: var(--accent-companion);
+}
+
+.routeList {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.routeRow {
+  appearance: none;
+  border: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 2px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.routeRow:last-child {
+  border-bottom: 0;
+}
+
+.routeRow:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.routeDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  justify-self: center;
+}
+
+.routeRow[data-status="probing"] .routeDot {
+  background: var(--accent-theme);
+  box-shadow: 0 0 0 3px var(--accent-theme-soft);
+}
+
+.routeRow[data-status="selected"] .routeDot {
+  background: var(--status-review);
+  box-shadow: 0 0 0 3px var(--status-review-bg);
+}
+
+.routeRow[data-status="standby"] .routeDot {
+  background: transparent;
+  border: 1.5px solid var(--status-review);
+}
+
+.routeRow[data-status="dead"] .routeDot {
+  background: var(--status-failed);
+}
+
+.routeHost {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routeBadge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1.5px 7px;
+  border-radius: var(--radius-pill);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.routeBadge[data-tone="selected"] {
+  background: var(--status-review-bg);
+  color: var(--status-review);
+}
+
+.routeBadge[data-tone="probing"] {
+  background: var(--accent-theme-soft);
+  color: var(--accent-theme);
+}
+
+.routeBadge[data-tone="standby"] {
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+}
+
+.routeBadge[data-tone="dead"] {
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+}
+
+.loopbackCallout {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  border-left: 2.5px solid var(--status-approval);
+  background: var(--status-approval-bg);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.waitStrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.waitDot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-theme);
+  box-shadow: 0 0 0 3px var(--accent-theme-soft);
+  margin-right: 7px;
+  vertical-align: middle;
+}
+
+.issuedCodeBox[data-joined="true"] {
+  border-left-color: var(--status-review);
+}
+
+.joinedNotice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--status-review);
+}
+
 @media (max-width: 640px) {
   .editGrid,
   .inviteStrip {
@@ -555,7 +907,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .codeInput {
+  .codeInput,
+  .smartPairInput {
     transition: none;
   }
 }

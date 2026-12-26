@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import os from "node:os";
 import {
   BRAND,
   buildPairingUri,
   DEFAULT_NODE_LISTEN_PORT,
   DEFAULT_PAIRING_TTL_MS,
   generatePairingCode,
+  type NetworkAddressCandidate,
   type NodeDescriptor,
   type NodeDrainResult,
   type NodeManagedRunSummary,
@@ -17,6 +17,12 @@ import {
 } from "@vael/shared";
 import { WebSocketServer } from "ws";
 import type { LocalInProcessNode } from "./local-node.js";
+import {
+  type DiscoveredHostAddresses,
+  discoverHostAddresses,
+  rankHostAddresses,
+  selectAlternateCandidateUrls,
+} from "./network-addresses.js";
 import { NodeRpcSession, type NodeRpcSessionOptions } from "./node-rpc-session.js";
 
 const MAX_PAIRING_ATTEMPTS = 5;
@@ -41,14 +47,20 @@ export interface IssuedNodePairingCode {
   code: string;
   expiresAt: number;
   url: string;
+  alternateUrls: string[];
+  candidates: NetworkAddressCandidate[];
+  skippedInterfaces: string[];
   pairingUri: string;
   rebind: boolean;
+  alreadyPaired: boolean;
+  pairedHubLabel: string | null;
 }
 
 export interface VaelNodeServerOptions extends NodeRpcSessionOptions {
   host?: string;
   port?: number;
   advertiseUrl?: string;
+  preferredInterface?: string;
   initialPairing?: NodePairingState | null;
   controlToken?: string;
   onPaired?: (pairing: NodePairingState) => Promise<void> | void;
@@ -75,31 +87,6 @@ function parseBearerToken(header: string | undefined): string | null {
 function isLoopbackRemoteAddress(addr: string | undefined): boolean {
   if (!addr) return false;
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
-}
-
-function detectAdvertiseHost(boundHost: string): string {
-  if (boundHost !== "0.0.0.0" && boundHost !== "::") {
-    return boundHost;
-  }
-  const nets = os.networkInterfaces();
-  // Prefer Tailscale CGNAT address (100.64.0.0/10) if present, then private LAN IPv4
-  let lanFallback: string | null = null;
-  for (const entries of Object.values(nets)) {
-    if (!entries) continue;
-    for (const info of entries) {
-      if (info.internal || info.family !== "IPv4") continue;
-      const parts = info.address.split(".").map(Number);
-      const a = parts[0] ?? 0;
-      const b = parts[1] ?? 0;
-      if (a === 100 && b >= 64 && b <= 127) {
-        return info.address;
-      }
-      if (!lanFallback) {
-        lanFallback = info.address;
-      }
-    }
-  }
-  return lanFallback ?? "127.0.0.1";
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -144,6 +131,7 @@ export class VaelNodeServer {
   private readonly host: string;
   private readonly port: number;
   private readonly configuredAdvertiseUrl?: string;
+  private readonly preferredInterface?: string;
   private readonly onPaired?: (pairing: NodePairingState) => Promise<void> | void;
   private readonly onUnpaired?: () => Promise<void> | void;
 
@@ -151,6 +139,7 @@ export class VaelNodeServer {
   private wss: WebSocketServer | null = null;
   private boundHost = "127.0.0.1";
   private boundPort = 0;
+  private discoveredAddresses: DiscoveredHostAddresses | null = null;
   private pairing: NodePairingState | null;
   private activePairingCode: ActivePairingCode | null = null;
 
@@ -161,6 +150,7 @@ export class VaelNodeServer {
     this.host = options.host ?? "0.0.0.0";
     this.port = options.port ?? DEFAULT_NODE_LISTEN_PORT;
     this.configuredAdvertiseUrl = options.advertiseUrl;
+    this.preferredInterface = options.preferredInterface;
     this.pairing = options.initialPairing ?? null;
     this.controlToken =
       options.controlToken?.trim() || `vnc_${crypto.randomBytes(24).toString("hex")}`;
@@ -192,27 +182,44 @@ export class VaelNodeServer {
     return this.session.requestDrain(exitWhenIdle);
   }
 
+  private resolveAddressesSync(overrides?: {
+    advertiseUrl?: string;
+    preferredInterface?: string;
+  }): DiscoveredHostAddresses {
+    const hasOverrides = Boolean(
+      overrides?.advertiseUrl?.trim() || overrides?.preferredInterface?.trim(),
+    );
+    if (!hasOverrides && this.discoveredAddresses) {
+      return this.discoveredAddresses;
+    }
+    return rankHostAddresses({
+      boundHost: this.boundHost,
+      port: this.boundPort || this.port,
+      configuredUrl: overrides?.advertiseUrl?.trim() || this.configuredAdvertiseUrl,
+      preferredInterface: overrides?.preferredInterface?.trim() || this.preferredInterface,
+    });
+  }
+
   getAdvertiseUrl(): string {
     if (this.configuredAdvertiseUrl?.trim()) {
       return this.configuredAdvertiseUrl.trim().replace(/\/+$/, "");
     }
-    const host = detectAdvertiseHost(this.boundHost);
-    const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    return `http://${formattedHost}:${this.boundPort}`;
+    const discovered = this.resolveAddressesSync();
+    return discovered.candidates[0]?.url ?? `http://127.0.0.1:${this.boundPort || this.port}`;
   }
 
-  /**
-   * Issues a new single-use pairing code (replacing any previous code).
-   */
-  issuePairingCode(options?: {
-    ttlMs?: number;
-    rebind?: boolean;
-    advertiseUrl?: string;
-  }): IssuedNodePairingCode {
-    const ttlMs = Math.max(30_000, Math.min(3_600_000, options?.ttlMs ?? DEFAULT_PAIRING_TTL_MS));
+  private buildIssuedPairingPayload(
+    options: {
+      ttlMs?: number;
+      rebind?: boolean;
+      advertiseUrl?: string;
+    },
+    discovered: DiscoveredHostAddresses,
+  ): IssuedNodePairingCode {
+    const ttlMs = Math.max(30_000, Math.min(3_600_000, options.ttlMs ?? DEFAULT_PAIRING_TTL_MS));
     const code = generatePairingCode();
     const expiresAt = Date.now() + ttlMs;
-    const rebind = Boolean(options?.rebind);
+    const rebind = Boolean(options.rebind);
     this.activePairingCode = {
       code,
       codeHash: sha256Hex(code),
@@ -220,14 +227,63 @@ export class VaelNodeServer {
       rebind,
       failedAttempts: 0,
     };
-    const url = (options?.advertiseUrl?.trim() || this.getAdvertiseUrl()).replace(/\/+$/, "");
+    const explicitUrl = options.advertiseUrl?.trim().replace(/\/+$/, "");
+    const url =
+      explicitUrl ||
+      discovered.candidates[0]?.url ||
+      `http://127.0.0.1:${this.boundPort || this.port}`;
+    const alternateUrls = explicitUrl
+      ? []
+      : selectAlternateCandidateUrls(discovered.candidates, url, 3);
     return {
       code,
       expiresAt,
       url,
-      pairingUri: buildPairingUri(url, code),
+      alternateUrls,
+      candidates: discovered.candidates,
+      skippedInterfaces: discovered.skippedInterfaces,
+      pairingUri: buildPairingUri(url, code, alternateUrls),
       rebind,
+      alreadyPaired: Boolean(this.pairing),
+      pairedHubLabel: this.pairing?.hubLabel ?? this.pairing?.hubId ?? null,
     };
+  }
+
+  /**
+   * Issues a new single-use pairing code synchronously using cached/ranked host addresses.
+   */
+  issuePairingCode(options?: {
+    ttlMs?: number;
+    rebind?: boolean;
+    advertiseUrl?: string;
+    preferredInterface?: string;
+  }): IssuedNodePairingCode {
+    const discovered = this.resolveAddressesSync({
+      advertiseUrl: options?.advertiseUrl,
+      preferredInterface: options?.preferredInterface,
+    });
+    return this.buildIssuedPairingPayload(options ?? {}, discovered);
+  }
+
+  /**
+   * Refreshes OS routing/Tailscale discovery and issues a new single-use multi-candidate pairing code.
+   */
+  async issuePairingCodeAsync(options?: {
+    ttlMs?: number;
+    rebind?: boolean;
+    advertiseUrl?: string;
+    preferredInterface?: string;
+  }): Promise<IssuedNodePairingCode> {
+    const discovered = await discoverHostAddresses({
+      boundHost: this.boundHost,
+      port: this.boundPort || this.port,
+      configuredUrl: options?.advertiseUrl?.trim() || this.configuredAdvertiseUrl,
+      preferredInterface: options?.preferredInterface?.trim() || this.preferredInterface,
+    });
+    if (!options?.advertiseUrl?.trim() && !options?.preferredInterface?.trim()) {
+      this.discoveredAddresses = discovered;
+    }
+    return this.buildIssuedPairingPayload(options ?? {}, discovered);
   }
 
   async start(): Promise<{
@@ -305,6 +361,12 @@ export class VaelNodeServer {
     this.wss = wss;
     this.boundHost = addr.address === "::" ? "0.0.0.0" : addr.address;
     this.boundPort = addr.port;
+    this.discoveredAddresses = await discoverHostAddresses({
+      boundHost: this.boundHost,
+      port: this.boundPort,
+      configuredUrl: this.configuredAdvertiseUrl,
+      preferredInterface: this.preferredInterface,
+    });
     const advertiseUrl = this.getAdvertiseUrl();
 
     return {
@@ -401,7 +463,8 @@ export class VaelNodeServer {
         sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Control auth required" } });
         return;
       }
-      let body: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string } = {};
+      let body: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string; iface?: string } =
+        {};
       try {
         body = (await readJsonBody(req)) as typeof body;
       } catch {
@@ -414,10 +477,11 @@ export class VaelNodeServer {
         typeof body.ttlSeconds === "number" && Number.isFinite(body.ttlSeconds)
           ? body.ttlSeconds * 1000
           : DEFAULT_PAIRING_TTL_MS;
-      const issued = this.issuePairingCode({
+      const issued = await this.issuePairingCodeAsync({
         ttlMs,
         rebind: Boolean(body.rebind),
         advertiseUrl: body.advertiseUrl,
+        preferredInterface: body.iface,
       });
       sendJson(res, 201, issued);
       return;

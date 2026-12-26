@@ -1,14 +1,21 @@
-import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type { PendingPermissionRequest, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 import { describe, expect, it, vi } from "vitest";
 import { vaelApi } from "../api/client.js";
 import {
   appendEventBounded,
   appendOptimisticRun,
+  appendOptimisticTask,
   applyEventSnapshot,
+  applyRunUpdate,
+  buildOptimisticTaskId,
   preserveOptimisticRuns,
   reconcileOptimisticRun,
+  reconcileOptimisticTask,
   removeOptimisticRun,
+  removeOptimisticTask,
+  removeTaskPermission,
   replaceRun,
+  upsertTaskPermission,
 } from "./event-snapshots.js";
 import { useVaelStore } from "./vael-store.js";
 
@@ -26,6 +33,7 @@ function task(patch: Partial<TaskDetail> = {}): TaskDetail {
     portLeases: [],
     runs: [],
     decisions: [],
+    pendingPermissions: [],
     artifacts: [],
     rewinds: [],
     totalRuns: 0,
@@ -185,6 +193,96 @@ describe("replaceRun / appendEventBounded", () => {
     const rolledBack = removeOptimisticRun(appended, "tsk_1", "opt_abc");
     expect(rolledBack[0]?.runs.map((r) => r.id)).toEqual(["run_1"]);
     expect(rolledBack[0]?.totalRuns).toBe(1);
+  });
+
+  it("reconciles optimistic turn in-place when WS run.started arrives before startRun HTTP response", () => {
+    const baseRun = run("run_1", { status: "completed", prompt: "First", createdAt: 1000 });
+    const initial = [
+      task({
+        runs: [baseRun],
+        runIndex: [
+          {
+            id: "run_1",
+            parentRunId: null,
+            retriedFromRunId: null,
+            steeredFromRunId: null,
+            profileId: null,
+            alias: "lead",
+            role: "lead",
+            triggerKind: "user",
+            agentId: "mock",
+            model: "mock-v1",
+            cwdScope: ".",
+            status: "completed",
+            promptPreview: "First",
+            replyPreview: "",
+            hasDecision: false,
+            createdAt: 1000,
+          },
+        ],
+        totalRuns: 1,
+      }),
+    ];
+    const opt = run("opt_send_1", { status: "queued", prompt: "Ship it", createdAt: 2000 });
+    const withOpt = appendOptimisticRun(initial, opt);
+
+    const real = run("run_2", { status: "starting", prompt: "Ship it", createdAt: 2005 });
+    const wsEvent: VaelEvent = {
+      ...event("run.started", {
+        task: task({ runs: [real], totalRuns: 2, updatedAt: 2005 }),
+        run: real,
+      }),
+      runId: "run_2",
+      payload: { runId: "run_2", clientRequestId: "opt_send_1" },
+    };
+
+    const applied = applyEventSnapshot(withOpt, { tsk_1: true }, wsEvent);
+    expect(applied.complete).toBe(true);
+    expect(applied.tasks[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+    expect(applied.tasks[0]?.runIndex?.map((e) => e.id)).toEqual(["run_1", "run_2"]);
+
+    // Subsequent HTTP response calling confirmOptimisticRun stays idempotent with zero duplicates.
+    const confirmed = reconcileOptimisticRun(applied.tasks, "tsk_1", "opt_send_1", real);
+    expect(confirmed[0]?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+  });
+
+  it("deduplicates optimistic turns 1-to-1 when a server task refresh overtakes POST /runs", () => {
+    const oldRepeat = run("run_1", {
+      status: "completed",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 1000,
+    });
+    const opt1 = run("opt_1", {
+      status: "queued",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5000,
+    });
+    const opt2 = run("opt_2", {
+      status: "queued",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5010,
+    });
+
+    // Stale refresh with only the earlier identical prompt MUST NOT drop opt1 or opt2.
+    const staleRefresh = preserveOptimisticRuns([oldRepeat, opt1, opt2], [oldRepeat]);
+    expect(staleRefresh.map((r) => r.id)).toEqual(["run_1", "opt_1", "opt_2"]);
+
+    // Refresh that includes one newly created matching server run consumes only one optimistic turn.
+    const newReal = run("run_2", {
+      status: "starting",
+      triggerKind: "user",
+      prompt: "continue",
+      createdAt: 5005,
+    });
+    const oneArrived = preserveOptimisticRuns([oldRepeat, opt1, opt2], [oldRepeat, newReal]);
+    expect(oneArrived.map((r) => r.id)).toEqual(["run_1", "run_2", "opt_2"]);
+
+    // Single optimistic turn matched by the newly arrived real run leaves zero duplicates.
+    const singleDeduped = preserveOptimisticRuns([oldRepeat, opt1], [oldRepeat, newReal]);
+    expect(singleDeduped.map((r) => r.id)).toEqual(["run_1", "run_2"]);
   });
 
   it("replaces a listed run and leaves unknown runs alone", () => {
@@ -461,5 +559,151 @@ describe("atomic SWR task hydration", () => {
       vi.restoreAllMocks();
       useVaelStore.setState(original, true);
     }
+  });
+});
+
+describe("optimistic task launch and reconciliation", () => {
+  it("reconciles an optimistic task in-place when WS task.created overtakes POST /api/tasks", () => {
+    const clientRequestId = "req_ws_first";
+    const optTaskId = buildOptimisticTaskId(clientRequestId);
+    const optTask = task({
+      id: optTaskId,
+      title: "Ship mobile fix",
+      status: "active",
+      runs: [run(`opt_${clientRequestId}`, { taskId: optTaskId, status: "queued" })],
+      totalRuns: 1,
+    });
+
+    const realRun = run("run_real_1", { taskId: "tsk_real_1", status: "queued" });
+    const realTask = task({
+      id: "tsk_real_1",
+      title: "Ship mobile fix",
+      status: "active",
+      runs: [realRun],
+      totalRuns: 1,
+    });
+
+    const createdEvent: VaelEvent = {
+      seq: 10,
+      taskId: "tsk_real_1",
+      runId: null,
+      nodeId: "node_remote",
+      type: "task.created",
+      payload: { taskId: "tsk_real_1", clientRequestId },
+      createdAt: 10,
+      snapshot: { task: realTask },
+    };
+
+    const withOpt = appendOptimisticTask([], optTask);
+    const applied = applyEventSnapshot(withOpt, { [optTaskId]: true }, createdEvent);
+
+    expect(applied.reconciledTask).toEqual({ optimisticId: optTaskId, realId: "tsk_real_1" });
+    expect(applied.tasks).toHaveLength(1);
+    expect(applied.tasks[0]?.id).toBe("tsk_real_1");
+    expect(applied.tasks[0]?.runs.map((r) => [r.id, r.status])).toEqual([["run_real_1", "queued"]]);
+
+    // When the slower HTTP POST /api/tasks response later arrives, reconciling again must
+    // not duplicate the task or downgrade a run that already advanced to `running`.
+    const runningTasks = applied.tasks.map((t) =>
+      t.id === "tsk_real_1" ? { ...t, runs: [{ ...realRun, status: "running" as const }] } : t,
+    );
+    const afterHttp = reconcileOptimisticTask(runningTasks, optTaskId, realTask);
+    expect(afterHttp).toHaveLength(1);
+    expect(afterHttp[0]?.id).toBe("tsk_real_1");
+    expect(afterHttp[0]?.runs[0]?.status).toBe("running");
+  });
+
+  it("removes the optimistic task and returns to draft mode when creation fails", () => {
+    const original = useVaelStore.getState();
+    const optTaskId = buildOptimisticTaskId("req_fail");
+    const optTask = task({
+      id: optTaskId,
+      status: "active",
+      runs: [run("opt_req_fail", { taskId: optTaskId, status: "queued" })],
+      totalRuns: 1,
+    });
+
+    try {
+      useVaelStore.setState({ tasks: [], selectedTaskId: null, draftMode: true });
+      useVaelStore.getState().startOptimisticTask(optTask);
+      expect(useVaelStore.getState().selectedTaskId).toBe(optTaskId);
+      expect(useVaelStore.getState().draftMode).toBe(false);
+      expect(useVaelStore.getState().tasks.map((t) => t.id)).toEqual([optTaskId]);
+
+      useVaelStore.getState().cancelOptimisticTask(optTaskId);
+      expect(useVaelStore.getState().selectedTaskId).toBeNull();
+      expect(useVaelStore.getState().draftMode).toBe(true);
+      expect(removeOptimisticTask(useVaelStore.getState().tasks, optTaskId)).toEqual([]);
+    } finally {
+      useVaelStore.setState(original, true);
+    }
+  });
+
+  it("advances live run statuses monotonically via applyRunUpdate without regressing settled runs", () => {
+    const queued = task({
+      status: "active",
+      runs: [run("run_1", { status: "queued" })],
+    });
+    const started = applyRunUpdate([queued], run("run_1", { status: "starting" }));
+    expect(started[0]?.runs[0]?.status).toBe("starting");
+
+    const running = applyRunUpdate(
+      started,
+      run("run_1", { status: "running", providerSessionId: "sess_1" }),
+    );
+    expect(running[0]?.runs[0]?.status).toBe("running");
+    expect(running[0]?.runs[0]?.providerSessionId).toBe("sess_1");
+
+    // Out-of-order stale `starting` update must never regress `running`.
+    const stale = applyRunUpdate(running, run("run_1", { status: "starting" }));
+    expect(stale[0]?.runs[0]?.status).toBe("running");
+  });
+
+  it("keeps embedded task pendingPermissions synchronized across upsert and remove", () => {
+    const perm: PendingPermissionRequest = {
+      requestId: "perm_1",
+      taskId: "tsk_1",
+      runId: "run_1",
+      nodeId: "node_local",
+      toolTitle: "Run command",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      createdAt: 100,
+    };
+    const initial = [
+      task({ id: "tsk_1", status: "active" }),
+      task({ id: "tsk_2", status: "active" }),
+    ];
+    const afterUpsert = upsertTaskPermission(initial, perm);
+    expect(afterUpsert[0]?.pendingPermissions).toEqual([perm]);
+    expect(afterUpsert[1]?.pendingPermissions).toEqual([]);
+
+    const afterRemove = removeTaskPermission(afterUpsert, "perm_1", "tsk_1");
+    expect(afterRemove[0]?.pendingPermissions).toEqual([]);
+  });
+
+  it("propagates live run permissionMode updates via applyRunUpdate and run.permission_mode_updated snapshots", () => {
+    const initial = [
+      task({
+        id: "tsk_1",
+        status: "active",
+        runs: [run("run_1", { status: "running", permissionMode: "ask" })],
+      }),
+    ];
+
+    const updated = applyRunUpdate(
+      initial,
+      run("run_1", { status: "running", permissionMode: "full_auto" }),
+    );
+    expect(updated[0]?.runs[0]?.permissionMode).toBe("full_auto");
+
+    const fromEvent = applyEventSnapshot(
+      initial,
+      { tsk_1: true },
+      event("run.permission_mode_updated", {
+        run: run("run_1", { status: "running", permissionMode: "auto_edits" }),
+      }),
+    );
+    expect(fromEvent.complete).toBe(true);
+    expect(fromEvent.tasks[0]?.runs[0]?.permissionMode).toBe("auto_edits");
   });
 });

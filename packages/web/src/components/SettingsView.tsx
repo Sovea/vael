@@ -1,3 +1,4 @@
+import type { TaskAttentionTone } from "@vael/shared";
 import {
   ArrowLeft,
   Bot,
@@ -14,6 +15,7 @@ import { type SettingsTab, useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import { BotsView } from "./bots/BotsView.js";
+import { FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
 import { GeneralView } from "./GeneralView.js";
 import { NodesView } from "./NodesView.js";
 import { ProfilesView } from "./ProfilesView.js";
@@ -41,10 +43,12 @@ function followTab(button: HTMLButtonElement | null) {
 export function SettingsView({
   sidebarCollapsed = false,
   hasSidebarAlert = false,
+  sidebarAlertTone = null,
   onToggleSidebar,
 }: {
   sidebarCollapsed?: boolean;
   hasSidebarAlert?: boolean;
+  sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
 }) {
   const settingsTab = useVaelStore((s) => s.settingsTab);
@@ -130,36 +134,9 @@ export function SettingsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <header
-        style={{
-          padding: "10px 14px 0",
-          borderBottom: "1px solid var(--border-hairline)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          flexShrink: 0,
-          minWidth: 0,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            minWidth: 0,
-            flex: 1,
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-              marginBottom: 8,
-              flexShrink: 0,
-            }}
-          >
+      <header className={layout.settingsHeader}>
+        <div className={layout.settingsHeaderInner}>
+          <div className={layout.settingsHeaderLead}>
             {sidebarCollapsed && onToggleSidebar && (
               <button
                 type="button"
@@ -169,7 +146,13 @@ export function SettingsView({
                 onClick={onToggleSidebar}
               >
                 <PanelLeft size={15} />
-                {hasSidebarAlert && <span className={layout.sidebarToggleDot} aria-hidden="true" />}
+                {hasSidebarAlert && (
+                  <span
+                    className={layout.sidebarToggleDot}
+                    data-tone={sidebarAlertTone ?? undefined}
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             )}
             <button
@@ -181,17 +164,7 @@ export function SettingsView({
             </button>
           </div>
 
-          <nav
-            style={{
-              display: "flex",
-              gap: 4,
-              overflowX: "auto",
-              scrollbarWidth: "none",
-              minWidth: 0,
-              flex: 1,
-              WebkitOverflowScrolling: "touch",
-            }}
-          >
+          <nav className={layout.settingsTabs}>
             {tabs.map((tab) => {
               const active = settingsTab === tab.id;
               return (
@@ -202,43 +175,19 @@ export function SettingsView({
                   type="button"
                   title={tab.alert ? "Update available" : undefined}
                   onClick={() => openSettings(tab.id)}
-                  style={{
-                    border: 0,
-                    background: "transparent",
-                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    borderBottom: active
-                      ? "2px solid var(--accent-interactive)"
-                      : "2px solid transparent",
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                    padding: "8px 12px 10px",
-                    fontSize: 13,
-                    fontWeight: active ? 600 : 500,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 7,
-                    marginBottom: -1,
-                  }}
+                  className={layout.settingsTabBtn}
+                  data-active={active ? "true" : "false"}
                 >
                   {tab.icon}
                   <span>{tab.label}</span>
                   {tab.count !== undefined && <span className={ui.countPill}>{tab.count}</span>}
-                  {tab.alert && (
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: "50%",
-                        background: "var(--brand-gold)",
-                      }}
-                      aria-hidden="true"
-                    />
-                  )}
+                  {tab.alert && <span className={layout.settingsTabAlertDot} aria-hidden="true" />}
                 </button>
               );
             })}
           </nav>
         </div>
+        <FrontierSyncIndicator context="workspace" />
       </header>
 
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>

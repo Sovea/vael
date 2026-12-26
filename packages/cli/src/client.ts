@@ -1,3 +1,5 @@
+import { requestJsonWithLoopbackHttps } from "./runtime/loopback-https.js";
+
 export interface VaelClientOptions {
   baseUrl: string;
   authToken?: string;
@@ -23,15 +25,15 @@ export class VaelHttpClient {
       headers.Authorization = `Bearer ${this.options.authToken}`;
     }
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await requestJsonWithLoopbackHttps(`${this.baseUrl}${path}`, {
       method,
       headers,
       redirect: this.options.redirect,
-      signal: this.options.timeoutMs ? AbortSignal.timeout(this.options.timeoutMs) : undefined,
+      timeoutMs: this.options.timeoutMs,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 
-    const data = (await res.json()) as T & { error?: { code?: string; message?: string } };
+    const data = res.json() as T & { error?: { code?: string; message?: string } };
     if (!res.ok) {
       const errMsg = data?.error?.message ?? `HTTP ${res.status}`;
       const errCode = data?.error?.code ?? "HTTP_ERROR";

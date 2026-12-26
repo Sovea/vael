@@ -107,6 +107,7 @@ export class ManagedBot {
       )
         throw new Error("Restart the worker to change the installation.");
       // Apply access changes immediately, even during a test or a gateway cycle.
+      previous.active.hubCertificate = active.hubCertificate;
       previous.active.chats = active.chats;
       previous.active.response = active.response;
       if (this.running) {
@@ -142,7 +143,12 @@ export class ManagedBot {
     for (let failures = 0; !signal.aborted; failures++) {
       let hub: Integration;
       try {
-        hub = await connectHub(active.hubUrl, active.token, active.identityOrigin);
+        hub = await connectHub(
+          active.hubUrl,
+          active.token,
+          active.identityOrigin,
+          () => active.hubCertificate,
+        );
       } catch (error) {
         if (error instanceof HubError && error.status < 500 && error.status !== 429) {
           this.fail("The Hub rejected the bot credential. Check the integration grant.");

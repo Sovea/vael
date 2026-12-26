@@ -14,9 +14,10 @@ it("keeps main's 035 task titles while installing integrations and bot connectio
       DROP TABLE integration_attachments;
       DROP TABLE integration_turns;
       DROP TABLE integration_clients;
-      DELETE FROM _vael_migrations WHERE version BETWEEN 35 AND 38;
-      UPDATE _vael_migrations SET name = '034_task_queue_and_steer' WHERE version = 34;
-      UPDATE _vael_migrations SET version = 35 WHERE version = 39;
+      DELETE FROM _vael_migrations WHERE id IN (
+        '202612231945_integration_clients', '202612240550_bot_connections',
+        '202612240754_task_bot_origin', '202612240917_task_bot_instructions'
+      );
       INSERT INTO tasks (id, title, spec_md, status, created_at, updated_at,
                          title_source, title_version, title_context_hash)
         VALUES ('task', 'Pinned', '', 'active', 1, 1, 'user', 3, 'context');
@@ -26,8 +27,12 @@ it("keeps main's 035 task titles while installing integrations and bot connectio
     expect(sqlite.prepare("SELECT name FROM _vael_migrations WHERE version = 35").get()).toEqual({
       name: "task_title_lifecycle",
     });
-    expect(sqlite.prepare("SELECT name FROM _vael_migrations WHERE version = 39").get()).toEqual({
-      name: "039_bot_connections",
+    expect(
+      sqlite
+        .prepare("SELECT version FROM _vael_migrations WHERE id = '202612240550_bot_connections'")
+        .get(),
+    ).toEqual({
+      version: null,
     });
     expect(sqlite.prepare("SELECT * FROM tasks WHERE id = 'task'").get()).toMatchObject({
       title: "Pinned",
@@ -52,7 +57,9 @@ it("adds title defaults to existing bot topics without replaying 035 bot connect
       ALTER TABLE tasks DROP COLUMN title_source;
       ALTER TABLE tasks DROP COLUMN title_version;
       ALTER TABLE tasks DROP COLUMN title_context_hash;
-      DELETE FROM _vael_migrations WHERE version = 39;
+      DELETE FROM _vael_migrations WHERE version = 35;
+      UPDATE _vael_migrations SET version = 35, id = '035_bot_connections',
+        name = '035_bot_connections' WHERE id = '202612240550_bot_connections';
       INSERT INTO integration_clients (id, token_hash, config_json, repo_ids_json, created_at)
         VALUES ('grant', 'hash', '{}', '[]', 1);
       INSERT INTO bot_connections (id, installation, grant_id, state_json)

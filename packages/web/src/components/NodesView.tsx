@@ -1,4 +1,3 @@
-import { Switch } from "@base-ui/react/switch";
 import {
   isNewerVersion,
   type NodeProxyMode,
@@ -25,6 +24,7 @@ import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import styles from "../styles/machines.module.css";
 import ui from "../styles/ui.module.css";
+import { Switch } from "../ui/index.js";
 import { type ConnectDialogTab, ConnectMachineDialog } from "./ConnectMachineDialog.js";
 import { SegmentedControl } from "./Primitives.js";
 
@@ -662,13 +662,11 @@ export function NodesView() {
                               runs on this machine. Per-provider environment keys override this.
                             </span>
                           </div>
-                          <Switch.Root
-                            className={ui.switchRoot}
+                          <Switch
+                            ariaLabel="Apply proxy settings to ACP agent processes"
                             checked={editApplyProxyToAgents}
                             onCheckedChange={setEditApplyProxyToAgents}
-                          >
-                            <Switch.Thumb className={ui.switchThumb} />
-                          </Switch.Root>
+                          />
                         </div>
                       )}
 

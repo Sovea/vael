@@ -24,6 +24,7 @@ import { formatToolFrontierLine } from "../lib/live-activity.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/counsel.module.css";
 import ui from "../styles/ui.module.css";
+import { Checkbox } from "../ui/index.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
@@ -158,15 +159,20 @@ function SeekCounselForm({
               <legend className={styles.label}>Who to ask</legend>
               {advisers.map((a) => {
                 const checked = picked.includes(a.family);
+                const checkboxId = `counsel-adviser-${a.family}`;
                 return (
-                  <label key={a.family} className={styles.adviser}>
-                    <input
-                      type="checkbox"
+                  <label key={a.family} htmlFor={checkboxId} className={styles.adviser}>
+                    <Checkbox
+                      id={checkboxId}
                       checked={checked}
                       disabled={!checked && picked.length >= MAX_COUNSEL_ADVISERS}
-                      onChange={() =>
+                      onCheckedChange={(nextChecked) =>
                         setPicked((prev) =>
-                          checked ? prev.filter((f) => f !== a.family) : [...prev, a.family],
+                          nextChecked
+                            ? prev.includes(a.family)
+                              ? prev
+                              : [...prev, a.family]
+                            : prev.filter((f) => f !== a.family),
                         )
                       }
                     />

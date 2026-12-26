@@ -1,15 +1,19 @@
-import { existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, type FSWatcher, statSync, watch } from "node:fs";
 import { readFile } from "node:fs/promises";
-import type { Server } from "node:http";
+import type { Server as HttpServer } from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
+import { discoverHostAddresses } from "@vael/node";
 import {
   AgentConfigInputSchema,
   type AgentSetupProgress,
   AttachmentSourceSchema,
   type AuthSessionState,
+  BatchDiscardAttachmentsInputSchema,
   BOT_API,
   BRAND,
   BrowseDirectoryInputSchema,
@@ -25,6 +29,7 @@ import {
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   HUB_CAPABILITIES,
+  type HubTlsStatus,
   INTEGRATION_API,
   isProtocolCompatible,
   isVaelError,
@@ -48,6 +53,7 @@ import {
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
+  ProbeNodeEndpointsInputSchema,
   PublishArtifactInputSchema,
   PushSubscribeInputSchema,
   PushUnsubscribeInputSchema,
@@ -69,6 +75,7 @@ import {
   UpdateNodeInputSchema,
   UpdateQueuedMessageInputSchema,
   UpdateRepoInputSchema,
+  UpdateRunPermissionModeInputSchema,
   type UpdateStrategy,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
@@ -78,7 +85,7 @@ import {
 import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
-import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
+import { isInlineSafeMimeType, parseByteRangeHeader } from "./attachments.js";
 import { registerBotRoutes } from "./bot-routes.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
@@ -86,6 +93,12 @@ import { registerIntegrationAdmin, registerIntegrationRoutes } from "./integrati
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { UpdateService } from "./services/update-service.js";
+import {
+  type DaemonTlsPaths,
+  disabledHubTlsStatus,
+  loadAndValidateTlsMaterial,
+  refreshHubTlsExpiry,
+} from "./tls.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
 import { constantTimeEquals, parseBearerToken, WsTicketStore } from "./ws-tickets.js";
 
@@ -101,6 +114,8 @@ export interface VaelServerOptions {
   helloGraceMs?: number;
   updateService?: UpdateService;
   disableAutoUpdateCheck?: boolean;
+  /** Optional native TLS certificate/key paths. When set, serves HTTPS and WSS directly. */
+  tls?: DaemonTlsPaths;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -157,7 +172,11 @@ export class VaelServer {
   private readonly wsPingIntervalMs?: number;
   private readonly wsPongTimeoutMs?: number;
   private readonly wsNodeHeartbeatTimeoutMs?: number;
-  private httpServer: Server | null = null;
+  private readonly tlsConfig?: DaemonTlsPaths;
+  private tlsStatus: HubTlsStatus = disabledHubTlsStatus();
+  private tlsWatchers: FSWatcher[] = [];
+  private tlsReloadTimer: NodeJS.Timeout | null = null;
+  private httpServer: HttpServer | https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeTransient: (() => void) | null = null;
@@ -186,6 +205,7 @@ export class VaelServer {
     this.wsPingIntervalMs = options.wsPingIntervalMs;
     this.wsPongTimeoutMs = options.wsPongTimeoutMs;
     this.wsNodeHeartbeatTimeoutMs = options.wsNodeHeartbeatTimeoutMs;
+    this.tlsConfig = options.tls;
     this.updateService =
       options.updateService ??
       new UpdateService({
@@ -356,8 +376,19 @@ export class VaelServer {
         minProtocolVersion: MIN_PROTOCOL_VERSION,
         webBuildHash: this.updateService.currentWebBuildHash,
         hubCapabilities: [...HUB_CAPABILITIES],
+        tls: { enabled: this.tlsStatus.enabled },
         ...this.controlPlane.getRuntimeHealth(),
       });
+    });
+
+    // --- Native TLS Status & Zero-Downtime Reload ---
+    app.get("/api/system/tls", (c) => {
+      return c.json({ tls: this.getTlsStatus() });
+    });
+
+    app.post("/api/system/tls/reload", async (c) => {
+      const tls = await this.reloadTlsCertificate();
+      return c.json({ tls });
     });
 
     // --- System Version & Self-Update ---
@@ -442,6 +473,30 @@ export class VaelServer {
     });
 
     app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
+
+    app.get("/api/hub/addresses", async (c) => {
+      const addr = this.httpServer?.address();
+      const listenPort =
+        addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : this.port;
+      const discovered = await discoverHostAddresses({
+        boundHost: this.host,
+        port: listenPort,
+        protocol: this.tlsStatus.enabled ? "https" : "http",
+      });
+      return c.json({
+        listenHost: this.host,
+        listenPort,
+        loopbackOnly: discovered.loopbackOnly,
+        candidates: discovered.candidates,
+        skippedInterfaces: discovered.skippedInterfaces,
+      });
+    });
+
+    app.post("/api/nodes/probe", async (c) => {
+      const body = ProbeNodeEndpointsInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.probeNodeEndpoints(body);
+      return c.json(result, 200);
+    });
 
     app.post("/api/nodes/connect", async (c) => {
       const body = ConnectNodeInputSchema.parse(await c.req.json());
@@ -826,6 +881,12 @@ export class VaelServer {
       return c.json(result);
     });
 
+    app.patch("/api/runs/:runId/permission-mode", async (c) => {
+      const body = UpdateRunPermissionModeInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.updateRunPermissionMode(c.req.param("runId"), body);
+      return c.json(result);
+    });
+
     app.post("/api/tasks/:id/mounts", async (c) => {
       const body = MountTaskRepoInputSchema.parse(await c.req.json());
       const detailed = await this.controlPlane.mountTaskRepoDetailed(c.req.param("id"), body);
@@ -876,6 +937,60 @@ export class VaelServer {
       const body = ReadTaskFileInputSchema.parse(await c.req.json());
       const file = await this.controlPlane.readTaskFile(c.req.param("id"), body);
       return c.json({ file });
+    });
+
+    app.get("/api/tasks/:id/files/raw", async (c) => {
+      const filePath = c.req.query("path")?.trim() ?? "";
+      if (!filePath) {
+        throw new VaelError("VALIDATION_ERROR", "Query parameter 'path' is required");
+      }
+      const nodeId = c.req.query("nodeId")?.trim() || undefined;
+      const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
+      const ifNoneMatch = forceDownload ? undefined : (c.req.header("if-none-match") ?? undefined);
+      const result = await this.controlPlane.readTaskFileRaw(c.req.param("id"), {
+        filePath,
+        nodeId,
+        maxBytes: forceDownload ? 100_000_000 : undefined,
+        ifNoneMatch,
+      });
+
+      const headers: Record<string, string> = {
+        ETag: result.etag,
+        "Cache-Control": "private, no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy":
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+        "X-Vael-Display-Path": encodeURIComponent(result.displayPath),
+        "X-Vael-Size-Bytes": String(result.sizeBytes),
+      };
+      if (result.mountSlug) {
+        headers["X-Vael-Mount-Slug"] = encodeURIComponent(result.mountSlug);
+      }
+      if (result.repoRelativePath) {
+        headers["X-Vael-Repo-Relative-Path"] = encodeURIComponent(result.repoRelativePath);
+      }
+      if (forceDownload) {
+        headers["Content-Disposition"] = buildSafeContentDisposition(
+          "attachment",
+          path.basename(result.displayPath) || "download",
+        );
+      }
+
+      if (result.notModified) {
+        return new Response(null, { status: 304, headers });
+      }
+
+      headers["Content-Type"] = result.mimeType || "application/octet-stream";
+      headers["Content-Length"] = String(result.sizeBytes);
+
+      if (result.localFilePath) {
+        const stream = Readable.toWeb(createReadStream(result.localFilePath)) as ReadableStream;
+        return new Response(stream, { status: 200, headers });
+      }
+
+      const buf = Buffer.from(result.contentBase64 ?? "", "base64");
+      headers["Content-Length"] = String(buf.byteLength);
+      return new Response(buf, { status: 200, headers });
     });
 
     app.get("/api/tasks/:id/terminals", async (c) => {
@@ -1215,6 +1330,50 @@ export class VaelServer {
       return c.json({ artifact }, 201);
     });
 
+    const streamAttachmentResponse = (
+      filePath: string,
+      sizeBytes: number,
+      rangeHeader: string | undefined,
+      baseHeaders: Record<string, string>,
+    ): Response => {
+      const parsedRange = parseByteRangeHeader(rangeHeader, sizeBytes);
+      if (parsedRange?.kind === "unsatisfiable") {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes */${sizeBytes}`,
+          },
+        });
+      }
+      if (parsedRange?.kind === "valid") {
+        const { start, end } = parsedRange;
+        const chunkLen = end - start + 1;
+        const webStream = Readable.toWeb(
+          createReadStream(filePath, { start, end }),
+        ) as ReadableStream<Uint8Array>;
+        return new Response(webStream, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${sizeBytes}`,
+            "Content-Length": String(chunkLen),
+          },
+        });
+      }
+      const webStream = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>;
+      return new Response(webStream, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(sizeBytes),
+        },
+      });
+    };
+
     app.get("/api/mcp/attachments/:id", async (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
         allowAdviser: true,
@@ -1223,35 +1382,34 @@ export class VaelServer {
       const turnId = this.controlPlane.integrations.turnForRun(claims.runId);
       if (turnId && this.controlPlane.getAttachment(c.req.param("id")).runId !== claims.runId)
         throw new VaelError("FORBIDDEN", "Attachment outside this run");
-      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"), {
-        requiredTaskId: claims.taskId,
-      });
-      return c.body(new Uint8Array(buffer), 200, {
+      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
+        c.req.param("id"),
+        { requiredTaskId: claims.taskId },
+      );
+      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
         "Content-Type": record.mimeType || "application/octet-stream",
-        "Content-Length": String(buffer.byteLength),
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
       });
     });
 
-    // --- Attachments (Two-Stage Binary Upload & Authenticated Serving) ---
+    // --- Attachments (Streaming Binary Upload & Authenticated Serving) ---
     app.post("/api/attachments", async (c) => {
+      const maxSizeMb = this.controlPlane.getSettings().maxAttachmentSizeMb;
+      const maxBytes = maxSizeMb * 1024 * 1024;
       const contentLengthHeader = c.req.header("content-length");
       if (contentLengthHeader) {
         const declared = Number(contentLengthHeader);
-        if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
+        if (Number.isFinite(declared) && declared > maxBytes + 1024 * 1024) {
           throw new VaelError(
             "VALIDATION_ERROR",
-            "Attachment payload exceeds maximum allowed size",
+            `Attachment payload exceeds maximum size of ${maxSizeMb} MB`,
           );
         }
       }
 
       const contentType = (c.req.header("content-type") ?? "").toLowerCase();
-      let buffer: Buffer;
-      let rawName: string | undefined;
-      let rawMime: string | undefined;
-      let rawSource: string | undefined;
+      let attachment: Awaited<ReturnType<VaelControlPlane["createAttachmentFromStream"]>>;
 
       if (contentType.includes("multipart/form-data")) {
         const form = await c.req.formData();
@@ -1259,16 +1417,22 @@ export class VaelServer {
         if (!fileEntry || typeof fileEntry === "string") {
           throw new VaelError("VALIDATION_ERROR", "Multipart upload must include a 'file' field");
         }
-        const arrayBuf = await fileEntry.arrayBuffer();
-        buffer = Buffer.from(arrayBuf);
         const nameField = form.get("name");
-        rawName = typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
-        rawMime = fileEntry.type || undefined;
+        const rawName =
+          typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
+        const rawMime = fileEntry.type || undefined;
         const sourceField = form.get("source");
-        rawSource = typeof sourceField === "string" ? sourceField : undefined;
+        const rawSource = typeof sourceField === "string" ? sourceField : undefined;
+        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
+        attachment = await this.controlPlane.createAttachmentFromStream({
+          stream: fileEntry.stream(),
+          name: rawName,
+          mimeType: rawMime,
+          source: parsedSource,
+          maxBytes,
+        });
       } else {
-        const arrayBuf = await c.req.arrayBuffer();
-        buffer = Buffer.from(arrayBuf);
+        let rawName: string | undefined;
         const encodedHeaderName = c.req.header("x-vael-filename");
         if (encodedHeaderName) {
           try {
@@ -1279,27 +1443,39 @@ export class VaelServer {
         } else {
           rawName = c.req.query("name") || undefined;
         }
-        rawMime = contentType || c.req.query("mimeType") || undefined;
-        rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
+        const rawMime = contentType || c.req.query("mimeType") || undefined;
+        const rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
+        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
+        const bodyStream = c.req.raw.body;
+        if (!bodyStream) {
+          throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
+        }
+        attachment = await this.controlPlane.createAttachmentFromStream({
+          stream: bodyStream,
+          name: rawName,
+          mimeType: rawMime,
+          source: parsedSource,
+          maxBytes,
+        });
       }
 
-      const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
-      const attachment = await this.controlPlane.createAttachment({
-        buffer,
-        name: rawName,
-        mimeType: rawMime,
-        source: parsedSource,
-      });
       return c.json({ attachment }, 201);
     });
 
+    app.post("/api/attachments/batch-discard", async (c) => {
+      const body = BatchDiscardAttachmentsInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.discardAttachmentsBatch(body.ids);
+      return c.json(result);
+    });
+
     app.get("/api/attachments/:id", async (c) => {
-      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"));
+      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
+        c.req.param("id"),
+      );
       const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
       const inline = !forceDownload && isInlineSafeMimeType(record.mimeType);
-      return c.body(new Uint8Array(buffer), 200, {
+      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
         "Content-Type": record.mimeType || "application/octet-stream",
-        "Content-Length": String(buffer.byteLength),
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": buildSafeContentDisposition(
           inline ? "inline" : "attachment",
@@ -1406,26 +1582,181 @@ export class VaelServer {
     return app;
   }
 
+  getTlsStatus(): HubTlsStatus {
+    return refreshHubTlsExpiry(this.tlsStatus);
+  }
+
+  /**
+   * Validates the configured PEM files in memory and hot-swaps the active HTTPS server's
+   * TLS context without dropping existing connections. On validation failure, keeps the
+   * current live certificate active and records `lastReloadError`.
+   */
+  async reloadTlsCertificate(): Promise<HubTlsStatus> {
+    if (!this.tlsConfig || !(this.httpServer instanceof https.Server)) {
+      throw new VaelError("VALIDATION_ERROR", "Native HTTPS is not enabled on this hub.");
+    }
+    try {
+      const loaded = await loadAndValidateTlsMaterial(this.tlsConfig);
+      this.httpServer.setSecureContext({
+        cert: loaded.cert,
+        key: loaded.key,
+        ...(loaded.ca ? { ca: loaded.ca } : {}),
+      });
+      this.controlPlane.bots.updateHubCertificate(loaded.leafCertificate);
+      this.tlsStatus = {
+        ...loaded.metadata,
+        reloadedAt: Date.now(),
+        watching: this.tlsWatchers.length > 0,
+        lastReloadError: null,
+      };
+      this.controlPlane.logger.info(
+        {
+          subject: loaded.metadata.subject,
+          issuer: loaded.metadata.issuer,
+          validTo: loaded.metadata.validTo,
+          daysRemaining: loaded.metadata.daysRemaining,
+        },
+        "Reloaded TLS certificate",
+      );
+      return this.getTlsStatus();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.tlsStatus = {
+        ...this.tlsStatus,
+        lastReloadError: message,
+      };
+      throw err;
+    }
+  }
+
+  private startTlsWatchers(): void {
+    this.stopTlsWatchers();
+    if (!this.tlsConfig) return;
+
+    const watchedByDir = new Map<string, Set<string>>();
+    const addPath = (filePath: string | undefined) => {
+      if (!filePath) return;
+      const dir = path.dirname(filePath);
+      const base = path.basename(filePath);
+      let set = watchedByDir.get(dir);
+      if (!set) {
+        set = new Set<string>();
+        watchedByDir.set(dir, set);
+      }
+      set.add(base);
+    };
+    addPath(this.tlsConfig.certPath);
+    addPath(this.tlsConfig.keyPath);
+    addPath(this.tlsConfig.caPath);
+
+    const scheduleReload = () => {
+      if (this.tlsReloadTimer) {
+        clearTimeout(this.tlsReloadTimer);
+      }
+      this.tlsReloadTimer = setTimeout(() => {
+        this.tlsReloadTimer = null;
+        void this.reloadTlsCertificate().catch((err) => {
+          this.controlPlane.logger.warn(
+            { err },
+            "Automatic TLS certificate reload failed; keeping active certificate",
+          );
+        });
+      }, 500);
+      this.tlsReloadTimer.unref?.();
+    };
+
+    for (const [dir, basenames] of watchedByDir) {
+      try {
+        const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (typeof filename === "string" && !basenames.has(filename)) {
+            return;
+          }
+          scheduleReload();
+        });
+        watcher.on("error", (err) => {
+          this.controlPlane.logger.warn({ err, dir }, "TLS certificate watcher error");
+        });
+        watcher.unref?.();
+        this.tlsWatchers.push(watcher);
+      } catch (err) {
+        this.controlPlane.logger.warn(
+          { err, dir },
+          "Unable to watch TLS certificate directory for automatic reload",
+        );
+      }
+    }
+
+    this.tlsStatus = {
+      ...this.tlsStatus,
+      watching: this.tlsWatchers.length > 0,
+    };
+  }
+
+  private stopTlsWatchers(): void {
+    if (this.tlsReloadTimer) {
+      clearTimeout(this.tlsReloadTimer);
+      this.tlsReloadTimer = null;
+    }
+    for (const watcher of this.tlsWatchers) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors during shutdown
+      }
+    }
+    this.tlsWatchers = [];
+  }
+
   async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
+    const tlsMaterial = this.tlsConfig ? await loadAndValidateTlsMaterial(this.tlsConfig) : null;
+    if (tlsMaterial) {
+      this.tlsStatus = {
+        ...tlsMaterial.metadata,
+        reloadedAt: Date.now(),
+        watching: false,
+        lastReloadError: null,
+      };
+    } else {
+      this.tlsStatus = disabledHubTlsStatus();
+    }
+
     await this.controlPlane.start();
 
-    const server = await new Promise<Server>((resolve, reject) => {
-      const srv = serve(
-        {
-          fetch: this.app.fetch,
-          hostname: this.host,
-          port: this.port,
-        },
-        () => {
-          (srv as Server).off("error", onError);
-          resolve(srv as Server);
-        },
-      );
+    const server = await new Promise<HttpServer | https.Server>((resolve, reject) => {
+      const srv = tlsMaterial
+        ? serve(
+            {
+              fetch: this.app.fetch,
+              hostname: this.host,
+              port: this.port,
+              createServer: https.createServer,
+              serverOptions: {
+                cert: tlsMaterial.cert,
+                key: tlsMaterial.key,
+                ...(tlsMaterial.ca ? { ca: tlsMaterial.ca } : {}),
+              },
+            },
+            () => {
+              (srv as https.Server).off("error", onError);
+              resolve(srv as https.Server);
+            },
+          )
+        : serve(
+            {
+              fetch: this.app.fetch,
+              hostname: this.host,
+              port: this.port,
+            },
+            () => {
+              (srv as HttpServer).off("error", onError);
+              resolve(srv as HttpServer);
+            },
+          );
       const onError = (err: Error) => {
         this.controlPlane.stop();
         reject(err);
       };
-      (srv as Server).once("error", onError);
+      (srv as HttpServer | https.Server).once("error", onError);
     });
 
     this.httpServer = server;
@@ -1551,20 +1882,28 @@ export class VaelServer {
 
     const addr = server.address() as AddressInfo;
     const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
-    const url = `http://${boundHost}:${addr.port}`;
+    const httpScheme = tlsMaterial ? "https" : "http";
+    const wsScheme = tlsMaterial ? "wss" : "ws";
+    const url = `${httpScheme}://${boundHost}:${addr.port}`;
     this.controlPlane.setHubUrl(url);
     if (this.authToken && ["127.0.0.1", "::1", "::", "0.0.0.0"].includes(addr.address)) {
       const loopback = addr.address === "::1" ? "[::1]" : "127.0.0.1";
-      this.controlPlane.bots.start(`http://${loopback}:${addr.port}`);
+      this.controlPlane.bots.start(
+        `${httpScheme}://${loopback}:${addr.port}`,
+        tlsMaterial?.leafCertificate,
+      );
     }
     this.outboundNodes.startAll();
     this.updateService.start();
+    if (tlsMaterial) {
+      this.startTlsWatchers();
+    }
 
     return {
       host: boundHost,
       port: addr.port,
       url,
-      wsUrl: `ws://${boundHost}:${addr.port}/ws/client`,
+      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
     };
   }
 
@@ -2136,6 +2475,8 @@ export class VaelServer {
         this.clientSync.subscribe(ws, taskIds);
         return { ok: true, taskIds };
       }
+      case "ping":
+        return { ok: true, serverTime: Date.now() };
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
       case "nodes.list":
@@ -2238,6 +2579,7 @@ export class VaelServer {
   }
 
   async stop(): Promise<void> {
+    this.stopTlsWatchers();
     this.updateService.stop();
     this.controlPlane.bots.stop();
     this.controlPlane.setHubDraining(true);

@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LocalInProcessNode } from "@vael/node";
+import {
+  LEGACY_LOCAL_NODE_ID,
+  LocalInProcessNode,
+  resolveOrCreateMachineIdentitySync,
+} from "@vael/node";
 import type {
   AgentCatalogEntry,
   AgentConfigInput,
@@ -23,7 +27,6 @@ import type {
   CreateTaskInput,
   CreateTerminalInput,
   DecisionRecord,
-  DelegationPolicy,
   DeleteTaskInput,
   EnqueueMessageInput,
   ExchangeHubPairingCodeInput,
@@ -45,6 +48,7 @@ import type {
   NodeProxyConfig,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
@@ -53,10 +57,11 @@ import type {
   NodeTerminalAttachResult,
   NormalizedRunEvent,
   OrchestratorPreview,
-  OrchestratorReadyAgent,
   OrchestratorStats,
   OutboxCommandRecord,
   PendingPermissionRequest,
+  ProbeNodeEndpointsInput,
+  ProbeNodeEndpointsResponse,
   ProcessGroupRecord,
   ProviderSessionRecord,
   PublishArtifactInput,
@@ -101,15 +106,23 @@ import type {
   UpdateNodeInput,
   UpdateQueuedMessageInput,
   UpdateRepoInput,
+  UpdateRunPermissionModeInput,
+  UpdateRunPermissionModeResult,
   UpdateTaskInput,
   UpsertAgentProfileInput,
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
-import { BRAND, readBrandEnv } from "@vael/shared";
+import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
-import type { VaelDrizzleDb } from "./db/index.js";
+import {
+  findExistingInProcessNodeId,
+  getSchemaStatus,
+  type RemapNodeIdResult,
+  remapNodeIdInDatabase,
+  type VaelDrizzleDb,
+} from "./db/index.js";
 import type { HistoryReadField } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
 import { ControlPlaneContext } from "./services/context.js";
@@ -182,16 +195,35 @@ export class VaelControlPlane {
     this.pushService = this.ctx.pushService;
 
     if (this.ctx.disableLocalNode) {
-      this.ctx.localNodeId = "node_local";
+      const existingLocalId = findExistingInProcessNodeId(this.sqlite);
+      this.ctx.localNodeId =
+        options.localNodeId ??
+        existingLocalId ??
+        resolveOrCreateMachineIdentitySync({ dataDir: this.dataDir }).nodeId;
       this.ctx.enableMockAgent =
         options.enableMockAgent ?? readBrandEnv("ENABLE_MOCK_AGENT") === "1";
     } else {
-      const localExecutor =
-        options.localNode ??
-        new LocalInProcessNode({
+      let localExecutor: NodeExecutor;
+      if (options.localNode) {
+        localExecutor = options.localNode;
+      } else {
+        const existingLocalId = findExistingInProcessNodeId(this.sqlite);
+        const resolvedLocalNodeId =
+          options.localNodeId ??
+          existingLocalId ??
+          resolveOrCreateMachineIdentitySync({ dataDir: this.dataDir }).nodeId;
+        if (resolvedLocalNodeId !== LEGACY_LOCAL_NODE_ID) {
+          resolveOrCreateMachineIdentitySync({
+            dataDir: this.dataDir,
+            preferredNodeId: resolvedLocalNodeId,
+          });
+        }
+        localExecutor = new LocalInProcessNode({
+          nodeId: resolvedLocalNodeId,
           dataDir: this.dataDir,
           enableMockAgent: options.enableMockAgent,
         });
+      }
       this.ctx.enableMockAgent =
         options.enableMockAgent ??
         (localExecutor.descriptor.agents.includes("mock") ||
@@ -199,6 +231,10 @@ export class VaelControlPlane {
       this.ctx.localNodeId = localExecutor.descriptor.id;
       this.services.nodes.registerNodeExecutor(localExecutor);
     }
+  }
+
+  get localNodeId(): string {
+    return this.ctx.localNodeId;
   }
 
   private get services(): ServiceRegistry {
@@ -213,24 +249,46 @@ export class VaelControlPlane {
     return this.services.bots;
   }
 
+  remapNodeId(fromNodeId: string, toNodeId: string): RemapNodeIdResult {
+    const trimmedFrom = fromNodeId.trim();
+    if (this.ctx.executors.has(trimmedFrom)) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot remap active online node '${trimmedFrom}'; disconnect or stop it first.`,
+      );
+    }
+    const result = remapNodeIdInDatabase(this.sqlite, fromNodeId, toNodeId);
+    if (this.ctx.localNodeId === result.fromNodeId) {
+      this.ctx.localNodeId = result.toNodeId;
+    }
+    return result;
+  }
+
   getRuntimeHealth(): {
     mode: "hub-only" | "embedded";
+    localNodeId: string | null;
     draining: boolean;
     nodes: number;
     onlineNodes: number;
     activeRuns: number;
+    schemaEpoch: number;
+    appliedMigrations: number;
   } {
     const allNodes = this.services.nodes.listNodes();
     const onlineNodes = allNodes.filter((n) => n.status === "online").length;
     const activeRunsRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
       .get() as { cnt: number } | undefined;
+    const schemaStatus = getSchemaStatus(this.sqlite);
     return {
       mode: this.ctx.disableLocalNode ? "hub-only" : "embedded",
+      localNodeId: this.ctx.disableLocalNode ? null : this.ctx.localNodeId,
       draining: this.ctx.hubDraining,
       nodes: allNodes.length,
       onlineNodes,
       activeRuns: activeRunsRow?.cnt ?? 0,
+      schemaEpoch: schemaStatus.breakingEpoch,
+      appliedMigrations: schemaStatus.appliedCount,
     };
   }
 
@@ -362,6 +420,10 @@ export class VaelControlPlane {
 
   updateRemoteNode(nodeId: string, input: NodeSelfUpdateRequest): Promise<NodeSelfUpdateResult> {
     return this.services.nodes.updateRemoteNode(nodeId, input);
+  }
+
+  probeNodeEndpoints(input: ProbeNodeEndpointsInput): Promise<ProbeNodeEndpointsResponse> {
+    return this.services.nodes.probeNodeEndpoints(input.urls);
   }
 
   connectRemoteNode(input: ConnectNodeInput): Promise<ConnectRemoteNodeResult> {
@@ -625,6 +687,7 @@ export class VaelControlPlane {
   }
 
   getInbox(): {
+    needsAttention: TaskDetail[];
     needsDecision: TaskDetail[];
     failed: TaskDetail[];
     active: TaskDetail[];
@@ -648,6 +711,13 @@ export class VaelControlPlane {
 
   readTaskFile(taskId: string, input: ReadTaskFileInput): Promise<NodeReadTaskFileResult> {
     return this.services.tasks.readTaskFile(taskId, input);
+  }
+
+  readTaskFileRaw(
+    taskId: string,
+    input: { filePath: string; nodeId?: string; maxBytes?: number; ifNoneMatch?: string },
+  ): Promise<NodeReadTaskFileRawResult> {
+    return this.services.tasks.readTaskFileRaw(taskId, input);
   }
 
   openTaskTerminal(taskId: string, input: CreateTerminalInput): Promise<TerminalSessionRecord> {
@@ -730,6 +800,13 @@ export class VaelControlPlane {
     return this.services.runs.respondRunPermission(runId, requestId, response);
   }
 
+  updateRunPermissionMode(
+    runId: string,
+    input: UpdateRunPermissionModeInput,
+  ): Promise<UpdateRunPermissionModeResult> {
+    return this.services.runs.updateRunPermissionMode(runId, input);
+  }
+
   unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch?: boolean): Promise<void> {
     return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch);
   }
@@ -753,12 +830,7 @@ export class VaelControlPlane {
     return this.services.agents.deleteProfile(profileId);
   }
 
-  listOrchestrationCapabilities(): Promise<{
-    delegationPolicy: DelegationPolicy;
-    onlineNodeCount: number;
-    profiles: AgentProfile[];
-    readyAgents: OrchestratorReadyAgent[];
-  }> {
+  listOrchestrationCapabilities() {
     return this.services.agents.listOrchestrationCapabilities();
   }
 
@@ -807,12 +879,36 @@ export class VaelControlPlane {
     name?: string;
     mimeType?: string;
     source?: AttachmentSource;
+    maxBytes?: number;
   }): Promise<AttachmentRecord> {
     return this.services.attachments.createAttachment(input);
   }
 
+  createAttachmentFromStream(input: {
+    stream: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
+    name?: string;
+    mimeType?: string;
+    source?: AttachmentSource;
+    maxBytes?: number;
+  }): Promise<AttachmentRecord> {
+    return this.services.attachments.createAttachmentFromStream(input);
+  }
+
   getAttachment(attachmentId: string): AttachmentRecord {
     return this.services.attachments.getAttachment(attachmentId);
+  }
+
+  openAttachmentFile(
+    attachmentId: string,
+    options?: {
+      requiredTaskId?: string;
+    },
+  ): Promise<{
+    record: AttachmentRecord;
+    filePath: string;
+    sizeBytes: number;
+  }> {
+    return this.services.attachments.openAttachmentFile(attachmentId, options);
   }
 
   readAttachmentContent(
@@ -831,6 +927,13 @@ export class VaelControlPlane {
     removed: boolean;
   }> {
     return this.services.attachments.discardAttachment(attachmentId);
+  }
+
+  discardAttachmentsBatch(ids: readonly string[]): Promise<{
+    removedIds: string[];
+    skippedIds: string[];
+  }> {
+    return this.services.attachments.discardAttachmentsBatch(ids);
   }
 
   pruneOrphanAttachments(maxAgeMs?: number): Promise<number> {

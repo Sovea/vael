@@ -8,11 +8,13 @@ import { fileURLToPath } from "node:url";
 import {
   daemonConfigFilePath,
   daemonLogFilePath,
+  loadAndValidateTlsMaterial,
   readDaemonConfig,
   readDaemonPidFile,
   readPersistedDaemonAuthToken,
   removeDaemonPidFile,
   resolveDaemonAuthToken,
+  resolveDaemonTlsPaths,
   VaelControlPlane,
   VaelServer,
   writeDaemonConfig,
@@ -31,6 +33,7 @@ import {
   readRuntimePackageMetadata,
   removeNodeConfig,
   removeNodePidFile,
+  resolveOrCreateMachineIdentitySync,
   VaelNodeServer,
   VaelNodeWsClient,
   writeNodeConfig,
@@ -62,12 +65,12 @@ import {
   parsePairingInput,
   readBrandEnv,
   resolveEffectiveRegistry,
-  slugify,
 } from "@vael/shared";
 import { Command } from "commander";
 import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
 import { registerBotCommands } from "./bot.js";
 import { VaelHttpClient } from "./client.js";
+import { requestJsonWithLoopbackHttps } from "./runtime/loopback-https.js";
 import {
   assertPostRestartHealth,
   classifyLiveListenerBackend,
@@ -84,6 +87,7 @@ import {
   stopManagedProcess,
   viewManagedLogs,
 } from "./runtime-manager.js";
+import { renderTerminalQr } from "./terminal-qr.js";
 
 const require = createRequire(import.meta.url);
 const DEFAULT_DAEMON_DATA_DIR = path.join(os.homedir(), BRAND.dataDirName);
@@ -180,7 +184,7 @@ async function isNodeServerHealthy(
 async function requestNodeServerPairCode(
   port: number,
   controlToken: string,
-  options?: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string },
+  options?: { ttlSeconds?: number; rebind?: boolean; advertiseUrl?: string; iface?: string },
 ): Promise<IssuedNodePairingCode> {
   const res = await fetch(`${nodeServerLocalBase(port)}/control/pair-code`, {
     method: "POST",
@@ -199,6 +203,57 @@ async function requestNodeServerPairCode(
     throw new Error(payload.error?.message ?? `Failed to issue pairing code (HTTP ${res.status})`);
   }
   return payload;
+}
+
+function printPairingInstructions(
+  issued: IssuedNodePairingCode,
+  options: { ttlSeconds: number; showQr: boolean; showHubHint?: boolean },
+): void {
+  if (issued.alreadyPaired && !issued.rebind) {
+    const hubLabel = issued.pairedHubLabel ? `"${issued.pairedHubLabel}"` : "another hub";
+    console.log("");
+    console.log(
+      `Note: Already paired with ${hubLabel}. Re-run with --rebind if moving this machine to a different hub.`,
+    );
+  }
+
+  if (options.showQr && process.stdout.isTTY) {
+    try {
+      const qr = renderTerminalQr(issued.pairingUri, { ansi: !process.env.NO_COLOR });
+      console.log("");
+      console.log(`Scan with ${BRAND.name} mobile PWA (or paste the string below):`);
+      console.log(qr);
+    } catch {
+      // Ignore QR rendering failures on exotic terminals
+    }
+  }
+
+  console.log("");
+  console.log(`Machine URL:  ${issued.url}`);
+  console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(options.ttlSeconds / 60)}m)`);
+  console.log(`Quick paste:  ${issued.pairingUri}`);
+
+  const candidates = issued.candidates ?? [];
+  if (candidates.length > 0) {
+    console.log("");
+    console.log("Candidate endpoints (ranked):");
+    candidates.forEach((cand, idx) => {
+      console.log(`  ${idx + 1}. ${cand.url.padEnd(28)} ${cand.label}`);
+    });
+  }
+  const skipped = issued.skippedInterfaces ?? [];
+  if (skipped.length > 0) {
+    const preview = skipped.slice(0, 4).join(", ");
+    const extra = skipped.length > 4 ? ` (+${skipped.length - 4} more)` : "";
+    console.log(`Skipped virtual/proxy NICs: ${preview}${extra}`);
+  }
+
+  if (options.showHubHint) {
+    console.log("");
+    console.log(
+      `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
+    );
+  }
 }
 
 async function fetchNodeServerControlStatus(
@@ -262,21 +317,42 @@ async function exchangeHubPairingCodeForToken(
   return payload;
 }
 
-function daemonProbeUrl(host: string, port: number): string {
+function daemonProbeUrl(host: string, port: number, tlsEnabled = false): string {
   const probeHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
-  return `http://${probeHost}:${port}`;
+  const formattedHost =
+    probeHost.includes(":") && !probeHost.startsWith("[") ? `[${probeHost}]` : probeHost;
+  return `${tlsEnabled ? "https" : "http"}://${formattedHost}:${port}`;
+}
+
+function formatTlsSummary(meta: {
+  sans: string[];
+  subject: string | null;
+  issuer: string | null;
+  validTo: string | null;
+  daysRemaining: number | null;
+  expired: boolean;
+}): string {
+  const target = meta.sans.length > 0 ? meta.sans.join(", ") : (meta.subject ?? "configured");
+  const expiresDate = meta.validTo ? meta.validTo.slice(0, 10) : "unknown";
+  const expiryHint = meta.expired
+    ? `expired ${expiresDate}`
+    : meta.daysRemaining !== null
+      ? `expires ${expiresDate} · ${meta.daysRemaining}d left`
+      : `expires ${expiresDate}`;
+  const issuerPart = meta.issuer ? ` · ${meta.issuer}` : "";
+  return `${target} (${expiryHint}${issuerPart})`;
 }
 
 async function fetchDaemonAuthStatus(
   baseUrl: string,
 ): Promise<{ authRequired: boolean; authenticated: boolean } | null> {
   try {
-    const res = await fetch(`${baseUrl}/api/auth/status`, {
+    const res = await requestJsonWithLoopbackHttps(`${baseUrl}/api/auth/status`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(2_500),
+      timeoutMs: 2_500,
     });
     if (!res.ok) return null;
-    return (await res.json()) as { authRequired: boolean; authenticated: boolean };
+    return res.json() as { authRequired: boolean; authenticated: boolean };
   } catch {
     return null;
   }
@@ -403,6 +479,14 @@ function createProgram(): Command {
       false,
     )
     .option(
+      "--tls-cert <path>",
+      "Path to TLS certificate or fullchain PEM file (enables native HTTPS/WSS)",
+      readBrandEnv("TLS_CERT"),
+    )
+    .option("--tls-key <path>", "Path to TLS private key PEM file", readBrandEnv("TLS_KEY"))
+    .option("--tls-ca <path>", "Optional CA chain PEM file", readBrandEnv("TLS_CA"))
+    .option("--no-tls", "Disable persisted native TLS configuration and serve plain HTTP")
+    .option(
       "--foreground",
       "Stay attached in the foreground instead of running in background",
       false,
@@ -418,6 +502,10 @@ function createProgram(): Command {
           localNode: boolean;
           reattachGraceMs?: string;
           allowInsecureNoAuth: boolean;
+          tlsCert?: string;
+          tlsKey?: string;
+          tlsCa?: string;
+          tls: boolean;
           foreground: boolean;
           autostart: boolean;
         },
@@ -446,6 +534,23 @@ function createProgram(): Command {
           ? Number(opts.reattachGraceMs)
           : prev?.reattachGraceMs;
 
+        const tlsDisabledByCli = cmd.getOptionValueSource("tls") === "cli" && opts.tls === false;
+        const tlsCertFromInput = opts.tlsCert?.trim() || undefined;
+        const tlsKeyFromInput = opts.tlsKey?.trim() || undefined;
+        const tlsCaFromInput = opts.tlsCa?.trim() || undefined;
+        const hasNewCertOrKey = Boolean(tlsCertFromInput || tlsKeyFromInput);
+        const tlsPaths = tlsDisabledByCli
+          ? undefined
+          : resolveDaemonTlsPaths({
+              certPath: tlsCertFromInput ?? prev?.tlsCertPath,
+              keyPath: tlsKeyFromInput ?? prev?.tlsKeyPath,
+              caPath: tlsCaFromInput ?? (hasNewCertOrKey ? undefined : prev?.tlsCaPath),
+            });
+
+        // Pre-flight validate certificate and key pair BEFORE modifying daemon.json or
+        // stopping any currently running daemon process.
+        const validatedTls = tlsPaths ? await loadAndValidateTlsMaterial(tlsPaths) : null;
+
         if (explicitToken && !allowInsecureNoAuth) {
           await writePersistedDaemonAuthToken(opts.dataDir, explicitToken);
         }
@@ -466,6 +571,9 @@ function createProgram(): Command {
           requireAuth,
           reattachGraceMs:
             reattachGraceMs && Number.isFinite(reattachGraceMs) ? reattachGraceMs : undefined,
+          tlsCertPath: tlsPaths?.certPath,
+          tlsKeyPath: tlsPaths?.keyPath,
+          tlsCaPath: tlsPaths?.caPath,
           updatedAt: Date.now(),
         });
 
@@ -483,6 +591,7 @@ function createProgram(): Command {
             host,
             port,
             authToken: auth.token,
+            tls: tlsPaths,
           });
           const bound = await server.start();
           await writeDaemonPidFile(opts.dataDir, {
@@ -495,6 +604,9 @@ function createProgram(): Command {
           console.log(
             `${BRAND.daemonBin} listening on ${bound.url} (ws: ${bound.wsUrl}) [foreground]`,
           );
+          if (validatedTls) {
+            console.log(`TLS: active — ${formatTlsSummary(validatedTls.metadata)}`);
+          }
           console.log(`dataDir: ${opts.dataDir}`);
           if (auth.token) {
             console.log(`Auth token (${auth.source}): ${auth.token}`);
@@ -510,18 +622,27 @@ function createProgram(): Command {
           };
           process.on("SIGINT", () => void shutdown());
           process.on("SIGTERM", () => void shutdown());
+          if (process.platform !== "win32" && tlsPaths) {
+            process.on("SIGHUP", () => {
+              void server.reloadTlsCertificate().catch((err) => {
+                console.error(
+                  `TLS reload failed (keeping active certificate): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
+            });
+          }
           return;
         }
 
         const spec = buildDaemonServiceSpec(opts.dataDir);
-        const probeBase = daemonProbeUrl(host, port);
+        const probeBase = daemonProbeUrl(host, port, Boolean(tlsPaths));
         const started = await startManagedProcess(spec, {
           autostart: opts.autostart,
           waitReady: async () => Boolean((await fetchDaemonHealth(probeBase))?.ok),
         });
 
         const pidInfo = await readDaemonPidFile(opts.dataDir);
-        const displayUrl = pidInfo?.url ?? `http://${host}:${port}`;
+        const displayUrl = pidInfo?.url ?? `${tlsPaths ? "https" : "http"}://${host}:${port}`;
         printOutput(
           {
             started: true,
@@ -530,6 +651,7 @@ function createProgram(): Command {
             pid: started.pid,
             autostart: started.autostart,
             url: displayUrl,
+            tls: validatedTls ? validatedTls.metadata : { enabled: false },
             authRequired: Boolean(auth.token),
             authSource: auth.source,
             configPath,
@@ -541,6 +663,9 @@ function createProgram(): Command {
             console.log(
               `${BRAND.daemonBin} started on ${displayUrl} (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — healthy" : " — starting..."}`,
             );
+            if (validatedTls) {
+              console.log(`TLS: active — ${formatTlsSummary(validatedTls.metadata)}`);
+            }
             if (auth.token) {
               console.log(
                 `Auth protected (${auth.source}): run '${BRAND.cli} daemon token' or read ${auth.tokenFilePath ?? path.join(opts.dataDir, "auth.token")}`,
@@ -570,16 +695,36 @@ function createProgram(): Command {
         readDaemonPidFile(opts.dataDir),
         readDaemonConfig(opts.dataDir),
       ]);
+      const tlsConfigured =
+        Boolean(pidInfo?.url.startsWith("https://")) ||
+        Boolean(cfg?.tlsCertPath && cfg?.tlsKeyPath);
       const probeBase = pidInfo
-        ? daemonProbeUrl(pidInfo.host, pidInfo.port)
+        ? daemonProbeUrl(pidInfo.host, pidInfo.port, tlsConfigured)
         : cfg
-          ? daemonProbeUrl(cfg.host, cfg.port)
+          ? daemonProbeUrl(cfg.host, cfg.port, tlsConfigured)
           : defaultHubUrl();
       const [health, authStatus] = status.running
         ? await Promise.all([fetchDaemonHealth(probeBase), fetchDaemonAuthStatus(probeBase)])
         : [null, null];
 
-      const url = pidInfo?.url ?? (cfg ? `http://${cfg.host}:${cfg.port}` : null);
+      let tlsMeta: Awaited<ReturnType<typeof loadAndValidateTlsMaterial>>["metadata"] | null = null;
+      let tlsError: string | null = null;
+      if (cfg?.tlsCertPath && cfg?.tlsKeyPath) {
+        try {
+          const loaded = await loadAndValidateTlsMaterial({
+            certPath: cfg.tlsCertPath,
+            keyPath: cfg.tlsKeyPath,
+            caPath: cfg.tlsCaPath,
+          });
+          tlsMeta = loaded.metadata;
+        } catch (err) {
+          tlsError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const url =
+        pidInfo?.url ??
+        (cfg ? `${tlsConfigured ? "https" : "http"}://${cfg.host}:${cfg.port}` : null);
       printOutput(
         {
           running: status.running,
@@ -588,6 +733,10 @@ function createProgram(): Command {
           autostart: status.autostart,
           url,
           health,
+          tls: tlsMeta ?? {
+            enabled: Boolean(health?.tls?.enabled ?? tlsConfigured),
+            error: tlsError,
+          },
           authRequired: authStatus?.authRequired ?? null,
           configPath: daemonConfigFilePath(opts.dataDir),
           logPath: status.logPath,
@@ -609,6 +758,13 @@ function createProgram(): Command {
               `${BRAND.daemonBin} is running (${status.backend}, pid=${status.pid ?? "?"}${status.autostart ? ", autostart=on" : ""})`,
             );
             if (url) console.log(`URL:    ${url} (${authLabel})`);
+            if (tlsMeta) {
+              console.log(`TLS:    active — ${formatTlsSummary(tlsMeta)}`);
+            } else if (tlsError) {
+              console.log(`TLS:    configured (certificate error: ${tlsError})`);
+            } else if (health?.tls?.enabled) {
+              console.log("TLS:    active");
+            }
             console.log(`Health: ${healthLabel}`);
             console.log(`Logs:   ${status.logPath}`);
             if (status.lingerWarning) {
@@ -659,7 +815,9 @@ function createProgram(): Command {
         readDaemonConfig(opts.dataDir),
         getManagedStatus(spec),
       ]);
-      const probeBase = cfg ? daemonProbeUrl(cfg.host, cfg.port) : defaultHubUrl();
+      const probeBase = cfg
+        ? daemonProbeUrl(cfg.host, cfg.port, Boolean(cfg.tlsCertPath && cfg.tlsKeyPath))
+        : defaultHubUrl();
       const expectedVersion = runtimeMeta.currentVersion;
       const previousPid = prevStatus.pid;
       const res = await restartManagedProcess(spec, {
@@ -904,6 +1062,8 @@ function createProgram(): Command {
       "--advertise-url <url>",
       "Reachable URL shown in pairing output (e.g. https://box.ts.net:7421)",
     )
+    .option("--iface <name>", "Prefer a specific network interface (e.g. en0, eth0, tailscale0)")
+    .option("--no-qr", "Suppress terminal QR code output")
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
@@ -926,6 +1086,8 @@ function createProgram(): Command {
         host: string;
         port: string;
         advertiseUrl?: string;
+        iface?: string;
+        qr: boolean;
         id?: string;
         name: string;
         tags: string;
@@ -939,7 +1101,13 @@ function createProgram(): Command {
         const port = Number(opts.port) || DEFAULT_NODE_LISTEN_PORT;
         const ttlSeconds = Number(opts.ttl) || 600;
         const existingCfg = await readNodeConfig(opts.dataDir);
-        const nodeId = opts.id ?? existingCfg?.nodeId ?? `node_${slugify(opts.name)}`;
+        const nodeId =
+          opts.id ??
+          existingCfg?.nodeId ??
+          resolveOrCreateMachineIdentitySync({
+            dataDir: opts.dataDir,
+            hostname: opts.name,
+          }).nodeId;
         const controlToken =
           existingCfg?.controlToken ?? `vnc_${crypto.randomBytes(24).toString("hex")}`;
         const tags = opts.tags
@@ -974,6 +1142,7 @@ function createProgram(): Command {
             host: opts.host,
             port,
             advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            preferredInterface: opts.iface?.trim() || undefined,
             initialPairing: existingCfg?.pairing ?? null,
             controlToken,
             keepProcessAlive: true,
@@ -1023,17 +1192,20 @@ function createProgram(): Command {
             startedAt: Date.now(),
           });
 
-          const issued = server.issuePairingCode({
+          const issued = await server.issuePairingCodeAsync({
             ttlMs: ttlSeconds * 1000,
             rebind: opts.rebind,
             advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+            preferredInterface: opts.iface?.trim() || undefined,
           });
           console.log(
             `${BRAND.nodeBin} listening on ${bound.url} (${nodeId}, ${opts.name}) (foreground)`,
           );
-          console.log(`Machine URL:  ${issued.url}`);
-          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
-          console.log(`Quick paste:  ${issued.pairingUri}`);
+          printPairingInstructions(issued, {
+            ttlSeconds,
+            showQr: opts.qr,
+            showHubHint: true,
+          });
           console.log(`Config saved: ${configPath} (0600)`);
 
           const shutdown = async () => {
@@ -1062,6 +1234,7 @@ function createProgram(): Command {
               ttlSeconds,
               rebind: opts.rebind,
               advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+              iface: opts.iface?.trim() || undefined,
             });
           } catch {
             // Fall through; user can run `vael node pair`
@@ -1090,16 +1263,11 @@ function createProgram(): Command {
               `Started ${BRAND.nodeBin} server (${started.backend}, pid=${started.pid ?? "?"}${started.autostart ? ", autostart=on" : ""})${started.ready ? " — listening" : " — starting..."}`,
             );
             if (issued) {
-              console.log("");
-              console.log(`Machine URL:  ${issued.url}`);
-              console.log(
-                `Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`,
-              );
-              console.log(`Quick paste:  ${issued.pairingUri}`);
-              console.log("");
-              console.log(
-                `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
-              );
+              printPairingInstructions(issued, {
+                ttlSeconds,
+                showQr: opts.qr,
+                showHubHint: true,
+              });
             } else {
               console.log(
                 `Run '${BRAND.cli} node pair' once ready to print a one-time pairing code.`,
@@ -1121,13 +1289,22 @@ function createProgram(): Command {
     .option("--ttl <seconds>", "Code lifetime in seconds", "600")
     .option("--rebind", `Allow pairing with a different ${BRAND.name} hub`, false)
     .option("--advertise-url <url>", "Override the advertised machine URL")
+    .option("--iface <name>", "Prefer a specific network interface (e.g. en0, eth0, tailscale0)")
+    .option("--no-qr", "Suppress terminal QR code output")
     .option(
       "--data-dir <dir>",
       "Local node data directory",
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
     .action(
-      async (opts: { ttl: string; rebind: boolean; advertiseUrl?: string; dataDir: string }) => {
+      async (opts: {
+        ttl: string;
+        rebind: boolean;
+        advertiseUrl?: string;
+        iface?: string;
+        qr: boolean;
+        dataDir: string;
+      }) => {
         const cfg = await readNodeConfig(opts.dataDir);
         if (cfg?.mode !== "serve" || !cfg.controlToken) {
           throw new Error(
@@ -1140,11 +1317,13 @@ function createProgram(): Command {
           ttlSeconds,
           rebind: opts.rebind,
           advertiseUrl: opts.advertiseUrl?.trim() || undefined,
+          iface: opts.iface?.trim() || undefined,
         });
         printOutput(issued, () => {
-          console.log(`Machine URL:  ${issued.url}`);
-          console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(ttlSeconds / 60)}m)`);
-          console.log(`Quick paste:  ${issued.pairingUri}`);
+          printPairingInstructions(issued, {
+            ttlSeconds,
+            showQr: opts.qr,
+          });
         });
       },
     );
@@ -1168,6 +1347,7 @@ function createProgram(): Command {
       ) => {
         const parsed = parsePairingInput(urlOrPairingUri);
         const url = parsed.url ?? urlOrPairingUri;
+        const alternateUrls = parsed.urls.slice(1);
         const pairingCode = opts.code?.trim() || parsed.code;
         if (!pairingCode) {
           throw new Error(
@@ -1182,6 +1362,7 @@ function createProgram(): Command {
           : undefined;
         const res = await getClient().request<{ node: NodeRecord }>("POST", "/api/nodes/connect", {
           url,
+          ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
           pairingCode,
           ...(opts.name ? { name: opts.name } : {}),
           ...(tags ? { tags } : {}),
@@ -1251,7 +1432,14 @@ function createProgram(): Command {
         const globalOpts = program.opts<{ token?: string }>();
         const hubWsUrl = normalizeHubWsUrl(hubUrl);
         const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
-        let nodeId = opts.id ?? `node_${slugify(opts.name)}`;
+        const existingCfg = await readNodeConfig(opts.dataDir);
+        let nodeId =
+          opts.id ??
+          existingCfg?.nodeId ??
+          resolveOrCreateMachineIdentitySync({
+            dataDir: opts.dataDir,
+            hostname: opts.name,
+          }).nodeId;
         const tags = opts.tags
           .split(",")
           .map((t) => t.trim())
@@ -2241,7 +2429,11 @@ function createProgram(): Command {
 
         if (daemonStatus.running && !opts.force) {
           const cfg = await readDaemonConfig(opts.dataDir);
-          const probe = daemonProbeUrl(cfg?.host ?? "127.0.0.1", cfg?.port ?? BRAND.defaultHubPort);
+          const probe = daemonProbeUrl(
+            cfg?.host ?? "127.0.0.1",
+            cfg?.port ?? BRAND.defaultHubPort,
+            Boolean(cfg?.tlsCertPath && cfg?.tlsKeyPath),
+          );
           const health = await fetchDaemonHealth(probe);
           if (health && (health.activeRuns ?? 0) > 0) {
             throw new Error(
@@ -2267,6 +2459,7 @@ function createProgram(): Command {
         const daemonProbe = daemonProbeUrl(
           daemonCfg?.host ?? "127.0.0.1",
           daemonCfg?.port ?? BRAND.defaultHubPort,
+          Boolean(daemonCfg?.tlsCertPath && daemonCfg?.tlsKeyPath),
         );
         const restarted = await runPostUpgradeRestarts({
           cliBinName: BRAND.cli,

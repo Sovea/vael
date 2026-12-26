@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import {
   type NodeListTaskFilesRequest,
   type NodeListTaskFilesResult,
+  type NodeReadTaskFileRawRequest,
+  type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type TaskFileEntry,
@@ -12,6 +14,8 @@ import {
 
 const DEFAULT_MAX_TEXT_BYTES = 512_000;
 const MAX_IMAGE_BYTES = 4_000_000;
+const DEFAULT_MAX_RAW_BYTES = 20_000_000;
+const MAX_REMOTE_RAW_BYTES = 25_000_000;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -460,12 +464,44 @@ function classifyDisplayLocation(
   return { displayPath: toPosixPath(realTarget), mountSlug: null, repoRelativePath: null };
 }
 
-export async function readTaskFile(
+function buildFileEtag(sizeBytes: number, mtimeMs: number): string {
+  return `W/"${sizeBytes.toString(16)}-${Math.trunc(mtimeMs).toString(16)}"`;
+}
+
+function normalizeEtagValue(raw: string): string {
+  return raw.trim().replace(/^W\//i, "");
+}
+
+function matchesIfNoneMatch(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const trimmed = ifNoneMatch.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+  const target = normalizeEtagValue(etag);
+  return trimmed
+    .split(",")
+    .map((part) => normalizeEtagValue(part))
+    .some((candidate) => candidate === target);
+}
+
+interface ResolvedTaskFileTarget {
+  realTarget: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  etag: string;
+  ext: string;
+  imageMime: string | undefined;
+  mimeType: string;
+  loc: { displayPath: string; mountSlug: string | null; repoRelativePath: string | null };
+}
+
+async function resolveSafeReadableTarget(
   dataDir: string,
-  input: NodeReadTaskFileRequest,
-): Promise<NodeReadTaskFileResult> {
-  const ctx = await buildTaskSandbox(dataDir, input.taskId);
-  const normalized = normalizeInputFilePath(input.filePath);
+  taskId: string,
+  rawFilePath: string,
+): Promise<ResolvedTaskFileTarget> {
+  const ctx = await buildTaskSandbox(dataDir, taskId);
+  const normalized = normalizeInputFilePath(rawFilePath);
   if (!normalized) {
     throw new VaelError("VALIDATION_ERROR", "filePath is required.");
   }
@@ -490,18 +526,111 @@ export async function readTaskFile(
         );
       }
     }
-    throw new VaelError("NOT_FOUND", `File not found: '${input.filePath}'`);
+    throw new VaelError("NOT_FOUND", `File not found: '${rawFilePath}'`);
   }
 
   assertSafePreviewPath(realTarget, ctx);
 
   const fileStat = await stat(realTarget);
   const sizeBytes = fileStat.size;
+  const mtimeMs = fileStat.mtimeMs;
   const ext = path.extname(realTarget).toLowerCase();
+  const imageMime = IMAGE_MIME_BY_EXT[ext];
+  const mimeType = imageMime ?? TEXT_MIME_BY_EXT[ext] ?? "application/octet-stream";
   const loc = classifyDisplayLocation(realTarget, ctx);
 
-  // Image preview (excluding SVG which is safer rendered as text or image; we allow SVG as image data URL cleanly)
-  const imageMime = IMAGE_MIME_BY_EXT[ext];
+  return {
+    realTarget,
+    sizeBytes,
+    mtimeMs,
+    etag: buildFileEtag(sizeBytes, mtimeMs),
+    ext,
+    imageMime,
+    mimeType,
+    loc,
+  };
+}
+
+export async function readTaskFileRaw(
+  dataDir: string,
+  input: NodeReadTaskFileRawRequest,
+  options?: { localStreamOnly?: boolean },
+): Promise<NodeReadTaskFileRawResult> {
+  const resolved = await resolveSafeReadableTarget(dataDir, input.taskId, input.filePath);
+  const requestedMax = input.maxBytes ?? DEFAULT_MAX_RAW_BYTES;
+  const maxBytes = options?.localStreamOnly
+    ? requestedMax
+    : Math.min(requestedMax, MAX_REMOTE_RAW_BYTES);
+  if (resolved.sizeBytes > maxBytes) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `File '${resolved.loc.displayPath}' exceeds raw preview limit (${resolved.sizeBytes} bytes > ${maxBytes} bytes).`,
+    );
+  }
+
+  if (matchesIfNoneMatch(input.ifNoneMatch, resolved.etag)) {
+    return {
+      taskId: input.taskId,
+      displayPath: resolved.loc.displayPath,
+      absolutePath: resolved.realTarget,
+      mountSlug: resolved.loc.mountSlug,
+      repoRelativePath: resolved.loc.repoRelativePath,
+      mimeType: resolved.mimeType,
+      sizeBytes: resolved.sizeBytes,
+      etag: resolved.etag,
+      notModified: true,
+      localFilePath: null,
+      contentBase64: null,
+    };
+  }
+
+  if (options?.localStreamOnly) {
+    return {
+      taskId: input.taskId,
+      displayPath: resolved.loc.displayPath,
+      absolutePath: resolved.realTarget,
+      mountSlug: resolved.loc.mountSlug,
+      repoRelativePath: resolved.loc.repoRelativePath,
+      mimeType: resolved.mimeType,
+      sizeBytes: resolved.sizeBytes,
+      etag: resolved.etag,
+      notModified: false,
+      localFilePath: resolved.realTarget,
+      contentBase64: null,
+    };
+  }
+
+  const fh = await open(resolved.realTarget, "r");
+  try {
+    const buf = Buffer.alloc(resolved.sizeBytes);
+    const { bytesRead } = await fh.read(buf, 0, resolved.sizeBytes, 0);
+    return {
+      taskId: input.taskId,
+      displayPath: resolved.loc.displayPath,
+      absolutePath: resolved.realTarget,
+      mountSlug: resolved.loc.mountSlug,
+      repoRelativePath: resolved.loc.repoRelativePath,
+      mimeType: resolved.mimeType,
+      sizeBytes: resolved.sizeBytes,
+      etag: resolved.etag,
+      notModified: false,
+      localFilePath: null,
+      contentBase64: buf.subarray(0, bytesRead).toString("base64"),
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function readTaskFile(
+  dataDir: string,
+  input: NodeReadTaskFileRequest,
+): Promise<NodeReadTaskFileResult> {
+  const { realTarget, sizeBytes, ext, imageMime, loc } = await resolveSafeReadableTarget(
+    dataDir,
+    input.taskId,
+    input.filePath,
+  );
   if (imageMime) {
     if (sizeBytes > MAX_IMAGE_BYTES) {
       return {

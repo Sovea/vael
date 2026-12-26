@@ -6,7 +6,7 @@ import type {
 } from "@vael/shared";
 import { describe, expect, it, vi } from "vitest";
 import { vaelApi } from "../api/client.js";
-import { applyEventSnapshot } from "../store/event-snapshots.js";
+import { applyEventSnapshot, mergeTaskSnapshot } from "../store/event-snapshots.js";
 import { useVaelStore } from "../store/vael-store.js";
 import {
   botConversations,
@@ -37,6 +37,7 @@ function task(id: string, time: number, patch: Partial<TaskDetail> = {}): TaskDe
     updatedAt: time,
     botOrigin: origin,
     queuePausedReason: null,
+    pendingPermissions: [],
     queuedMessages: [],
     decisions: [],
     runs: [],
@@ -91,7 +92,7 @@ describe("Bot conversations", () => {
       task("newer", 5),
       task("personal", 6, { botOrigin: undefined }),
     ];
-    const { chats } = botConversations(tasks, []);
+    const { chats } = botConversations(tasks);
     expect(chats.map((c) => c.topics.map((t) => t.task.id))).toEqual([
       ["newer", "older"],
       ["other-bot"],
@@ -113,17 +114,18 @@ describe("Bot conversations", () => {
     const recent = task("latest", 3, { status: "failed" });
     const unrelated = task("web", 6, { botOrigin: undefined, status: "needs_decision" });
     const approval = request("req", "old");
-    const { chats, count } = botConversations(
-      [old, unrelated, recent],
-      [approval, approval, request("web-request", "web")],
-    );
+    const { chats, count } = botConversations([
+      { ...old, pendingPermissions: [approval, approval] },
+      { ...unrelated, pendingPermissions: [request("web-request", "web")] },
+      recent,
+    ]);
     expect(count).toBe(2);
     const shortcut = botShortcut(chats);
     expect(shortcut).toEqual({ pending: true, topicId: old.id, detail: true });
     expect(filterChats(chats, shortcut)[0]?.first.task.id).toBe(old.id);
     expect(filterChats(chats, {})[0]?.first.task.id).toBe(recent.id);
     expect(retainTopic(chats, shortcut)).toBe(shortcut);
-    const resolved = botConversations([task("old", 1), recent], []);
+    const resolved = botConversations([task("old", 1), recent]);
     expect(botShortcut(resolved.chats)).toEqual({});
     expect(resolved.count).toBe(0);
     const retained = retainTopic(resolved.chats, shortcut);
@@ -158,26 +160,41 @@ describe("Bot conversations", () => {
   });
 });
 
-it("keeps a stale reconnect snapshot from restoring a resolved approval or erasing a live one", async () => {
-  const old = request("resolved", "old");
-  const live = request("new", "new");
-  const list = vi
-    .spyOn(vaelApi, "listPendingPermissions")
-    .mockResolvedValueOnce({ permissions: [old] })
-    .mockResolvedValue({ permissions: [live] });
-  const { pendingPermissions, refreshPendingPermissions } = useVaelStore.getState();
+it("reconciles pending bot decisions in a cached detail while keeping answered decisions", () => {
+  const old = task("old", 1, { decisions: [decision("done", "answered"), decision("stale")] });
+  const next = task("old", 2, { decisions: [decision("d")] });
+  const tasks = mergeTaskSnapshot([old], next, true);
+  expect(tasks[0]?.decisions.map((d) => d.id)).toEqual(["done", "d"]);
+  expect(botConversations(tasks).count).toBe(1);
+  expect(mergeTaskSnapshot(tasks, old, true)[0]?.decisions).toEqual(old.decisions);
+  expect(botConversations(mergeTaskSnapshot(tasks, task("old", 3), true)).count).toBe(0);
+});
+
+it("ignores a stale approval during reconnect and accepts new approvals on refresh", async () => {
+  const old = task("old", 1, { pendingPermissions: [request("resolved", "old")] });
+  const live = request("new", "old");
+  const state = useVaelStore.getState();
+  let resolveList: ((data: { tasks: TaskDetail[] }) => void) | undefined;
+  const delayed = new Promise<{ tasks: TaskDetail[] }>((resolve) => {
+    resolveList = resolve;
+  });
+  const list = vi.spyOn(vaelApi, "listTasks").mockReturnValue(delayed);
+  const update = vi.spyOn(vaelApi, "respondRunPermission").mockResolvedValue({ ok: true });
   try {
-    useVaelStore.setState({ pendingPermissions: [old] });
-    const refresh = refreshPendingPermissions();
-    useVaelStore.setState({ pendingPermissions: [live] });
+    useVaelStore.setState({ tasks: [old], selectedTaskId: null });
+    const refresh = state.refreshTasks();
+    await state.respondRunPermission("run", "resolved", { decision: "reject" });
+    resolveList?.({ tasks: [old] });
     await refresh;
-    expect(list).toHaveBeenCalledTimes(2);
-    expect(useVaelStore.getState().pendingPermissions).toEqual([live]);
-    list.mockResolvedValueOnce({ permissions: [old] });
-    await Promise.all([refreshPendingPermissions(), refreshPendingPermissions()]);
-    expect(useVaelStore.getState().pendingPermissions).toEqual([live]);
+    expect(botConversations(useVaelStore.getState().tasks).count).toBe(0);
+    list.mockResolvedValue({ tasks: [task("old", 1, { pendingPermissions: [live] })] });
+    await state.refreshTasks();
+    expect(
+      botConversations(useVaelStore.getState().tasks).chats[0]?.topics[0]?.permissions,
+    ).toEqual([live]);
   } finally {
     list.mockRestore();
-    useVaelStore.setState({ pendingPermissions });
+    update.mockRestore();
+    useVaelStore.setState(state, true);
   }
 });

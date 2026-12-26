@@ -2,25 +2,78 @@ import type { TaskDetail, TaskFileEntry, TaskRepoDiff } from "@vael/shared";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
+  Download,
   Eye,
   EyeOff,
+  FileArchive,
   FileCode2,
+  FileDiff,
+  FileText,
   Folder,
   FolderOpen,
+  Image as ImageIcon,
+  MoreHorizontal,
+  Pin,
   RefreshCw,
   Search,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { vaelApi } from "../api/client.js";
+import {
+  type MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import { downloadTaskFile, isPreviewableImagePath, vaelApi } from "../api/client.js";
+import { useViewport } from "../lib/viewport.js";
+import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
 import ui from "../styles/ui.module.css";
+import { type ActionMenuItem, FloatingActionMenu, toast } from "../ui/index.js";
 
 function formatFileSize(bytes: number | null): string {
   if (bytes === null) return "";
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
   return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+}
+
+function renderFileGlyph(filePath: string) {
+  if (isPreviewableImagePath(filePath)) {
+    return <ImageIcon size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />;
+  }
+  const lower = filePath.toLowerCase();
+  if (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tar") ||
+    lower.endsWith(".gz") ||
+    lower.endsWith(".tgz") ||
+    lower.endsWith(".xz") ||
+    lower.endsWith(".7z") ||
+    lower.endsWith(".rar")
+  ) {
+    return <FileArchive size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />;
+  }
+  if (
+    lower.endsWith(".pdf") ||
+    lower.endsWith(".md") ||
+    lower.endsWith(".markdown") ||
+    lower.endsWith(".txt") ||
+    lower.endsWith(".csv") ||
+    lower.endsWith(".doc") ||
+    lower.endsWith(".docx")
+  ) {
+    return <FileText size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />;
+  }
+  return <FileCode2 size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />;
+}
+
+interface ContextMenuState {
+  entry: TaskFileEntry;
+  x: number;
+  y: number;
 }
 
 export function TaskFilesPane({
@@ -32,21 +85,29 @@ export function TaskFilesPane({
   taskDiffs: TaskRepoDiff[];
   onSelectFile: (filePath: string, options?: { pinned?: boolean }) => void;
 }) {
+  const { isCompact } = useViewport();
+  const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
+
   const [entriesByDir, setEntriesByDir] = useState<Record<string, TaskFileEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [showHidden, setShowHidden] = useState(false);
   const [filterText, setFilterText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  const changedFilePaths = useMemo(() => {
-    const set = new Set<string>();
+  const changedFileMap = useMemo(() => {
+    const map = new Map<string, { mountSlug: string; filePath: string }>();
     for (const repo of taskDiffs) {
       for (const f of repo.files) {
-        set.add(`repos/${repo.mountSlug}/${f.path}`);
+        map.set(`repos/${repo.mountSlug}/${f.path}`, {
+          mountSlug: repo.mountSlug,
+          filePath: f.path,
+        });
       }
     }
-    return set;
+    return map;
   }, [taskDiffs]);
 
   const loadDir = useCallback(
@@ -77,6 +138,7 @@ export function TaskFilesPane({
   useEffect(() => {
     setEntriesByDir({});
     setExpandedDirs({});
+    setContextMenu(null);
     void loadDir("", showHidden).then((rootEntries) => {
       if (rootEntries.some((e) => e.kind === "dir" && e.path === "repos")) {
         setExpandedDirs({ repos: true });
@@ -91,13 +153,16 @@ export function TaskFilesPane({
     });
   }, [loadDir, showHidden]);
 
-  async function handleToggleDir(dirPath: string) {
-    const nextOpen = !expandedDirs[dirPath];
-    setExpandedDirs((prev) => ({ ...prev, [dirPath]: nextOpen }));
-    if (nextOpen && !entriesByDir[dirPath]) {
-      await loadDir(dirPath);
-    }
-  }
+  const handleToggleDir = useCallback(
+    async (dirPath: string) => {
+      const nextOpen = !expandedDirs[dirPath];
+      setExpandedDirs((prev) => ({ ...prev, [dirPath]: nextOpen }));
+      if (nextOpen && !entriesByDir[dirPath]) {
+        await loadDir(dirPath);
+      }
+    },
+    [expandedDirs, entriesByDir, loadDir],
+  );
 
   function handleRefresh() {
     const openDirs = ["", ...Object.keys(expandedDirs).filter((k) => expandedDirs[k])];
@@ -106,6 +171,155 @@ export function TaskFilesPane({
     }
   }
 
+  const handleDownloadEntry = useCallback(
+    async (entry: TaskFileEntry) => {
+      if (entry.kind !== "file" || downloadingPath === entry.path) return;
+      setDownloadingPath(entry.path);
+      try {
+        const result = await downloadTaskFile(task.id, entry.path, {
+          filename: entry.name,
+          sizeBytes: entry.sizeBytes,
+        });
+        toast.success(
+          `Downloaded ${result.filename}`,
+          result.sizeBytes !== null ? formatFileSize(result.sizeBytes) : undefined,
+        );
+      } catch (err) {
+        toast.error("Failed to download file", err instanceof Error ? err.message : String(err));
+      } finally {
+        setDownloadingPath((curr) => (curr === entry.path ? null : curr));
+      }
+    },
+    [downloadingPath, task.id],
+  );
+
+  const handleCopyPath = useCallback(async (targetPath: string) => {
+    try {
+      await navigator.clipboard.writeText(targetPath);
+      toast.success(`Copied ${targetPath}`);
+    } catch {
+      toast.error("Could not copy path");
+    }
+  }, []);
+
+  function openRowContextMenu(entry: TaskFileEntry, x: number, y: number) {
+    setContextMenu({ entry, x, y });
+  }
+
+  function handleRowContextMenu(e: ReactMouseEvent, entry: TaskFileEntry) {
+    e.preventDefault();
+    e.stopPropagation();
+    openRowContextMenu(entry, e.clientX, e.clientY);
+  }
+
+  const contextMenuItems = useMemo<ActionMenuItem[]>(() => {
+    if (!contextMenu) return [];
+    const { entry } = contextMenu;
+    if (entry.kind === "dir") {
+      const isExpanded = Boolean(expandedDirs[entry.path]);
+      return [
+        {
+          id: "toggle",
+          label: isExpanded ? "Collapse folder" : "Expand folder",
+          icon: isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />,
+          onSelect: () => {
+            setContextMenu(null);
+            void handleToggleDir(entry.path);
+          },
+        },
+        {
+          id: "refresh-dir",
+          label: "Refresh folder",
+          icon: <RefreshCw size={12} />,
+          onSelect: () => {
+            setContextMenu(null);
+            setExpandedDirs((prev) => ({ ...prev, [entry.path]: true }));
+            void loadDir(entry.path);
+          },
+        },
+        { type: "separator", id: "sep-dir" },
+        {
+          id: "copy-dir-path",
+          label: "Copy path",
+          icon: <Copy size={12} />,
+          onSelect: () => {
+            setContextMenu(null);
+            void handleCopyPath(entry.path);
+          },
+        },
+      ];
+    }
+
+    const diffMatch = changedFileMap.get(entry.path);
+    const items: ActionMenuItem[] = [
+      {
+        id: "open",
+        label: "Open",
+        icon: <Eye size={13} />,
+        onSelect: () => {
+          setContextMenu(null);
+          onSelectFile(entry.path, { pinned: false });
+        },
+      },
+      {
+        id: "pin",
+        label: "Open in pinned tab",
+        icon: <Pin size={12} />,
+        onSelect: () => {
+          setContextMenu(null);
+          onSelectFile(entry.path, { pinned: true });
+        },
+      },
+      { type: "separator", id: "sep-file" },
+      {
+        id: "download",
+        label: downloadingPath === entry.path ? "Downloading…" : "Download",
+        icon: <Download size={13} />,
+        shortcut: entry.sizeBytes !== null ? formatFileSize(entry.sizeBytes) : undefined,
+        disabled: downloadingPath === entry.path,
+        onSelect: () => {
+          setContextMenu(null);
+          void handleDownloadEntry(entry);
+        },
+      },
+      {
+        id: "copy-path",
+        label: "Copy path",
+        icon: <Copy size={12} />,
+        onSelect: () => {
+          setContextMenu(null);
+          void handleCopyPath(entry.path);
+        },
+      },
+    ];
+
+    if (diffMatch) {
+      items.push({
+        id: "view-diff",
+        label: "View diff",
+        icon: <FileDiff size={13} />,
+        onSelect: () => {
+          setContextMenu(null);
+          openDiffForFile(task.id, diffMatch.filePath, diffMatch.mountSlug);
+        },
+      });
+    }
+
+    return items;
+  }, [
+    contextMenu,
+    expandedDirs,
+    changedFileMap,
+    downloadingPath,
+    handleCopyPath,
+    handleDownloadEntry,
+    handleToggleDir,
+    loadDir,
+    onSelectFile,
+    openDiffForFile,
+    task.id,
+  ]);
+
   const normalizedFilter = filterText.trim().toLowerCase();
 
   function renderEntries(dirPath: string, depth: number): React.ReactNode {
@@ -113,7 +327,8 @@ export function TaskFilesPane({
     return list.map((entry) => {
       const isExpanded = Boolean(expandedDirs[entry.path]);
       const isLoading = Boolean(loadingDirs[entry.path]);
-      const isChanged = entry.kind === "file" && changedFilePaths.has(entry.path);
+      const isChanged = entry.kind === "file" && changedFileMap.has(entry.path);
+      const isContextOpen = contextMenu?.entry.path === entry.path;
 
       if (entry.kind === "dir") {
         const childNodes = isExpanded ? renderEntries(entry.path, depth + 1) : null;
@@ -127,31 +342,37 @@ export function TaskFilesPane({
         }
         return (
           <div key={entry.path}>
-            <button
-              type="button"
-              className={styles.treeRow}
-              style={{ paddingLeft: 8 + depth * 14 }}
-              onClick={() => void handleToggleDir(entry.path)}
+            <div
+              className={styles.treeRowWrap}
+              data-context-open={isContextOpen ? "true" : undefined}
             >
-              <span className={styles.treeRowLeft}>
-                {isExpanded ? (
-                  <ChevronDown size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
-                ) : (
-                  <ChevronRight size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
-                )}
-                {isExpanded ? (
-                  <FolderOpen
-                    size={13}
-                    color="var(--accent-interactive)"
-                    style={{ flexShrink: 0 }}
-                  />
-                ) : (
-                  <Folder size={13} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
-                )}
-                <span className={styles.treeName}>{entry.name}</span>
-              </span>
-              {isLoading && <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>…</span>}
-            </button>
+              <button
+                type="button"
+                className={styles.treeRowMain}
+                style={{ paddingLeft: 8 + depth * 14 }}
+                onClick={() => void handleToggleDir(entry.path)}
+                onContextMenu={(e) => handleRowContextMenu(e, entry)}
+              >
+                <span className={styles.treeRowLeft}>
+                  {isExpanded ? (
+                    <ChevronDown size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                  )}
+                  {isExpanded ? (
+                    <FolderOpen
+                      size={13}
+                      color="var(--accent-interactive)"
+                      style={{ flexShrink: 0 }}
+                    />
+                  ) : (
+                    <Folder size={13} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span className={styles.treeName}>{entry.name}</span>
+                </span>
+                {isLoading && <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>…</span>}
+              </button>
+            </div>
             {childNodes}
           </div>
         );
@@ -166,28 +387,65 @@ export function TaskFilesPane({
       }
 
       return (
-        <button
+        <div
           key={entry.path}
-          type="button"
-          className={styles.treeRow}
-          style={{ paddingLeft: 26 + depth * 14 }}
-          title={entry.path}
-          onClick={() => onSelectFile(entry.path, { pinned: false })}
-          onDoubleClick={() => onSelectFile(entry.path, { pinned: true })}
+          className={styles.treeRowWrap}
+          data-context-open={isContextOpen ? "true" : undefined}
         >
-          <span className={styles.treeRowLeft}>
-            <FileCode2 size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
-            <span className={`${styles.treeName} mono`} style={{ fontSize: 12 }}>
-              {entry.name}
+          <button
+            type="button"
+            className={styles.treeRowMain}
+            style={{ paddingLeft: 26 + depth * 14 }}
+            title={entry.path}
+            onClick={() => onSelectFile(entry.path, { pinned: false })}
+            onDoubleClick={() => onSelectFile(entry.path, { pinned: true })}
+            onContextMenu={(e) => handleRowContextMenu(e, entry)}
+          >
+            <span className={styles.treeRowLeft}>
+              {renderFileGlyph(entry.path)}
+              <span className={`${styles.treeName} mono`} style={{ fontSize: 12 }}>
+                {entry.name}
+              </span>
             </span>
-          </span>
-          <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-            {isChanged && <span className={styles.treeChangedDot} title="Modified in diff" />}
-            {entry.sizeBytes !== null && (
-              <span className={styles.treeSize}>{formatFileSize(entry.sizeBytes)}</span>
-            )}
-          </span>
-        </button>
+            <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+              {isChanged && <span className={styles.treeChangedDot} title="Modified in diff" />}
+              {entry.sizeBytes !== null && (
+                <span className={styles.treeSize}>{formatFileSize(entry.sizeBytes)}</span>
+              )}
+            </span>
+          </button>
+
+          {isCompact ? (
+            <button
+              type="button"
+              className={styles.rowActionBtn}
+              data-always-visible="true"
+              aria-label={`Actions for ${entry.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                openRowContextMenu(entry, rect.right, rect.bottom + 4);
+              }}
+            >
+              <MoreHorizontal size={13} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.rowActionBtn}
+              data-hover-only="true"
+              title={`Download ${entry.name}`}
+              aria-label={`Download ${entry.name}`}
+              disabled={downloadingPath === entry.path}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleDownloadEntry(entry);
+              }}
+            >
+              <Download size={12} />
+            </button>
+          )}
+        </div>
       );
     });
   }
@@ -261,6 +519,16 @@ export function TaskFilesPane({
           renderEntries("", 0)
         )}
       </div>
+
+      <FloatingActionMenu
+        open={contextMenu !== null}
+        onOpenChange={(open) => {
+          if (!open) setContextMenu(null);
+        }}
+        anchorPoint={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
+        items={contextMenuItems}
+        ariaLabel={contextMenu ? `Actions for ${contextMenu.entry.name}` : "File actions"}
+      />
     </div>
   );
 }

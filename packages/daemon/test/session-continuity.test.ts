@@ -88,7 +88,7 @@ describe("Provider session continuity", () => {
 
     // The node reports that the agent rejected the resume and a fresh session was started.
     const running = cp.getRun(second.id);
-    await cp.handleNodeRunEvent("node_local", second.id, running.currentDispatchId ?? "", {
+    await cp.handleNodeRunEvent(cp.localNodeId, second.id, running.currentDispatchId ?? "", {
       kind: "started",
       providerSessionId: "sess_fresh",
       sessionContinuity: "fresh_after_resume",

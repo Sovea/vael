@@ -19,6 +19,7 @@ import {
   type NodeCompleteTextResult,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   type ProviderSessionContinuity,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
@@ -26,7 +27,10 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { formatAttachedFilesPromptBlock } from "../../attachments.js";
+import {
+  formatAttachedFilesPromptBlock,
+  resolveInlineAttachmentTokens,
+} from "../../attachments.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import {
   type AcpConnection,
@@ -278,13 +282,35 @@ function buildMcpServers(ctx: AgentRunExecutionContext): acpV1.McpServer[] {
   }));
 }
 
-interface RunPermissionState {
-  alwaysAllowedKeys: Set<string>;
-  pendingPermissions: Map<string, (resp: RespondPermissionInput) => void>;
+interface PendingPermissionEntry {
+  requestId: string;
+  toolKind: string;
+  toolTitle: string;
+  allowKey: string;
+  resolve: (resp: RespondPermissionInput) => void;
 }
 
-interface ActiveAcpProcess extends RunPermissionState {
+interface RunPermissionState {
+  readOnly: boolean;
+  permissionMode: PermissionMode;
+  alwaysAllowedKeys: Set<string>;
+  pendingPermissions: Map<string, PendingPermissionEntry>;
+}
+
+function isSafeAutoEditToolKind(toolKind: string): boolean {
+  return (
+    toolKind === "read" ||
+    toolKind === "search" ||
+    toolKind === "edit" ||
+    toolKind === "write" ||
+    toolKind === "think" ||
+    toolKind === "fetch"
+  );
+}
+
+interface ActiveAcpProcess {
   dispose: () => Promise<void>;
+  permissionState: RunPermissionState;
   /** Sends a cooperative ACP `session/cancel` notification once a session is open. */
   requestCancel?: () => Promise<void>;
   /** Resolves once the in-flight `session/prompt` completes or exits. */
@@ -357,8 +383,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       mcpServers: buildMcpServers(ctx),
     };
     const permissionState: RunPermissionState = {
+      readOnly: Boolean(ctx.request.readOnly),
+      permissionMode: ctx.request.permissionMode ?? "auto_edits",
       alwaysAllowedKeys: new Set<string>(),
-      pendingPermissions: new Map<string, (resp: RespondPermissionInput) => void>(),
+      pendingPermissions: new Map<string, PendingPermissionEntry>(),
     };
     const runtime: { proc: AcpProcessHandle | null; discoveredConfigOptions: AgentConfigOption[] } =
       {
@@ -415,8 +443,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           runtime.proc = handle;
           this.activeRuns.set(ctx.request.runId, {
             dispose: () => handle.dispose(2_000),
-            alwaysAllowedKeys: permissionState.alwaysAllowedKeys,
-            pendingPermissions: permissionState.pendingPermissions,
+            permissionState,
           });
         },
       });
@@ -504,8 +531,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     params: acpV1.RequestPermissionRequest,
   ): Promise<acpV1.RequestPermissionResponse> {
     const options = Array.isArray(params.options) ? params.options : [];
-    const readOnly = Boolean(ctx.request.readOnly);
-    const mode = ctx.request.permissionMode ?? "auto_edits";
+    const readOnly = state.readOnly;
+    const mode = state.permissionMode;
     const toolTitle = String(params.toolCall?.title ?? params.toolCall?.kind ?? "Tool execution");
     const toolKind = String(params.toolCall?.kind ?? "").toLowerCase();
     const allowKey = toolKind || toolTitle.toLowerCase();
@@ -552,14 +579,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     if (mode === "auto_edits") {
       // Fail-closed: empty/unknown toolKind MUST require interactive human approval.
-      const isSafeEditOrRead =
-        toolKind === "read" ||
-        toolKind === "search" ||
-        toolKind === "edit" ||
-        toolKind === "write" ||
-        toolKind === "think" ||
-        toolKind === "fetch";
-      if (isSafeEditOrRead) {
+      if (isSafeAutoEditToolKind(toolKind)) {
         const chosen = pickAllow(false);
         if (chosen?.optionId) {
           return { outcome: { outcome: "selected", optionId: chosen.optionId } };
@@ -591,7 +611,13 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       };
 
       const humanDecision = await new Promise<RespondPermissionInput>((resolve) => {
-        state.pendingPermissions.set(requestId, resolve);
+        state.pendingPermissions.set(requestId, {
+          requestId,
+          toolKind,
+          toolTitle,
+          allowKey,
+          resolve,
+        });
         void Promise.resolve(ctx.onPermissionRequest?.(permRequest)).catch(() => {
           if (state.pendingPermissions.delete(requestId)) {
             resolve({ decision: "reject" });
@@ -817,12 +843,17 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           ? (fallbackContext ?? ctx.request.deltaContextMd)
           : ctx.request.deltaContextMd;
 
-    const attachmentsBlock = formatAttachedFilesPromptBlock(ctx.materializedAttachments ?? []);
+    const materializedAttachments = ctx.materializedAttachments ?? [];
+    const attachmentsBlock = formatAttachedFilesPromptBlock(materializedAttachments);
+    const resolvedUserPrompt = resolveInlineAttachmentTokens(
+      ctx.request.prompt,
+      materializedAttachments,
+    );
     const userPromptWithAttachments = attachmentsBlock
-      ? ctx.request.prompt.trim().length > 0
-        ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+      ? resolvedUserPrompt.trim().length > 0
+        ? `${attachmentsBlock}\n\n${resolvedUserPrompt}`
         : `${attachmentsBlock}\n\nInspect the attached files above.`
-      : ctx.request.prompt;
+      : resolvedUserPrompt;
 
     const composedPrompt = composeEffectivePrompt(userPromptWithAttachments, effectiveDeltaContext);
     const effectivePrompt = fallbackInstructions
@@ -852,8 +883,8 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     state: RunPermissionState,
     proc: AcpProcessHandle | null,
   ): Promise<void> {
-    for (const resolve of state.pendingPermissions.values()) {
-      resolve({ decision: "reject" });
+    for (const entry of state.pendingPermissions.values()) {
+      entry.resolve({ decision: "reject" });
     }
     state.pendingPermissions.clear();
     this.activeRuns.delete(runId);
@@ -1506,24 +1537,53 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     response: RespondPermissionInput,
   ): Promise<void> {
     const active = this.activeRuns.get(runId);
-    const resolve = active?.pendingPermissions.get(requestId);
-    if (!active || !resolve) {
+    const entry = active?.permissionState.pendingPermissions.get(requestId);
+    if (!active || !entry) {
       throw new VaelError(
         "NOT_FOUND",
         `No pending permission request '${requestId}' for run '${runId}'`,
       );
     }
-    active.pendingPermissions.delete(requestId);
-    resolve(response);
+    active.permissionState.pendingPermissions.delete(requestId);
+    entry.resolve(response);
+  }
+
+  async updatePermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    const active = this.activeRuns.get(runId);
+    if (!active) {
+      return { autoApprovedRequestIds: [] };
+    }
+    const state = active.permissionState;
+    if (state.readOnly) {
+      throw new VaelError("CONFLICT", "Cannot change permission mode on a read-only run");
+    }
+    state.permissionMode = permissionMode;
+
+    const autoApprovedRequestIds: string[] = [];
+    for (const [requestId, entry] of [...state.pendingPermissions.entries()]) {
+      if (permissionMode === "full_auto") {
+        state.pendingPermissions.delete(requestId);
+        entry.resolve({ decision: "allow_always" });
+        autoApprovedRequestIds.push(requestId);
+      } else if (permissionMode === "auto_edits" && isSafeAutoEditToolKind(entry.toolKind)) {
+        state.pendingPermissions.delete(requestId);
+        entry.resolve({ decision: "allow_once" });
+        autoApprovedRequestIds.push(requestId);
+      }
+    }
+    return { autoApprovedRequestIds };
   }
 
   async cancel(runId: string): Promise<void> {
     const active = this.activeRuns.get(runId);
     if (!active) return;
-    for (const resolve of active.pendingPermissions.values()) {
-      resolve({ decision: "reject" });
+    for (const entry of active.permissionState.pendingPermissions.values()) {
+      entry.resolve({ decision: "reject" });
     }
-    active.pendingPermissions.clear();
+    active.permissionState.pendingPermissions.clear();
     this.activeRuns.delete(runId);
 
     // Give cooperative ACP agents a short grace window to checkpoint their session via

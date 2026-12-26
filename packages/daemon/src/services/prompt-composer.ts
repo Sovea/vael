@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import type {
   AgentProfile,
@@ -6,7 +7,7 @@ import type {
   OrchestratorReadyAgent,
   RunTranscript,
 } from "@vael/shared";
-import { BRAND, mcpToolName, VaelError } from "@vael/shared";
+import { BRAND, formatPresetRuntimeParts, mcpToolName, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
@@ -23,8 +24,68 @@ import { ControlPlaneService } from "./base.js";
 import { parseJsonRecord } from "./support.js";
 
 const MAX_GUIDANCE_PRESETS = 8;
+const MAX_PRESET_DESC_CHARS = 110;
+
+function formatGuidancePresetLine(p: AgentProfile): string {
+  const spec = formatPresetRuntimeParts(p).join(", ");
+  const desc = p.description.trim().replace(/\s+/g, " ");
+  const clipped =
+    desc.length > MAX_PRESET_DESC_CHARS ? `${desc.slice(0, MAX_PRESET_DESC_CHARS - 1)}…` : desc;
+  return `- \`${p.id}\` (${p.name} · ${spec})${clipped ? `: ${clipped}` : ""}`;
+}
 
 export class PromptComposer extends ControlPlaneService {
+  private selectGuidancePresets(
+    caps: {
+      delegationPolicy: DelegationPolicy;
+      profiles: AgentProfile[];
+    },
+    currentLead?: { agentId: string; model: string },
+  ): AgentProfile[] {
+    if (caps.delegationPolicy === "manual") {
+      return [];
+    }
+    const enabled = caps.profiles.filter((p) => p.enabled);
+    if (caps.delegationPolicy === "same_model" && currentLead) {
+      return enabled.filter(
+        (p) => p.agentId === currentLead.agentId && p.model === currentLead.model,
+      );
+    }
+    return enabled;
+  }
+
+  /**
+   * Deterministic fingerprint of the enabled Orchestrator presets visible to a Lead session.
+   * Stored on `provider_sessions.profiles_fingerprint` so resumed sessions stay prompt-cache clean
+   * when presets are unchanged and receive a compact delta notice when presets change mid-task.
+   */
+  computeProfilesFingerprint(
+    caps: {
+      delegationPolicy: DelegationPolicy;
+      profiles: AgentProfile[];
+    },
+    currentLead?: { agentId: string; model: string },
+  ): string {
+    const presets = this.selectGuidancePresets(caps, currentLead)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        agentId: p.agentId,
+        model: p.model,
+        providerOptions: Object.entries(p.providerOptions).sort(([a], [b]) => a.localeCompare(b)),
+        readOnly: p.readOnly,
+        nodeTags: [...p.nodeTags].sort(),
+        description: p.description.trim(),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    return crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ policy: caps.delegationPolicy, presets }))
+      .digest("hex")
+      .slice(0, 16);
+  }
+
   /**
    * Short routing guidance for a fresh Lead session. It names only what a single agent session
    * cannot do on its own; how to call each tool lives in the MCP tool descriptions, and the full
@@ -70,16 +131,99 @@ export class PromptComposer extends ControlPlaneService {
     }
     lines.push("Follow explicit user requests for a specific model, preset, or machine.");
 
-    const presets =
-      sameModel && currentLead
-        ? caps.profiles.filter(
-            (p) => p.agentId === currentLead.agentId && p.model === currentLead.model,
-          )
-        : caps.profiles;
+    const presets = this.selectGuidancePresets(caps, currentLead);
     if (presets.length > 0) {
-      const shown = presets.slice(0, MAX_GUIDANCE_PRESETS).map((p) => `\`${p.id}\` (${p.name})`);
-      const more = presets.length - shown.length;
-      lines.push(`Presets: ${shown.join(", ")}${more > 0 ? `, and ${more} more` : ""}.`);
+      lines.push("Available Orchestrator presets (delegate via `profileId`):");
+      for (const p of presets.slice(0, MAX_GUIDANCE_PRESETS)) {
+        lines.push(formatGuidancePresetLine(p));
+      }
+      const more = presets.length - MAX_GUIDANCE_PRESETS;
+      if (more > 0) {
+        lines.push(`- ...and ${more} more (call \`${t("list_profiles")}\` to inspect all).`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Compact delta notification injected into a resumed Lead session only when the enabled
+   * Orchestrator presets changed since the session last ran.
+   */
+  buildProfilesSyncDeltaBlock(
+    caps: {
+      delegationPolicy: DelegationPolicy;
+      profiles: AgentProfile[];
+    },
+    currentLead?: { agentId: string; model: string },
+  ): string | null {
+    if (caps.delegationPolicy === "manual") {
+      return null;
+    }
+    const t = (suffix: string) => mcpToolName(suffix);
+    const presets = this.selectGuidancePresets(caps, currentLead);
+    if (presets.length === 0) {
+      return [
+        `[${BRAND.name} Orchestrator Presets Updated]`,
+        `No enabled presets are currently available for delegation. Call \`${t("list_profiles")}\` if you need ready providers.`,
+      ].join("\n");
+    }
+    const lines = [
+      `[${BRAND.name} Orchestrator Presets Updated]`,
+      `Available presets for delegation via \`${t("spawn_run")}({ profileId })\` have changed:`,
+    ];
+    for (const p of presets.slice(0, MAX_GUIDANCE_PRESETS)) {
+      lines.push(formatGuidancePresetLine(p));
+    }
+    const more = presets.length - MAX_GUIDANCE_PRESETS;
+    if (more > 0) {
+      lines.push(`- ...and ${more} more (call \`${t("list_profiles")}\` to inspect all).`);
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Resolves explicit `@preset` mentions in a user message against live enabled presets so the
+   * Lead delegates to those Orchestrator subagent presets without switching the main session.
+   */
+  buildReferencedPresetsBlock(prompt: string): string | null {
+    if (!prompt.includes("@")) return null;
+    const enabledPresets = this.services.agents.listProfiles({ enabledOnly: true });
+    if (enabledPresets.length === 0) return null;
+
+    const byId = new Map<string, AgentProfile>();
+    const byName = new Map<string, AgentProfile>();
+    for (const p of enabledPresets) {
+      byId.set(p.id.toLowerCase(), p);
+      byName.set(p.name.trim().toLowerCase(), p);
+    }
+
+    const regex = /(?<![a-zA-Z0-9._%+-\\])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+    const matched: AgentProfile[] = [];
+    const seenIds = new Set<string>();
+
+    for (const match of prompt.matchAll(regex)) {
+      const rawBody = (match[1] ?? "").replace(/[._-]+$/, "");
+      if (!rawBody) continue;
+      const lower = rawBody.toLowerCase();
+      const found = byId.get(lower) ?? byName.get(lower);
+      if (!found || seenIds.has(found.id)) continue;
+      seenIds.add(found.id);
+      matched.push(found);
+    }
+
+    if (matched.length === 0) return null;
+
+    const t = (suffix: string) => mcpToolName(suffix);
+    const lines = [
+      `[${BRAND.name} Referenced Presets]`,
+      `The user explicitly named the following Orchestrator preset(s). Keep this lead session intact and delegate the requested work with \`${t("spawn_run")}({ profileId, prompt })\` (then await results with \`${t("wait_runs")}\`):`,
+    ];
+    for (const p of matched) {
+      const specParts = formatPresetRuntimeParts(p);
+      const desc = p.description.trim().replace(/\s+/g, " ");
+      lines.push(
+        `- \`@${p.id}\` -> \`profileId: "${p.id}"\` (${p.name} · ${specParts.join(", ")})${desc ? `: ${desc}` : ""}`,
+      );
     }
     return lines.join("\n");
   }

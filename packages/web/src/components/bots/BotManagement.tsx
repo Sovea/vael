@@ -22,6 +22,7 @@ import { canTestChat, groupGuidance, pairedChatLabel } from "../../lib/bots.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { Select } from "../../ui/index.js";
 import { AccessEditor, AccessSummary } from "./BotAccess.js";
 import { BehaviorEditor, BehaviorLink, GroupInstructions } from "./BotBehavior.js";
 import {
@@ -177,22 +178,20 @@ function TestDelivery({
   const chat = chats.find((item) => item.id === target);
   return (
     <>
-      <label className={ui.field}>
+      <div className={ui.field}>
         <span className={ui.fieldLabel}>Send a connection test to</span>
-        <select
-          className={ui.select}
+        <Select
+          ariaLabel="Send a connection test to"
           value={chat?.id ?? ""}
           disabled={busy}
-          onChange={(e) => setTarget(e.target.value)}
-        >
-          {!chat && <option value="">Select an active chat</option>}
-          {chats.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.name} ({pairedChatLabel(item)})
-            </option>
-          ))}
-        </select>
-      </label>
+          onChange={setTarget}
+          placeholder="Select an active chat"
+          options={chats.map((item) => ({
+            value: item.id,
+            label: `${item.name} (${pairedChatLabel(item)})`,
+          }))}
+        />
+      </div>
       <p>This sends a short message to DingTalk without starting a task.</p>
       {chat?.kind === "group" && (
         <p className={styles.warning}>

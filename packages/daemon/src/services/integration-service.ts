@@ -225,9 +225,9 @@ export class IntegrationService extends ControlPlaneService {
 
   async upload(clientId: string, actorId: string, file: File) {
     this.services.bots.assertActor(clientId, actorId);
-    const attachment = await this.services.attachments.createAttachment(
+    const attachment = await this.services.attachments.createAttachmentFromStream(
       {
-        buffer: Buffer.from(await file.arrayBuffer()),
+        stream: file.stream(),
         name: file.name,
         mimeType: file.type,
       },

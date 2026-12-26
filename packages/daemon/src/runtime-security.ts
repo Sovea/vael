@@ -147,6 +147,9 @@ export interface PersistedDaemonConfig {
   allowInsecureNoAuth: boolean;
   requireAuth: boolean;
   reattachGraceMs?: number;
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
+  tlsCaPath?: string;
   updatedAt: number;
 }
 
@@ -183,6 +186,18 @@ export async function readDaemonConfig(dataDir: string): Promise<PersistedDaemon
       reattachGraceMs:
         typeof parsed.reattachGraceMs === "number" && Number.isFinite(parsed.reattachGraceMs)
           ? parsed.reattachGraceMs
+          : undefined,
+      tlsCertPath:
+        typeof parsed.tlsCertPath === "string" && parsed.tlsCertPath.trim().length > 0
+          ? parsed.tlsCertPath.trim()
+          : undefined,
+      tlsKeyPath:
+        typeof parsed.tlsKeyPath === "string" && parsed.tlsKeyPath.trim().length > 0
+          ? parsed.tlsKeyPath.trim()
+          : undefined,
+      tlsCaPath:
+        typeof parsed.tlsCaPath === "string" && parsed.tlsCaPath.trim().length > 0
+          ? parsed.tlsCaPath.trim()
           : undefined,
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
     };

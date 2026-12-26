@@ -321,6 +321,7 @@ export const RunRecordSchema = z.object({
   attachments: z.array(AttachmentRecordSchema).default([]),
   permissionMode: PermissionModeSchema.default("auto_edits"),
   readOnly: z.boolean().default(false),
+  permissionModeLocked: z.boolean().optional(),
   providerOptions: z.record(z.string(), z.string()).default({}),
   providerSessionId: z.string().nullable(),
   providerCursorBefore: z.string().nullable().default(null),
@@ -683,6 +684,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   portLeases: z.array(PortLeaseSchema),
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
+  pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),
@@ -835,6 +837,22 @@ export const HubAuthStatusSchema = z.object({
 });
 export type HubAuthStatus = z.infer<typeof HubAuthStatusSchema>;
 
+export const HubTlsStatusSchema = z.object({
+  enabled: z.boolean(),
+  subject: z.string().nullable(),
+  issuer: z.string().nullable(),
+  sans: z.array(z.string()),
+  validFrom: z.string().nullable(),
+  validTo: z.string().nullable(),
+  daysRemaining: z.number().int().nullable(),
+  expired: z.boolean(),
+  expiringSoon: z.boolean(),
+  reloadedAt: z.number().int().nullable(),
+  watching: z.boolean(),
+  lastReloadError: z.string().nullable(),
+});
+export type HubTlsStatus = z.infer<typeof HubTlsStatusSchema>;
+
 export const AuthElicitationFieldSchema = z.object({
   name: z.string(),
   title: z.string(),
@@ -952,6 +970,14 @@ export const DEFAULT_UTILITY_MODEL_CONFIG: UtilityModelConfig = {
   model: null,
 };
 
+export const DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100;
+export const MIN_ATTACHMENT_SIZE_MB = 1;
+export const MAX_ATTACHMENT_SIZE_MB = 2048;
+
+export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 50;
+export const MIN_ATTACHMENTS_PER_TURN = 5;
+export const MAX_ATTACHMENTS_PER_TURN = 200;
+
 export const GlobalSettingsSchema = z.object({
   /** Hub-managed. Absent after a manual choice, undo or upgrade from an older Hub. */
   leadOnboarding: z
@@ -964,13 +990,27 @@ export const GlobalSettingsSchema = z.object({
   defaultLeadModel: z.string().default("default"),
   autoResumeInterruptedRuns: z.boolean().default(false),
   delegationPolicy: DelegationPolicySchema.default("auto"),
-  defaultBaseStrategy: DefaultBaseStrategySchema.default("remote_default"),
+  defaultBaseStrategy: DefaultBaseStrategySchema.default("local_head"),
   defaultMountMode: MountModeSchema.default("direct"),
   fetchRemoteOnMount: z.boolean().default(true),
   /** Experimental: allow seeking independent multi-model counsel on Lead answers. */
   counselEnabled: z.boolean().default(false),
   /** Lightweight stateless ACP model policy used for background utility inference (e.g. task titles). */
   utilityModel: UtilityModelConfigSchema.default(DEFAULT_UTILITY_MODEL_CONFIG),
+  /** Maximum size in MiB allowed for a single uploaded attachment (enforced client + daemon). */
+  maxAttachmentSizeMb: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENT_SIZE_MB)
+    .max(MAX_ATTACHMENT_SIZE_MB)
+    .default(DEFAULT_MAX_ATTACHMENT_SIZE_MB),
+  /** Maximum number of attachments permitted in a single turn. */
+  maxAttachmentsPerTurn: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENTS_PER_TURN)
+    .max(MAX_ATTACHMENTS_PER_TURN)
+    .default(DEFAULT_MAX_ATTACHMENTS_PER_TURN),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 
@@ -1006,11 +1046,20 @@ export const OrchestratorReadyAgentSchema = z.object({
 });
 export type OrchestratorReadyAgent = z.infer<typeof OrchestratorReadyAgentSchema>;
 
+export const OrchestratorUnschedulablePresetSchema = z.object({
+  profileId: z.string(),
+  name: z.string(),
+  reason: z.string(),
+});
+export type OrchestratorUnschedulablePreset = z.infer<typeof OrchestratorUnschedulablePresetSchema>;
+
 export const OrchestratorPreviewSchema = z.object({
   delegationPolicy: DelegationPolicySchema,
   onlineNodeCount: z.number().int().nonnegative(),
   readyAgents: z.array(OrchestratorReadyAgentSchema).default([]),
   presets: z.array(AgentProfileSchema).default([]),
+  unschedulablePresets: z.array(OrchestratorUnschedulablePresetSchema).default([]),
+  profilesFingerprint: z.string().default(""),
   promptPreview: z.string(),
 });
 export type OrchestratorPreview = z.infer<typeof OrchestratorPreviewSchema>;

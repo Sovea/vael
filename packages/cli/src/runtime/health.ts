@@ -1,3 +1,4 @@
+import { requestJsonWithLoopbackHttps } from "./loopback-https.js";
 import type { ManagedStatusResult, RuntimeBackend } from "./types.js";
 
 export interface NodeServerHealthPayload {
@@ -17,6 +18,7 @@ export interface DaemonHealthPayload {
   appVersion?: string | null;
   onlineNodes?: number;
   activeRuns?: number;
+  tls?: { enabled?: boolean };
 }
 
 export type ReadinessEvaluation =
@@ -53,16 +55,17 @@ export async function fetchNodeServerHealth(
 
 export async function fetchDaemonHealth(
   baseUrl: string,
-  options?: { fetchFn?: typeof fetch; timeoutMs?: number },
+  options?: { fetchFn?: typeof fetch; timeoutMs?: number; redirect?: RequestInit["redirect"] },
 ): Promise<DaemonHealthPayload | null> {
-  const fetchFn = options?.fetchFn ?? fetch;
   try {
-    const res = await fetchFn(`${baseUrl.replace(/\/+$/, "")}/health`, {
+    const res = await requestJsonWithLoopbackHttps(`${baseUrl.replace(/\/+$/, "")}/health`, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 2_500),
+      timeoutMs: options?.timeoutMs ?? 2_500,
+      fetchFn: options?.fetchFn,
+      redirect: options?.redirect,
     });
     if (!res.ok) return null;
-    const raw = (await res.json()) as Partial<DaemonHealthPayload>;
+    const raw = res.json() as Partial<DaemonHealthPayload>;
     if (!raw || typeof raw !== "object") return null;
     return {
       ok: raw.ok === true,
@@ -71,6 +74,8 @@ export async function fetchDaemonHealth(
       appVersion: typeof raw.appVersion === "string" ? raw.appVersion : null,
       onlineNodes: typeof raw.onlineNodes === "number" ? raw.onlineNodes : undefined,
       activeRuns: typeof raw.activeRuns === "number" ? raw.activeRuns : undefined,
+      tls:
+        raw.tls && typeof raw.tls === "object" ? { enabled: raw.tls.enabled === true } : undefined,
     };
   } catch {
     return null;

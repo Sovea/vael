@@ -568,7 +568,7 @@ export function deriveRunLiveState(params: {
   if (run.id?.startsWith("opt_")) {
     wakingLabel = "Sending";
   } else if (run.status === "queued") {
-    wakingLabel = "Queued";
+    wakingLabel = mountEventCount > 0 ? "Preparing workspace" : "Starting workspace";
   } else if (run.status === "waiting_node") {
     wakingLabel = "Waiting for machine";
   } else if (hasDeltaContext && blocks.length === 0) {

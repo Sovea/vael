@@ -1,19 +1,24 @@
-import { BRAND, type RepoRefEntry, type RepoRefsResult } from "@vael/shared";
+import { BRAND, type DefaultBaseStrategy, type RepoRefEntry } from "@vael/shared";
 import {
   ArrowLeft,
   Check,
   GitBranch,
   GitCommitHorizontal,
   GitFork,
-  HardDrive,
   RefreshCw,
   Search,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { vaelApi } from "../api/client.js";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { focusIfFinePointer } from "../lib/input-device.js";
+import {
+  ensureRepoRefs,
+  resolveEffectiveDefaultBaseRef,
+  useRepoRefs,
+} from "../lib/repo-refs-cache.js";
+import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/branch-picker.module.css";
+import { Switch } from "../ui/index.js";
 
 export function formatShortBaseRef(baseRef: string, defaultBranch?: string): string {
   const trimmed = baseRef.trim();
@@ -65,6 +70,7 @@ export interface BranchPickerPanelProps {
   repoRef: string;
   repoLabel?: string;
   selectedRef?: string;
+  baseStrategy?: DefaultBaseStrategy;
   excludeTaskId?: string;
   nodeId?: string;
   fetchRemote: boolean;
@@ -91,27 +97,32 @@ export function BranchFetchSwitch({
   label: string;
   standalone?: boolean;
 }) {
+  const switchId = useId();
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+    <label
+      htmlFor={switchId}
       className={`${styles.switchRow} ${standalone ? styles.switchRowStandalone : ""}`}
       data-checked={checked ? "true" : "false"}
-      onClick={() => onChange(!checked)}
     >
       <span>{label}</span>
-      <span className={styles.switchTrack} aria-hidden="true">
-        <span className={styles.switchThumb} />
-      </span>
-    </button>
+      <Switch
+        id={switchId}
+        size="sm"
+        ariaLabel={label}
+        checked={checked}
+        onCheckedChange={onChange}
+      />
+    </label>
   );
 }
+
+const SKELETON_ROWS = [0, 1, 2, 3] as const;
 
 export function BranchPickerPanel({
   repoRef,
   repoLabel,
   selectedRef,
+  baseStrategy: baseStrategyProp,
   excludeTaskId,
   nodeId,
   fetchRemote,
@@ -126,48 +137,44 @@ export function BranchPickerPanel({
   onSelect,
   onClose,
 }: BranchPickerPanelProps) {
-  const [data, setData] = useState<RepoRefsResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [fetching, setFetching] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const storeBaseStrategy = useVaelStore((s) => s.settings.defaultBaseStrategy);
+  const baseStrategy = baseStrategyProp ?? storeBaseStrategy;
+
+  const {
+    data,
+    loading,
+    revalidating,
+    fetching,
+    error: loadError,
+  } = useRepoRefs(repoRef, { nodeId, excludeTaskId });
+
   const [query, setQuery] = useState("");
   const [highlightIdx, setHighlightIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
-
-  const loadRefs = useCallback(
-    async (doFetch: boolean) => {
-      if (doFetch) {
-        setFetching(true);
-      } else {
-        setLoading(true);
-      }
-      setLoadError(null);
-      try {
-        const res = await vaelApi.listRepoRefs(repoRef, {
-          fetch: doFetch,
-          nodeId,
-          excludeTaskId,
-        });
-        setData(res);
-      } catch (err) {
-        setLoadError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLoading(false);
-        setFetching(false);
-      }
-    },
-    [repoRef, nodeId, excludeTaskId],
-  );
-
-  useEffect(() => {
-    void loadRefs(false);
-  }, [loadRefs]);
 
   useEffect(() => {
     if (!embedded) {
       focusIfFinePointer(inputRef.current);
     }
   }, [embedded]);
+
+  const hasLocalCheckout = Boolean(
+    data && (data.localHeadBranch !== null || data.refs.some((r) => r.kind === "local_head")),
+  );
+
+  const effectiveDefault = useMemo(
+    () =>
+      resolveEffectiveDefaultBaseRef({
+        data,
+        defaultBranch: data?.defaultBranch,
+        baseStrategy,
+        hasLocalCheckout,
+      }),
+    [data, baseStrategy, hasLocalCheckout],
+  );
+
+  const activeRef = selectedRef?.trim() || effectiveDefault.ref;
+  const hasExplicitOverride = Boolean(selectedRef?.trim());
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -183,7 +190,7 @@ export function BranchPickerPanel({
       );
     };
 
-    const suggested: RepoRefEntry[] = [];
+    const baseline: RepoRefEntry[] = [];
     const activeTasks: RepoRefEntry[] = [];
     const localBranches: RepoRefEntry[] = [];
     const remoteBranches: RepoRefEntry[] = [];
@@ -191,7 +198,7 @@ export function BranchPickerPanel({
     for (const entry of refs) {
       if (!matches(entry)) continue;
       if (entry.kind === "default" || entry.kind === "local_head") {
-        suggested.push(entry);
+        baseline.push(entry);
       } else if (entry.kind === "active_task") {
         activeTasks.push(entry);
       } else if (entry.kind === "local") {
@@ -201,11 +208,24 @@ export function BranchPickerPanel({
       }
     }
 
-    // Keep default before local_head inside Suggested
-    suggested.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    // Lead with the strategy's active baseline: current checkout first under local_head,
+    // remote/main default first under remote_default.
+    baseline.sort((a, b) => {
+      const rank = (entry: RepoRefEntry) => {
+        if (baseStrategy === "local_head") {
+          if (entry.isCurrentLocalHead) return 0;
+          if (entry.isDefault) return 1;
+          return 2;
+        }
+        if (entry.isDefault) return 0;
+        if (entry.isCurrentLocalHead) return 1;
+        return 2;
+      };
+      return rank(a) - rank(b);
+    });
 
     const out: GroupedRefSection[] = [];
-    if (suggested.length > 0) out.push({ key: "suggested", label: "Suggested", items: suggested });
+    if (baseline.length > 0) out.push({ key: "baseline", label: "Baseline", items: baseline });
     if (activeTasks.length > 0) {
       out.push({ key: "active_tasks", label: "Active tasks", items: activeTasks });
     }
@@ -216,7 +236,7 @@ export function BranchPickerPanel({
       out.push({ key: "remote", label: "Remote branches", items: remoteBranches });
     }
     return out;
-  }, [data, normalizedQuery]);
+  }, [data, normalizedQuery, baseStrategy]);
 
   const exactMatchExists = useMemo(() => {
     const q = query.trim();
@@ -268,9 +288,21 @@ export function BranchPickerPanel({
     }
   }
 
+  function handleManualFetch() {
+    void ensureRepoRefs(repoRef, { nodeId, excludeTaskId, fetchRemote: true });
+  }
+
+  function handleRetryLocal() {
+    void ensureRepoRefs(repoRef, { nodeId, excludeTaskId, force: true });
+  }
+
   let runningIndex = 0;
 
-  const showHeader = Boolean(onBack || repoLabel || (onResetToDefault && selectedRef));
+  // Avoid a redundant header bar inside popovers/sheets that already have a title,
+  // unless we need a Back action or an explicit Reset button for a custom branch override.
+  const showReset = Boolean(onResetToDefault && hasExplicitOverride);
+  const showHeader = Boolean(onBack || showReset);
+  const isSweeping = fetching || revalidating;
 
   return (
     <div className={`${styles.panel} ${embedded ? styles.panelEmbedded : ""}`}>
@@ -286,26 +318,24 @@ export function BranchPickerPanel({
           )}
           <span className={styles.headerMeta}>
             {onBack && repoLabel && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {repoLabel}
-              </span>
+              <span className={`${styles.headerRepoTag} mono`}>{repoLabel}</span>
             )}
-            {onResetToDefault && selectedRef && (
+            {showReset && onResetToDefault && (
               <button type="button" className={styles.resetLink} onClick={onResetToDefault}>
-                Use default
+                Reset
               </button>
             )}
           </span>
         </div>
       )}
 
-      <div className={styles.searchBar}>
-        <Search size={12} className={styles.searchIcon} />
+      <div className={styles.searchBar} data-sweeping={isSweeping ? "true" : "false"}>
+        <Search size={13} className={styles.searchIcon} />
         <input
           ref={inputRef}
           type="text"
           className={styles.searchInput}
-          placeholder="Filter branches or enter ref..."
+          placeholder="Filter branches or commit SHA"
           value={query}
           disabled={busy}
           onChange={(e) => {
@@ -317,7 +347,7 @@ export function BranchPickerPanel({
         {query && (
           <button
             type="button"
-            className={styles.resetLink}
+            className={styles.clearBtn}
             aria-label="Clear filter"
             onClick={() => setQuery("")}
           >
@@ -329,11 +359,12 @@ export function BranchPickerPanel({
           className={styles.fetchBtn}
           disabled={fetching || loading || busy}
           title="Fetch latest branches from remote"
-          onClick={() => void loadRefs(true)}
+          onClick={handleManualFetch}
         >
           <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
           <span>{fetching ? "Fetching" : "Fetch"}</span>
         </button>
+        <div className={styles.searchSeam} aria-hidden="true" />
       </div>
 
       {externalError && <div className={styles.errorBanner}>{externalError}</div>}
@@ -344,7 +375,7 @@ export function BranchPickerPanel({
             type="button"
             className={styles.retryBtn}
             disabled={loading || fetching}
-            onClick={() => void loadRefs(false)}
+            onClick={handleRetryLocal}
           >
             Retry
           </button>
@@ -353,8 +384,20 @@ export function BranchPickerPanel({
       {data?.fetchWarning && <div className={styles.warningBanner}>{data.fetchWarning}</div>}
 
       <div className={styles.scrollArea} role="listbox" aria-label="Git branches">
-        {loading ? (
-          <div className={styles.emptyState}>Loading branches…</div>
+        {loading && flatRefs.length === 0 ? (
+          <div
+            className={styles.skeletonList}
+            role="status"
+            aria-busy="true"
+            aria-label="Loading branches"
+          >
+            {SKELETON_ROWS.map((rowIdx) => (
+              <div key={rowIdx} className={styles.skeletonRow}>
+                <span className={styles.skeletonBarPrimary} />
+                <span className={styles.skeletonBarSecondary} />
+              </div>
+            ))}
+          </div>
         ) : loadError && flatRefs.length === 0 ? (
           <div className={styles.errorState}>
             <div className={styles.errorStateMsg}>{loadError}</div>
@@ -362,36 +405,44 @@ export function BranchPickerPanel({
               type="button"
               className={styles.retryBtn}
               disabled={fetching}
-              onClick={() => void loadRefs(false)}
+              onClick={handleRetryLocal}
             >
               <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
               <span>Retry</span>
             </button>
           </div>
         ) : flatRefs.length === 0 ? (
-          <div className={styles.emptyState}>No matching branches found.</div>
+          <div className={styles.emptyState}>No matching branches</div>
         ) : (
           <>
             {sections.map((section) => (
-              <div key={section.key}>
+              <div key={section.key} className={styles.sectionGroup}>
                 <div className={styles.sectionLabel}>{section.label}</div>
                 {section.items.map((item) => {
                   const idx = runningIndex;
                   runningIndex += 1;
-                  const isSelected = Boolean(selectedRef && selectedRef === item.ref);
+                  const isSelected = Boolean(activeRef && activeRef === item.ref);
                   const isHighlighted = idx === activeHighlightIdx;
                   const age = formatRelativeAge(item.committedAt);
 
                   const primaryText =
-                    item.kind === "active_task" && item.taskTitle ? item.taskTitle : item.ref;
+                    item.kind === "active_task" && item.taskTitle
+                      ? item.taskTitle
+                      : item.ref === "HEAD"
+                        ? item.name
+                        : item.ref;
                   const secondaryText =
                     item.kind === "active_task"
                       ? item.ref
-                      : item.isCurrentLocalHead && !item.isDefault
-                        ? item.subject
-                          ? `Local checkout — ${item.subject}`
-                          : "Local checkout"
+                      : item.dirty && !item.subject
+                        ? `${item.dirtyFilesCount} uncommitted ${item.dirtyFilesCount === 1 ? "change" : "changes"}`
                         : item.subject;
+
+                  const roleLabel = item.isCurrentLocalHead
+                    ? "Current"
+                    : item.isDefault
+                      ? "Default"
+                      : null;
 
                   return (
                     <button
@@ -403,6 +454,11 @@ export function BranchPickerPanel({
                       data-selected={isSelected ? "true" : "false"}
                       data-highlighted={isHighlighted ? "true" : "false"}
                       disabled={busy}
+                      title={
+                        item.dirty
+                          ? `${item.dirtyFilesCount} uncommitted ${item.dirtyFilesCount === 1 ? "file" : "files"} in local checkout; worktrees branch from committed state`
+                          : undefined
+                      }
                       onMouseEnter={() => setHighlightIdx(idx)}
                       onClick={() => onSelect(item.ref, { fetchRemote })}
                     >
@@ -412,12 +468,10 @@ export function BranchPickerPanel({
                             size={12}
                             className={`${styles.refIcon} ${styles.refIconTask}`}
                           />
-                        ) : item.isCurrentLocalHead && !item.isDefault ? (
-                          <HardDrive size={12} className={styles.refIcon} />
                         ) : (
                           <GitBranch
                             size={12}
-                            className={`${styles.refIcon} ${item.isDefault ? styles.refIconDefault : ""}`}
+                            className={`${styles.refIcon} ${item.isCurrentLocalHead ? styles.refIconCurrent : item.isDefault ? styles.refIconDefault : ""}`}
                           />
                         )}
                         <span className={styles.refText}>
@@ -426,32 +480,40 @@ export function BranchPickerPanel({
                           >
                             {primaryText}
                           </span>
-                          {secondaryText && (
+                          {(secondaryText || (item.dirty && item.subject)) && (
                             <span
                               className={`${styles.refSecondary} ${item.kind === "active_task" ? "mono" : ""}`}
                             >
-                              {secondaryText}
+                              {item.dirty && item.subject ? (
+                                <>
+                                  <span className={styles.dirtyInline}>
+                                    {item.dirtyFilesCount} uncommitted
+                                  </span>
+                                  <span className={styles.secondarySubject}>{item.subject}</span>
+                                </>
+                              ) : (
+                                secondaryText
+                              )}
                             </span>
                           )}
                         </span>
                       </span>
 
                       <span className={styles.refTrail}>
-                        {item.dirty && (
+                        {roleLabel ? (
                           <span
-                            className={styles.dirtyTag}
-                            title={`${item.dirtyFilesCount} uncommitted file${item.dirtyFilesCount === 1 ? "" : "s"} — worktrees start from committed Git state`}
+                            className={
+                              item.isCurrentLocalHead ? styles.currentTag : styles.defaultTag
+                            }
                           >
-                            uncommitted
+                            {roleLabel}
                           </span>
+                        ) : (
+                          age && <span className={styles.refTime}>{age}</span>
                         )}
-                        {item.isDefault && !item.dirty && (
-                          <span className={styles.defaultTag}>default</span>
+                        {isSelected && (
+                          <Check size={13} className={styles.selectedCheck} aria-hidden="true" />
                         )}
-                        {age && !item.isDefault && !item.dirty && (
-                          <span className={styles.refTime}>{age}</span>
-                        )}
-                        {isSelected && <Check size={12} color="var(--accent-interactive)" />}
                       </span>
                     </button>
                   );
@@ -460,7 +522,7 @@ export function BranchPickerPanel({
             ))}
 
             {query.trim() && !exactMatchExists && (
-              <div>
+              <div className={styles.sectionGroup}>
                 <div className={styles.sectionLabel}>Custom ref</div>
                 <button
                   type="button"
@@ -476,7 +538,7 @@ export function BranchPickerPanel({
                     <GitCommitHorizontal size={12} className={styles.refIcon} />
                     <span className={styles.refText}>
                       <span className={`${styles.refPrimary} mono`}>{query.trim()}</span>
-                      <span className={styles.refSecondary}>Use branch, tag, or commit SHA</span>
+                      <span className={styles.refSecondary}>Branch, tag, or commit SHA</span>
                     </span>
                   </span>
                 </button>

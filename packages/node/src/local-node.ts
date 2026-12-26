@@ -38,6 +38,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodeReadTaskFileRawRequest,
+  type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReconcileRequest,
@@ -53,6 +55,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   PROTOCOL_VERSION,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
@@ -73,6 +76,7 @@ import {
   restoreWorkspaceCheckpoint,
 } from "./checkpoints.js";
 import { collectWorktreeDiff } from "./diff.js";
+import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
 import { detectNodeCapabilities, readRuntimePackageMetadata } from "./package-update.js";
 import {
   AcpAgentAdapter,
@@ -85,6 +89,7 @@ import { browseDirectory, cloneLocalRepo, createLocalRepo, inspectLocalRepo } fr
 import {
   listTaskFiles as listNodeTaskFiles,
   readTaskFile as readNodeTaskFile,
+  readTaskFileRaw as readNodeTaskFileRaw,
 } from "./task-files.js";
 import { TerminalManager } from "./terminal-manager.js";
 import { discoverGlobalSkills } from "./workspace-projection.js";
@@ -132,8 +137,14 @@ export class LocalInProcessNode implements NodeExecutor {
     const pkgMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
     const updateStrategy = options.updateStrategy ?? pkgMeta.updateStrategy;
     const capabilities = options.capabilities ?? detectNodeCapabilities(updateStrategy);
+    const resolvedNodeId =
+      options.nodeId ??
+      resolveOrCreateMachineIdentitySync({
+        dataDir: options.dataDir,
+        hostname: options.name,
+      }).nodeId;
     this.descriptor = {
-      id: options.nodeId ?? "node_local",
+      id: resolvedNodeId,
       name: options.name ?? os.hostname(),
       transport: "in_process",
       os: process.platform,
@@ -422,6 +433,15 @@ export class LocalInProcessNode implements NodeExecutor {
     return readNodeTaskFile(this.worktreeManager.dataDir, input);
   }
 
+  readTaskFileRaw(
+    input: NodeReadTaskFileRawRequest,
+    options?: { localStreamOnly?: boolean },
+  ): Promise<NodeReadTaskFileRawResult> {
+    return readNodeTaskFileRaw(this.worktreeManager.dataDir, input, {
+      localStreamOnly: options?.localStreamOnly ?? true,
+    });
+  }
+
   captureCheckpoint(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult> {
     return captureWorkspaceCheckpoint(input, this.checkpointLock);
   }
@@ -493,6 +513,19 @@ export class LocalInProcessNode implements NodeExecutor {
       "NOT_FOUND",
       `No pending permission request '${requestId}' for run '${runId}'`,
     );
+  }
+
+  async updateRunPermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    const autoApprovedRequestIds: string[] = [];
+    for (const adapter of this.adapters) {
+      if (!adapter.updatePermissionMode) continue;
+      const result = await adapter.updatePermissionMode(runId, permissionMode);
+      autoApprovedRequestIds.push(...result.autoApprovedRequestIds);
+    }
+    return { autoApprovedRequestIds };
   }
 
   async cancelRun(runId: string): Promise<void> {

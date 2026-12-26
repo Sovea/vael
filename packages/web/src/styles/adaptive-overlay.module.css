@@ -156,6 +156,40 @@
   z-index: auto;
 }
 
+/* Medium-width displays (unfolded dual-foldables, portrait tablets, landscape wide phones):
+   constrain and center the sheet instead of stretching it edge-to-edge. */
+@media (min-width: 600px) {
+  .sheetPopup {
+    width: min(560px, calc(100vw - 32px));
+    margin-inline: auto;
+    border-left: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--border-subtle);
+  }
+}
+
+/* Short viewports (wide phones in landscape / foldable top-bottom split-screen) */
+:global(html[data-short-viewport="true"]) .sheetPopup {
+  max-height: min(92dvh, calc(var(--app-height) - var(--safe-top) - 8px));
+}
+
+:global(html[data-short-viewport="true"]) .sheetGrabberWrap {
+  padding: 6px 0 3px;
+}
+
+:global(html[data-short-viewport="true"]) .sheetHeader {
+  padding: 0 14px 7px 16px;
+}
+
+/* Progressive dual-screen hinge avoidance: keep sheet anchored within the first display segment */
+@media (horizontal-viewport-segments: 2) {
+  .sheetPopup {
+    left: 0;
+    right: auto;
+    margin-inline: 0;
+    width: min(560px, env(viewport-segment-width 0 0, 100vw));
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .sheetBackdrop {
     backdrop-filter: none;

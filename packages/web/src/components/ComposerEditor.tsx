@@ -5,6 +5,7 @@ import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
+import { useLexicalNodeSelection } from "@lexical/react/useLexicalNodeSelection";
 import {
   $createParagraphNode,
   $createTextNode,
@@ -31,7 +32,12 @@ import {
   TextNode,
 } from "lexical";
 import { forwardRef, type ReactNode, useEffect, useImperativeHandle, useMemo, useRef } from "react";
-import { dismissVirtualKeyboard, isCoarsePointerDevice } from "../lib/input-device.js";
+import {
+  dismissVirtualKeyboard,
+  isCoarsePointerDevice,
+  resolveComposerEnterAction,
+  type SendShortcutMode,
+} from "../lib/input-device.js";
 import {
   type PromptReferenceCatalog,
   type PromptReferenceKind,
@@ -56,6 +62,8 @@ export interface ComposerReferencePayload {
   sigil: "$" | "@" | "/";
   name: string;
   tooltip?: string;
+  attachmentKind?: "image" | "file";
+  attachmentMimeType?: string;
 }
 
 export const LONG_PASTE_CHAR_THRESHOLD = 8_000;
@@ -69,6 +77,10 @@ export interface ComposerEditorHandle {
   insertText: (text: string) => void;
   removeTrigger: (match: ComposerTriggerMatch) => void;
   insertReference: (match: ComposerTriggerMatch, ref: ComposerReferencePayload) => void;
+  insertReferenceAtCursor: (ref: ComposerReferencePayload) => void;
+  replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) => void;
+  removeReference: (kind: PromptReferenceKind, name: string) => void;
+  removeReferenceByRaw: (raw: string) => void;
 }
 
 type SerializedReferenceNode = Spread<
@@ -78,9 +90,39 @@ type SerializedReferenceNode = Spread<
     sigil: "$" | "@" | "/";
     name: string;
     tooltip: string;
+    attachmentKind?: "image" | "file";
+    attachmentMimeType?: string;
   },
   SerializedLexicalNode
 >;
+
+function EditorReferenceToken({
+  nodeKey,
+  kind,
+  name,
+  tooltip,
+  attachmentKind,
+  attachmentMimeType,
+}: {
+  nodeKey: NodeKey;
+  kind: PromptReferenceKind;
+  name: string;
+  tooltip?: string;
+  attachmentKind?: "image" | "file";
+  attachmentMimeType?: string;
+}) {
+  const [isSelected] = useLexicalNodeSelection(nodeKey);
+  return (
+    <ReferenceToken
+      kind={kind}
+      name={name}
+      tooltip={tooltip}
+      selected={isSelected}
+      attachmentKind={attachmentKind}
+      attachmentMimeType={attachmentMimeType}
+    />
+  );
+}
 
 export class ReferenceNode extends DecoratorNode<ReactNode> {
   __refKind: PromptReferenceKind;
@@ -88,6 +130,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
   __sigil: "$" | "@" | "/";
   __name: string;
   __tooltip: string;
+  __attachmentKind?: "image" | "file";
+  __attachmentMimeType?: string;
 
   static getType(): string {
     return "vael-reference";
@@ -100,6 +144,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       node.__sigil,
       node.__name,
       node.__tooltip,
+      node.__attachmentKind,
+      node.__attachmentMimeType,
       node.__key,
     );
   }
@@ -111,6 +157,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       serialized.sigil,
       serialized.name,
       serialized.tooltip,
+      serialized.attachmentKind,
+      serialized.attachmentMimeType,
     );
   }
 
@@ -120,6 +168,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
     sigil: "$" | "@" | "/",
     name: string,
     tooltip = "",
+    attachmentKind?: "image" | "file",
+    attachmentMimeType?: string,
     key?: NodeKey,
   ) {
     super(key);
@@ -128,6 +178,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
     this.__sigil = sigil;
     this.__name = name;
     this.__tooltip = tooltip;
+    this.__attachmentKind = attachmentKind;
+    this.__attachmentMimeType = attachmentMimeType;
   }
 
   exportJSON(): SerializedReferenceNode {
@@ -139,6 +191,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       sigil: this.__sigil,
       name: this.__name,
       tooltip: this.__tooltip,
+      attachmentKind: this.__attachmentKind,
+      attachmentMimeType: this.__attachmentMimeType,
     };
   }
 
@@ -165,7 +219,16 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
   }
 
   decorate(): ReactNode {
-    return <ReferenceToken kind={this.__refKind} name={this.__name} tooltip={this.__tooltip} />;
+    return (
+      <EditorReferenceToken
+        nodeKey={this.__key}
+        kind={this.__refKind}
+        name={this.__name}
+        tooltip={this.__tooltip}
+        attachmentKind={this.__attachmentKind}
+        attachmentMimeType={this.__attachmentMimeType}
+      />
+    );
   }
 }
 
@@ -176,6 +239,8 @@ function $createReferenceNode(payload: ComposerReferencePayload): ReferenceNode 
     payload.sigil,
     payload.name,
     payload.tooltip ?? "",
+    payload.attachmentKind,
+    payload.attachmentMimeType,
   );
 }
 
@@ -209,6 +274,8 @@ function hydrateRootFromPrompt(
             sigil: seg.sigil,
             name: seg.name,
             tooltip: seg.tooltip,
+            attachmentKind: seg.attachmentKind,
+            attachmentMimeType: seg.attachmentMimeType,
           }),
         );
       }
@@ -260,6 +327,7 @@ interface BridgePluginProps {
   editorHandleRef: React.MutableRefObject<ComposerEditorHandle | null>;
   catalogRef: React.MutableRefObject<PromptReferenceCatalog>;
   triggerOpenRef: React.MutableRefObject<boolean>;
+  sendShortcutRef: React.MutableRefObject<SendShortcutMode>;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
   onSubmit: (intent?: "default" | "steer") => void;
@@ -272,6 +340,7 @@ function ComposerBridgePlugin({
   editorHandleRef,
   catalogRef,
   triggerOpenRef,
+  sendShortcutRef,
   onTriggerChange,
   onTriggerNav,
   onSubmit,
@@ -374,6 +443,122 @@ function ComposerBridgePlugin({
         });
         editor.focus();
       },
+      insertReferenceAtCursor: (refPayload: ComposerReferencePayload) => {
+        editor.update(() => {
+          const refNode = $createReferenceNode(refPayload);
+          const trailingSpace = $createTextNode(" ");
+          const selection = $getSelection();
+          if ($isRangeSelection(selection)) {
+            selection.insertNodes([refNode, trailingSpace]);
+            trailingSpace.select(1, 1);
+            return;
+          }
+          const root = $getRoot();
+          let targetParagraph = root.getLastChild();
+          if (!targetParagraph || !("append" in targetParagraph)) {
+            targetParagraph = $createParagraphNode();
+            root.append(targetParagraph);
+          }
+          const paragraph = targetParagraph as ReturnType<typeof $createParagraphNode>;
+          const lastChild = paragraph.getLastChild();
+          if (lastChild && !/\s$/.test(lastChild.getTextContent())) {
+            paragraph.append($createTextNode(" "));
+          }
+          paragraph.append(refNode, trailingSpace);
+          trailingSpace.select(1, 1);
+        });
+        editor.focus();
+      },
+      replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (child instanceof ReferenceNode && child.__raw === oldRaw) {
+                const replacement = new ReferenceNode(
+                  child.__refKind,
+                  nextRaw,
+                  child.__sigil,
+                  nextName ?? child.__name,
+                  child.__tooltip,
+                  child.__attachmentKind,
+                  child.__attachmentMimeType,
+                );
+                child.replace(replacement);
+              }
+            }
+          }
+        });
+      },
+      removeReferenceByRaw: (raw: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (child instanceof ReferenceNode && child.__raw === raw) {
+                const prev = child.getPreviousSibling();
+                const next = child.getNextSibling();
+                if (
+                  $isTextNode(next) &&
+                  next.getTextContent().startsWith(" ") &&
+                  (!prev || prev.getTextContent().length === 0 || /\s$/.test(prev.getTextContent()))
+                ) {
+                  const rest = next.getTextContent().slice(1);
+                  if (rest.length === 0) {
+                    next.remove();
+                  } else {
+                    next.setTextContent(rest);
+                  }
+                }
+                child.remove();
+              }
+            }
+          }
+        });
+      },
+      removeReference: (kind: PromptReferenceKind, name: string) => {
+        editor.update(() => {
+          const root = $getRoot();
+          for (const paragraph of root.getChildren()) {
+            if (!("getChildren" in paragraph) || typeof paragraph.getChildren !== "function") {
+              continue;
+            }
+            const children = (paragraph as { getChildren: () => LexicalNode[] }).getChildren();
+            for (const child of children) {
+              if (
+                child instanceof ReferenceNode &&
+                child.__refKind === kind &&
+                child.__name === name
+              ) {
+                const prev = child.getPreviousSibling();
+                const next = child.getNextSibling();
+                // Collapse the auto-inserted trailing space when removing the reference pill
+                if (
+                  $isTextNode(next) &&
+                  next.getTextContent().startsWith(" ") &&
+                  (!prev || prev.getTextContent().length === 0 || /\s$/.test(prev.getTextContent()))
+                ) {
+                  const rest = next.getTextContent().slice(1);
+                  if (rest.length === 0) {
+                    next.remove();
+                  } else {
+                    next.setTextContent(rest);
+                  }
+                }
+                child.remove();
+              }
+            }
+          }
+        });
+      },
     };
     return () => {
       editorHandleRef.current = null;
@@ -458,6 +643,8 @@ function ComposerBridgePlugin({
                 sigil: seg.sigil,
                 name: seg.name,
                 tooltip: seg.tooltip,
+                attachmentKind: seg.attachmentKind,
+                attachmentMimeType: seg.attachmentMimeType,
               }),
             );
           }
@@ -553,16 +740,17 @@ function ComposerBridgePlugin({
           onTriggerNav("confirm");
           return true;
         }
-        if (event && !event.shiftKey) {
-          // On coarse-pointer touch devices (phones/tablets without Shift+Enter),
-          // let Enter insert a newline so users can author multi-line prompts comfortably
-          // and tap the explicit Send button when ready.
-          if (isCoarsePointerDevice()) {
+        if (event) {
+          const action = resolveComposerEnterAction(
+            event,
+            sendShortcutRef.current,
+            isCoarsePointerDevice(),
+          );
+          if (action === "newline") {
             return false;
           }
           event.preventDefault();
-          const isSteerShortcut = event.metaKey || event.ctrlKey;
-          onSubmit(isSteerShortcut ? "steer" : "default");
+          onSubmit(action);
           return true;
         }
         return false;
@@ -629,7 +817,7 @@ function ComposerBridgePlugin({
       unregisterPaste();
       rootEl?.removeEventListener("blur", handleBlur);
     };
-  }, [editor, triggerOpenRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
+  }, [editor, triggerOpenRef, sendShortcutRef, onTriggerChange, onTriggerNav, onSubmit, onBlur]);
 
   return null;
 }
@@ -640,6 +828,7 @@ export interface ComposerEditorProps {
   minRows?: 2 | 3;
   catalog: PromptReferenceCatalog;
   triggerOpen: boolean;
+  sendShortcut?: SendShortcutMode;
   onChange: (plainText: string) => void;
   onTriggerChange: (match: ComposerTriggerMatch | null) => void;
   onTriggerNav: (action: "up" | "down" | "confirm" | "close") => void;
@@ -657,6 +846,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       minRows = 2,
       catalog,
       triggerOpen,
+      sendShortcut = "mod_enter",
       onChange,
       onTriggerChange,
       onTriggerNav,
@@ -672,6 +862,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     catalogRef.current = catalog;
     const triggerOpenRef = useRef(triggerOpen);
     triggerOpenRef.current = triggerOpen;
+    const sendShortcutRef = useRef<SendShortcutMode>(sendShortcut);
+    sendShortcutRef.current = sendShortcut;
     const initialTextRef = useRef(initialText);
 
     useImperativeHandle(
@@ -687,6 +879,13 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
           editorHandleRef.current?.removeTrigger(match),
         insertReference: (match: ComposerTriggerMatch, refPayload: ComposerReferencePayload) =>
           editorHandleRef.current?.insertReference(match, refPayload),
+        insertReferenceAtCursor: (refPayload: ComposerReferencePayload) =>
+          editorHandleRef.current?.insertReferenceAtCursor(refPayload),
+        replaceReferenceRaw: (oldRaw: string, nextRaw: string, nextName?: string) =>
+          editorHandleRef.current?.replaceReferenceRaw(oldRaw, nextRaw, nextName),
+        removeReference: (kind: PromptReferenceKind, name: string) =>
+          editorHandleRef.current?.removeReference(kind, name),
+        removeReferenceByRaw: (raw: string) => editorHandleRef.current?.removeReferenceByRaw(raw),
       }),
       [],
     );
@@ -743,6 +942,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             editorHandleRef={editorHandleRef}
             catalogRef={catalogRef}
             triggerOpenRef={triggerOpenRef}
+            sendShortcutRef={sendShortcutRef}
             onTriggerChange={onTriggerChange}
             onTriggerNav={onTriggerNav}
             onSubmit={onSubmit}

@@ -36,11 +36,37 @@ export function themePreferenceLabel(preference: ThemePreference): string {
   return "Light";
 }
 
+declare const __VAEL_BRAND_MARK_URL__: string | null | undefined;
+
 /**
  * Dynamic inline Astral Veil brand mark synchronized with `--accent-theme` and `--accent-companion`.
+ * When a rebranded build provides custom icons via `brand.json` (`iconsDir`), renders that brand mark instead.
  */
 export function VaelBrandMark({ size = 20, className }: { size?: number; className?: string }) {
   const uid = useId();
+  const customMarkUrl =
+    typeof __VAEL_BRAND_MARK_URL__ === "string" && __VAEL_BRAND_MARK_URL__.length > 0
+      ? __VAEL_BRAND_MARK_URL__
+      : null;
+
+  if (customMarkUrl) {
+    return (
+      <img
+        src={customMarkUrl}
+        width={size}
+        height={size}
+        alt=""
+        aria-hidden="true"
+        className={className}
+        style={
+          className
+            ? undefined
+            : { display: "block", borderRadius: Math.max(4, Math.round(size * 0.25)) }
+        }
+      />
+    );
+  }
+
   const bgId = `${uid}-bg`;
   const glowId = `${uid}-glow`;
   const wlId = `${uid}-wl`;

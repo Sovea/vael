@@ -32,6 +32,27 @@ describe("parametric OKLCH palette engine", () => {
     }
   });
 
+  it("maintains clear light-mode hover and raised surface separation across presets and custom OKLCH", () => {
+    for (const id of PALETTE_PRESET_ORDER) {
+      const light = CURATED_PALETTE_PRESETS[id].light;
+      expect(
+        contrastRatio(light.bgSurfaceHover, light.bgSurface),
+        `${id} light hover step`,
+      ).toBeGreaterThanOrEqual(1.18);
+      expect(
+        contrastRatio(light.bgSurfaceRaised, light.bgSurfaceHover),
+        `${id} light raised step`,
+      ).toBeGreaterThanOrEqual(1.08);
+    }
+    const customLight = deriveCustomPaletteColors(DEFAULT_CUSTOM_SEED, "light");
+    expect(contrastRatio(customLight.bgSurfaceHover, customLight.bgSurface)).toBeGreaterThanOrEqual(
+      1.18,
+    );
+    expect(
+      contrastRatio(customLight.bgSurfaceRaised, customLight.bgSurfaceHover),
+    ).toBeGreaterThanOrEqual(1.08);
+  });
+
   it("guarantees WCAG AA contrast across all 360° hues, chromas, harmonies, and tints", () => {
     const chromas: PaletteChroma[] = ["muted", "balanced", "vivid"];
     const harmonies: PaletteHarmony[] = ["analogous", "cool-split", "warm-gold", "monochrome"];
@@ -69,6 +90,7 @@ describe("parametric OKLCH palette engine", () => {
     );
     expect(velvetLight["--accent-theme"]).toBe("#4F46E5");
     expect(velvetLight["--accent-companion"]).toBe("#784BF2");
+    expect(velvetLight["--status-approval"]).toBe("#C26D0A");
     expect(velvetLight["--status-decision"]).toBe("#784BF2");
     expect(velvetLight["--frontier-live"]).toBe("#4F46E5");
     expect(velvetLight["--frontier-live-end"]).toBe("#784BF2");

@@ -1,9 +1,18 @@
-import type { RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type { PendingPermissionRequest, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
 
 export const OPTIMISTIC_RUN_ID_PREFIX = "opt_";
+export const OPTIMISTIC_TASK_ID_PREFIX = "opt_tsk_";
 
 export function isOptimisticRunId(runId: string): boolean {
   return runId.startsWith(OPTIMISTIC_RUN_ID_PREFIX);
+}
+
+export function isOptimisticTaskId(taskId: string): boolean {
+  return taskId.startsWith(OPTIMISTIC_TASK_ID_PREFIX);
+}
+
+export function buildOptimisticTaskId(clientRequestId: string): string {
+  return `${OPTIMISTIC_TASK_ID_PREFIX}${clientRequestId}`;
 }
 
 /**
@@ -21,6 +30,7 @@ const SNAPSHOT_COVERED_EVENT_TYPES = new Set([
   "run.suspended",
   "run.waiting_children",
   "run.children_settled",
+  "run.permission_mode_updated",
 ]);
 
 /** Per-run detail events: they never change task or run records. */
@@ -37,6 +47,8 @@ export interface SnapshotApplyResult {
   tasks: TaskDetail[];
   /** True when the snapshots fully account for the event, so no refetch is needed. */
   complete: boolean;
+  /** Set when a `task.created` event reconciled an in-flight optimistic task placeholder. */
+  reconciledTask?: { optimisticId: string; realId: string };
 }
 
 /**
@@ -52,16 +64,29 @@ export function applyEventSnapshot(
   if (!snapshot) return { tasks, complete: false };
   let next = tasks;
   let complete = SNAPSHOT_COVERED_EVENT_TYPES.has(event.type);
+  let reconciledTask: { optimisticId: string; realId: string } | undefined;
   if (snapshot.task) {
-    next = mergeTaskSnapshot(next, snapshot.task, Boolean(loadedTaskDetails[snapshot.task.id]));
+    const clientRequestId =
+      event.type === "task.created" && typeof event.payload?.clientRequestId === "string"
+        ? event.payload.clientRequestId
+        : null;
+    const matchedOptTaskId = clientRequestId ? buildOptimisticTaskId(clientRequestId) : null;
+    if (matchedOptTaskId && next.some((t) => t.id === matchedOptTaskId)) {
+      next = reconcileOptimisticTask(next, matchedOptTaskId, snapshot.task);
+      reconciledTask = { optimisticId: matchedOptTaskId, realId: snapshot.task.id };
+    } else {
+      next = mergeTaskSnapshot(next, snapshot.task, Boolean(loadedTaskDetails[snapshot.task.id]));
+    }
   }
   if (snapshot.run) {
-    const merged = mergeRunSnapshot(next, snapshot.run, loadedTaskDetails);
+    const clientRequestId =
+      typeof event.payload?.clientRequestId === "string" ? event.payload.clientRequestId : null;
+    const merged = mergeRunSnapshot(next, snapshot.run, loadedTaskDetails, clientRequestId);
     next = merged.tasks;
     // A run the loaded detail does not know yet: refetch to get it with its run index entry.
     if (!merged.known) complete = false;
   }
-  return { tasks: next, complete };
+  return { tasks: next, complete, ...(reconciledTask ? { reconciledTask } : {}) };
 }
 
 export function mergeTaskSnapshot(
@@ -87,26 +112,85 @@ export function mergeTaskSnapshot(
       ...record
     } = summary;
     const nextTotal = totalRuns ?? prev.totalRuns ?? prev.runs.length;
+    let mergedRuns = prev.runs;
+    if (summary.runs.length > 0) {
+      const summaryById = new Map(summary.runs.map((r) => [r.id, r]));
+      let runsChanged = false;
+      const updatedRuns = prev.runs.map((existing) => {
+        const incoming = summaryById.get(existing.id);
+        if (!incoming) return existing;
+        const nextRun = mergeFresherRun(existing, incoming);
+        if (
+          nextRun.status !== existing.status ||
+          nextRun.endedAt !== existing.endedAt ||
+          nextRun.permissionMode !== existing.permissionMode
+        ) {
+          runsChanged = true;
+          return nextRun;
+        }
+        return existing;
+      });
+      if (runsChanged) mergedRuns = updatedRuns;
+    }
     merged = {
       ...prev,
       ...record,
+      // A bot topic can stay in the detail cache while the inbox receives only
+      // summaries. Keep its history, but replace stale pending decisions.
+      ...(summary.botOrigin && {
+        decisions: [
+          ...prev.decisions.filter(
+            (d) =>
+              d.status !== "pending" && !summary.decisions.some((current) => current.id === d.id),
+          ),
+          ...summary.decisions,
+        ],
+      }),
+      runs: mergedRuns,
       totalRuns: nextTotal,
-      hasMoreRuns: nextTotal > prev.runs.length,
+      hasMoreRuns: nextTotal > mergedRuns.length,
     };
   } else {
-    const optimistic = prev.runs.filter((r) => isOptimisticRunId(r.id));
-    merged =
-      optimistic.length > 0 ? { ...summary, runs: [...summary.runs, ...optimistic] } : summary;
+    merged = { ...summary, runs: preserveOptimisticRuns(prev.runs, summary.runs) };
   }
   const next = tasks.slice();
   next[idx] = merged;
   return next;
 }
 
+const OPTIMISTIC_CLOCK_SKEW_MS = 15_000;
+
+function matchesOptimisticUserRun(opt: RunRecord, real: RunRecord): boolean {
+  if (!isOptimisticRunId(opt.id) || isOptimisticRunId(real.id)) return false;
+  if ((opt.triggerKind ?? "user") !== "user" || (real.triggerKind ?? "user") !== "user") {
+    return false;
+  }
+  if (opt.prompt !== real.prompt) return false;
+  if ((opt.attachments?.length ?? 0) !== (real.attachments?.length ?? 0)) return false;
+  return real.createdAt >= opt.createdAt - OPTIMISTIC_CLOCK_SKEW_MS;
+}
+
+function findMatchingOptimisticRunId(
+  runs: readonly RunRecord[],
+  realRun: RunRecord,
+  clientRequestId?: string | null,
+): string | null {
+  if (
+    clientRequestId &&
+    isOptimisticRunId(clientRequestId) &&
+    runs.some((r) => r.id === clientRequestId)
+  ) {
+    return clientRequestId;
+  }
+  const structural = runs.find((r) => matchesOptimisticUserRun(r, realRun));
+  return structural ? structural.id : null;
+}
+
 function mergeRunSnapshot(
   tasks: TaskDetail[],
   run: RunRecord,
   loadedTaskDetails: Readonly<TaskDetailCache>,
+  clientRequestId?: string | null,
 ): { tasks: TaskDetail[]; known: boolean } {
   const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
   const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
@@ -114,6 +198,13 @@ function mergeRunSnapshot(
   const runIdx = task.runs.findIndex((r) => r.id === run.id);
   const prevRun = runIdx >= 0 ? task.runs[runIdx] : undefined;
   if (!prevRun) {
+    const matchedOptId = findMatchingOptimisticRunId(task.runs, run, clientRequestId);
+    if (matchedOptId) {
+      return {
+        tasks: reconcileOptimisticRun(tasks, task.id, matchedOptId, run),
+        known: true,
+      };
+    }
     // Summary tasks only list active/latest runs, which the task snapshot already replaced.
     return { tasks, known: !loadedTaskDetails[task.id] };
   }
@@ -132,6 +223,168 @@ export function replaceRun(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
   const runs = task.runs.slice();
   runs[runIdx] = run;
   return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/**
+ * Applies a transient live run status update (e.g. `queued -> starting -> running`) without
+ * ever regressing a run that has already moved further along its lifecycle.
+ */
+export function applyRunUpdate(tasks: TaskDetail[], run: RunRecord): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === run.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  const runIdx = task.runs.findIndex((r) => r.id === run.id);
+  if (runIdx < 0) return tasks;
+  const prevRun = task.runs[runIdx];
+  if (!prevRun) return tasks;
+  const mergedRun = mergeFresherRun(prevRun, run);
+  if (
+    mergedRun.status === prevRun.status &&
+    mergedRun.providerSessionId === prevRun.providerSessionId &&
+    mergedRun.endedAt === prevRun.endedAt &&
+    mergedRun.permissionMode === prevRun.permissionMode
+  ) {
+    return tasks;
+  }
+  const runs = task.runs.slice();
+  runs[runIdx] = mergedRun;
+  return replaceTask(tasks, taskIdx, { ...task, runs });
+}
+
+/** Upserts a live pending permission request onto its owning task record. */
+export function upsertTaskPermission(
+  tasks: TaskDetail[],
+  perm: PendingPermissionRequest,
+): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === perm.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  const prev = task.pendingPermissions ?? [];
+  const nextPerms = [...prev.filter((p) => p.requestId !== perm.requestId), perm];
+  return replaceTask(tasks, taskIdx, { ...task, pendingPermissions: nextPerms });
+}
+
+/** Removes a resolved pending permission request from its owning task (or any task if omitted). */
+export function removeTaskPermission(
+  tasks: TaskDetail[],
+  requestId: string,
+  taskId?: string,
+): TaskDetail[] {
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (taskId && task.id !== taskId) return task;
+    const prev = task.pendingPermissions ?? [];
+    if (!prev.some((p) => p.requestId === requestId)) return task;
+    changed = true;
+    return {
+      ...task,
+      pendingPermissions: prev.filter((p) => p.requestId !== requestId),
+    };
+  });
+  return changed ? next : tasks;
+}
+
+/** Inserts a client-side optimistic task immediately on submit so navigation happens at 0ms. */
+export function appendOptimisticTask(tasks: TaskDetail[], task: TaskDetail): TaskDetail[] {
+  if (tasks.some((t) => t.id === task.id)) return tasks;
+  return [task, ...tasks];
+}
+
+const RUN_LIFECYCLE_RANK: Record<string, number> = {
+  queued: 0,
+  starting: 1,
+  running: 2,
+  waiting_decision: 3,
+  waiting_children: 3,
+  suspended: 4,
+  completed: 5,
+  failed: 5,
+  cancelled: 5,
+};
+
+function mergeFresherRun(existing: RunRecord, incoming: RunRecord): RunRecord {
+  const existingRank = RUN_LIFECYCLE_RANK[existing.status] ?? 0;
+  const incomingRank = RUN_LIFECYCLE_RANK[incoming.status] ?? 0;
+  if (existingRank > incomingRank) {
+    return {
+      ...incoming,
+      ...existing,
+      transcript: existing.transcript ?? incoming.transcript,
+    };
+  }
+  return {
+    ...existing,
+    ...incoming,
+    transcript: incoming.transcript ?? existing.transcript,
+  };
+}
+
+/**
+ * Replaces an optimistic task placeholder with the real server TaskDetail once `POST /api/tasks`
+ * or a matching WebSocket `task.created` event arrives, without creating duplicate sidebar rows
+ * or downgrading any fresher live run state already received over WebSocket.
+ */
+export function reconcileOptimisticTask(
+  tasks: TaskDetail[],
+  optimisticTaskId: string,
+  realTask: TaskDetail,
+): TaskDetail[] {
+  const existingReal = tasks.find((t) => t.id === realTask.id);
+  const existingOpt = tasks.find((t) => t.id === optimisticTaskId);
+
+  let mergedReal: TaskDetail = realTask;
+  if (existingReal) {
+    const existingById = new Map(existingReal.runs.map((r) => [r.id, r]));
+    const mergedRuns = realTask.runs.map((r) => {
+      const prev = existingById.get(r.id);
+      return prev ? mergeFresherRun(prev, r) : r;
+    });
+    for (const prev of existingReal.runs) {
+      if (!isOptimisticRunId(prev.id) && !mergedRuns.some((r) => r.id === prev.id)) {
+        mergedRuns.push(prev);
+      }
+    }
+    mergedReal = {
+      ...realTask,
+      mounts:
+        realTask.mounts.length >= existingReal.mounts.length
+          ? realTask.mounts
+          : existingReal.mounts,
+      runs: mergedRuns,
+      totalRuns: Math.max(
+        realTask.totalRuns ?? mergedRuns.length,
+        existingReal.totalRuns ?? 0,
+        mergedRuns.length,
+      ),
+      updatedAt: Math.max(realTask.updatedAt, existingReal.updatedAt),
+    };
+  } else if (existingOpt && realTask.runs.length === 0 && existingOpt.runs.length > 0) {
+    // Keep the optimistic queued run attached if a non-atomic `task.created` snapshot arrived
+    // before the initial run was admitted, so the task stays in Running instead of flashing Idle.
+    mergedReal = {
+      ...realTask,
+      runs: existingOpt.runs,
+      totalRuns: Math.max(realTask.totalRuns ?? 0, existingOpt.runs.length),
+    };
+  }
+
+  if (existingReal) {
+    return tasks
+      .filter((t) => t.id !== optimisticTaskId)
+      .map((t) => (t.id === realTask.id ? mergedReal : t));
+  }
+
+  const optIdx = tasks.findIndex((t) => t.id === optimisticTaskId);
+  if (optIdx >= 0) {
+    return replaceTask(tasks, optIdx, mergedReal);
+  }
+  return [mergedReal, ...tasks];
+}
+
+/** Removes an optimistic task placeholder when `POST /api/tasks` fails. */
+export function removeOptimisticTask(tasks: TaskDetail[], optimisticTaskId: string): TaskDetail[] {
+  if (!tasks.some((t) => t.id === optimisticTaskId)) return tasks;
+  return tasks.filter((t) => t.id !== optimisticTaskId);
 }
 
 /** Appends a client-side optimistic run immediately on send so the timeline updates at 0ms. */
@@ -239,15 +492,35 @@ export function removeOptimisticRun(
   });
 }
 
-/** Preserves in-flight optimistic runs across concurrent server task refreshes. */
+/**
+ * Preserves in-flight optimistic runs across concurrent server task refreshes,
+ * while 1-to-1 consuming any optimistic placeholder whose real server run has
+ * newly arrived in `nextRuns` (preventing duplicate user turns when a refresh
+ * overtakes the `POST /runs` or `POST /steer` HTTP response).
+ */
 export function preserveOptimisticRuns(
   prevRuns: readonly RunRecord[] | undefined,
   nextRuns: RunRecord[],
 ): RunRecord[] {
   if (!prevRuns || prevRuns.length === 0) return nextRuns;
-  const optimistic = prevRuns.filter(
-    (r) => isOptimisticRunId(r.id) && !nextRuns.some((n) => n.id === r.id),
-  );
+
+  const prevRealIds = new Set(prevRuns.filter((r) => !isOptimisticRunId(r.id)).map((r) => r.id));
+  const newRealRuns = nextRuns.filter((r) => !isOptimisticRunId(r.id) && !prevRealIds.has(r.id));
+  const consumedRealIds = new Set<string>();
+
+  const optimistic: RunRecord[] = [];
+  for (const prev of prevRuns) {
+    if (!isOptimisticRunId(prev.id)) continue;
+    if (nextRuns.some((n) => n.id === prev.id)) continue;
+    const matchedReal = newRealRuns.find(
+      (real) => !consumedRealIds.has(real.id) && matchesOptimisticUserRun(prev, real),
+    );
+    if (matchedReal) {
+      consumedRealIds.add(matchedReal.id);
+      continue;
+    }
+    optimistic.push(prev);
+  }
   return optimistic.length > 0 ? [...nextRuns, ...optimistic] : nextRuns;
 }
 

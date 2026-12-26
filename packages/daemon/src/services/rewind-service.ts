@@ -868,6 +868,7 @@ export class RewindService extends ControlPlaneService {
                 model: s.model,
                 providerSessionId: s.providerSessionId,
                 syncedUntilSeq: s.syncedUntilSeq,
+                profilesFingerprint: s.profilesFingerprint ?? null,
                 lastActiveAt: s.lastActiveAt,
               })
               .run();

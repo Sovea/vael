@@ -163,7 +163,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
         cwdScope: "repos/app/src",
       });
       expect(task.mounts.map((m) => [m.mountSlug, m.nodeId])).toEqual([
-        ["local", "node_local"],
+        ["local", cp.localNodeId],
         ["app", "node_remote"],
       ]);
       const lead = task.runs[0];
@@ -190,7 +190,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       const run = await cp.startRun(task.id, input);
       await cp.waitForRun(run.id);
       expect(run.nodeId).toBe("node_remote");
-      await expect(cp.startRun(task.id, { ...input, nodeId: "node_local" })).rejects.toThrow(
+      await expect(cp.startRun(task.id, { ...input, nodeId: cp.localNodeId })).rejects.toThrow(
         /sample/,
       );
       await expect(cp.startRun(task.id, { ...input, cwdScope: "repos/missing" })).rejects.toThrow(
@@ -297,7 +297,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       const run = await cp.startRun(task.id, { ...input, profileId: "builder" });
       expect((await cp.waitForRun(run.id)).nodeId).toBe("node_remote");
       await expect(
-        cp.startRun(task.id, { ...input, profileId: "builder", nodeId: "node_local" }),
+        cp.startRun(task.id, { ...input, profileId: "builder", nodeId: cp.localNodeId }),
       ).rejects.toThrow(/profile tags/);
     } finally {
       await client.disconnect();
@@ -360,7 +360,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
     try {
       // 1. Hub sees both local VPS node and remote MacBook node online
       const allNodes = cp.listNodes();
-      expect(allNodes.map((n) => n.id)).toContain("node_local");
+      expect(allNodes.map((n) => n.id)).toContain(cp.localNodeId);
       expect(allNodes.map((n) => n.id)).toContain("node_macbook");
       expect(cp.getNode("node_macbook").status).toBe("online");
       expect(cp.getNode("node_macbook").sshHost).toBe("macbook.tailnet");

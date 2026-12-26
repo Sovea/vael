@@ -7,11 +7,12 @@ import { VaelHttpClient } from "./client.js";
 import { fetchDaemonHealth } from "./runtime/health.js";
 
 // Rebuild a loopback origin from the live PID file. Never trust its URL as a token destination.
-function localOrigin(host: string, port: number): string | undefined {
+function localOrigin(host: string, port: number, url: string): string | undefined {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
-  if (host === "::1" || host === "[::1]") return `http://[::1]:${port}`;
+  const scheme = url === `https://${host}:${port}` ? "https" : "http";
+  if (host === "::1" || host === "[::1]") return `${scheme}://[::1]:${port}`;
   if (["127.0.0.1", "0.0.0.0", "localhost", "::", "[::]"].includes(host))
-    return `http://127.0.0.1:${port}`;
+    return `${scheme}://127.0.0.1:${port}`;
 }
 
 export async function botOrigin(program: Command) {
@@ -21,12 +22,10 @@ export async function botOrigin(program: Command) {
     program.getOptionValueSource("url") === "cli" || Boolean(readBrandEnv("URL")?.trim());
   const { url } = program.opts<{ url: string }>();
   const pid = await readDaemonPidFile(dataDir);
-  const local = pid && isPidAlive(pid.pid) ? localOrigin(pid.host, pid.port) : undefined;
+  const local = pid && isPidAlive(pid.pid) ? localOrigin(pid.host, pid.port, pid.url) : undefined;
   const origin = hubOrigin(configured ? url : (local ?? url));
   if (pid && origin === local) {
-    const health = await fetchDaemonHealth(origin, {
-      fetchFn: (input, init) => fetch(input, { ...init, redirect: "error" }),
-    });
+    const health = await fetchDaemonHealth(origin, { redirect: "error" });
     if (health?.ok && health.pid === pid.pid) return { origin, localDir: dataDir };
     if (!configured) {
       throw new Error(

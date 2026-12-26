@@ -4,14 +4,17 @@ import {
   type AttachmentRecord,
   type AttachmentSource,
   BRAND,
+  type GlobalSettings,
   type InitialRepoMountSpec,
   type MountMode,
+  type NodeRecord,
   type PermissionMode,
   type QueuedMessageRecord,
   type QueuePausedReason,
+  type RepoWithLocations,
   type RunRole,
   reconcileAcpConfigOptions,
-  sanitizeStoredAcpOptions,
+  type TaskDetail,
   type TaskRepoRecord,
 } from "@vael/shared";
 import {
@@ -43,9 +46,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import {
+  loadStickySelection,
+  resolveComposerConfig,
+  type StickySelection,
+  saveStickySelection,
+} from "../lib/composer-config.js";
+import {
   beginOptimisticComposerSubmit,
+  type ComposerConfigOverride,
   type DraftRepoBaseOverride,
   deleteComposerRetryFile,
+  EMPTY_COMPOSER_CONFIG_OVERRIDE,
   EMPTY_COMPOSER_DRAFT,
   finalizeComposerSubmitSuccess,
   getComposerDraft,
@@ -58,8 +69,11 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
+import { extractDroppedFiles } from "../lib/folder-drop.js";
 import {
   focusIfFinePointer,
+  getSendShortcutLabels,
+  isApplePlatformDevice,
   type SubmitTriggerSource,
   shouldDismissKeyboardOnSubmit,
   skipTouchInitialFocus,
@@ -77,7 +91,14 @@ import {
   resolveDefaultOnlineNodeId,
   summarizeReposForMachine,
 } from "../lib/machines.js";
-import type { PromptReferenceCatalog, PromptReferenceKind } from "../lib/prompt-tokens.js";
+import {
+  extractCitedAttachmentIds,
+  type PromptReferenceCatalog,
+  type PromptReferenceKind,
+  rewriteInlineAttachmentToken,
+  tokenizePromptReferences,
+} from "../lib/prompt-tokens.js";
+import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { useViewport } from "../lib/viewport.js";
 import { isOptimisticRunId } from "../store/event-snapshots.js";
@@ -86,10 +107,15 @@ import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
+import { toast } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
-import { type ComposerAttachmentItem, ComposerAttachmentStrip } from "./AttachmentGallery.js";
+import {
+  type ComposerAttachmentItem,
+  ComposerAttachmentStrip,
+  formatAttachmentSize,
+} from "./AttachmentGallery.js";
 import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
 import {
   ComposerEditor,
@@ -105,38 +131,330 @@ import {
   ThinkingEffortSlider,
 } from "./ThinkingEffortSlider.js";
 
-const STICKY_PROVIDER_KEY = "vael_composer_selection";
+function StagedRepoChip({
+  slug,
+  repo,
+  override,
+  effectiveNode,
+  effectiveNodeId,
+  nodes,
+  tasks,
+  settings,
+  open,
+  onOpenChange,
+  onUpdateOverride,
+  onResetOverride,
+  onRemove,
+  onOpenTask,
+  onRefreshTasks,
+}: {
+  slug: string;
+  repo: RepoWithLocations | undefined;
+  override: DraftRepoBaseOverride | undefined;
+  effectiveNode: NodeRecord | null;
+  effectiveNodeId: string | null;
+  nodes: NodeRecord[];
+  tasks: TaskDetail[];
+  settings: GlobalSettings;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onUpdateOverride: (next: DraftRepoBaseOverride) => void;
+  onResetOverride: () => void;
+  onRemove: () => void;
+  onOpenTask: (taskId: string) => void;
+  onRefreshTasks: () => Promise<void>;
+}) {
+  const [lockPopoverOpen, setLockPopoverOpen] = useState(false);
+  const [releasingDirect, setReleasingDirect] = useState(false);
+  const [releaseError, setReleaseError] = useState<string | null>(null);
 
-interface StickySelection {
-  agentId: string;
-  model: string;
-  permissionMode?: PermissionMode;
-  options: Record<string, string>;
-}
+  const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
+  const repoAvailability = repo
+    ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
+    : "local";
+  const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
+  const canEverUseDirect = repoAvailability === "local" && nodeSupportsDirect;
 
-function loadStickySelection(): StickySelection | null {
-  try {
-    const raw = localStorage.getItem(STICKY_PROVIDER_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StickySelection>;
-    if (typeof parsed.agentId !== "string") return null;
-    return {
-      agentId: parsed.agentId,
-      model: typeof parsed.model === "string" ? parsed.model : "default",
-      permissionMode: parsed.permissionMode,
-      options: parsed.options && typeof parsed.options === "object" ? parsed.options : {},
-    };
-  } catch {
-    return null;
+  let occupyingDirect: { task: TaskDetail; mount: TaskRepoRecord } | undefined;
+  if (repo && effectiveNodeId) {
+    for (const t of tasks) {
+      if (t.status === "completed" || t.status === "killed") continue;
+      const matchedMount = t.mounts.find(
+        (m) =>
+          m.status === "mounted" &&
+          m.mountMode === "direct" &&
+          m.repoId === repo.id &&
+          m.nodeId === effectiveNodeId,
+      );
+      if (matchedMount) {
+        occupyingDirect = { task: t, mount: matchedMount };
+        break;
+      }
+    }
   }
-}
+  const occupyingTask = occupyingDirect?.task;
+  const occupyingIsRunning = Boolean(
+    occupyingTask?.runs.some(
+      (r) => r.status === "queued" || r.status === "starting" || r.status === "running",
+    ),
+  );
+  const canUseDirect = canEverUseDirect && !occupyingDirect;
+  const effectiveMountMode: MountMode =
+    override?.mountMode === "direct" && canUseDirect
+      ? "direct"
+      : override?.mountMode === "worktree" || override?.baseRef
+        ? "worktree"
+        : settings.defaultMountMode === "direct" && canUseDirect
+          ? "direct"
+          : "worktree";
 
-function saveStickySelection(sel: StickySelection): void {
-  try {
-    localStorage.setItem(STICKY_PROVIDER_KEY, JSON.stringify(sel));
-  } catch {
-    // Ignore storage errors
+  // Warm the shared SWR branch cache as soon as a repo is staged in worktree mode so the
+  // chip displays the actual checked-out branch and opening the branch picker is instant (0ms).
+  const repoRefsEntry = useRepoRefs(repo?.id ?? slug, {
+    nodeId: effectiveNodeId || undefined,
+    enabled: Boolean(
+      repo &&
+        effectiveMountMode === "worktree" &&
+        (!effectiveNode || effectiveNode.status === "online"),
+    ),
+  });
+
+  const effectiveDefault = resolveEffectiveDefaultBaseRef({
+    data: repoRefsEntry.data,
+    defaultBranch: repo?.defaultBranch,
+    baseStrategy: settings.defaultBaseStrategy,
+    hasLocalCheckout: repoAvailability === "local",
+  });
+
+  const effectiveBaseLabel = override?.baseRef
+    ? formatShortBaseRef(override.baseRef, repo?.defaultBranch)
+    : effectiveDefault.label;
+  const isCustomBase = Boolean(
+    override?.baseRef &&
+      (!effectiveDefault.ref || override.baseRef !== effectiveDefault.ref) &&
+      isNonDefaultBaseRef(override.baseRef, effectiveDefault.ref ?? repo?.defaultBranch),
+  );
+
+  const worktreeFallbackNote =
+    settings.defaultMountMode === "direct" &&
+    effectiveMountMode === "worktree" &&
+    !override?.mountMode &&
+    !override?.baseRef
+      ? occupyingTask
+        ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
+        : repoAvailability === "remote_clone" && effectiveNode
+          ? `Will clone as worktree on ${effectiveNode.name}`
+          : "Will mount as isolated worktree"
+      : undefined;
+
+  const branchBtnTitle =
+    worktreeFallbackNote ??
+    (override?.baseRef
+      ? `Base branch: ${override.baseRef} — click to change`
+      : effectiveDefault.isLocalCheckout && effectiveDefault.dirtyCount > 0
+        ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local checkout; worktrees use committed state)`
+        : `Worktree base: ${effectiveBaseLabel} — click to pick a branch`);
+
+  async function handleReleaseAndUseLocal() {
+    if (!occupyingDirect || releasingDirect) return;
+    setReleasingDirect(true);
+    setReleaseError(null);
+    try {
+      await vaelApi.unmountRepo(occupyingDirect.task.id, occupyingDirect.mount.mountSlug);
+      await onRefreshTasks();
+      onUpdateOverride({
+        ...override,
+        mountMode: "direct",
+        baseRef: undefined,
+      });
+      setLockPopoverOpen(false);
+    } catch (err) {
+      setReleaseError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReleasingDirect(false);
+    }
   }
+
+  return (
+    <span
+      className={ws.stagedChip}
+      data-custom-base={effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"}
+      title={
+        worktreeFallbackNote ??
+        (repoAvailability === "remote_clone" && effectiveNode
+          ? `Will clone from remote on ${effectiveNode.name}`
+          : undefined)
+      }
+    >
+      <span className={ws.stagedChipSlug}>
+        <FolderGit2 size={11} color="var(--ref-repo-fg)" />
+        <span className="mono">{slug}</span>
+      </span>
+
+      {effectiveMountMode === "direct" ? (
+        <button
+          type="button"
+          className={ws.stagedChipBranchBtn}
+          title="Using local directory directly — click to switch to an isolated worktree"
+          onClick={() => onUpdateOverride({ ...override, mountMode: "worktree" })}
+        >
+          <FolderOpen size={10} style={{ flexShrink: 0 }} />
+          <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
+        </button>
+      ) : (
+        <>
+          {canUseDirect ? (
+            <button
+              type="button"
+              className={ws.stagedChipBranchBtn}
+              title="Isolated worktree — click to switch to local directory"
+              onClick={() => {
+                onUpdateOverride({
+                  ...override,
+                  mountMode: "direct",
+                  baseRef: undefined,
+                });
+                onOpenChange(false);
+              }}
+            >
+              <GitBranch size={10} style={{ flexShrink: 0 }} />
+              <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
+            </button>
+          ) : canEverUseDirect && occupyingDirect ? (
+            <AdaptiveOverlay.Root
+              open={lockPopoverOpen}
+              onOpenChange={(nextOpen) => {
+                setLockPopoverOpen(nextOpen);
+                if (nextOpen) setReleaseError(null);
+              }}
+            >
+              <AdaptiveOverlay.Trigger
+                className={ws.stagedChipBranchBtn}
+                title={`Local directory is in use by "${occupyingDirect.task.title}" — click for options`}
+              >
+                <Lock size={9.5} style={{ flexShrink: 0, opacity: 0.78 }} />
+                <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Local directory in use"
+                side="top"
+                align="start"
+                sideOffset={8}
+                className={ws.directLockPopup}
+                initialFocus={skipTouchInitialFocus}
+              >
+                <div className={ws.directLockLead}>
+                  <div className={ws.directLockTitle}>
+                    <span className="mono">{slug}</span> is locked in local mode
+                  </div>
+                  <div className={ws.directLockDesc}>
+                    {occupyingIsRunning
+                      ? "Only one open task can edit the local directory directly at a time. Continue with an isolated worktree, or wait for the active run to finish."
+                      : "Only one open task can edit the local directory directly at a time. Release it from the idle task below to switch to local mode."}
+                  </div>
+                </div>
+                <div className={ws.directLockTaskRow}>
+                  <span className={ws.directLockTaskName}>{occupyingDirect.task.title}</span>
+                  <span
+                    className={ws.directLockTaskState}
+                    data-running={occupyingIsRunning ? "true" : "false"}
+                  >
+                    {occupyingIsRunning ? "Running" : "Idle"}
+                  </span>
+                </div>
+                {releaseError && <div className={ws.directLockError}>{releaseError}</div>}
+                <div className={ws.directLockActions}>
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    style={{ padding: "5px 10px", fontSize: 12 }}
+                    onClick={() => {
+                      setLockPopoverOpen(false);
+                      onOpenTask(occupyingDirect.task.id);
+                    }}
+                  >
+                    Open task
+                  </button>
+                  {!occupyingIsRunning && (
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnPrimary}`}
+                      style={{ padding: "5px 10px", fontSize: 12 }}
+                      disabled={releasingDirect}
+                      onClick={() => void handleReleaseAndUseLocal()}
+                    >
+                      {releasingDirect ? "Releasing…" : "Release & use local"}
+                    </button>
+                  )}
+                </div>
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
+          ) : null}
+          <AdaptiveOverlay.Root open={open} onOpenChange={onOpenChange}>
+            <AdaptiveOverlay.Trigger
+              className={ws.stagedChipBranchBtn}
+              data-custom-base={isCustomBase ? "true" : "false"}
+              title={branchBtnTitle}
+            >
+              {!canEverUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
+              <span className={`${ws.stagedChipBranchLabel} mono`}>{effectiveBaseLabel}</span>
+              <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
+            </AdaptiveOverlay.Trigger>
+            <AdaptiveOverlay.Content
+              title={slug}
+              side="top"
+              align="start"
+              sideOffset={8}
+              className={ws.repoPickerPopup}
+              style={{ width: "auto", maxHeight: "none" }}
+              initialFocus={skipTouchInitialFocus}
+            >
+              <BranchPickerPanel
+                repoRef={repo?.id ?? slug}
+                repoLabel={slug}
+                selectedRef={override?.baseRef}
+                baseStrategy={settings.defaultBaseStrategy}
+                nodeId={effectiveNodeId || undefined}
+                fetchRemote={effectiveFetch}
+                onFetchRemoteChange={(next) =>
+                  onUpdateOverride({
+                    ...override,
+                    mountMode: "worktree",
+                    fetchRemote: next,
+                  })
+                }
+                onResetToDefault={() => {
+                  onResetOverride();
+                  onOpenChange(false);
+                }}
+                onSelect={(ref, opts) => {
+                  const matchesImplicitDefault = Boolean(
+                    effectiveDefault.ref && ref === effectiveDefault.ref,
+                  );
+                  onUpdateOverride({
+                    mountMode: "worktree",
+                    baseRef: matchesImplicitDefault ? undefined : ref,
+                    fetchRemote: opts.fetchRemote,
+                  });
+                  onOpenChange(false);
+                }}
+                onClose={() => onOpenChange(false)}
+              />
+            </AdaptiveOverlay.Content>
+          </AdaptiveOverlay.Root>
+        </>
+      )}
+
+      <button
+        type="button"
+        className={ws.stagedChipRemove}
+        aria-label={`Remove ${slug}`}
+        onClick={onRemove}
+      >
+        <X size={11} />
+      </button>
+    </span>
+  );
 }
 
 interface ModelListItem {
@@ -164,7 +482,15 @@ export interface ChatComposerSubmitPayload {
 
 interface TriggerCandidate {
   section: string;
-  kind: "repo" | "task" | "profile" | "vael_cmd" | "acp_cmd" | "repo_skill" | "global_skill";
+  kind:
+    | "attachment"
+    | "repo"
+    | "task"
+    | "profile"
+    | "vael_cmd"
+    | "acp_cmd"
+    | "repo_skill"
+    | "global_skill";
   key: string;
   token: string;
   title: string;
@@ -173,8 +499,11 @@ interface TriggerCandidate {
   repoSlugs?: string[];
   taskTitle?: string;
   profile?: AgentProfile;
+  attachment?: ComposerAttachmentItem;
   vaelAction?: "model" | "mount" | "diff" | "new";
 }
+
+const MAX_CONCURRENT_UPLOADS = 3;
 
 export function ChatComposer({
   mode,
@@ -184,6 +513,7 @@ export function ChatComposer({
   initialAgentId,
   initialModel,
   initialPermissionMode,
+  initialReadOnly = false,
   initialProviderOptions = null,
   mountedRepos = [],
   preferredCwdScope,
@@ -191,6 +521,7 @@ export function ChatComposer({
   taskMachineMissing = false,
   activeRunId = null,
   activeRunModel = null,
+  activeRunPermissionLocked = false,
   queuedMessages = [],
   queuePausedReason = null,
   busy = false,
@@ -214,6 +545,7 @@ export function ChatComposer({
   onClearQueuedMessages,
   onResumeQueue,
   onCancelRun,
+  onUpdateActiveRunPermissionMode,
 }: {
   mode: "draft" | "reply";
   docked?: boolean;
@@ -222,6 +554,7 @@ export function ChatComposer({
   initialAgentId?: string | null;
   initialModel?: string | null;
   initialPermissionMode?: PermissionMode | null;
+  initialReadOnly?: boolean;
   initialProviderOptions?: Record<string, string> | null;
   mountedRepos?: TaskRepoRecord[];
   preferredCwdScope?: string | null;
@@ -229,6 +562,7 @@ export function ChatComposer({
   taskMachineMissing?: boolean;
   activeRunId?: string | null;
   activeRunModel?: string | null;
+  activeRunPermissionLocked?: boolean;
   queuedMessages?: QueuedMessageRecord[];
   queuePausedReason?: QueuePausedReason | null;
   busy?: boolean;
@@ -256,9 +590,14 @@ export function ChatComposer({
   onClearQueuedMessages?: () => Promise<void>;
   onResumeQueue?: () => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
+  onUpdateActiveRunPermissionMode?: (
+    runId: string,
+    permissionMode: PermissionMode,
+  ) => Promise<{ autoApprovedCount: number }>;
 }) {
   const { isCompact } = useViewport();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
+  const sendShortcut = useVaelStore((s) => s.uiPreferences.sendShortcut);
   const globalAgents = useVaelStore((s) => s.agents);
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
   const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
@@ -275,6 +614,8 @@ export function ChatComposer({
   const upsertProfile = useVaelStore((s) => s.upsertProfile);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
+  const selectTask = useVaelStore((s) => s.selectTask);
+  const refreshTasks = useVaelStore((s) => s.refreshTasks);
 
   const persistedDraft = useSyncExternalStore(
     subscribeComposerDrafts,
@@ -283,12 +624,17 @@ export function ChatComposer({
   );
 
   const [localPrompt, setLocalPrompt] = useState("");
-  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
-  const [selectedAgentId, setSelectedAgentId] = useState<string>("");
-  const [selectedModel, setSelectedModel] = useState<string>("default");
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
-  const [readOnlyMode, setReadOnlyMode] = useState(false);
-  const [optionValues, setOptionValues] = useState<Record<string, string>>({});
+  const [stickySelection, setStickySelection] = useState<StickySelection | null>(() =>
+    loadStickySelection(),
+  );
+  const [localConfigOverride, setLocalConfigOverride] = useState<ComposerConfigOverride>(
+    EMPTY_COMPOSER_CONFIG_OVERRIDE,
+  );
+  const [updatingLivePerm, setUpdatingLivePerm] = useState(false);
+  const [livePermNotice, setLivePermNotice] = useState<{
+    runId: string;
+    text: string;
+  } | null>(null);
   const [localCwdScope, setLocalCwdScope] = useState<string>(".");
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string>("");
   const [nodePickerOpen, setNodePickerOpen] = useState(false);
@@ -338,6 +684,27 @@ export function ChatComposer({
   const submitting = draftKey ? persistedDraft.submitting : localSubmitting;
   const error = draftKey ? persistedDraft.error : localError;
   const attachments = draftKey ? persistedDraft.attachments : localAttachments;
+  const configOverride = draftKey ? persistedDraft.configOverride : localConfigOverride;
+
+  const setConfigOverride = useCallback(
+    (next: ComposerConfigOverride | ((prev: ComposerConfigOverride) => ComposerConfigOverride)) => {
+      if (draftKey) {
+        updateComposerDraft(draftKey, (prev) => {
+          const resolved = typeof next === "function" ? next(prev.configOverride) : next;
+          if (resolved === prev.configOverride) return prev;
+          return { ...prev, configOverride: resolved, updatedAt: Date.now() };
+        });
+      } else {
+        setLocalConfigOverride(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const persistSticky = useCallback((next: StickySelection) => {
+    saveStickySelection(next);
+    setStickySelection(next);
+  }, []);
 
   const setPrompt = useCallback(
     (next: string) => {
@@ -530,10 +897,23 @@ export function ChatComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
+  /**
+   * Tracks repo slugs staged solely via `@repo` mentions so deleting the mention cleans up the chip.
+   * Starts as "pending_insert" until Lexical commits the inserted token into `prompt`, preventing
+   * premature pruning before `OnChangePlugin` fires.
+   */
+  const mentionStagedReposRef = useRef<Map<string, "pending_insert" | "synced">>(new Map());
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
   attachmentsRef.current = attachments;
+  const activeUploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pendingUploadQueueRef = useRef<
+    Array<{ localId: string; file: File; source: AttachmentSource }>
+  >([]);
+  const maxAttachmentSizeMb = settings.maxAttachmentSizeMb ?? 100;
+  const maxAttachmentBytes = maxAttachmentSizeMb * 1024 * 1024;
+  const maxAttachmentsPerTurn = settings.maxAttachmentsPerTurn ?? 50;
 
   // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers
   useEffect(() => {
@@ -570,28 +950,51 @@ export function ChatComposer({
     onPrefillAttachmentsConsumed?.();
   }, [prefillAttachments, onPrefillAttachmentsConsumed, setAttachments]);
 
-  const uploadItem = useCallback(
+  const applyAttachmentUpdate = useCallback(
+    (updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[]) => {
+      if (draftKey) {
+        updateComposerDraftAttachments(draftKey, updater);
+      } else if (mountedRef.current) {
+        setLocalAttachments(updater);
+      }
+    },
+    [draftKey],
+  );
+
+  const pumpUploadQueueRef = useRef<() => void>(() => {});
+
+  const startSingleUpload = useCallback(
     async (localId: string, file: File, source: AttachmentSource) => {
-      const targetDraftKey = draftKey;
-      const applyUpdate = (
-        updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[],
-      ) => {
-        if (targetDraftKey) {
-          updateComposerDraftAttachments(targetDraftKey, updater);
-        } else if (mountedRef.current) {
-          setLocalAttachments(updater);
-        }
-      };
+      const controller = new AbortController();
+      activeUploadControllersRef.current.set(localId, controller);
+
+      applyAttachmentUpdate((prev) =>
+        prev.map((item) =>
+          item.localId === localId
+            ? { ...item, status: "uploading", progress: 1, error: null }
+            : item,
+        ),
+      );
 
       try {
         const { attachment } = await vaelApi.uploadAttachment(file, {
           name: file.name || undefined,
           source,
+          signal: controller.signal,
+          onProgress: (pct) => {
+            applyAttachmentUpdate((prev) =>
+              prev.map((item) =>
+                item.localId === localId && item.status === "uploading"
+                  ? { ...item, progress: pct }
+                  : item,
+              ),
+            );
+          },
         });
         if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
           seedAttachmentBlobUrl(attachment.id, file);
         }
-        applyUpdate((prev) =>
+        applyAttachmentUpdate((prev) =>
           prev.map((item) =>
             item.localId === localId
               ? {
@@ -603,40 +1006,105 @@ export function ChatComposer({
                   lineCount: attachment.lineCount ?? item.lineCount,
                   previewText: attachment.previewText ?? item.previewText,
                   status: "ready",
+                  progress: 100,
                   record: attachment,
                   error: null,
                 }
               : item,
           ),
         );
+        // Upgrade any inline `@loc_...` token in the Lexical editor to the durable `@att_...` ID
+        if (mountedRef.current) {
+          editorRef.current?.replaceReferenceRaw(
+            `@${localId}`,
+            `@${attachment.id}`,
+            attachment.name,
+          );
+        }
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Upload failed";
-        applyUpdate((prev) =>
-          prev.map((item) =>
-            item.localId === localId ? { ...item, status: "error", error: message } : item,
-          ),
-        );
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError");
+        if (!isAbort) {
+          const message = err instanceof Error ? err.message : "Upload failed";
+          applyAttachmentUpdate((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", progress: 0, error: message }
+                : item,
+            ),
+          );
+        }
+      } finally {
+        activeUploadControllersRef.current.delete(localId);
+        pumpUploadQueueRef.current();
       }
     },
-    [draftKey],
+    [applyAttachmentUpdate],
   );
+
+  const pumpUploadQueue = useCallback(() => {
+    while (
+      activeUploadControllersRef.current.size < MAX_CONCURRENT_UPLOADS &&
+      pendingUploadQueueRef.current.length > 0
+    ) {
+      const next = pendingUploadQueueRef.current.shift();
+      if (!next) break;
+      const stillPresent = attachmentsRef.current.some(
+        (item) => item.localId === next.localId && item.status === "queued",
+      );
+      if (!stillPresent) continue;
+      void startSingleUpload(next.localId, next.file, next.source);
+    }
+  }, [startSingleUpload]);
+
+  pumpUploadQueueRef.current = pumpUploadQueue;
 
   const enqueueFiles = useCallback(
     (incoming: File[], source: AttachmentSource) => {
       if (incoming.length === 0) return;
       setError(null);
-      const remainingSlots = Math.max(0, 20 - attachmentsRef.current.length);
+
+      // Deduplicate named files already staged with the exact same size
+      const existingKeys = new Set(
+        attachmentsRef.current
+          .filter((a) => a.source !== "paste")
+          .map((a) => `${a.name.toLowerCase()}:${a.sizeBytes}`),
+      );
+      const deduped: File[] = [];
+      let skippedDuplicates = 0;
+      for (const f of incoming) {
+        const key = f.name ? `${f.name.toLowerCase()}:${f.size}` : "";
+        if (source !== "paste" && key && existingKeys.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        if (key) existingKeys.add(key);
+        deduped.push(f);
+      }
+
+      if (skippedDuplicates > 0) {
+        toast.info(
+          `Skipped ${skippedDuplicates} duplicate ${skippedDuplicates === 1 ? "file" : "files"}.`,
+        );
+      }
+      if (deduped.length === 0) return;
+
+      const remainingSlots = Math.max(0, maxAttachmentsPerTurn - attachmentsRef.current.length);
       if (remainingSlots === 0) {
-        setError("You can attach up to 20 files per turn.");
+        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
         return;
       }
-      const accepted = incoming.slice(0, remainingSlots);
-      if (incoming.length > remainingSlots) {
-        setError("Attached the first 20 files (maximum per turn).");
+      const accepted = deduped.slice(0, remainingSlots);
+      if (deduped.length > remainingSlots) {
+        setError(
+          `Attached the first ${remainingSlots} files (limit is ${maxAttachmentsPerTurn} per turn).`,
+        );
       }
 
       const newItems: ComposerAttachmentItem[] = [];
-      const toUpload: Array<{ localId: string; file: File; source: AttachmentSource }> = [];
+      const toQueue: Array<{ localId: string; file: File; source: AttachmentSource }> = [];
 
       for (const file of accepted) {
         const localId = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -653,6 +1121,15 @@ export function ChatComposer({
           isImage && file.type !== "image/svg+xml" ? URL.createObjectURL(normalizedFile) : null;
 
         saveComposerRetryFile(localId, normalizedFile, source);
+
+        const isEmpty = normalizedFile.size === 0;
+        const isOversized = normalizedFile.size > maxAttachmentBytes;
+        const preflightError = isEmpty
+          ? "Attachment cannot be empty"
+          : isOversized
+            ? `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(normalizedFile.size)})`
+            : null;
+
         newItems.push({
           localId,
           name: displayName,
@@ -664,19 +1141,42 @@ export function ChatComposer({
           rawPastedText: null,
           lineCount: null,
           previewText: null,
-          status: "uploading",
+          status: preflightError ? "error" : "queued",
+          progress: 0,
           record: null,
-          error: null,
+          error: preflightError,
         });
-        toUpload.push({ localId, file: normalizedFile, source });
+
+        if (!preflightError) {
+          toQueue.push({ localId, file: normalizedFile, source });
+        }
       }
 
       setAttachments((prev) => [...prev, ...newItems]);
-      for (const job of toUpload) {
-        void uploadItem(job.localId, job.file, job.source);
+
+      // Auto-cite 1–2 pasted screenshots/files directly at the cursor (t3-style inline binding)
+      if (source === "paste" && newItems.length <= 2) {
+        for (const item of newItems) {
+          if (item.status === "error") continue;
+          editorRef.current?.insertReferenceAtCursor({
+            kind: "attachment",
+            raw: `@${item.localId}`,
+            sigil: "@",
+            name: item.name,
+            tooltip: `${item.name} (${formatAttachmentSize(item.sizeBytes)})`,
+            attachmentKind: item.kind,
+            attachmentMimeType: item.mimeType,
+          });
+        }
+      }
+
+      if (toQueue.length > 0) {
+        pendingUploadQueueRef.current.push(...toQueue);
+        // Pump on next microtask so `attachmentsRef.current` reflects newly queued items
+        queueMicrotask(() => pumpUploadQueueRef.current());
       }
     },
-    [uploadItem, setAttachments, setError],
+    [maxAttachmentBytes, maxAttachmentSizeMb, maxAttachmentsPerTurn, setAttachments, setError],
   );
 
   const handlePasteFiles = useCallback(
@@ -689,8 +1189,8 @@ export function ChatComposer({
   const handlePasteLongText = useCallback(
     (text: string, lineCount: number) => {
       setError(null);
-      if (attachmentsRef.current.length >= 20) {
-        setError("You can attach up to 20 files per turn.");
+      if (attachmentsRef.current.length >= maxAttachmentsPerTurn) {
+        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
         return;
       }
       const existingPastedCount = attachmentsRef.current.filter(
@@ -724,28 +1224,63 @@ export function ChatComposer({
           rawPastedText: text,
           lineCount,
           previewText: previewText || filename,
-          status: "uploading",
+          status: "queued",
+          progress: 0,
           record: null,
           error: null,
         },
       ]);
-      void uploadItem(localId, file, "pasted_text");
+      pendingUploadQueueRef.current.push({ localId, file, source: "pasted_text" });
+      queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [uploadItem, setAttachments, setError],
+    [maxAttachmentsPerTurn, setAttachments, setError],
+  );
+
+  const handleRemoveManyAttachments = useCallback(
+    (localIds: string[]) => {
+      if (localIds.length === 0) return;
+      const idSet = new Set(localIds);
+      const targets = attachmentsRef.current.filter((a) => idSet.has(a.localId));
+      if (targets.length === 0) return;
+
+      pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+        (job) => !idSet.has(job.localId),
+      );
+      const discardIds: string[] = [];
+      for (const target of targets) {
+        const controller = activeUploadControllersRef.current.get(target.localId);
+        if (controller) {
+          controller.abort();
+          activeUploadControllersRef.current.delete(target.localId);
+        }
+        if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+        deleteComposerRetryFile(target.localId);
+        editorRef.current?.removeReferenceByRaw(`@${target.localId}`);
+        if (target.record) {
+          editorRef.current?.removeReferenceByRaw(`@${target.record.id}`);
+          if (target.record.taskId === null && target.record.runId === null) {
+            discardIds.push(target.record.id);
+          }
+        }
+      }
+
+      setAttachments((prev) => prev.filter((a) => !idSet.has(a.localId)));
+
+      if (discardIds.length === 1 && discardIds[0]) {
+        void vaelApi.discardAttachment(discardIds[0]).catch(() => {});
+      } else if (discardIds.length > 1) {
+        void vaelApi.discardAttachmentsBatch(discardIds).catch(() => {});
+      }
+      queueMicrotask(() => pumpUploadQueueRef.current());
+    },
+    [setAttachments],
   );
 
   const handleRemoveAttachment = useCallback(
     (localId: string) => {
-      const target = attachmentsRef.current.find((a) => a.localId === localId);
-      if (!target) return;
-      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-      deleteComposerRetryFile(localId);
-      setAttachments((prev) => prev.filter((a) => a.localId !== localId));
-      if (target.record && target.record.taskId === null && target.record.runId === null) {
-        void vaelApi.discardAttachment(target.record.id).catch(() => {});
-      }
+      handleRemoveManyAttachments([localId]);
     },
-    [setAttachments],
+    [handleRemoveManyAttachments],
   );
 
   const handleExpandPastedText = useCallback(
@@ -762,15 +1297,63 @@ export function ChatComposer({
     (localId: string) => {
       const saved = getComposerRetryFile(localId);
       if (!saved) return;
-      setAttachments((prev) =>
+      if (saved.file.size > maxAttachmentBytes) {
+        applyAttachmentUpdate((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: "error",
+                  error: `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(saved.file.size)})`,
+                }
+              : item,
+          ),
+        );
+        return;
+      }
+      applyAttachmentUpdate((prev) =>
         prev.map((item) =>
-          item.localId === localId ? { ...item, status: "uploading", error: null } : item,
+          item.localId === localId ? { ...item, status: "queued", progress: 0, error: null } : item,
         ),
       );
-      void uploadItem(localId, saved.file, saved.source);
+      pendingUploadQueueRef.current.push({
+        localId,
+        file: saved.file,
+        source: saved.source,
+      });
+      queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [uploadItem, setAttachments],
+    [applyAttachmentUpdate, maxAttachmentBytes, maxAttachmentSizeMb],
   );
+
+  const handleRetryFailedAttachments = useCallback(() => {
+    const failedIds = attachmentsRef.current
+      .filter((a) => a.status === "error")
+      .map((a) => a.localId);
+    for (const id of failedIds) {
+      handleRetryAttachment(id);
+    }
+  }, [handleRetryAttachment]);
+
+  const handleCancelActiveUploads = useCallback(() => {
+    const activeIds = attachmentsRef.current
+      .filter((a) => a.status === "uploading" || a.status === "queued")
+      .map((a) => a.localId);
+    handleRemoveManyAttachments(activeIds);
+  }, [handleRemoveManyAttachments]);
+
+  const handleCiteAttachment = useCallback((item: ComposerAttachmentItem) => {
+    const tokenId = item.record?.id ?? item.localId;
+    editorRef.current?.insertReferenceAtCursor({
+      kind: "attachment",
+      raw: `@${tokenId}`,
+      sigil: "@",
+      name: item.name,
+      tooltip: `${item.name} (${formatAttachmentSize(item.sizeBytes)})`,
+      attachmentKind: item.kind,
+      attachmentMimeType: item.mimeType,
+    });
+  }, []);
 
   useEffect(() => {
     if (preferredCwdScope) {
@@ -779,76 +1362,57 @@ export function ChatComposer({
     }
   }, [preferredCwdScope, setCwdScope]);
 
-  useEffect(() => {
-    const sticky = loadStickySelection();
-    const preferredIds = [
-      initialAgentId ?? "",
-      sticky?.agentId ?? "",
+  const resolvedConfig = useMemo(
+    () =>
+      resolveComposerConfig({
+        enabledProviders,
+        defaultLeadAgentId: settings.defaultLeadAgentId,
+        sticky: stickySelection,
+        initialAgentId,
+        initialModel,
+        initialPermissionMode,
+        initialReadOnly,
+        initialProviderOptions,
+        override: configOverride,
+      }),
+    [
+      enabledProviders,
       settings.defaultLeadAgentId,
-      enabledProviders[0]?.id ?? "",
-    ].filter(Boolean);
+      stickySelection,
+      initialAgentId,
+      initialModel,
+      initialPermissionMode,
+      initialReadOnly,
+      initialProviderOptions,
+      configOverride,
+    ],
+  );
 
-    const matched =
-      preferredIds
-        .map((id) => enabledProviders.find((a) => a.id === id))
-        .find((a): a is AgentCatalogEntry => Boolean(a)) ?? null;
+  const {
+    selectedAgentId,
+    activeProvider,
+    selectedModel,
+    permissionMode,
+    readOnlyMode,
+    optionValues,
+    cleanedStickyOptions,
+  } = resolvedConfig;
 
-    if (matched) {
-      setSelectedAgentId(matched.id);
-      const nextModel =
-        (initialAgentId === matched.id && initialModel) ||
-        (sticky?.agentId === matched.id && sticky.model) ||
-        matched.defaultModel ||
-        matched.models[0] ||
-        "default";
-      setSelectedModel(nextModel);
+  // Self-heal stale/deprecated ACP option values cached in localStorage without touching composer state.
+  useEffect(() => {
+    if (!cleanedStickyOptions || !stickySelection) return;
+    persistSticky({
+      ...stickySelection,
+      options: cleanedStickyOptions,
+    });
+  }, [cleanedStickyOptions, stickySelection, persistSticky]);
 
-      const nextPerm: PermissionMode =
-        initialPermissionMode ??
-        (sticky?.agentId === matched.id ? sticky.permissionMode : undefined) ??
-        matched.permissionMode ??
-        "auto_edits";
-      setPermissionMode(nextPerm);
-
-      const reconciled = reconcileAcpConfigOptions({
-        availableOptions: matched.configOptions,
-        sources: [
-          initialAgentId === matched.id ? initialProviderOptions : null,
-          sticky?.agentId === matched.id ? sticky.options : null,
-          matched.defaultOptions,
-        ],
-        includeCurrentDefaults: true,
-      });
-      setOptionValues(reconciled.options);
-
-      // Self-heal stale/deprecated values cached in browser localStorage so they never resurface.
-      if (sticky?.agentId === matched.id) {
-        const cleanedSticky = sanitizeStoredAcpOptions(sticky.options, matched.configOptions);
-        if (cleanedSticky.changed) {
-          saveStickySelection({
-            ...sticky,
-            options: cleanedSticky.options,
-          });
-        }
-      }
-    } else if (initialAgentId) {
-      setSelectedAgentId(initialAgentId);
-      setSelectedModel(initialModel ?? "default");
-      setPermissionMode(initialPermissionMode ?? "auto_edits");
-      setOptionValues({});
-    } else {
-      setSelectedAgentId("");
-      setSelectedModel("default");
-      setOptionValues({});
+  // Clear transient live-permission feedback when the popover closes.
+  useEffect(() => {
+    if (!pickerOpen) {
+      setLivePermNotice(null);
     }
-  }, [
-    initialAgentId,
-    initialModel,
-    initialPermissionMode,
-    initialProviderOptions,
-    enabledProviders,
-    settings.defaultLeadAgentId,
-  ]);
+  }, [pickerOpen]);
 
   useEffect(() => {
     if (mode === "draft") {
@@ -909,8 +1473,6 @@ export function ChatComposer({
     }
   }
 
-  const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
-  const activeProfile = enabledProfiles.find((p) => p.id === selectedProfileId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
 
   const promptCatalog = useMemo<PromptReferenceCatalog>(
@@ -918,10 +1480,37 @@ export function ChatComposer({
       mountedRepos,
       repos,
       tasks,
+      profiles: enabledProfiles,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
+      attachments: attachments.map((a) => ({
+        id: a.record?.id ?? null,
+        localId: a.localId,
+        name: a.name,
+        kind: a.kind,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+        workspaceRelPath: a.record?.workspaceRelPath ?? null,
+      })),
     }),
-    [mountedRepos, repos, tasks, globalSkills, activeProvider?.commands],
+    [
+      mountedRepos,
+      repos,
+      tasks,
+      enabledProfiles,
+      globalSkills,
+      activeProvider?.commands,
+      attachments,
+    ],
+  );
+
+  const citedAttachmentIds = useMemo(
+    () =>
+      extractCitedAttachmentIds(
+        prompt,
+        attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+      ),
+    [prompt, attachments],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -929,9 +1518,7 @@ export function ChatComposer({
     if (!pickerOpen) return;
     setModelSearch("");
     setHighlightedIdx(0);
-    if (selectedProfileId && enabledProfiles.length > 0) {
-      setActiveRailTab("profiles");
-    } else if (activeProvider) {
+    if (activeProvider) {
       setActiveRailTab(activeProvider.id);
     } else if (enabledProviders[0]) {
       setActiveRailTab(enabledProviders[0].id);
@@ -940,12 +1527,9 @@ export function ChatComposer({
       focusIfFinePointer(searchInputRef.current);
     });
     return () => cancelAnimationFrame(raf);
-  }, [pickerOpen, activeProvider, enabledProviders, enabledProfiles.length, selectedProfileId]);
+  }, [pickerOpen, activeProvider, enabledProviders]);
 
-  const railProvider =
-    activeRailTab === "profiles"
-      ? null
-      : (enabledProviders.find((a) => a.id === activeRailTab) ?? activeProvider);
+  const railProvider = enabledProviders.find((a) => a.id === activeRailTab) ?? activeProvider;
 
   const nonModelConfigOptions = useMemo(() => {
     if (!activeProvider) return [];
@@ -975,8 +1559,7 @@ export function ChatComposer({
     [nonModelConfigOptions, thinkingOption, modeOption],
   );
 
-  const hasInspectorPane =
-    activeRailTab !== "profiles" && Boolean(activeProvider) && nonModelConfigOptions.length > 0;
+  const hasInspectorPane = Boolean(activeProvider) && nonModelConfigOptions.length > 0;
 
   // Resolve thinking level index & display name for outer capsule
   const activeThinkingValue = thinkingOption
@@ -1037,18 +1620,7 @@ export function ChatComposer({
     );
   }, [providerModelItems, normalizedQuery]);
 
-  const filteredProfiles = useMemo(() => {
-    if (!normalizedQuery) return enabledProfiles;
-    return enabledProfiles.filter(
-      (p) =>
-        p.name.toLowerCase().includes(normalizedQuery) ||
-        p.model.toLowerCase().includes(normalizedQuery) ||
-        p.agentId.toLowerCase().includes(normalizedQuery),
-    );
-  }, [enabledProfiles, normalizedQuery]);
-
   const canOfferCustomModel =
-    activeRailTab !== "profiles" &&
     Boolean(railProvider) &&
     Boolean(trimmedQuery) &&
     !providerModelItems.some(
@@ -1058,10 +1630,7 @@ export function ChatComposer({
     );
 
   // Clamp keyboard highlight index when search changes
-  const totalVisibleChoices =
-    activeRailTab === "profiles"
-      ? filteredProfiles.length
-      : filteredModels.length + (canOfferCustomModel ? 1 : 0);
+  const totalVisibleChoices = filteredModels.length + (canOfferCustomModel ? 1 : 0);
 
   useEffect(() => {
     setHighlightedIdx((prev) =>
@@ -1069,41 +1638,32 @@ export function ChatComposer({
     );
   }, [totalVisibleChoices]);
 
-  function handleSelectProfile(profile: AgentProfile) {
-    const prov = enabledProviders.find((a) => a.id === profile.agentId);
-    if (!prov) return;
-    setSelectedProfileId(profile.id);
-    setSelectedAgentId(prov.id);
-    setSelectedModel(profile.model || prov.defaultModel || "default");
-    setReadOnlyMode(profile.readOnly);
-    setPermissionMode(profile.readOnly ? "ask" : profile.permissionMode);
-    const nextOpts = reconcileAcpConfigOptions({
-      availableOptions: prov.configOptions,
-      sources: [profile.providerOptions, prov.defaultOptions],
-      includeCurrentDefaults: true,
-    }).options;
-    setOptionValues(nextOpts);
-    setSavePresetOpen(false);
-    setPickerOpen(false);
-  }
-
   function handleSelectProviderModel(agent: AgentCatalogEntry, model: string, closeAfter = false) {
-    setSelectedProfileId(null);
-    setSelectedAgentId(agent.id);
-    setSelectedModel(model);
-    setReadOnlyMode(false);
-    const nextPerm = agent.id === selectedAgentId ? permissionMode : agent.permissionMode;
-    setPermissionMode(nextPerm);
+    const sameAgent = agent.id === selectedAgentId;
     const nextOpts = reconcileAcpConfigOptions({
       availableOptions: agent.configOptions,
-      sources: [agent.id === selectedAgentId ? optionValues : null, agent.defaultOptions],
+      sources: [sameAgent ? optionValues : null, agent.defaultOptions],
       includeCurrentDefaults: true,
     }).options;
-    setOptionValues(nextOpts);
-    saveStickySelection({
+    setConfigOverride((prev) =>
+      sameAgent
+        ? {
+            ...prev,
+            agentId: agent.id,
+            model,
+            readOnly: false,
+            providerOptions: nextOpts,
+          }
+        : {
+            agentId: agent.id,
+            model,
+            readOnly: false,
+            providerOptions: nextOpts,
+          },
+    );
+    persistSticky({
       agentId: agent.id,
       model,
-      permissionMode: nextPerm,
       options: nextOpts,
     });
     if (closeAfter) {
@@ -1115,23 +1675,70 @@ export function ChatComposer({
     setActiveRailTab(agent.id);
     setModelSearch("");
     setHighlightedIdx(0);
-    if (agent.id !== selectedAgentId || selectedProfileId) {
+    if (agent.id !== selectedAgentId) {
       const nextModel = agent.defaultModel || agent.models[0] || "default";
       handleSelectProviderModel(agent, nextModel, false);
     }
     focusIfFinePointer(searchInputRef.current);
   }
 
-  function handlePermissionChange(nextPerm: PermissionMode) {
-    setReadOnlyMode(false);
-    setPermissionMode(nextPerm);
-    if (activeProvider) {
-      saveStickySelection({
-        agentId: activeProvider.id,
-        model: selectedModel,
-        permissionMode: nextPerm,
-        options: optionValues,
+  async function handlePermissionChange(nextPerm: PermissionMode) {
+    const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticRunId(activeRunId));
+    if (
+      isLiveRemoteRun &&
+      !activeRunPermissionLocked &&
+      activeRunId &&
+      onUpdateActiveRunPermissionMode
+    ) {
+      if (updatingLivePerm) return;
+      setUpdatingLivePerm(true);
+      setError(null);
+      try {
+        const res = await onUpdateActiveRunPermissionMode(activeRunId, nextPerm);
+        setConfigOverride((prev) => {
+          const next = { ...prev };
+          delete next.permissionMode;
+          delete next.readOnly;
+          return next;
+        });
+        const feedback =
+          res.autoApprovedCount > 0
+            ? `Applied to active run · ${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved`
+            : `Applied to active run (${PERMISSION_MODE_META[nextPerm].shortLabel})`;
+        setLivePermNotice({ runId: activeRunId, text: feedback });
+        if (res.autoApprovedCount > 0) {
+          toast.success(
+            `Switched active run to ${PERMISSION_MODE_META[nextPerm].shortLabel}`,
+            `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved.`,
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUpdatingLivePerm(false);
+      }
+      return;
+    }
+
+    setConfigOverride((prev) => ({
+      ...prev,
+      readOnly: false,
+      permissionMode: nextPerm,
+    }));
+  }
+
+  function handleToggleReadOnly() {
+    if (readOnlyMode) {
+      setConfigOverride((prev) => {
+        const next: ComposerConfigOverride = { ...prev, readOnly: false };
+        delete next.permissionMode;
+        return next;
       });
+    } else {
+      setConfigOverride((prev) => ({
+        ...prev,
+        readOnly: true,
+      }));
     }
   }
 
@@ -1153,10 +1760,13 @@ export function ChatComposer({
         instructions: "",
         enabled: true,
       });
-      setSelectedProfileId(saved.id);
       setSavePresetOpen(false);
       setSavePresetName("");
       setSavePresetUseFor("");
+      toast.success(
+        `Saved preset "${saved.name}"`,
+        `Mention @${saved.id} to delegate or let Lead route automatically.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1166,28 +1776,24 @@ export function ChatComposer({
 
   function handleOptionChange(configId: string, value: string) {
     const next = { ...optionValues, [configId]: value };
-    setOptionValues(next);
+    setConfigOverride((prev) => ({
+      ...prev,
+      providerOptions: { ...(prev.providerOptions ?? {}), [configId]: value },
+    }));
     if (activeProvider) {
-      saveStickySelection({
+      persistSticky({
         agentId: activeProvider.id,
         model: selectedModel,
-        permissionMode,
         options: next,
       });
     }
   }
 
   function handlePickerKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    // Ctrl+1..9 quick select for visible models/profiles
+    // Ctrl+1..9 quick select for visible models
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key >= "1" && e.key <= "9") {
       const slot = Number.parseInt(e.key, 10) - 1;
-      if (activeRailTab === "profiles") {
-        const target = filteredProfiles[slot];
-        if (target) {
-          e.preventDefault();
-          handleSelectProfile(target);
-        }
-      } else if (railProvider) {
+      if (railProvider) {
         const target = filteredModels[slot];
         if (target) {
           e.preventDefault();
@@ -1211,11 +1817,6 @@ export function ChatComposer({
 
     if (e.key === "Enter" && document.activeElement === searchInputRef.current) {
       e.preventDefault();
-      if (activeRailTab === "profiles") {
-        const target = filteredProfiles[highlightedIdx];
-        if (target) handleSelectProfile(target);
-        return;
-      }
       if (!railProvider) return;
       const target = filteredModels[highlightedIdx];
       if (target) {
@@ -1227,14 +1828,65 @@ export function ChatComposer({
   }
 
   function toggleInitialRepo(slug: string) {
+    mentionStagedReposRef.current.delete(slug);
     setSelectedRepos((prev) =>
       prev.includes(slug) ? prev.filter((r) => r !== slug) : [...prev, slug],
     );
   }
 
-  function addInitialRepos(slugs: string[]) {
-    setSelectedRepos((prev) => Array.from(new Set([...prev, ...slugs])));
+  function addInitialRepos(slugs: string[], options?: { fromMention?: boolean }) {
+    setSelectedRepos((prev) => {
+      if (options?.fromMention) {
+        for (const slug of slugs) {
+          if (!prev.includes(slug)) {
+            mentionStagedReposRef.current.set(slug, "pending_insert");
+          }
+        }
+      } else {
+        for (const slug of slugs) {
+          mentionStagedReposRef.current.delete(slug);
+        }
+      }
+      return Array.from(new Set([...prev, ...slugs]));
+    });
   }
+
+  // Bidirectional cleanup: when the user deletes an `@repo` mention in the editor that was
+  // staged automatically by `@`, remove the corresponding staged chip as well.
+  useEffect(() => {
+    if (mode !== "draft" || mentionStagedReposRef.current.size === 0) return;
+    const referencedSlugs = new Set<string>();
+    for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
+      if (seg.kind === "repo") {
+        referencedSlugs.add(seg.name);
+      }
+    }
+    const removedSlugs: string[] = [];
+    for (const [slug, state] of mentionStagedReposRef.current.entries()) {
+      if (referencedSlugs.has(slug)) {
+        if (state !== "synced") {
+          mentionStagedReposRef.current.set(slug, "synced");
+        }
+      } else if (state === "synced") {
+        mentionStagedReposRef.current.delete(slug);
+        removedSlugs.push(slug);
+      }
+    }
+    if (removedSlugs.length === 0) return;
+    const removedSet = new Set(removedSlugs);
+    setSelectedRepos((prev) => prev.filter((s) => !removedSet.has(s)));
+    setSelectedRepoBases((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of removedSlugs) {
+        if (s in next) {
+          delete next[s];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -1301,6 +1953,21 @@ export function ChatComposer({
     }
 
     if (triggerState.trigger === "@") {
+      const attachmentItems: TriggerCandidate[] = attachments
+        .filter((a) => a.status !== "error")
+        .filter((a) => !q || a.name.toLowerCase().includes(q))
+        .slice(0, 6)
+        .map((a) => ({
+          section: "Staged attachments",
+          kind: "attachment" as const,
+          key: `att:${a.localId}`,
+          token: `@${a.record?.id ?? a.localId}`,
+          title: a.name,
+          subtitle: `${formatAttachmentSize(a.sizeBytes)} · inline citation`,
+          badge: a.kind === "image" ? "image" : "file",
+          attachment: a,
+        }));
+
       const repoItems: TriggerCandidate[] = repos
         .filter(
           (r) =>
@@ -1368,6 +2035,7 @@ export function ChatComposer({
         .filter(
           (p) =>
             !q ||
+            p.id.toLowerCase().includes(q) ||
             p.name.toLowerCase().includes(q) ||
             p.model.toLowerCase().includes(q) ||
             p.description.toLowerCase().includes(q),
@@ -1376,18 +2044,18 @@ export function ChatComposer({
           const optVals = Object.values(p.providerOptions).filter(Boolean);
           const spec = [p.model === "default" ? p.agentId : p.model, ...optVals].join(" · ");
           return {
-            section: "Execution presets",
+            section: "Orchestrator presets (delegate)",
             kind: "profile",
             key: `profile:${p.id}`,
-            token: `@${p.name}`,
+            token: `@${p.id}`,
             title: p.name,
-            subtitle: p.description || spec,
-            badge: p.readOnly ? "read-only" : "preset",
+            subtitle: p.description ? `Delegate · ${p.description}` : `Delegate · ${spec}`,
+            badge: p.readOnly ? "preset · RO" : "preset",
             profile: p,
           };
         });
 
-      return [...repoItems, ...taskItems, ...profileItems].slice(0, 14);
+      return [...attachmentItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -1462,6 +2130,7 @@ export function ChatComposer({
     return [...vaelCmdItems, ...acpCmdItems, ...skillItems].slice(0, 14);
   }, [
     triggerState,
+    attachments,
     mountedRepos,
     globalSkills,
     repos,
@@ -1532,9 +2201,33 @@ export function ChatComposer({
       }
     }
 
+    if (candidate.kind === "attachment" && candidate.attachment) {
+      const att = candidate.attachment;
+      const tokenId = att.record?.id ?? att.localId;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "attachment",
+        raw: `@${tokenId}`,
+        sigil: "@",
+        name: att.name,
+        tooltip: `${att.name} (${formatAttachmentSize(att.sizeBytes)})`,
+        attachmentKind: att.kind,
+        attachmentMimeType: att.mimeType,
+      });
+      requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
+
     if (candidate.kind === "profile" && candidate.profile) {
-      editorRef.current?.removeTrigger(currentMatch);
-      handleSelectProfile(candidate.profile);
+      const p = candidate.profile;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "preset",
+        raw: `@${p.id}`,
+        sigil: "@",
+        name: p.name,
+        tooltip: p.description
+          ? `Delegate to preset ${p.name} (${p.agentId}/${p.model}) — ${p.description}`
+          : `Delegate to preset ${p.name} (${p.agentId}/${p.model})`,
+      });
       requestAnimationFrame(() => editorRef.current?.focus());
       return;
     }
@@ -1566,7 +2259,7 @@ export function ChatComposer({
 
     if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
-        addInitialRepos(candidate.repoSlugs);
+        addInitialRepos(candidate.repoSlugs, { fromMention: true });
       } else if (mode === "reply") {
         const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
         if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
@@ -1591,8 +2284,18 @@ export function ChatComposer({
     intent: "default" | "queue" | "steer" = "default",
     source: SubmitTriggerSource = "pointer",
   ) {
-    const trimmed = prompt.trim();
-    const hasUploading = attachments.some((a) => a.status === "uploading");
+    let normalizedPrompt = prompt.trim();
+    for (const att of attachments) {
+      if (att.record) {
+        normalizedPrompt = rewriteInlineAttachmentToken(
+          normalizedPrompt,
+          att.localId,
+          att.record.id,
+        );
+      }
+    }
+    const trimmed = normalizedPrompt;
+    const hasUploading = attachments.some((a) => a.status === "uploading" || a.status === "queued");
     const hasFailed = attachments.some((a) => a.status === "error");
     const readyAttachments = attachments
       .filter((a): a is ComposerAttachmentItem & { record: AttachmentRecord } =>
@@ -1636,7 +2339,6 @@ export function ChatComposer({
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
       attachments: readyAttachments,
-      profileId: activeProfile?.id,
       agentId: activeProvider.id,
       model: selectedModel || "default",
       permissionMode: readOnlyMode ? "ask" : permissionMode,
@@ -1681,6 +2383,7 @@ export function ChatComposer({
       });
       editorRef.current?.clear(clearOptions);
       if (mode === "draft") {
+        mentionStagedReposRef.current.clear();
         setOpenBranchPickerSlug(null);
       }
       try {
@@ -1864,17 +2567,17 @@ export function ChatComposer({
     [effectiveNodeId, repos],
   );
 
-  const capsuleModelLabel = activeProfile
-    ? activeProfile.name
-    : activeProvider
-      ? resolveModelDisplayName(activeProvider, selectedModel)
-      : isLoadingNodeAgents
-        ? "Loading models…"
-        : isProviderLocked
-          ? `${selectedAgentId} (disabled)`
-          : "Select model";
+  const capsuleModelLabel = activeProvider
+    ? resolveModelDisplayName(activeProvider, selectedModel)
+    : isLoadingNodeAgents
+      ? "Loading models…"
+      : isProviderLocked
+        ? `${selectedAgentId} (disabled)`
+        : "Select model";
 
-  const hasUploadingAttachments = attachments.some((a) => a.status === "uploading");
+  const hasUploadingAttachments = attachments.some(
+    (a) => a.status === "uploading" || a.status === "queued",
+  );
   const hasErroredAttachments = attachments.some((a) => a.status === "error");
   const hasReadyAttachments = attachments.some((a) => a.status === "ready" && a.record !== null);
   const hasDraftContent = prompt.trim().length > 0 || hasReadyAttachments;
@@ -1882,9 +2585,8 @@ export function ChatComposer({
   const isOptimisticActiveRun = Boolean(activeRunId && isOptimisticRunId(activeRunId));
   const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticActiveRun);
   const supportsQueueAndSteer = Boolean(mode === "reply" && onQueueMessage && onSteerMessage);
-  const isApplePlatform =
-    typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? "");
-  const steerShortcutLabel = isApplePlatform ? "⌘↵" : "Ctrl↵";
+  const isApplePlatform = isApplePlatformDevice();
+  const shortcutLabels = getSendShortcutLabels(sendShortcut, isApplePlatform);
   const canSend = Boolean(
     hasDraftContent &&
       !hasUploadingAttachments &&
@@ -1909,6 +2611,7 @@ export function ChatComposer({
       !submitting &&
       !busy,
   );
+  const showLiveDraftActions = Boolean(isLiveRemoteRun && supportsQueueAndSteer && hasDraftContent);
   const showQueuedTray = mode === "reply" && queuedMessages.length > 0;
   const pausedReasonText =
     queuePausedReason === "run_failed"
@@ -1987,6 +2690,13 @@ export function ChatComposer({
                       role="option"
                       aria-selected={idx === triggerIdx}
                       className={ws.mentionRow}
+                      data-kind={
+                        cand.kind === "profile"
+                          ? "preset"
+                          : cand.kind === "repo_skill" || cand.kind === "global_skill"
+                            ? "skill"
+                            : cand.kind
+                      }
                       data-highlighted={idx === triggerIdx ? "true" : "false"}
                       onMouseEnter={() => setTriggerIdx(idx)}
                       onMouseDown={(e) => {
@@ -1999,10 +2709,10 @@ export function ChatComposer({
                           <FolderGit2 size={14} color="var(--ref-repo-fg)" />
                         ) : cand.kind === "task" ? (
                           <MessageSquare size={14} color="var(--ref-task-fg)" />
-                        ) : cand.kind === "profile" ||
-                          cand.kind === "repo_skill" ||
-                          cand.kind === "global_skill" ? (
-                          <Sparkles size={14} color="var(--ref-skill-fg)" />
+                        ) : cand.kind === "profile" ? (
+                          <Layers size={14} color="var(--brand-gold)" />
+                        ) : cand.kind === "repo_skill" || cand.kind === "global_skill" ? (
+                          <Sparkles size={14} color="var(--ref-skill-prefix)" />
                         ) : (
                           <Terminal size={13} color="var(--ref-cmd-fg)" />
                         )}
@@ -2223,17 +2933,27 @@ export function ChatComposer({
           e.preventDefault();
           dragDepthRef.current = 0;
           setIsDraggingFiles(false);
-          const droppedFiles = Array.from(e.dataTransfer.files ?? []);
-          if (droppedFiles.length > 0) {
-            enqueueFiles(droppedFiles, "upload");
-          }
+          void extractDroppedFiles(e.dataTransfer, maxAttachmentsPerTurn + 50).then(
+            (droppedFiles) => {
+              if (droppedFiles.length > 0) {
+                enqueueFiles(droppedFiles, "upload");
+              }
+            },
+          );
         }}
       >
         {isDraggingFiles && (
           <div className={attStyles.dropScrim} aria-hidden="true">
-            <div className={attStyles.dropScrimInner}>
-              <Paperclip size={14} color="var(--accent-interactive)" />
-              <span>Drop files to attach</span>
+            <div className={attStyles.dropScrimFrame}>
+              <span className={attStyles.dropScrimIcon}>
+                <Paperclip size={15} />
+              </span>
+              <span className={attStyles.dropScrimText}>
+                <span className={attStyles.dropScrimTitle}>Drop files to attach</span>
+                <span className={attStyles.dropScrimHint}>
+                  Images, code, documents, or pasted snippets
+                </span>
+              </span>
             </div>
           </div>
         )}
@@ -2512,9 +3232,14 @@ export function ChatComposer({
 
         <ComposerAttachmentStrip
           items={attachments}
+          citedIds={citedAttachmentIds}
           onRemove={handleRemoveAttachment}
+          onRemoveMany={handleRemoveManyAttachments}
           onExpandPastedText={handleExpandPastedText}
           onRetry={handleRetryAttachment}
+          onRetryFailed={handleRetryFailedAttachments}
+          onCancelActive={handleCancelActiveUploads}
+          onCite={handleCiteAttachment}
         />
 
         <ComposerEditor
@@ -2523,6 +3248,7 @@ export function ChatComposer({
           minRows={mode === "draft" && !isCompact ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
+          sendShortcut={sendShortcut}
           onChange={setPrompt}
           onTriggerChange={handleTriggerChange}
           onTriggerNav={handleTriggerNav}
@@ -2538,7 +3264,7 @@ export function ChatComposer({
               : isLiveRemoteRun && supportsQueueAndSteer
                 ? isCompact
                   ? "Queue a follow-up..."
-                  : `Queue a follow-up (↵), or press ${steerShortcutLabel} to steer…`
+                  : `Queue a follow-up (${shortcutLabels.sendKey}), or press ${shortcutLabels.steerKey} to steer…`
                 : isCompact
                   ? "Follow up..."
                   : "Follow up or paste images/files — @ repos, / commands, $ skills"
@@ -2547,213 +3273,55 @@ export function ChatComposer({
 
         {mode === "draft" && selectedRepos.length > 0 && (
           <div className={ws.stagedRibbon}>
-            {selectedRepos.map((slug) => {
-              const repo = repos.find((r) => r.slug === slug);
-              const override = selectedRepoBases[slug];
-              const effectiveBaseLabel = override?.baseRef
-                ? formatShortBaseRef(override.baseRef, repo?.defaultBranch)
-                : settings.defaultBaseStrategy === "local_head"
-                  ? "local HEAD"
-                  : repo?.defaultBranch || "main";
-              const isCustomBase = Boolean(
-                override?.baseRef && isNonDefaultBaseRef(override.baseRef, repo?.defaultBranch),
-              );
-              const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
-              const repoAvailability = repo
-                ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
-                : "local";
-              const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
-              const occupyingTask =
-                repo && effectiveNodeId
-                  ? tasks.find(
-                      (t) =>
-                        t.status !== "completed" &&
-                        t.status !== "killed" &&
-                        t.mounts.some(
-                          (m) =>
-                            m.status === "mounted" &&
-                            m.mountMode === "direct" &&
-                            m.repoId === repo.id &&
-                            m.nodeId === effectiveNodeId,
-                        ),
-                    )
-                  : undefined;
-              const canUseDirect =
-                repoAvailability === "local" && nodeSupportsDirect && !occupyingTask;
-              const effectiveMountMode: MountMode =
-                override?.mountMode === "direct" && canUseDirect
-                  ? "direct"
-                  : override?.mountMode === "worktree" || override?.baseRef
-                    ? "worktree"
-                    : settings.defaultMountMode === "direct" && canUseDirect
-                      ? "direct"
-                      : "worktree";
-              const worktreeFallbackNote =
-                settings.defaultMountMode === "direct" &&
-                effectiveMountMode === "worktree" &&
-                !override?.mountMode &&
-                !override?.baseRef
-                  ? occupyingTask
-                    ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
-                    : repoAvailability === "remote_clone" && effectiveNode
-                      ? `Will clone as worktree on ${effectiveNode.name}`
-                      : "Will mount as isolated worktree"
-                  : undefined;
-
-              return (
-                <span
-                  key={slug}
-                  className={ws.stagedChip}
-                  data-custom-base={
-                    effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"
-                  }
-                  title={
-                    worktreeFallbackNote ??
-                    (repoAvailability === "remote_clone" && effectiveNode
-                      ? `Will clone from remote on ${effectiveNode.name}`
-                      : undefined)
-                  }
-                >
-                  <span className={ws.stagedChipSlug}>
-                    <FolderGit2 size={11} color="var(--ref-repo-fg)" />
-                    <span className="mono">{slug}</span>
-                  </span>
-
-                  {effectiveMountMode === "direct" ? (
-                    <button
-                      type="button"
-                      className={ws.stagedChipBranchBtn}
-                      title="Using local directory directly — click to switch to an isolated worktree"
-                      onClick={() => {
-                        setSelectedRepoBases((prev) => ({
-                          ...prev,
-                          [slug]: { ...prev[slug], mountMode: "worktree" },
-                        }));
-                      }}
-                    >
-                      <FolderOpen size={10} style={{ flexShrink: 0 }} />
-                      <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
-                    </button>
-                  ) : (
-                    <>
-                      {canUseDirect && (
-                        <button
-                          type="button"
-                          className={ws.stagedChipBranchBtn}
-                          title="Isolated worktree — click to switch back to local directory"
-                          onClick={() => {
-                            setSelectedRepoBases((prev) => ({
-                              ...prev,
-                              [slug]: {
-                                ...prev[slug],
-                                mountMode: "direct",
-                                baseRef: undefined,
-                              },
-                            }));
-                            setOpenBranchPickerSlug((curr) => (curr === slug ? null : curr));
-                          }}
-                        >
-                          <GitBranch size={10} style={{ flexShrink: 0 }} />
-                          <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
-                        </button>
-                      )}
-                      <AdaptiveOverlay.Root
-                        open={openBranchPickerSlug === slug}
-                        onOpenChange={(open) => setOpenBranchPickerSlug(open ? slug : null)}
-                      >
-                        <AdaptiveOverlay.Trigger
-                          className={ws.stagedChipBranchBtn}
-                          data-custom-base={isCustomBase ? "true" : "false"}
-                          title={
-                            worktreeFallbackNote ??
-                            (override?.baseRef
-                              ? `Base branch: ${override.baseRef} — click to change`
-                              : `Worktree base (${effectiveBaseLabel}) — click to pick a branch`)
-                          }
-                        >
-                          {!canUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
-                          <span className={`${ws.stagedChipBranchLabel} mono`}>
-                            {effectiveBaseLabel}
-                          </span>
-                          <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
-                        </AdaptiveOverlay.Trigger>
-                        <AdaptiveOverlay.Content
-                          title={`Base branch · ${slug}`}
-                          side="top"
-                          align="start"
-                          sideOffset={8}
-                          className={ws.repoPickerPopup}
-                          style={{ width: "auto", maxHeight: "none" }}
-                          initialFocus={skipTouchInitialFocus}
-                        >
-                          <BranchPickerPanel
-                            repoRef={repo?.id ?? slug}
-                            repoLabel={slug}
-                            selectedRef={override?.baseRef}
-                            nodeId={effectiveNodeId || undefined}
-                            fetchRemote={effectiveFetch}
-                            onFetchRemoteChange={(next) =>
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: {
-                                  ...prev[slug],
-                                  mountMode: "worktree",
-                                  fetchRemote: next,
-                                },
-                              }))
-                            }
-                            onResetToDefault={() => {
-                              setSelectedRepoBases((prev) => {
-                                const current = prev[slug];
-                                if (!current?.mountMode) {
-                                  const next = { ...prev };
-                                  delete next[slug];
-                                  return next;
-                                }
-                                return {
-                                  ...prev,
-                                  [slug]: { mountMode: current.mountMode },
-                                };
-                              });
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onSelect={(ref, opts) => {
-                              setSelectedRepoBases((prev) => ({
-                                ...prev,
-                                [slug]: {
-                                  mountMode: "worktree",
-                                  baseRef: ref,
-                                  fetchRemote: opts.fetchRemote,
-                                },
-                              }));
-                              setOpenBranchPickerSlug(null);
-                            }}
-                            onClose={() => setOpenBranchPickerSlug(null)}
-                          />
-                        </AdaptiveOverlay.Content>
-                      </AdaptiveOverlay.Root>
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    className={ws.stagedChipRemove}
-                    aria-label={`Remove ${slug}`}
-                    onClick={() => {
-                      toggleInitialRepo(slug);
-                      setSelectedRepoBases((prev) => {
-                        if (!(slug in prev)) return prev;
-                        const next = { ...prev };
-                        delete next[slug];
-                        return next;
-                      });
-                    }}
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              );
-            })}
+            {selectedRepos.map((slug) => (
+              <StagedRepoChip
+                key={slug}
+                slug={slug}
+                repo={repos.find((r) => r.slug === slug)}
+                override={selectedRepoBases[slug]}
+                effectiveNode={effectiveNode}
+                effectiveNodeId={effectiveNodeId}
+                nodes={nodes}
+                tasks={tasks}
+                settings={settings}
+                open={openBranchPickerSlug === slug}
+                onOpenChange={(nextOpen) => setOpenBranchPickerSlug(nextOpen ? slug : null)}
+                onUpdateOverride={(nextOverride) => {
+                  // Explicit branch or mount-mode customization promotes the repo to explicit staging.
+                  mentionStagedReposRef.current.delete(slug);
+                  setSelectedRepoBases((prev) => ({
+                    ...prev,
+                    [slug]: nextOverride,
+                  }));
+                }}
+                onResetOverride={() =>
+                  setSelectedRepoBases((prev) => {
+                    const current = prev[slug];
+                    if (!current?.mountMode) {
+                      const next = { ...prev };
+                      delete next[slug];
+                      return next;
+                    }
+                    return {
+                      ...prev,
+                      [slug]: { mountMode: current.mountMode },
+                    };
+                  })
+                }
+                onRemove={() => {
+                  toggleInitialRepo(slug);
+                  setSelectedRepoBases((prev) => {
+                    if (!(slug in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[slug];
+                    return next;
+                  });
+                  editorRef.current?.removeReference("repo", slug);
+                }}
+                onOpenTask={selectTask}
+                onRefreshTasks={refreshTasks}
+              />
+            ))}
 
             {draftRelatedSuggestions.map((sug) => (
               <button
@@ -2777,7 +3345,10 @@ export function ChatComposer({
           </div>
         )}
 
-        <div className={styles.composerFooter}>
+        <div
+          className={styles.composerFooter}
+          data-live-actions={showLiveDraftActions ? "true" : "false"}
+        >
           <div className={styles.composerControls}>
             {/* Unified Capsule Trigger + Adaptive Model Picker */}
             <AdaptiveOverlay.Root open={pickerOpen} onOpenChange={setPickerOpen}>
@@ -2787,11 +3358,7 @@ export function ChatComposer({
                 aria-label="Configure provider, model, thinking level, and mode"
               >
                 <span className={styles.capsuleIdentity}>
-                  {activeProfile ? (
-                    <Layers size={14} className={styles.capsuleProfileGlyph} />
-                  ) : (
-                    <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
-                  )}
+                  <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
                   <span className={styles.capsuleModel}>{capsuleModelLabel}</span>
                 </span>
 
@@ -2811,6 +3378,37 @@ export function ChatComposer({
                   </>
                 )}
 
+                {readOnlyMode ? (
+                  <>
+                    <span className={styles.capsuleDivider} aria-hidden="true" />
+                    <span
+                      className={styles.capsuleGuard}
+                      data-kind="ro"
+                      title="Hard read-only mode — blocks file edits and mutating tool calls"
+                    >
+                      <Lock size={11} />
+                      <span>RO</span>
+                    </span>
+                  </>
+                ) : activeProvider &&
+                  (permissionMode === "ask" || permissionMode !== activeProvider.permissionMode) ? (
+                  <>
+                    <span className={styles.capsuleDivider} aria-hidden="true" />
+                    <span
+                      className={styles.capsuleGuard}
+                      data-kind={permissionMode}
+                      title={PERMISSION_MODE_META[permissionMode].description}
+                    >
+                      {permissionMode === "ask" ? (
+                        <span className={styles.capsuleGuardDot} aria-hidden="true" />
+                      ) : (
+                        <Shield size={11} />
+                      )}
+                      <span>{PERMISSION_MODE_META[permissionMode].shortLabel}</span>
+                    </span>
+                  </>
+                ) : null}
+
                 <ChevronDown size={12} className={styles.capsuleChevron} />
               </AdaptiveOverlay.Trigger>
 
@@ -2827,28 +3425,6 @@ export function ChatComposer({
                 <div className={styles.pickerBody}>
                   {/* Left Vertical Provider Icon Rail */}
                   <div className={styles.providerRail} role="tablist" aria-label="Providers">
-                    {enabledProfiles.length > 0 && (
-                      <>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeRailTab === "profiles"}
-                          className={styles.railBtn}
-                          data-active={activeRailTab === "profiles" ? "true" : "false"}
-                          title="Execution Presets"
-                          onClick={() => {
-                            setActiveRailTab("profiles");
-                            setModelSearch("");
-                            setHighlightedIdx(0);
-                            focusIfFinePointer(searchInputRef.current);
-                          }}
-                        >
-                          <Layers size={16} />
-                        </button>
-                        <div className={styles.railSeparator} aria-hidden="true" />
-                      </>
-                    )}
-
                     <div className={styles.railProviders}>
                       {enabledProviders.map((agent) => {
                         const isTabActive = activeRailTab === agent.id;
@@ -2884,7 +3460,7 @@ export function ChatComposer({
                     </button>
                   </div>
 
-                  {/* Center Column: Searchable Models or Profiles */}
+                  {/* Center Column: Searchable Models */}
                   <div className={styles.modelColumn}>
                     <div className={styles.pickerSearchRow}>
                       <Search size={13} className={styles.pickerSearchIcon} />
@@ -2892,11 +3468,7 @@ export function ChatComposer({
                         ref={searchInputRef}
                         type="text"
                         className={styles.pickerSearchInput}
-                        placeholder={
-                          activeRailTab === "profiles"
-                            ? "Search presets..."
-                            : `Search ${railProvider?.name ?? "models"}...`
-                        }
+                        placeholder={`Search ${railProvider?.name ?? "models"}...`}
                         value={modelSearch}
                         onChange={(e) => {
                           setModelSearch(e.target.value);
@@ -2919,128 +3491,68 @@ export function ChatComposer({
                     </div>
 
                     <div className={styles.modelList} role="listbox">
-                      {activeRailTab === "profiles" ? (
-                        filteredProfiles.length === 0 ? (
-                          <div className={styles.modelEmpty}>No matching presets</div>
-                        ) : (
-                          filteredProfiles.map((profile, idx) => {
-                            const prov = enabledProviders.find((a) => a.id === profile.agentId);
-                            const isSelected = selectedProfileId === profile.id;
-                            const isHighlighted = idx === highlightedIdx;
-                            const optLabels = Object.values(profile.providerOptions).filter(
-                              Boolean,
-                            );
-                            const specLine = [
-                              resolveModelDisplayName(prov, profile.model),
-                              ...optLabels,
-                              profile.readOnly ? "Read-only" : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ");
-                            return (
-                              <button
-                                key={profile.id}
-                                type="button"
-                                role="option"
-                                aria-selected={isSelected}
-                                className={styles.modelRow}
-                                data-selected={isSelected ? "true" : "false"}
-                                data-highlighted={isHighlighted ? "true" : "false"}
-                                title={profile.description || specLine}
-                                onMouseEnter={() => setHighlightedIdx(idx)}
-                                onClick={() => handleSelectProfile(profile)}
-                              >
-                                <span className={styles.modelRowMain}>
-                                  <AgentIcon agent={prov} size={15} />
-                                  <span className={styles.modelRowText}>
-                                    <span className={styles.modelRowName}>{profile.name}</span>
-                                    <span className={styles.modelRowSub}>{specLine}</span>
-                                  </span>
-                                </span>
-                                <span className={styles.modelRowMeta}>
-                                  {isSelected && <Check size={13} className={styles.modelCheck} />}
-                                  {idx < 9 && <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>}
-                                </span>
-                              </button>
-                            );
-                          })
-                        )
+                      {filteredModels.length === 0 && !canOfferCustomModel ? (
+                        <div className={styles.modelEmpty}>No matching models</div>
                       ) : (
-                        <>
-                          {filteredModels.length === 0 && !canOfferCustomModel ? (
-                            <div className={styles.modelEmpty}>No matching models</div>
-                          ) : (
-                            filteredModels.map((item, idx) => {
-                              const isSelected =
-                                !selectedProfileId &&
-                                railProvider?.id === selectedAgentId &&
-                                selectedModel === item.value;
-                              const isHighlighted = idx === highlightedIdx;
-                              return (
-                                <button
-                                  key={item.value}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={isSelected}
-                                  className={styles.modelRow}
-                                  data-selected={isSelected ? "true" : "false"}
-                                  data-highlighted={isHighlighted ? "true" : "false"}
-                                  title={item.description ?? item.value}
-                                  onMouseEnter={() => setHighlightedIdx(idx)}
-                                  onClick={() => {
-                                    if (!railProvider) return;
-                                    const shouldClose = isSelected || !hasInspectorPane;
-                                    handleSelectProviderModel(
-                                      railProvider,
-                                      item.value,
-                                      shouldClose,
-                                    );
-                                  }}
-                                >
-                                  <span className={styles.modelRowMain}>
-                                    <span className={styles.modelRowText}>
-                                      <span className={styles.modelRowName}>{item.label}</span>
-                                      {item.showSlug && (
-                                        <span className={`${styles.modelRowSub} mono`}>
-                                          {item.value}
-                                        </span>
-                                      )}
-                                    </span>
-                                  </span>
-                                  <span className={styles.modelRowMeta}>
-                                    {isSelected && (
-                                      <Check size={13} className={styles.modelCheck} />
-                                    )}
-                                    {idx < 9 && (
-                                      <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>
-                                    )}
-                                  </span>
-                                </button>
-                              );
-                            })
-                          )}
-
-                          {canOfferCustomModel && railProvider && (
+                        filteredModels.map((item, idx) => {
+                          const isSelected =
+                            railProvider?.id === selectedAgentId && selectedModel === item.value;
+                          const isHighlighted = idx === highlightedIdx;
+                          return (
                             <button
+                              key={item.value}
                               type="button"
-                              className={`${styles.modelRow} ${styles.customModelRow}`}
-                              data-highlighted={
-                                highlightedIdx === filteredModels.length ? "true" : "false"
-                              }
-                              onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                              role="option"
+                              aria-selected={isSelected}
+                              className={styles.modelRow}
+                              data-selected={isSelected ? "true" : "false"}
+                              data-highlighted={isHighlighted ? "true" : "false"}
+                              title={item.description ?? item.value}
+                              onMouseEnter={() => setHighlightedIdx(idx)}
                               onClick={() => {
-                                handleSelectProviderModel(railProvider, trimmedQuery, true);
+                                if (!railProvider) return;
+                                const shouldClose = isSelected || !hasInspectorPane;
+                                handleSelectProviderModel(railProvider, item.value, shouldClose);
                               }}
                             >
                               <span className={styles.modelRowMain}>
-                                <Plus size={13} color="var(--accent-interactive)" />
-                                <span className={styles.modelRowName}>
-                                  Use custom model <span className="mono">{trimmedQuery}</span>
+                                <span className={styles.modelRowText}>
+                                  <span className={styles.modelRowName}>{item.label}</span>
+                                  {item.showSlug && (
+                                    <span className={`${styles.modelRowSub} mono`}>
+                                      {item.value}
+                                    </span>
+                                  )}
                                 </span>
                               </span>
+                              <span className={styles.modelRowMeta}>
+                                {isSelected && <Check size={13} className={styles.modelCheck} />}
+                                {idx < 9 && <kbd className={styles.shortcutKey}>^{idx + 1}</kbd>}
+                              </span>
                             </button>
-                          )}
-                        </>
+                          );
+                        })
+                      )}
+
+                      {canOfferCustomModel && railProvider && (
+                        <button
+                          type="button"
+                          className={`${styles.modelRow} ${styles.customModelRow}`}
+                          data-highlighted={
+                            highlightedIdx === filteredModels.length ? "true" : "false"
+                          }
+                          onMouseEnter={() => setHighlightedIdx(filteredModels.length)}
+                          onClick={() => {
+                            handleSelectProviderModel(railProvider, trimmedQuery, true);
+                          }}
+                        >
+                          <span className={styles.modelRowMain}>
+                            <Plus size={13} color="var(--accent-interactive)" />
+                            <span className={styles.modelRowName}>
+                              Use custom model <span className="mono">{trimmedQuery}</span>
+                            </span>
+                          </span>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -3107,6 +3619,18 @@ export function ChatComposer({
                               })}
                             </div>
                           )}
+                          <div className={styles.acpModeCaption}>
+                            {readOnlyMode
+                              ? "Read-only blocks all mutating tool calls."
+                              : permissionMode === "full_auto" &&
+                                  (optionValues[modeOption.id] ?? modeOption.currentValue) !==
+                                    "plan"
+                                ? `${BRAND.name} auto-approves permission prompts from this mode.`
+                                : (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                    "plan"
+                                  ? "Agent plans carefully before executing changes."
+                                  : `${BRAND.name} approval is ${PERMISSION_MODE_META[permissionMode].shortLabel}; tools may prompt.`}
+                          </div>
                         </div>
                       )}
 
@@ -3166,63 +3690,139 @@ export function ChatComposer({
 
                 {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
                 <div className={styles.pickerFooter}>
-                  <div className={styles.approvalGroup}>
-                    <span className={styles.approvalLabel}>
-                      <Shield size={12} />
-                      Approval
-                    </span>
-                    <div className={styles.approvalPills}>
-                      <button
-                        type="button"
-                        aria-pressed={readOnlyMode}
-                        className={styles.approvalBtn}
-                        data-active={readOnlyMode ? "true" : "false"}
-                        title="Hard read-only mode — blocks file edits and mutating tool calls"
-                        onClick={() => {
-                          setReadOnlyMode(true);
-                          setPermissionMode("ask");
-                        }}
-                      >
-                        <Lock size={10} /> Read-only
-                      </button>
-                      {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
-                        const active = !readOnlyMode && permissionMode === m;
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            aria-pressed={active}
-                            className={styles.approvalBtn}
-                            data-active={active ? "true" : "false"}
-                            title={PERMISSION_MODE_META[m].description}
-                            onClick={() => handlePermissionChange(m)}
-                          >
-                            {PERMISSION_MODE_META[m].shortLabel}
-                          </button>
-                        );
-                      })}
+                  <div className={styles.pickerFooterMain}>
+                    <div className={styles.approvalGroup}>
+                      <span className={styles.approvalLabel}>
+                        <Shield size={12} />
+                        Approval
+                      </span>
+                      <div className={styles.approvalPills}>
+                        <button
+                          type="button"
+                          aria-pressed={readOnlyMode}
+                          className={styles.approvalBtn}
+                          data-kind="ro"
+                          data-active={readOnlyMode ? "true" : "false"}
+                          disabled={updatingLivePerm}
+                          title="Hard read-only mode — blocks file edits and mutating tool calls"
+                          onClick={handleToggleReadOnly}
+                        >
+                          <Lock size={10} /> Read-only
+                        </button>
+                        {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
+                          const active = !readOnlyMode && permissionMode === m;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              aria-pressed={active}
+                              className={styles.approvalBtn}
+                              data-kind={m}
+                              data-active={active ? "true" : "false"}
+                              disabled={updatingLivePerm}
+                              title={PERMISSION_MODE_META[m].description}
+                              onClick={() => void handlePermissionChange(m)}
+                            >
+                              {m === "ask" && (
+                                <span className={styles.approvalBtnDot} aria-hidden="true" />
+                              )}
+                              {PERMISSION_MODE_META[m].shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className={styles.pickerFooterRight}>
+                      {activeProvider && (
+                        <button
+                          type="button"
+                          className={styles.savePresetTrigger}
+                          title="Save current model, effort, and permissions as an Orchestrator preset"
+                          onClick={() => {
+                            setSavePresetOpen((v) => !v);
+                            if (!savePresetName) {
+                              setSavePresetName(
+                                `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
+                              );
+                            }
+                          }}
+                        >
+                          <Plus size={11} /> Save preset
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  <div className={styles.pickerFooterRight}>
-                    {activeProvider && (
-                      <button
-                        type="button"
-                        className={styles.savePresetTrigger}
-                        title="Save current model, effort, and permissions as an Orchestrator preset"
-                        onClick={() => {
-                          setSavePresetOpen((v) => !v);
-                          if (!savePresetName) {
-                            setSavePresetName(
-                              `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
-                            );
-                          }
-                        }}
-                      >
-                        <Plus size={11} /> Save preset
-                      </button>
-                    )}
-                  </div>
+                  {(() => {
+                    const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticRunId(activeRunId));
+                    const hasPermOverride =
+                      configOverride.permissionMode !== undefined ||
+                      configOverride.readOnly !== undefined;
+                    const visibleLivePermNotice =
+                      livePermNotice && livePermNotice.runId === activeRunId
+                        ? livePermNotice.text
+                        : null;
+                    if (visibleLivePermNotice) {
+                      return (
+                        <div className={styles.pickerFooterScope} data-tone="ok">
+                          <span className={styles.scopeStatus}>
+                            <Check size={11} />
+                            <span>{visibleLivePermNotice}</span>
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (isLiveRemoteRun && onUpdateActiveRunPermissionMode) {
+                      return (
+                        <div
+                          className={styles.pickerFooterScope}
+                          data-tone={activeRunPermissionLocked ? "muted" : "live"}
+                        >
+                          <span className={styles.scopeStatus}>
+                            {activeRunPermissionLocked ? (
+                              <>
+                                <Lock size={10} />
+                                <span>
+                                  Active run permissions are locked · changes apply to the next turn
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className={styles.scopeLiveDot} aria-hidden="true" />
+                                <span>Applies immediately to active run &amp; future turns</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (activeProvider && hasPermOverride) {
+                      return (
+                        <div className={styles.pickerFooterScope} data-tone="muted">
+                          <span className={styles.scopeStatus}>
+                            Provider default:{" "}
+                            {PERMISSION_MODE_META[activeProvider.permissionMode].shortLabel}
+                          </span>
+                          <button
+                            type="button"
+                            className={styles.scopeResetBtn}
+                            onClick={() =>
+                              setConfigOverride((prev) => {
+                                const next = { ...prev };
+                                delete next.permissionMode;
+                                delete next.readOnly;
+                                return next;
+                              })
+                            }
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
 
                 {savePresetOpen && activeProvider && (
@@ -3671,6 +4271,7 @@ export function ChatComposer({
             <button
               type="button"
               className={attStyles.attachTriggerBtn}
+              data-has-attachments={attachments.length > 0 ? "true" : undefined}
               aria-label="Attach images or files"
               title="Attach images or files (or paste / drop)"
               disabled={submitting || busy}
@@ -3681,51 +4282,68 @@ export function ChatComposer({
           </div>
 
           <div className={styles.composerActions}>
-            {isLiveRemoteRun && supportsQueueAndSteer && hasDraftContent ? (
+            {showLiveDraftActions ? (
               <>
                 {onCancelRun && (
-                  <button
-                    type="button"
-                    className={styles.stopIconBtn}
-                    aria-label="Stop current run"
-                    title="Stop current run"
-                    disabled={stoppingRun}
-                    onClick={async () => {
-                      if (!activeRunId) return;
-                      setStoppingRun(true);
-                      try {
-                        await onCancelRun(activeRunId);
-                      } finally {
-                        setStoppingRun(false);
-                      }
-                    }}
-                  >
-                    <Square size={11} />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={styles.stopIconBtn}
+                      aria-label="Stop current run"
+                      title="Stop current run"
+                      disabled={stoppingRun}
+                      onClick={async () => {
+                        if (!activeRunId) return;
+                        setStoppingRun(true);
+                        try {
+                          await onCancelRun(activeRunId);
+                        } finally {
+                          setStoppingRun(false);
+                        }
+                      }}
+                    >
+                      <Square
+                        size={10}
+                        fill="currentColor"
+                        strokeWidth={1.5}
+                        className={styles.stopGlyph}
+                        aria-hidden="true"
+                      />
+                      <span className={styles.stopLiveLabel}>
+                        {stoppingRun ? "Stopping…" : "Stop"}
+                      </span>
+                    </button>
+                    <span className={styles.composerActionsDivider} aria-hidden="true" />
+                  </>
                 )}
                 <button
                   type="button"
                   className={styles.steerBtn}
                   aria-label="Steer current run immediately"
-                  title={`Redirect current turn now (${steerShortcutLabel})`}
+                  title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("steer", "pointer")}
                 >
-                  <CornerDownRight size={13} />
+                  <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
                   <span>Steer</span>
-                  <span className={styles.actionKbd}>{steerShortcutLabel}</span>
+                  <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
                 </button>
                 <button
                   type="button"
                   className={styles.sendBtn}
                   aria-label="Queue follow-up message"
-                  title="Send automatically when the current turn finishes (Enter)"
+                  title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
                   disabled={!canQueueOrSteer}
                   onClick={() => void submitMessage("queue", "pointer")}
                 >
-                  <ArrowUp size={15} />
+                  <ArrowUp
+                    size={15}
+                    strokeWidth={2.25}
+                    className={styles.sendGlyph}
+                    aria-hidden="true"
+                  />
                   <span className={styles.sendBtnLabel}>Queue</span>
-                  <span className={styles.actionKbd}>↵</span>
+                  <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
                 </button>
               </>
             ) : activeRunId && onCancelRun ? (
@@ -3745,7 +4363,13 @@ export function ChatComposer({
                   }
                 }}
               >
-                <Square size={12} />
+                <Square
+                  size={10}
+                  fill="currentColor"
+                  strokeWidth={1.5}
+                  className={styles.stopGlyph}
+                  aria-hidden="true"
+                />
                 <span className={styles.sendBtnLabel}>
                   {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
                 </span>
@@ -3755,14 +4379,20 @@ export function ChatComposer({
                 type="button"
                 className={styles.sendBtn}
                 aria-label={mode === "draft" ? "Start task" : "Send message"}
-                title={mode === "draft" ? "Start task" : "Send message"}
+                title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
                 disabled={!canSend}
                 onClick={() => void submitMessage("default", "pointer")}
               >
-                <ArrowUp size={15} />
+                <ArrowUp
+                  size={15}
+                  strokeWidth={2.25}
+                  className={styles.sendGlyph}
+                  aria-hidden="true"
+                />
                 <span className={styles.sendBtnLabel}>
                   {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
                 </span>
+                {!submitting && <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>}
               </button>
             )}
           </div>

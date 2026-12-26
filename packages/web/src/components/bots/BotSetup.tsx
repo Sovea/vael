@@ -23,6 +23,7 @@ import { useState } from "react";
 import { approvePairing, pairedChatLabel } from "../../lib/bots.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
+import { Select } from "../../ui/index.js";
 import { AccessEditor, AccessSummary } from "./BotAccess.js";
 import { BotModal, ChatIcon, Command, SecretField, useTimeLeft } from "./BotElements.js";
 import { BotScanPanel } from "./BotScanPanel.js";
@@ -130,26 +131,24 @@ function ExistingBot({ reusable, busy, onConnect }: ConnectProps) {
       </label>
       <SecretField />
       {(reusable.length > 0 || reuse) && (
-        <label className={ui.field}>
+        <div className={ui.field}>
           <span className={ui.fieldLabel}>{BRAND.name} access</span>
-          <select
-            className={ui.select}
+          <Select
+            ariaLabel={`${BRAND.name} access`}
             value={reuse}
-            onChange={(event) => setReuse(event.target.value)}
-          >
-            <option value="">Create a new grant on approval</option>
-            {reuse && !selected && (
-              <option value={reuse} disabled>
-                Grant no longer available
-              </option>
-            )}
-            {reusable.map((grant) => (
-              <option key={grant.id} value={grant.id}>
-                Reuse {grant.label} ({grant.id})
-              </option>
-            ))}
-          </select>
-        </label>
+            onChange={setReuse}
+            options={[
+              { value: "", label: "Create a new grant on approval" },
+              ...(reuse && !selected
+                ? [{ value: reuse, label: "Grant no longer available", disabled: true }]
+                : []),
+              ...reusable.map((grant) => ({
+                value: grant.id,
+                label: `Reuse ${grant.label} (${grant.id})`,
+              })),
+            ]}
+          />
+        </div>
       )}
       {reuse && !selected ? (
         <p className={styles.warning}>Choose another grant or create a new one.</p>

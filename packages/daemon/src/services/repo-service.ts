@@ -17,6 +17,129 @@ import { nodeRepos, repoEdges, repos, taskRepos } from "../db/index.js";
 import { ControlPlaneService } from "./base.js";
 import { normalizeRemoteUrl, parseJsonArray } from "./support.js";
 
+function normalizeLocalPath(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "/" || /^[A-Za-z]:[\\/]?$/.test(trimmed)) return trimmed;
+  return trimmed.replace(/[\\/]+$/, "");
+}
+
+function derivePathSegments(raw: string): string[] {
+  const normalized = raw.replace(/[\\/]+$/, "");
+  const colonIdx = normalized.indexOf(":");
+  const tail =
+    colonIdx !== -1 && !normalized.includes("://") && !/^[A-Za-z]:/.test(normalized)
+      ? normalized.slice(colonIdx + 1)
+      : normalized;
+  return tail.split(/[\\/]/).filter(Boolean);
+}
+
+function deriveBasename(raw: string): string | undefined {
+  const segment = derivePathSegments(raw).pop();
+  return segment ? segment.replace(/\.git$/i, "") : undefined;
+}
+
+function deriveParentSegment(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const segments = derivePathSegments(raw);
+  if (segments.length < 2) return null;
+  const parent = segments[segments.length - 2];
+  return parent ? parent.replace(/\.git$/i, "") : null;
+}
+
+function deriveRemoteOwner(rawRemote: string | null | undefined): string | null {
+  if (!rawRemote) return null;
+  const trimmed = rawRemote.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+
+  // Handle SCP-style git@host:owner/repo.git
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1 && !trimmed.includes("://") && !/^[A-Za-z]:/.test(trimmed)) {
+    const pathPart = trimmed.slice(colonIdx + 1);
+    const parts = pathPart.split(/[\\/]/).filter(Boolean);
+    if (parts.length >= 2) {
+      return parts[parts.length - 2] ?? null;
+    }
+    return null;
+  }
+
+  // Handle URL-style https://host/owner/repo.git
+  if (trimmed.includes("://")) {
+    try {
+      const parsed = new URL(trimmed);
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length >= 2) {
+        return parts[parts.length - 2] ?? null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function toSafeSlugSegment(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const normalized = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return normalized.length > 0 ? normalized : null;
+}
+
+function allocateUniqueSlug({
+  preferredSlug,
+  existingSlugs,
+  localParentSlug,
+  collidingParentSlug,
+  remoteOwnerSlug,
+  collidingRemoteOwnerSlug,
+}: {
+  preferredSlug: string;
+  existingSlugs: ReadonlySet<string>;
+  localParentSlug: string | null;
+  collidingParentSlug: string | null;
+  remoteOwnerSlug: string | null;
+  collidingRemoteOwnerSlug: string | null;
+}): string {
+  if (!existingSlugs.has(preferredSlug)) {
+    return preferredSlug;
+  }
+
+  if (
+    remoteOwnerSlug &&
+    remoteOwnerSlug !== preferredSlug &&
+    remoteOwnerSlug !== collidingRemoteOwnerSlug
+  ) {
+    const remoteCandidate = `${remoteOwnerSlug}-${preferredSlug}`;
+    if (!existingSlugs.has(remoteCandidate)) {
+      return remoteCandidate;
+    }
+  }
+
+  if (
+    localParentSlug &&
+    localParentSlug !== preferredSlug &&
+    localParentSlug !== "repo" &&
+    localParentSlug !== collidingParentSlug
+  ) {
+    const parentCandidate = `${localParentSlug}-${preferredSlug}`;
+    if (!existingSlugs.has(parentCandidate)) {
+      return parentCandidate;
+    }
+  }
+
+  let suffix = 2;
+  while (existingSlugs.has(`${preferredSlug}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${preferredSlug}-${suffix}`;
+}
+
 export class RepoService extends ControlPlaneService {
   // --- Repo Registry & Filesystem Browser ---
 
@@ -41,7 +164,7 @@ export class RepoService extends ControlPlaneService {
       nodeId,
       localPath: inspected.localPath,
       name: inspected.name,
-      slug: input.slug ?? inspected.slug,
+      slug: input.slug,
       remoteUrl: inspected.remoteUrl ?? input.remoteUrl,
       defaultBranch: inspected.defaultBranch,
       summary: inspected.summary,
@@ -59,7 +182,7 @@ export class RepoService extends ControlPlaneService {
       nodeId,
       localPath: inspected.localPath,
       name: inspected.name,
-      slug: input.slug ?? inspected.slug,
+      slug: input.slug,
       remoteUrl: inspected.remoteUrl ?? undefined,
       defaultBranch: inspected.defaultBranch,
       summary: inspected.summary,
@@ -76,7 +199,7 @@ export class RepoService extends ControlPlaneService {
         nodeId,
         localPath: inspected.localPath,
         name: input.name ?? inspected.name,
-        slug: input.slug ?? inspected.slug,
+        slug: input.slug,
         remoteUrl: input.remoteUrl ?? inspected.remoteUrl ?? undefined,
         defaultBranch: input.defaultBranch ?? inspected.defaultBranch,
         summary: input.summary ?? inspected.summary,
@@ -95,42 +218,81 @@ export class RepoService extends ControlPlaneService {
 
     const nodeId = this.services.nodes.resolveTargetNodeId(input.nodeId);
     const normRemote = normalizeRemoteUrl(input.remoteUrl);
-    const deriveBasename = (raw: string): string | undefined => {
-      const normalized = raw.replace(/[\\/]+$/, "");
-      const colonIdx = normalized.indexOf(":");
-      const tail =
-        colonIdx !== -1 && !normalized.includes("://") && !/^[A-Za-z]:/.test(normalized)
-          ? normalized.slice(colonIdx + 1)
-          : normalized;
-      const segment = tail.split(/[\\/]/).filter(Boolean).pop();
-      return segment ? segment.replace(/\.git$/i, "") : undefined;
-    };
+    const normLocalPath = normalizeLocalPath(input.localPath);
     const derivedName =
-      input.name ??
-      (input.localPath
-        ? deriveBasename(input.localPath)
+      input.name?.trim() ||
+      (normLocalPath
+        ? deriveBasename(normLocalPath)
         : normRemote
           ? deriveBasename(normRemote)
-          : undefined) ??
+          : undefined) ||
       "repo";
-    const slug = slugify(input.slug ?? derivedName);
+
+    // Prefer an explicit slug, then the ASCII slug of derivedName; if a non-ASCII
+    // folder name collapses to "repo", fall back to the remote basename when available.
+    const rawSlugSource =
+      input.slug?.trim() ||
+      (toSafeSlugSegment(derivedName)
+        ? derivedName
+        : normRemote
+          ? (deriveBasename(normRemote) ?? derivedName)
+          : derivedName);
+    const preferredSlug = slugify(rawSlugSource);
     const resolvedDefaultBranch = input.defaultBranch !== undefined ? input.defaultBranch : "main";
     const now = Date.now();
 
     let repoId!: string;
+    let allocatedSlug!: string;
 
     this.ctx.uow.run(() => {
-      const existing =
-        (normRemote
-          ? this.ctx.db.select().from(repos).where(eq(repos.remoteUrl, normRemote)).get()
-          : undefined) ?? this.ctx.db.select().from(repos).where(eq(repos.slug, slug)).get();
+      // 1. Identity match: exact (nodeId, normalized localPath) -> same local checkout
+      let existing: typeof repos.$inferSelect | undefined;
+      if (normLocalPath) {
+        const nodeLocs = this.ctx.db
+          .select()
+          .from(nodeRepos)
+          .where(eq(nodeRepos.nodeId, nodeId))
+          .all();
+        const samePathLoc = nodeLocs.find(
+          (loc) => normalizeLocalPath(loc.localPath) === normLocalPath,
+        );
+        if (samePathLoc) {
+          existing = this.ctx.db.select().from(repos).where(eq(repos.id, samePathLoc.repoId)).get();
+        }
+      }
+
+      // 2. Identity match: same remoteUrl across machines or upgrading a bare_pool entry.
+      //    Never overwrite a different localPath already registered on the SAME machine.
+      if (!existing && normRemote) {
+        const remoteMatches = this.ctx.db
+          .select()
+          .from(repos)
+          .where(eq(repos.remoteUrl, normRemote))
+          .all();
+        if (!normLocalPath) {
+          existing = remoteMatches[0];
+        } else {
+          for (const candidate of remoteMatches) {
+            const locOnNode = this.ctx.db
+              .select()
+              .from(nodeRepos)
+              .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, candidate.id)))
+              .get();
+            if (!locOnNode || !normalizeLocalPath(locOnNode.localPath)) {
+              existing = candidate;
+              break;
+            }
+          }
+        }
+      }
 
       if (existing) {
         repoId = existing.id;
+        allocatedSlug = existing.slug;
         this.ctx.db
           .update(repos)
           .set({
-            name: input.name ?? existing.name,
+            name: input.name?.trim() || existing.name,
             remoteUrl: normRemote ?? existing.remoteUrl,
             defaultBranch:
               input.defaultBranch !== undefined ? input.defaultBranch : existing.defaultBranch,
@@ -143,12 +305,37 @@ export class RepoService extends ControlPlaneService {
           .where(eq(repos.id, repoId))
           .run();
       } else {
+        const allRepos = this.ctx.db.select().from(repos).all();
+        const existingSlugs = new Set(allRepos.map((r) => r.slug));
+        const collidingRepo = allRepos.find((r) => r.slug === preferredSlug);
+        let collidingParentSlug: string | null = null;
+        if (collidingRepo) {
+          const collidingLoc = this.ctx.db
+            .select()
+            .from(nodeRepos)
+            .where(and(eq(nodeRepos.nodeId, nodeId), eq(nodeRepos.repoId, collidingRepo.id)))
+            .get();
+          collidingParentSlug = toSafeSlugSegment(deriveParentSegment(collidingLoc?.localPath));
+        }
+        const collidingRemoteOwnerSlug = toSafeSlugSegment(
+          deriveRemoteOwner(collidingRepo?.remoteUrl),
+        );
+
+        allocatedSlug = allocateUniqueSlug({
+          preferredSlug,
+          existingSlugs,
+          localParentSlug: toSafeSlugSegment(deriveParentSegment(normLocalPath)),
+          collidingParentSlug,
+          remoteOwnerSlug: toSafeSlugSegment(deriveRemoteOwner(normRemote)),
+          collidingRemoteOwnerSlug,
+        });
+
         repoId = createPrefixedId("repo");
         this.ctx.db
           .insert(repos)
           .values({
             id: repoId,
-            slug,
+            slug: allocatedSlug,
             name: derivedName,
             remoteUrl: normRemote,
             defaultBranch: resolvedDefaultBranch,
@@ -161,7 +348,7 @@ export class RepoService extends ControlPlaneService {
           .run();
       }
 
-      const sourceMode = input.localPath ? "local" : "bare_pool";
+      const sourceMode = normLocalPath ? "local" : "bare_pool";
       const existingLoc = this.ctx.db
         .select()
         .from(nodeRepos)
@@ -173,7 +360,7 @@ export class RepoService extends ControlPlaneService {
           .update(nodeRepos)
           .set({
             sourceMode,
-            localPath: input.localPath ?? existingLoc.localPath,
+            localPath: normLocalPath ?? existingLoc.localPath,
             lastIndexedAt: now,
           })
           .where(eq(nodeRepos.id, existingLoc.id))
@@ -186,7 +373,7 @@ export class RepoService extends ControlPlaneService {
             nodeId,
             repoId,
             sourceMode,
-            localPath: input.localPath ?? null,
+            localPath: normLocalPath,
             barePath: null,
             lastIndexedAt: now,
           })
@@ -196,7 +383,7 @@ export class RepoService extends ControlPlaneService {
       this.ctx.insertEventInTx({
         nodeId,
         type: "repo.registered",
-        payload: { repoId, slug, sourceMode },
+        payload: { repoId, slug: allocatedSlug, sourceMode },
         now,
       });
     });

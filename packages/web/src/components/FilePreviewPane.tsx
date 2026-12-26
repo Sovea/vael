@@ -3,6 +3,7 @@ import type { NodeReadTaskFileResult, TaskDetail, TaskRepoDiff } from "@vael/sha
 import {
   Check,
   Copy,
+  Download,
   FileCode2,
   FileDiff,
   FileText,
@@ -14,11 +15,20 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invalidateTaskImageCache, vaelApi } from "../api/client.js";
+import {
+  type CachedTaskImageEntry,
+  downloadTaskFile,
+  fetchTaskImage,
+  getCachedTaskImage,
+  invalidateTaskImageCache,
+  isPreviewableImagePath,
+  vaelApi,
+} from "../api/client.js";
 import { getParentDirectory, resolveRelativeFileReference } from "../lib/markdown-file-links.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
 import ui from "../styles/ui.module.css";
+import { toast } from "../ui/index.js";
 import { MarkdownView } from "./MarkdownView.js";
 
 function formatByteSize(bytes: number): string {
@@ -38,6 +48,38 @@ function getRichPreviewKind(p: string): RichPreviewKind | null {
     return "html";
   }
   return null;
+}
+
+function fileBasename(filePath: string): string {
+  return filePath.split(/[\\/]/).filter(Boolean).pop() ?? filePath;
+}
+
+function fileExtensionMonogram(filePath: string): string {
+  const base = fileBasename(filePath);
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < base.length - 1) {
+    const ext = base.slice(dotIdx).toLowerCase();
+    return ext.length <= 6 ? ext : ext.slice(0, 6);
+  }
+  return ".bin";
+}
+
+function cachedImageToFileResult(
+  taskId: string,
+  entry: CachedTaskImageEntry,
+): NodeReadTaskFileResult {
+  return {
+    taskId,
+    displayPath: entry.resolvedPath,
+    absolutePath: entry.resolvedPath,
+    mountSlug: entry.mountSlug ?? null,
+    repoRelativePath: entry.repoRelativePath ?? null,
+    kind: "image",
+    mimeType: entry.mimeType,
+    sizeBytes: entry.sizeBytes,
+    truncated: false,
+    content: entry.blobUrl,
+  };
 }
 
 export function FilePreviewPane({
@@ -60,27 +102,74 @@ export function FilePreviewPane({
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadedRecently, setDownloadedRecently] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrolledLineRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const filePayload = payload.kind === "file" ? payload : null;
 
-  const loadFile = useCallback(async () => {
-    if (!filePayload) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await vaelApi.readTaskFile(filePayload.taskId, {
-        filePath: filePayload.filePath,
-      });
-      setFileData(res.file);
-    } catch (err) {
-      setFileData(null);
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [filePayload]);
+  const loadFile = useCallback(
+    async (options?: { forceReload?: boolean }) => {
+      if (!filePayload) return;
+      const forceReload = Boolean(options?.forceReload);
+      const isImage = isPreviewableImagePath(filePayload.filePath);
+
+      if (isImage && !forceReload) {
+        const cached = getCachedTaskImage(filePayload.taskId, [filePayload.filePath]);
+        if (cached) {
+          abortRef.current?.abort();
+          abortRef.current = null;
+          loadSeqRef.current += 1;
+          setError(null);
+          setLoading(false);
+          setFileData(cachedImageToFileResult(filePayload.taskId, cached));
+          return;
+        }
+      }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = ++loadSeqRef.current;
+
+      setLoading(true);
+      setError(null);
+      if (!forceReload) {
+        setFileData(null);
+      }
+
+      try {
+        if (isImage) {
+          const entry = await fetchTaskImage(filePayload.taskId, [filePayload.filePath], {
+            forceReload,
+          });
+          if (loadSeqRef.current !== seq) return;
+          setFileData(cachedImageToFileResult(filePayload.taskId, entry));
+          return;
+        }
+
+        const res = await vaelApi.readTaskFile(
+          filePayload.taskId,
+          { filePath: filePayload.filePath },
+          { signal: controller.signal },
+        );
+        if (loadSeqRef.current !== seq) return;
+        setFileData(res.file);
+      } catch (err) {
+        if (loadSeqRef.current !== seq || controller.signal.aborted) return;
+        setFileData(null);
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    [filePayload],
+  );
 
   useEffect(() => {
     if (filePayload) {
@@ -92,10 +181,18 @@ export function FilePreviewPane({
       scrolledLineRef.current = null;
       void loadFile();
     } else {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      loadSeqRef.current += 1;
       setFileData(null);
       setError(null);
+      setLoading(false);
       setExpanded(false);
     }
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [filePayload, loadFile]);
 
   useEffect(() => {
@@ -160,7 +257,7 @@ export function FilePreviewPane({
 
   const pierreFile = useMemo(
     () =>
-      fileData
+      fileData && fileData.kind === "text"
         ? {
             name: fileData.displayPath,
             contents: fileData.content ?? "",
@@ -180,13 +277,37 @@ export function FilePreviewPane({
     [theme],
   );
 
-  async function handleCopyText(text: string) {
+  async function handleCopyText(text: string, label?: string) {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
+      if (label) {
+        toast.success(label);
+      }
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
       // Ignore clipboard failure
+    }
+  }
+
+  async function handleDownloadFile() {
+    if (!filePayload || downloading) return;
+    const targetPath = fileData?.displayPath ?? filePayload.filePath;
+    setDownloading(true);
+    try {
+      const result = await downloadTaskFile(filePayload.taskId, targetPath, {
+        sizeBytes: fileData?.sizeBytes ?? null,
+      });
+      setDownloadedRecently(true);
+      toast.success(
+        `Downloaded ${result.filename}`,
+        result.sizeBytes !== null ? formatByteSize(result.sizeBytes) : undefined,
+      );
+      window.setTimeout(() => setDownloadedRecently(false), 1600);
+    } catch (err) {
+      toast.error("Failed to download file", err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloading(false);
     }
   }
 
@@ -339,13 +460,22 @@ export function FilePreviewPane({
           {isHtmlPreviewActive && (
             <button
               type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "4px 6px" }}
+              className={
+                expanded ? `${ui.btn} ${styles.exitFullscreenBtn}` : `${ui.btn} ${ui.btnGhost}`
+              }
+              style={expanded ? undefined : { padding: "4px 6px" }}
               title={expanded ? "Exit full screen (Esc)" : "Expand preview"}
               aria-label={expanded ? "Exit full screen" : "Expand preview"}
               onClick={() => setExpanded((prev) => !prev)}
             >
-              {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              {expanded ? (
+                <>
+                  <Minimize2 size={12} />
+                  <span>Exit</span>
+                </>
+              ) : (
+                <Maximize2 size={12} />
+              )}
             </button>
           )}
 
@@ -361,6 +491,20 @@ export function FilePreviewPane({
             </button>
           )}
 
+          {fileData && (
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnGhost} ${downloadedRecently ? styles.downloadDoneBtn : ""}`}
+              style={{ padding: "4px 6px" }}
+              title="Download file"
+              aria-label="Download file"
+              disabled={downloading}
+              onClick={() => void handleDownloadFile()}
+            >
+              {downloadedRecently ? <Check size={12} /> : <Download size={12} />}
+            </button>
+          )}
+
           <button
             type="button"
             className={`${ui.btn} ${ui.btnGhost}`}
@@ -369,9 +513,16 @@ export function FilePreviewPane({
             disabled={loading}
             onClick={() => {
               if (filePayload) {
-                invalidateTaskImageCache(filePayload.taskId);
+                if (isPreviewableImagePath(filePayload.filePath)) {
+                  invalidateTaskImageCache(filePayload.taskId, filePayload.filePath);
+                  if (fileData?.displayPath && fileData.displayPath !== filePayload.filePath) {
+                    invalidateTaskImageCache(filePayload.taskId, fileData.displayPath);
+                  }
+                } else {
+                  invalidateTaskImageCache(filePayload.taskId);
+                }
               }
-              void loadFile();
+              void loadFile({ forceReload: true });
             }}
           >
             <RefreshCw size={12} />
@@ -401,18 +552,68 @@ export function FilePreviewPane({
           <div className={ui.emptyState}>Select a file to preview.</div>
         ) : fileData.kind === "image" && fileData.content ? (
           <div className={styles.imageFrame}>
-            <img src={fileData.content} alt={fileData.displayPath} className={styles.imageCanvas} />
+            <img
+              src={fileData.content}
+              alt={fileData.displayPath}
+              decoding="async"
+              className={styles.imageCanvas}
+            />
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {fileData.mimeType} · {formatByteSize(fileData.sizeBytes)}
             </span>
           </div>
         ) : fileData.kind === "binary" ? (
-          <div className={ui.emptyState}>
-            <FileCode2 size={20} />
-            <span>
-              Binary file ({fileData.mimeType}, {formatByteSize(fileData.sizeBytes)}) cannot be
-              previewed as text.
-            </span>
+          <div className={styles.binaryStage}>
+            <div className={styles.specimenCard}>
+              <div className={styles.specimenTop}>
+                <div className={styles.extMonogram}>
+                  {fileExtensionMonogram(fileData.displayPath)}
+                </div>
+                <div className={styles.specimenIdentity}>
+                  <h3 className={styles.specimenTitle}>{fileBasename(fileData.displayPath)}</h3>
+                  <p className={styles.specimenPath}>{fileData.displayPath}</p>
+                </div>
+              </div>
+              <div className={styles.specimenLedger}>
+                <span className={styles.specimenKey}>Format</span>
+                <span className={`${styles.specimenVal} mono`}>{fileData.mimeType}</span>
+                <span className={styles.specimenKey}>Size</span>
+                <span className={`${styles.specimenVal} mono`}>
+                  {formatByteSize(fileData.sizeBytes)}
+                </span>
+                <span className={styles.specimenKey}>Preview</span>
+                <span className={styles.specimenVal}>
+                  {fileData.truncated
+                    ? "Exceeds inline preview limit"
+                    : "Binary file cannot be rendered inline"}
+                </span>
+              </div>
+              <div className={styles.specimenActions}>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnPrimary}`}
+                  disabled={downloading}
+                  onClick={() => void handleDownloadFile()}
+                >
+                  {downloadedRecently ? <Check size={13} /> : <Download size={13} />}
+                  {downloading
+                    ? "Downloading…"
+                    : downloadedRecently
+                      ? "Downloaded"
+                      : "Download file"}
+                </button>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  onClick={() =>
+                    void handleCopyText(fileData.displayPath, `Copied ${fileData.displayPath}`)
+                  }
+                >
+                  <Copy size={13} />
+                  Copy path
+                </button>
+              </div>
+            </div>
           </div>
         ) : richPreviewKind === "markdown" && viewMode === "preview" ? (
           <div className={styles.markdownFrame}>

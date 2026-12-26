@@ -33,6 +33,7 @@ describe("brand configuration", () => {
       tokenPrefix: "vael_tok_",
       envPrefix: "VAEL_",
       branchPrefix: "vael",
+      iconsDir: null,
     });
     expect(BRAND.name.length).toBeGreaterThan(0);
     expect(BRAND.cli).toMatch(/^[a-z][a-z0-9-]{0,31}$/);
@@ -52,6 +53,7 @@ describe("brand configuration", () => {
       publishRegistry: "https://npm.internal.acme.test/",
       defaultHubPort: 7520,
       defaultNodePort: 7521,
+      iconsDir: "./brand-icons",
     });
 
     expect(custom).toMatchObject({
@@ -72,6 +74,7 @@ describe("brand configuration", () => {
       tokenPrefix: "forge_tok_",
       envPrefix: "FORGE_",
       branchPrefix: "forge",
+      iconsDir: "./brand-icons",
     });
     expect(mcpToolName("mount_repo", custom)).toBe("forge_mount_repo");
     expect(daemonServiceName(custom)).toBe("forged.service");

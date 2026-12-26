@@ -1,9 +1,38 @@
 import { BRAND } from "@vael/shared";
+import { getHostBridge } from "../host/index.js";
 
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
- * dynamic theme-color sync, and App Badging API.
+ * dynamic theme-color sync, install prompts, and App Badging API.
  */
+
+export interface BeforeInstallPromptEvent extends Event {
+  readonly platforms?: string[];
+  readonly userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+  prompt(): Promise<void>;
+}
+
+export type PwaInstallCapability =
+  | "installed"
+  | "native"
+  | "safari-ios"
+  | "safari-macos"
+  | "insecure"
+  | "unsupported";
+
+export interface PwaInstallSnapshot {
+  capability: PwaInstallCapability;
+  isStandalone: boolean;
+  isSecureContext: boolean;
+  isIos: boolean;
+  isMacosSafari: boolean;
+  dismissed: boolean;
+  canShowProactivePrompt: boolean;
+  installing: boolean;
+}
+
+export const PWA_INSTALL_DISMISS_STORAGE_KEY = "vael.pwa.installDismissedUntil.v1";
+export const PWA_INSTALL_DISMISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
 
 export interface PwaEnvironment {
   isSecureContext: boolean;
@@ -37,7 +66,20 @@ export function getPwaEnvironment(): PwaEnvironment {
     };
   }
 
-  const nav = window.navigator as Navigator & { standalone?: boolean };
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return {
+      isSecureContext: window.isSecureContext,
+      isStandalone: true,
+      isIos: false,
+      serviceWorkerSupported: false,
+      pushSupported: false,
+      notificationPermission: "Notification" in window ? Notification.permission : "unsupported",
+    };
+  }
+
+  const nav = window.navigator as Navigator & {
+    standalone?: boolean;
+  };
   const ua = nav.userAgent ?? "";
   const isIos =
     /iPad|iPhone|iPod/i.test(ua) ||
@@ -63,6 +105,9 @@ export function getPwaEnvironment(): PwaEnvironment {
 
 export function registerVaelServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === "undefined") return Promise.resolve(null);
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return Promise.resolve(null);
+  }
   if (!window.isSecureContext || !("serviceWorker" in window.navigator)) {
     return Promise.resolve(null);
   }
@@ -202,12 +247,96 @@ export function syncThemeColorMeta(theme: "dark" | "light", customColor?: string
   meta.content = color;
 }
 
+export interface MobileKeyboardEvaluationInput {
+  innerHeight: number;
+  visualHeight: number;
+  visualWidth: number;
+  visualScale: number;
+  lastWidth: number;
+  baselineHeight: number;
+  hasEditableFocus: boolean;
+}
+
+export interface MobileKeyboardEvaluationResult {
+  isKeyboardOpen: boolean;
+  nextLastWidth: number;
+  nextBaselineHeight: number;
+}
+
+const KEYBOARD_HEIGHT_DROP_THRESHOLD_PX = 120;
+const WIDTH_RESET_THRESHOLD_PX = 40;
+
+/**
+ * Pure virtual-keyboard detector that distinguishes software keyboards from
+ * foldable split-screen / multi-window resizes:
+ * - iOS / overlay keyboards shrink `visualViewport.height` relative to `window.innerHeight`.
+ * - Android `resizes-content` shrinks both `window.innerHeight` and `visualViewport.height`
+ *   while an editable element has focus.
+ * - Split-screen / freeform multi-window resizes shrink both without an editable focus,
+ *   so `baselineHeight` recalibrates downward instead of getting stuck open.
+ */
+export function evaluateMobileKeyboardState({
+  innerHeight,
+  visualHeight,
+  visualWidth,
+  visualScale,
+  lastWidth,
+  baselineHeight,
+  hasEditableFocus,
+}: MobileKeyboardEvaluationInput): MobileKeyboardEvaluationResult {
+  let nextLastWidth = lastWidth;
+  let nextBaselineHeight = baselineHeight;
+  const currentMaxHeight = Math.max(innerHeight, visualHeight);
+  const zoomed = visualScale > 1.05;
+
+  if (Math.abs(visualWidth - lastWidth) > WIDTH_RESET_THRESHOLD_PX) {
+    nextLastWidth = visualWidth;
+    nextBaselineHeight = currentMaxHeight;
+  } else if (!zoomed) {
+    const visualDeltaFromWindow = innerHeight - visualHeight;
+    const baselineDrop = nextBaselineHeight - visualHeight;
+    // Window itself shrank (e.g. foldable split-screen or freeform resize) while
+    // no text control is focused -> adopt the new smaller window height as baseline.
+    if (
+      !hasEditableFocus &&
+      visualDeltaFromWindow <= KEYBOARD_HEIGHT_DROP_THRESHOLD_PX &&
+      baselineDrop > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX
+    ) {
+      nextBaselineHeight = currentMaxHeight;
+    } else {
+      nextBaselineHeight = Math.max(nextBaselineHeight, currentMaxHeight);
+    }
+  }
+
+  const visualDeltaFromWindow = innerHeight - visualHeight;
+  const baselineDrop = nextBaselineHeight - visualHeight;
+  const isKeyboardOpen =
+    !zoomed &&
+    (visualDeltaFromWindow > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX ||
+      (hasEditableFocus && baselineDrop > KEYBOARD_HEIGHT_DROP_THRESHOLD_PX));
+
+  return {
+    isKeyboardOpen,
+    nextLastWidth,
+    nextBaselineHeight,
+  };
+}
+
+function isEditableActiveElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA") return true;
+  const htmlEl = el as HTMLElement;
+  return htmlEl.isContentEditable === true || htmlEl.getAttribute?.("contenteditable") === "true";
+}
+
 /**
  * Syncs mobile virtual-keyboard viewport metrics (`--app-height`, `--app-offset-top`,
  * and `data-keyboard-open`) on touch devices so both iOS (which ignores
  * `interactive-widget=resizes-content`) and Android keep the composer and terminal
  * shortcut bar docked flush above the software keyboard without breaking iOS
- * standalone PWA full-bleed `100vh` sizing when the keyboard is closed.
+ * standalone PWA full-bleed `100vh` sizing when the keyboard is closed, and without
+ * misclassifying foldable split-screen resizes as an open keyboard.
  */
 export function installMobileViewportSync(): () => void {
   if (typeof window === "undefined") return () => {};
@@ -223,17 +352,19 @@ export function installMobileViewportSync(): () => void {
   let blurTimer: number | null = null;
 
   const sync = () => {
-    // Reset baseline when rotating between portrait and landscape
-    if (Math.abs(vv.width - lastWidth) > 40) {
-      lastWidth = vv.width;
-      baselineHeight = Math.max(window.innerHeight, vv.height);
-    } else if (vv.scale <= 1.05) {
-      baselineHeight = Math.max(baselineHeight, window.innerHeight, vv.height);
-    }
+    const result = evaluateMobileKeyboardState({
+      innerHeight: window.innerHeight,
+      visualHeight: vv.height,
+      visualWidth: vv.width,
+      visualScale: vv.scale,
+      lastWidth,
+      baselineHeight,
+      hasEditableFocus: isEditableActiveElement(document.activeElement),
+    });
+    lastWidth = result.nextLastWidth;
+    baselineHeight = result.nextBaselineHeight;
 
-    const zoomed = vv.scale > 1.05;
-    const heightDrop = baselineHeight - vv.height;
-    const isKeyboardOpen = !zoomed && heightDrop > 120;
+    const { isKeyboardOpen } = result;
     const prevKeyboardOpen = docEl.dataset.keyboardOpen === "true";
 
     if (isKeyboardOpen) {
@@ -288,4 +419,257 @@ export function installMobileViewportSync(): () => void {
     docEl.style.removeProperty("--app-height");
     docEl.style.removeProperty("--app-offset-top");
   };
+}
+
+export interface PwaPlatformSignals {
+  userAgent: string;
+  maxTouchPoints?: number;
+  hasTouchEnd?: boolean;
+}
+
+export function detectSafariPlatform(signals: PwaPlatformSignals): {
+  isIos: boolean;
+  isMacosSafari: boolean;
+} {
+  const ua = signals.userAgent ?? "";
+  const isIos =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (ua.includes("Macintosh") &&
+      (Boolean(signals.hasTouchEnd) || (signals.maxTouchPoints ?? 0) > 1));
+  const isSafariEngine =
+    ua.includes("Safari") && !/Chrome|Chromium|CriOS|Edg|EdgiOS|OPR|Firefox|FxiOS|Arc/i.test(ua);
+  const isMacosSafari = !isIos && ua.includes("Macintosh") && isSafariEngine;
+  return { isIos, isMacosSafari };
+}
+
+export function resolvePwaInstallCapability(input: {
+  isStandalone: boolean;
+  installedInSession: boolean;
+  isSecureContext: boolean;
+  hasDeferredPrompt: boolean;
+  isIos: boolean;
+  isMacosSafari: boolean;
+}): PwaInstallCapability {
+  if (input.isStandalone || input.installedInSession) return "installed";
+  if (!input.isSecureContext) return "insecure";
+  if (input.hasDeferredPrompt) return "native";
+  if (input.isIos) return "safari-ios";
+  if (input.isMacosSafari) return "safari-macos";
+  return "unsupported";
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+function getBrowserLocalStorage(): StorageLike | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isPwaInstallDismissed(
+  nowMs = Date.now(),
+  storage: StorageLike | null = getBrowserLocalStorage(),
+): boolean {
+  if (!storage) return false;
+  try {
+    const raw = storage.getItem(PWA_INSTALL_DISMISS_STORAGE_KEY);
+    if (!raw) return false;
+    const until = Number(raw);
+    return Number.isFinite(until) && until > nowMs;
+  } catch {
+    return false;
+  }
+}
+
+export function savePwaInstallDismissal(
+  nowMs = Date.now(),
+  storage: StorageLike | null = getBrowserLocalStorage(),
+  cooldownMs = PWA_INSTALL_DISMISS_COOLDOWN_MS,
+): number {
+  const until = nowMs + cooldownMs;
+  if (storage) {
+    try {
+      storage.setItem(PWA_INSTALL_DISMISS_STORAGE_KEY, String(until));
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }
+  return until;
+}
+
+const SERVER_PWA_INSTALL_SNAPSHOT: PwaInstallSnapshot = {
+  capability: "unsupported",
+  isStandalone: false,
+  isSecureContext: false,
+  isIos: false,
+  isMacosSafari: false,
+  dismissed: false,
+  canShowProactivePrompt: false,
+  installing: false,
+};
+
+let pwaInstallInitialized = false;
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+let pwaInstalledInSession = false;
+let pwaInstalling = false;
+let currentInstallSnapshot: PwaInstallSnapshot = SERVER_PWA_INSTALL_SNAPSHOT;
+const pwaInstallListeners = new Set<() => void>();
+
+function buildPwaInstallSnapshot(): PwaInstallSnapshot {
+  if (typeof window === "undefined") {
+    return SERVER_PWA_INSTALL_SNAPSHOT;
+  }
+
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return {
+      capability: "installed",
+      isStandalone: true,
+      isSecureContext: window.isSecureContext,
+      isIos: false,
+      isMacosSafari: false,
+      dismissed: false,
+      canShowProactivePrompt: false,
+      installing: false,
+    };
+  }
+
+  const env = getPwaEnvironment();
+  const { isIos, isMacosSafari } = detectSafariPlatform({
+    userAgent: window.navigator.userAgent ?? "",
+    maxTouchPoints: window.navigator.maxTouchPoints ?? 0,
+    hasTouchEnd: typeof document !== "undefined" && "ontouchend" in document,
+  });
+  const capability = resolvePwaInstallCapability({
+    isStandalone: env.isStandalone,
+    installedInSession: pwaInstalledInSession,
+    isSecureContext: env.isSecureContext,
+    hasDeferredPrompt: deferredInstallPrompt !== null,
+    isIos,
+    isMacosSafari,
+  });
+  const dismissed = isPwaInstallDismissed();
+  const canShowProactivePrompt =
+    !dismissed &&
+    (capability === "native" || capability === "safari-ios" || capability === "safari-macos");
+
+  return {
+    capability,
+    isStandalone: env.isStandalone,
+    isSecureContext: env.isSecureContext,
+    isIos,
+    isMacosSafari,
+    dismissed,
+    canShowProactivePrompt,
+    installing: pwaInstalling,
+  };
+}
+
+function snapshotsEqual(a: PwaInstallSnapshot, b: PwaInstallSnapshot): boolean {
+  return (
+    a.capability === b.capability &&
+    a.isStandalone === b.isStandalone &&
+    a.isSecureContext === b.isSecureContext &&
+    a.isIos === b.isIos &&
+    a.isMacosSafari === b.isMacosSafari &&
+    a.dismissed === b.dismissed &&
+    a.canShowProactivePrompt === b.canShowProactivePrompt &&
+    a.installing === b.installing
+  );
+}
+
+function refreshPwaInstallSnapshot(): void {
+  const next = buildPwaInstallSnapshot();
+  if (!snapshotsEqual(currentInstallSnapshot, next)) {
+    currentInstallSnapshot = next;
+    for (const listener of pwaInstallListeners) {
+      listener();
+    }
+  }
+}
+
+export function initPwaInstallController(): void {
+  if (typeof window === "undefined") return;
+  if (pwaInstallInitialized) {
+    refreshPwaInstallSnapshot();
+    return;
+  }
+  pwaInstallInitialized = true;
+
+  window.addEventListener("beforeinstallprompt", (event) => {
+    const promptEvent = event as BeforeInstallPromptEvent;
+    if (typeof promptEvent.prompt !== "function") return;
+    promptEvent.preventDefault();
+    deferredInstallPrompt = promptEvent;
+    refreshPwaInstallSnapshot();
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    pwaInstalledInSession = true;
+    pwaInstalling = false;
+    refreshPwaInstallSnapshot();
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key === PWA_INSTALL_DISMISS_STORAGE_KEY) {
+      refreshPwaInstallSnapshot();
+    }
+  });
+
+  const standaloneMq = window.matchMedia?.("(display-mode: standalone)");
+  standaloneMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
+
+  currentInstallSnapshot = buildPwaInstallSnapshot();
+}
+
+export function subscribePwaInstall(listener: () => void): () => void {
+  initPwaInstallController();
+  pwaInstallListeners.add(listener);
+  return () => {
+    pwaInstallListeners.delete(listener);
+  };
+}
+
+export function getPwaInstallSnapshot(): PwaInstallSnapshot {
+  initPwaInstallController();
+  return currentInstallSnapshot;
+}
+
+export function getServerPwaInstallSnapshot(): PwaInstallSnapshot {
+  return SERVER_PWA_INSTALL_SNAPSHOT;
+}
+
+export function dismissPwaInstallPrompt(): void {
+  savePwaInstallDismissal();
+  refreshPwaInstallSnapshot();
+}
+
+export async function triggerNativePwaInstall(): Promise<"accepted" | "dismissed" | "unavailable"> {
+  const promptEvent = deferredInstallPrompt;
+  if (!promptEvent || pwaInstalling) return "unavailable";
+
+  pwaInstalling = true;
+  refreshPwaInstallSnapshot();
+
+  try {
+    await promptEvent.prompt();
+    const choice = await promptEvent.userChoice;
+    deferredInstallPrompt = null;
+    if (choice.outcome === "accepted") {
+      pwaInstalledInSession = true;
+    }
+    return choice.outcome;
+  } catch {
+    deferredInstallPrompt = null;
+    return "dismissed";
+  } finally {
+    pwaInstalling = false;
+    refreshPwaInstallSnapshot();
+  }
 }
