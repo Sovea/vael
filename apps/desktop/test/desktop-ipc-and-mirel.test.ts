@@ -1,0 +1,237 @@
+import { createTestEnv } from "@sovea/electron-ipc-service/testing";
+import { createTestRuntime } from "@sovea/mirel/testing";
+import { describe, expect, it, vi } from "vitest";
+import {
+  DESKTOP_IPC_NAMESPACE,
+  DESKTOP_MIREL_NAMESPACE,
+  LAUNCHER_ORIGIN,
+} from "../src/common/constants/window.js";
+import type { DesktopIpcSchema } from "../src/common/ipc-schema.js";
+import {
+  DESKTOP_HUBS_STORE_NAME,
+  DESKTOP_PREFS_STORE_NAME,
+  DESKTOP_RUNTIME_STORE_NAME,
+  type DesktopHubsStoreContract,
+  type DesktopPrefsStoreContract,
+  type DesktopRuntimeStoreContract,
+} from "../src/common/store-contracts.js";
+import type { DesktopHubEntry, HubProbeResult } from "../src/common/types.js";
+import { extractOrigin } from "../src/common/utils/window.js";
+import { registerDesktopIpcHandlers } from "../src/main/ipc/index.js";
+import { OriginAuthorizer } from "../src/main/security/origin-authorizer.js";
+import { createDesktopStores } from "../src/main/stores/index.js";
+
+function makeReachableProbe(url: string, version = "0.2.0"): HubProbeResult {
+  return {
+    reachable: true,
+    url,
+    latencyMs: 6,
+    appVersion: version,
+    protocolVersion: 3,
+    localNodeId: "node_macbook_abcd1234",
+    mode: "embedded",
+    tlsEnabled: url.startsWith("https://"),
+    error: null,
+  };
+}
+
+function navigateTestWindow(
+  win: ReturnType<ReturnType<typeof createTestEnv>["createWindow"]>,
+  url: string,
+): void {
+  // Workaround for @sovea/electron-ipc-service@0.2.0-beta.0 testing harness:
+  // `TestWindow.navigate(url)` emits `did-start-navigation` without updating `mainFrame.url`.
+  (win.webContents.mainFrame as { url: string }).url = url;
+  win.navigate(url);
+}
+
+describe("Desktop IPC + Mirel integration (Electron-free harness)", () => {
+  it("enforces Launcher vs Hub vs Untrusted boundaries across both electron-ipc-service and mirel", async () => {
+    const persistedSnapshots: Array<{ hubs: DesktopHubEntry[] }> = [];
+    let storesRef: ReturnType<typeof createDesktopStores> | null = null;
+
+    const authorizer = new OriginAuthorizer({
+      getTrustedHubOrigins: () => {
+        const origins = new Set<string>();
+        for (const hub of storesRef?.hubsStore.getState().hubs ?? []) {
+          const origin = extractOrigin(hub.url);
+          if (origin) origins.add(origin);
+        }
+        return origins;
+      },
+    });
+
+    // 1. Wire real Mirel test runtime
+    const mirelTest = createTestRuntime({
+      namespace: DESKTOP_MIREL_NAMESPACE,
+      authorize: (ctx) => authorizer.authorizeMirel(ctx),
+    });
+
+    const stores = createDesktopStores({
+      runtime: mirelTest.runtime,
+      onPersist: (snapshot) => {
+        persistedSnapshots.push({ hubs: snapshot.hubs });
+      },
+    });
+    storesRef = stores;
+
+    // 2. Wire real electron-ipc-service test environment
+    const ipcEnv = createTestEnv();
+    const launcherWin = ipcEnv.createWindow();
+    const hubWin = ipcEnv.createWindow();
+    const evilWin = ipcEnv.createWindow();
+
+    navigateTestWindow(launcherWin, `${LAUNCHER_ORIGIN}/index.html`);
+    navigateTestWindow(hubWin, "http://127.0.0.1:7420/?task=tsk_1");
+    navigateTestWindow(evilWin, "https://evil.example/phish");
+
+    const ipc = ipcEnv.createMainService<DesktopIpcSchema>({
+      namespace: DESKTOP_IPC_NAMESPACE,
+      authorize: (ctx) => authorizer.authorizeIpc(ctx),
+      resolveTarget: {
+        workspace: (key) => {
+          if (key === "launcher") return launcherWin.id;
+          if (key === "hub") return hubWin.id;
+          return undefined;
+        },
+      },
+      resolveScope: {
+        all: () => [launcherWin.id, hubWin.id],
+        hub: () => [hubWin.id],
+      },
+    });
+
+    const connectedLog: Array<{ webContentsId: number; url: string }> = [];
+    const openedExternal: string[] = [];
+    const notifications: Array<{ title: string; taskId?: string }> = [];
+    const badgeCounts: number[] = [];
+
+    registerDesktopIpcHandlers({
+      ipc,
+      stores,
+      probeHub: vi.fn(async (url) => makeReachableProbe(url)),
+      probeLocal: vi.fn(async () => makeReachableProbe("http://127.0.0.1:7420", "0.3.0")),
+      connectWindowToHub: async (webContentsId, hub) => {
+        connectedLog.push({ webContentsId, url: hub.url });
+      },
+      openLauncherInWindow: async () => {},
+      getWindowChromeState: () => ({
+        insetLeft: 78,
+        insetRight: 0,
+        insetTop: 0,
+        isFullscreen: false,
+        isFocused: true,
+      }),
+      openExternalUrl: async (url) => {
+        openedExternal.push(url);
+      },
+      showNotification: async (_wcId, input) => {
+        notifications.push({ title: input.title, taskId: input.taskId });
+      },
+      setBadgeCount: async (count) => {
+        badgeCounts.push(count);
+      },
+    });
+
+    const launcherPreload = launcherWin.createPreloadService<DesktopIpcSchema, "workspace">({
+      namespace: DESKTOP_IPC_NAMESPACE,
+    });
+    const hubPreload = hubWin.createPreloadService<DesktopIpcSchema, "workspace">({
+      namespace: DESKTOP_IPC_NAMESPACE,
+    });
+    const evilPreload = evilWin.createPreloadService<DesktopIpcSchema, "workspace">({
+      namespace: DESKTOP_IPC_NAMESPACE,
+    });
+
+    // --- Launcher: Mirel store sync + Admin IPC ---
+    const launcherMirelWin = mirelTest.createWindow({ url: `${LAUNCHER_ORIGIN}/index.html` });
+    const hubsClient =
+      launcherMirelWin.createStore<DesktopHubsStoreContract>(DESKTOP_HUBS_STORE_NAME);
+    const runtimeClient = launcherMirelWin.createStore<DesktopRuntimeStoreContract>(
+      DESKTOP_RUNTIME_STORE_NAME,
+    );
+    const prefsClient =
+      launcherMirelWin.createStore<DesktopPrefsStoreContract>(DESKTOP_PREFS_STORE_NAME);
+    const unsubHubs = hubsClient.subscribe(() => {});
+    const unsubRuntime = runtimeClient.subscribe(() => {});
+    const unsubPrefs = prefsClient.subscribe(() => {});
+
+    await Promise.all([hubsClient.ready(), runtimeClient.ready(), prefsClient.ready()]);
+
+    const localProbe = await launcherPreload.invoke("admin:probeLocalHub");
+    expect(localProbe.reachable).toBe(true);
+    expect(localProbe.localNodeId).toBe("node_macbook_abcd1234");
+    expect(stores.runtimeStore.getState().localHubStatus).toBe("attached");
+
+    const added = await launcherPreload.invoke("admin:addHub", {
+      label: "Mac mini",
+      url: "https://mac-mini.ts.net/",
+    });
+    expect(added.url).toBe("https://mac-mini.ts.net");
+    expect(persistedSnapshots.length).toBeGreaterThan(0);
+
+    await launcherPreload.invoke("admin:connectHub", added.id);
+    expect(connectedLog).toEqual([
+      { webContentsId: launcherWin.id, url: "https://mac-mini.ts.net" },
+    ]);
+
+    // Launcher can mutate Desktop Prefs via Mirel
+    const updatedPrefs = await prefsClient.actions.updatePrefs({ closeToTray: false });
+    expect(updatedPrefs.closeToTray).toBe(false);
+    expect(stores.prefsStore.getState().closeToTray).toBe(false);
+
+    // --- Trusted Hub window: narrow HostBridge allowed, admin IPC & Mirel forbidden ---
+    const chrome = await hubPreload.invoke("host:getChromeState");
+    expect(chrome.insetLeft).toBe(78);
+
+    await hubPreload.invoke("host:notify", {
+      title: "Approval needed",
+      body: "Run tests",
+      taskId: "tsk_42",
+    });
+    expect(notifications).toEqual([{ title: "Approval needed", taskId: "tsk_42" }]);
+
+    await hubPreload.invoke("host:setBadgeCount", 4);
+    expect(badgeCounts).toEqual([4]);
+
+    await hubPreload.invoke("host:openExternalUrl", "https://github.com/Sovea/Vael");
+    expect(openedExternal).toEqual(["https://github.com/Sovea/Vael"]);
+
+    await expect(hubPreload.invoke("host:openExternalUrl", "javascript:alert(1)")).rejects.toThrow(
+      /Blocked/,
+    );
+
+    await expect(
+      hubPreload.invoke("admin:addHub", { label: "Rogue", url: "https://rogue.example" }),
+    ).rejects.toThrow();
+
+    // Hub origin cannot subscribe to Mirel desktop stores
+    const hubMirelWin = mirelTest.createWindow({ url: "http://127.0.0.1:7420/" });
+    const hubMirelPrefs =
+      hubMirelWin.createStore<DesktopPrefsStoreContract>(DESKTOP_PREFS_STORE_NAME);
+    await expect(hubMirelPrefs.actions.updatePrefs({ closeToTray: true })).rejects.toThrow();
+
+    // --- Main-to-Hub window routing works for focusTask ---
+    const focusedTasks: string[] = [];
+    hubPreload.on("focusTask", (_ctx, taskId) => {
+      focusedTasks.push(taskId);
+    });
+    ipc.to("workspace", "hub").send("focusTask", "tsk_99");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(focusedTasks).toEqual(["tsk_99"]);
+
+    // --- Untrusted origin: all IPC blocked ---
+    await expect(evilPreload.invoke("host:getChromeState")).rejects.toThrow();
+    await expect(evilPreload.invoke("admin:probeLocalHub")).rejects.toThrow();
+
+    // --- Cross-origin navigation revokes Launcher admin IPC ---
+    navigateTestWindow(launcherWin, "http://127.0.0.1:7420/");
+    await expect(launcherPreload.invoke("admin:removeHub", added.id)).rejects.toThrow();
+
+    unsubHubs();
+    unsubRuntime();
+    unsubPrefs();
+    ipc.dispose();
+    mirelTest.dispose();
+  });
+});

@@ -1,0 +1,54 @@
+import type { HostNotificationInput, HostWindowChromeState } from "@vael/shared";
+import type { AddHubInput, DesktopHubEntry, HubProbeResult } from "./types.js";
+
+/**
+ * Strongly-typed IPC contract for `@sovea/electron-ipc-service`.
+ *
+ * Channel privilege tiers (enforced at runtime by `OriginAuthorizer`):
+ * - `admin:*` channels: restricted strictly to the desktop-owned `app://page` Launcher UI.
+ * - `host:*` channels: allowed for both `app://page` and user-registered trusted Hub origins.
+ */
+export interface DesktopIpcSchema {
+  main: {
+    requests: {
+      "admin:probeHub": (url: string) => HubProbeResult;
+      "admin:probeLocalHub": () => HubProbeResult;
+      "admin:addHub": (input: AddHubInput) => DesktopHubEntry;
+      "admin:removeHub": (hubId: string) => void;
+      "admin:connectHub": (hubId: string) => void;
+      "host:getChromeState": () => HostWindowChromeState;
+      "host:openExternalUrl": (url: string) => void;
+      "host:notify": (input: HostNotificationInput) => void;
+      "host:setBadgeCount": (count: number) => void;
+      "host:openHubSwitcher": () => void;
+    };
+  };
+  renderers: {
+    workspace: {
+      key: string;
+      events: {
+        focusTask: (taskId: string) => void;
+        chromeChanged: (state: HostWindowChromeState) => void;
+      };
+    };
+  };
+  scopes: {
+    hub: string;
+  };
+}
+
+export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
+  "host:getChromeState",
+  "host:openExternalUrl",
+  "host:notify",
+  "host:setBadgeCount",
+  "host:openHubSwitcher",
+]);
+
+export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
+  "admin:probeHub",
+  "admin:probeLocalHub",
+  "admin:addHub",
+  "admin:removeHub",
+  "admin:connectHub",
+]);

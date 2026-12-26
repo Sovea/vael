@@ -1,0 +1,145 @@
+import { createService } from "@sovea/electron-ipc-service/preload";
+import { createBridge } from "@sovea/mirel/preload";
+import {
+  BRAND,
+  DEFAULT_HOST_WINDOW_CHROME_STATE,
+  HOST_BRIDGE_GLOBAL_KEY,
+  HOST_BRIDGE_PROTOCOL_VERSION,
+  type HostBridge,
+  type HostNavigationEvent,
+  type HostPlatform,
+  type HostWindowChromeState,
+} from "@vael/shared";
+import { contextBridge } from "electron";
+import {
+  DESKTOP_ADMIN_GLOBAL_KEY,
+  DESKTOP_IPC_NAMESPACE,
+  DESKTOP_MIREL_NAMESPACE,
+  LAUNCHER_ORIGIN,
+} from "../common/constants/window.js";
+import type { DesktopIpcSchema } from "../common/ipc-schema.js";
+import type { DesktopAdminApi } from "../common/types.js";
+import { extractOrigin } from "../common/utils/window.js";
+
+function mapPlatform(platform: NodeJS.Platform): HostPlatform {
+  if (platform === "darwin") return "macos";
+  if (platform === "win32") return "windows";
+  if (platform === "linux") return "linux";
+  return "unknown";
+}
+
+const ipc = createService<DesktopIpcSchema, "workspace">({
+  namespace: DESKTOP_IPC_NAMESPACE,
+});
+
+const hostPlatform = mapPlatform(process.platform);
+const customTitlebar = hostPlatform === "macos" || hostPlatform === "windows";
+
+function isLauncherPage(): boolean {
+  const currentOrigin = extractOrigin(window.location.href);
+  if (!currentOrigin) return false;
+  if (currentOrigin === LAUNCHER_ORIGIN) return true;
+  const devOrigin = extractOrigin(process.env.VITE_DEV_SERVER_URL);
+  return Boolean(devOrigin && currentOrigin === devOrigin);
+}
+
+if (isLauncherPage()) {
+  const adminApi: DesktopAdminApi = {
+    platform: hostPlatform,
+    appVersion: process.env.npm_package_version ?? "0.1.0",
+    brandName: BRAND.name,
+    defaultHubPort: BRAND.defaultHubPort,
+    mirel: createBridge({ namespace: DESKTOP_MIREL_NAMESPACE }),
+    probeHub: (url) => ipc.invoke("admin:probeHub", url),
+    probeLocalHub: () => ipc.invoke("admin:probeLocalHub"),
+    addHub: (input) => ipc.invoke("admin:addHub", input),
+    removeHub: (hubId) => ipc.invoke("admin:removeHub", hubId),
+    connectHub: (hubId) => ipc.invoke("admin:connectHub", hubId),
+    openExternalUrl: (url) => ipc.invoke("host:openExternalUrl", url),
+  };
+
+  contextBridge.exposeInMainWorld(DESKTOP_ADMIN_GLOBAL_KEY, Object.freeze(adminApi));
+} else {
+  let latestChromeState: HostWindowChromeState = {
+    ...DEFAULT_HOST_WINDOW_CHROME_STATE,
+    insetLeft: hostPlatform === "macos" ? 78 : 0,
+    insetRight: hostPlatform === "windows" ? 138 : 0,
+  };
+
+  const chromeListeners = new Set<(state: HostWindowChromeState) => void>();
+  const navigationListeners = new Set<(event: HostNavigationEvent) => void>();
+
+  ipc.on("chromeChanged", (_ctx, state) => {
+    latestChromeState = state;
+    for (const listener of chromeListeners) {
+      try {
+        listener(state);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  });
+
+  ipc.on("focusTask", (_ctx, taskId) => {
+    if (typeof taskId !== "string" || !taskId) return;
+    const event: HostNavigationEvent = { type: "open-task", taskId };
+    for (const listener of navigationListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  });
+
+  void ipc
+    .invoke("host:getChromeState")
+    .then((state) => {
+      latestChromeState = state;
+      for (const listener of chromeListeners) {
+        try {
+          listener(state);
+        } catch {
+          // Isolate subscriber errors
+        }
+      }
+    })
+    .catch(() => {
+      // Ignore on untrusted origins where Main rejects the IPC call
+    });
+
+  const hostBridge: HostBridge = {
+    protocolVersion: HOST_BRIDGE_PROTOCOL_VERSION,
+    capabilities: Object.freeze({
+      kind: "electron" as const,
+      platform: hostPlatform,
+      customTitlebar,
+      nativeNotifications: true,
+      nativeBadge: hostPlatform === "macos" || hostPlatform === "windows",
+      nativeDirectoryPicker: false,
+      nativeFileDropPath: false,
+      openInExternalApp: false,
+      multiHubManagement: true,
+      skipWebServiceWorker: true,
+    }),
+    getChromeState: () => latestChromeState,
+    subscribeChromeState: (listener) => {
+      chromeListeners.add(listener);
+      return () => {
+        chromeListeners.delete(listener);
+      };
+    },
+    subscribeNavigation: (listener) => {
+      navigationListeners.add(listener);
+      return () => {
+        navigationListeners.delete(listener);
+      };
+    },
+    openExternalUrl: (url) => ipc.invoke("host:openExternalUrl", url),
+    notify: (input) => ipc.invoke("host:notify", input),
+    setBadgeCount: (count) => ipc.invoke("host:setBadgeCount", count),
+    openHubSwitcher: () => ipc.invoke("host:openHubSwitcher"),
+  };
+
+  contextBridge.exposeInMainWorld(HOST_BRIDGE_GLOBAL_KEY, Object.freeze(hostBridge));
+}

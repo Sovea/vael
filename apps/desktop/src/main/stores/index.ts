@@ -1,0 +1,165 @@
+import { createStore, type MirelRuntime } from "@sovea/mirel/main";
+import {
+  DESKTOP_HUBS_STORE_NAME,
+  DESKTOP_PREFS_STORE_NAME,
+  DESKTOP_RUNTIME_STORE_NAME,
+  type DesktopHubsStoreContract,
+  type DesktopPrefsStoreContract,
+  type DesktopRuntimeStoreContract,
+} from "../../common/store-contracts.js";
+import type {
+  DesktopHubEntry,
+  DesktopHubsState,
+  DesktopPrefsState,
+  DesktopRuntimeState,
+} from "../../common/types.js";
+import {
+  createDefaultLocalHubEntry,
+  DEFAULT_DESKTOP_PREFS,
+  LOCAL_HUB_ID,
+} from "../runtime/hub-persistence.js";
+import { defaultLocalHubUrl } from "../runtime/hub-probe.js";
+
+export interface CreateDesktopStoresOptions {
+  readonly runtime: MirelRuntime;
+  readonly initialHubs?: DesktopHubEntry[];
+  readonly initialActiveHubId?: string | null;
+  readonly initialPrefs?: DesktopPrefsState;
+  readonly onPersist?: (snapshot: {
+    hubs: DesktopHubEntry[];
+    lastActiveHubId: string | null;
+    prefs: DesktopPrefsState;
+  }) => void;
+}
+
+export function createDesktopStores(options: CreateDesktopStoresOptions) {
+  const initialHubs = options.initialHubs?.length
+    ? options.initialHubs
+    : [createDefaultLocalHubEntry()];
+  const initialPrefs: DesktopPrefsState = options.initialPrefs ?? { ...DEFAULT_DESKTOP_PREFS };
+
+  const persist = () => {
+    options.onPersist?.({
+      hubs: [...hubsStore.getState().hubs],
+      lastActiveHubId: hubsStore.getState().activeHubId,
+      prefs: { ...prefsStore.getState() },
+    });
+  };
+
+  const initialHubsState: DesktopHubsState = {
+    hubs: initialHubs,
+    activeHubId: options.initialActiveHubId ?? null,
+    activeWindowMode: "launcher",
+    probing: false,
+    lastError: null,
+  };
+
+  const hubsStore = createStore(DESKTOP_HUBS_STORE_NAME, {
+    autoRegister: false,
+    state: initialHubsState,
+    actions: (set, get) => ({
+      setActiveHub(hubId: string | null, mode: "launcher" | "hub"): void {
+        set((draft) => {
+          draft.activeHubId = hubId;
+          draft.activeWindowMode = mode;
+          draft.lastError = null;
+        });
+        persist();
+      },
+      upsertHub(entry: DesktopHubEntry): void {
+        set((draft) => {
+          const idx = draft.hubs.findIndex((h) => h.id === entry.id);
+          if (idx >= 0) {
+            draft.hubs[idx] = entry;
+          } else {
+            draft.hubs.push(entry);
+          }
+          draft.lastError = null;
+        });
+        persist();
+      },
+      removeHub(hubId: string): void {
+        if (hubId === LOCAL_HUB_ID) {
+          throw new Error("The local Hub entry cannot be removed.");
+        }
+        const current = get();
+        if (!current.hubs.some((h) => h.id === hubId)) return;
+        set((draft) => {
+          draft.hubs = draft.hubs.filter((h) => h.id !== hubId);
+          if (draft.activeHubId === hubId) {
+            draft.activeHubId = null;
+            draft.activeWindowMode = "launcher";
+          }
+        });
+        persist();
+      },
+      setProbing(probing: boolean, error: string | null = null): void {
+        set((draft) => {
+          draft.probing = probing;
+          draft.lastError = error;
+        });
+      },
+    }),
+  });
+
+  const initialRuntimeState: DesktopRuntimeState = {
+    localHubStatus: "unknown",
+    localHubUrl: defaultLocalHubUrl(),
+    localHubVersion: null,
+    localNodeId: null,
+    localHubMode: null,
+    lastCheckedAt: null,
+    lastError: null,
+  };
+
+  const runtimeStore = createStore(DESKTOP_RUNTIME_STORE_NAME, {
+    autoRegister: false,
+    state: initialRuntimeState,
+    actions: (set) => ({
+      updateLocalProbe(patch: Partial<DesktopRuntimeState>): void {
+        set((draft) => {
+          Object.assign(draft, patch);
+        });
+      },
+    }),
+  });
+
+  const prefsStore = createStore(DESKTOP_PREFS_STORE_NAME, {
+    autoRegister: false,
+    state: initialPrefs,
+    actions: (set, get) => ({
+      updatePrefs(patch: Partial<DesktopPrefsState>): DesktopPrefsState {
+        set((draft) => {
+          if (typeof patch.closeToTray === "boolean") {
+            draft.closeToTray = patch.closeToTray;
+          }
+          if (typeof patch.keepLocalServiceOnQuit === "boolean") {
+            draft.keepLocalServiceOnQuit = patch.keepLocalServiceOnQuit;
+          }
+          if (typeof patch.preferredEditor === "string" && patch.preferredEditor.trim()) {
+            draft.preferredEditor = patch.preferredEditor.trim();
+          }
+        });
+        persist();
+        return get();
+      },
+    }),
+  });
+
+  // Compile-time contract verification against shared StoreLike types
+  hubsStore satisfies DesktopHubsStoreContract;
+  runtimeStore satisfies DesktopRuntimeStoreContract;
+  prefsStore satisfies DesktopPrefsStoreContract;
+
+  options.runtime.register(hubsStore);
+  options.runtime.register(runtimeStore);
+  options.runtime.register(prefsStore);
+
+  return {
+    hubsStore,
+    runtimeStore,
+    prefsStore,
+  };
+}
+
+export type DesktopStores = ReturnType<typeof createDesktopStores>;
