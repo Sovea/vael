@@ -339,13 +339,22 @@ export function FilePreviewPane({
           {isHtmlPreviewActive && (
             <button
               type="button"
-              className={`${ui.btn} ${ui.btnGhost}`}
-              style={{ padding: "4px 6px" }}
+              className={
+                expanded ? `${ui.btn} ${styles.exitFullscreenBtn}` : `${ui.btn} ${ui.btnGhost}`
+              }
+              style={expanded ? undefined : { padding: "4px 6px" }}
               title={expanded ? "Exit full screen (Esc)" : "Expand preview"}
               aria-label={expanded ? "Exit full screen" : "Expand preview"}
               onClick={() => setExpanded((prev) => !prev)}
             >
-              {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              {expanded ? (
+                <>
+                  <Minimize2 size={12} />
+                  <span>Exit</span>
+                </>
+              ) : (
+                <Maximize2 size={12} />
+              )}
             </button>
           )}
 

@@ -23,6 +23,33 @@
   flex-shrink: 0;
 }
 
+.pane[data-expanded="true"] > .header {
+  padding: calc(8px + var(--safe-top, 0px)) calc(12px + var(--safe-right, 0px)) 8px
+    calc(12px + var(--safe-left, 0px));
+}
+
+:global(html[data-window-controls-overlay="true"]) .pane[data-expanded="true"] > .header {
+  min-height: max(40px, var(--wco-height, 0px));
+  padding: 6px calc(12px + var(--wco-right, 0px)) 6px calc(12px + var(--wco-left, 0px));
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+:global(html[data-window-controls-overlay="true"])
+  .pane[data-expanded="true"]
+  > .header
+  :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.exitFullscreenBtn {
+  gap: 5px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  font-weight: 540;
+}
+
 .pathMeta {
   display: flex;
   align-items: center;
