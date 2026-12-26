@@ -824,6 +824,22 @@ export const HubAuthStatusSchema = z.object({
 });
 export type HubAuthStatus = z.infer<typeof HubAuthStatusSchema>;
 
+export const HubTlsStatusSchema = z.object({
+  enabled: z.boolean(),
+  subject: z.string().nullable(),
+  issuer: z.string().nullable(),
+  sans: z.array(z.string()),
+  validFrom: z.string().nullable(),
+  validTo: z.string().nullable(),
+  daysRemaining: z.number().int().nullable(),
+  expired: z.boolean(),
+  expiringSoon: z.boolean(),
+  reloadedAt: z.number().int().nullable(),
+  watching: z.boolean(),
+  lastReloadError: z.string().nullable(),
+});
+export type HubTlsStatus = z.infer<typeof HubTlsStatusSchema>;
+
 export const AuthElicitationFieldSchema = z.object({
   name: z.string(),
   title: z.string(),

@@ -12,6 +12,7 @@ import {
   writeDaemonPidFile,
 } from "./runtime-security.js";
 import { VaelServer } from "./server.js";
+import { resolveDaemonTlsPaths } from "./tls.js";
 
 function parseArgs(argv: string[]): {
   host?: string;
@@ -22,6 +23,9 @@ function parseArgs(argv: string[]): {
   allowInsecureNoAuth?: boolean;
   noLocalNode?: boolean;
   reattachGraceMs?: number;
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
+  tlsCaPath?: string;
 } {
   let host = readBrandEnv("HOST");
   const portEnv = readBrandEnv("PORT");
@@ -33,6 +37,9 @@ function parseArgs(argv: string[]): {
   let noLocalNode = readBrandEnv("NO_LOCAL_NODE") === "1" ? true : undefined;
   const graceEnv = readBrandEnv("REATTACH_GRACE_MS");
   let reattachGraceMs = graceEnv ? Number(graceEnv) : undefined;
+  let tlsCertPath = readBrandEnv("TLS_CERT");
+  let tlsKeyPath = readBrandEnv("TLS_KEY");
+  let tlsCaPath = readBrandEnv("TLS_CA");
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -59,6 +66,15 @@ function parseArgs(argv: string[]): {
     } else if (arg === "--reattach-grace-ms" && next) {
       reattachGraceMs = Number(next);
       i += 1;
+    } else if (arg === "--tls-cert" && next) {
+      tlsCertPath = next;
+      i += 1;
+    } else if (arg === "--tls-key" && next) {
+      tlsKeyPath = next;
+      i += 1;
+    } else if (arg === "--tls-ca" && next) {
+      tlsCaPath = next;
+      i += 1;
     }
   }
 
@@ -71,6 +87,9 @@ function parseArgs(argv: string[]): {
     allowInsecureNoAuth,
     noLocalNode,
     reattachGraceMs,
+    tlsCertPath,
+    tlsKeyPath,
+    tlsCaPath,
   };
 }
 
@@ -84,6 +103,11 @@ async function main() {
   const noLocalNode = cli.noLocalNode ?? persisted?.noLocalNode ?? false;
   const reattachGraceMs = cli.reattachGraceMs ?? persisted?.reattachGraceMs;
   const requireAuth = persisted?.requireAuth ?? false;
+  const tls = resolveDaemonTlsPaths({
+    certPath: cli.tlsCertPath ?? persisted?.tlsCertPath,
+    keyPath: cli.tlsKeyPath ?? persisted?.tlsKeyPath,
+    caPath: cli.tlsCaPath ?? persisted?.tlsCaPath,
+  });
 
   const loggerOptions = {
     name: BRAND.daemonBin,
@@ -115,6 +139,7 @@ async function main() {
     host,
     port,
     authToken: auth.token,
+    tls,
   });
 
   const bound = await server.start();
@@ -133,6 +158,7 @@ async function main() {
       dataDir: cli.dataDir,
       mode: noLocalNode ? "hub-only" : "embedded",
       authSource: auth.source,
+      tlsEnabled: Boolean(tls),
       configSource: persisted ? "daemon.json" : "cli/env",
     },
     `${BRAND.daemonBin} started`,
@@ -178,6 +204,13 @@ async function main() {
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  if (process.platform !== "win32" && tls) {
+    process.on("SIGHUP", () => {
+      void server.reloadTlsCertificate().catch((err) => {
+        logger.warn({ err }, "SIGHUP TLS certificate reload failed; keeping active certificate");
+      });
+    });
+  }
 }
 
 void main();

@@ -43,6 +43,7 @@ pnpm vael daemon start
 Open **`http://127.0.0.1:7420`** in your browser. `vael daemon start` bundles a built-in local execution node and registers a background service (`launchd`, `systemd --user`, Windows Task Scheduler, or detached).
 
 - **Expose across LAN / Tailscale / VPS**: start with `pnpm vael daemon start --host 0.0.0.0` and print the generated login token with `pnpm vael daemon token`.
+- **Enable native HTTPS / WSS** (for LAN PWA install & Web Push without an external proxy): pass `--tls-cert <fullchain.pem> --tls-key <privkey.pem>` (optional `--tls-ca <ca.pem>`, or `--no-tls` to revert). Renewed certificates hot-reload automatically without dropping connections (`SIGHUP` and **Settings → General → Reload cert** are also supported).
 - **Operate the hub**: `pnpm vael daemon status | logs -f | restart | stop` (pass `--foreground` in containers).
 - **Upgrade a global install**: run `vael update` to install from npm and restart active services cleanly.
 
@@ -56,7 +57,7 @@ On any VPS, GPU workstation, or Tailscale host:
 pnpm vael node serve
 ```
 
-This starts `vael-node` in the background and prints a machine URL, a one-time pairing code, and a `vael-pair://...` URI. Open **Settings → Machines → Connect machine** in the Hub UI and paste it—or run:
+This starts `vael-node` in the background and prints ranked candidate endpoints, a scannable terminal QR code, a one-time pairing code, and a `vael-pair://...` URI. Open **Settings → Machines → Connect machine** in the Hub UI to scan or paste it—or run:
 
 ```bash
 pnpm vael node connect <vael-pair://...>
@@ -74,8 +75,8 @@ pnpm vael node connect <vael-pair://...>
 | **Task-first workspaces**       | Start tasks without picking a repo first. Mount one or multiple repositories on demand—defaulting to direct local checkouts with automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                                            |
 | **Multi-repo context & skills** | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills automatically, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                                        |
 | **ACP agents & routing**        | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other agents from the Official ACP Registry via `@agentclientprotocol/sdk`. Route work with `@preset` chips, live schedulability filtering, parallel fan-out, and cache-preserving model handoffs. |
-| **Live run control**            | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, and preview workspace diffs, images, and sandboxed HTML deliverables.                     |
-| **Browser-native PWA**          | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld`, with Desktop Window Controls Overlay (WCO), browser badges, Web Push, and curated or custom OKLCH themes.                                                                                   |
+| **Live run control**            | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, and preview or download workspace files, diffs, images, and sandboxed HTML deliverables.  |
+| **Browser-native PWA**          | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld` over HTTP or native HTTPS/WSS (with zero-downtime cert hot-reload), Desktop Window Controls Overlay (WCO), browser badges, Web Push, and curated or custom OKLCH themes.                     |
 | **Fault-tolerant & isolated**   | Synchronous SQLite WAL transactions with a Transactional Outbox, dispatch fencing, timestamped migrations with atomic pre-migration backups, per-machine outbound proxies, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens so credentials never enter the sandbox.       |
 
 > **Experimental:** Cross-family **Counsel** (querying independent model families side-by-side on a Lead answer) can be enabled in **Settings → Experimental**.
@@ -89,7 +90,7 @@ packages/
 ├── shared/   # Zod schemas, domain contracts, branding, pairing & JSON-RPC types
 ├── node/     # Repo mounts & worktrees, workspace projection, ACP runner, node client/server
 ├── mcp/      # vael-mcp stdio bridge for agent orchestration tools
-├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP + WS)
+├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP/HTTPS + WS/WSS)
 ├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent, update)
 └── web/      # React 19 + Vite Mission Control PWA
 ```

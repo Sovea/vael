@@ -18,6 +18,7 @@ import type {
   HubAddressesResponse,
   HubAuthStatus,
   HubPairingCodeRecord,
+  HubTlsStatus,
   InitialRepoMountSpec,
   MountGitStatus,
   MountMode,
@@ -756,6 +757,8 @@ export const vaelApi = {
   getSystemUpdate: () => apiFetch<{ update: SystemUpdateStatus }>("GET", "/api/system/update"),
   checkSystemUpdate: () =>
     apiFetch<{ update: SystemUpdateStatus }>("POST", "/api/system/update/check", {}),
+  getSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("GET", "/api/system/tls"),
+  reloadSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("POST", "/api/system/tls/reload", {}),
   applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
     apiFetch<{
       result: {

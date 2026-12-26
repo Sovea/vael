@@ -2,6 +2,7 @@ import {
   BRAND,
   type DefaultBaseStrategy,
   defaultHubUrl,
+  type HubTlsStatus,
   isNewerVersion,
   MAX_ATTACHMENT_SIZE_MB,
   MIN_ATTACHMENT_SIZE_MB,
@@ -19,6 +20,7 @@ import {
   BellOff,
   Check,
   Columns2,
+  Copy,
   Eye,
   EyeOff,
   FileDiff,
@@ -26,6 +28,8 @@ import {
   GitBranch,
   Keyboard,
   KeyRound,
+  Lock,
+  LockOpen,
   LogOut,
   PanelRight,
   Paperclip,
@@ -250,6 +254,21 @@ export function GeneralView() {
   const [pushTesting, setPushTesting] = useState(false);
   const [pushNotice, setPushNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
+  // Native HTTPS & TLS state
+  const [tlsStatus, setTlsStatus] = useState<HubTlsStatus | null>(null);
+  const [reloadingTls, setReloadingTls] = useState(false);
+  const [tlsNotice, setTlsNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [copiedTlsCmd, setCopiedTlsCmd] = useState(false);
+
+  const loadTlsStatus = useCallback(async () => {
+    try {
+      const { tls } = await vaelApi.getSystemTls();
+      setTlsStatus(tls);
+    } catch {
+      // Ignore if older hub does not expose /api/system/tls yet
+    }
+  }, []);
+
   const loadPushState = useCallback(async () => {
     setPushEnv(getPwaEnvironment());
     try {
@@ -264,10 +283,11 @@ export function GeneralView() {
 
   useEffect(() => {
     void loadPushState();
+    void loadTlsStatus();
     if (!systemUpdate) {
       void refreshSystemUpdate();
     }
-  }, [loadPushState, refreshSystemUpdate, systemUpdate]);
+  }, [loadPushState, loadTlsStatus, refreshSystemUpdate, systemUpdate]);
 
   const fleetVersionSummary = useMemo(() => {
     const current = systemUpdate?.currentVersion ?? serverVersion;
@@ -345,6 +365,42 @@ export function GeneralView() {
       });
     } finally {
       setUpdatingServer(false);
+    }
+  }
+
+  async function handleReloadTls() {
+    setReloadingTls(true);
+    setTlsNotice(null);
+    try {
+      const { tls } = await vaelApi.reloadSystemTls();
+      setTlsStatus(tls);
+      setTlsNotice({
+        kind: "ok",
+        text: "Reloaded TLS certificate from disk without dropping active connections.",
+      });
+    } catch (err) {
+      void loadTlsStatus();
+      setTlsNotice({
+        kind: "error",
+        text:
+          err instanceof Error
+            ? `Certificate reload failed (active certificate unchanged): ${err.message}`
+            : "Certificate reload failed; active certificate unchanged.",
+      });
+    } finally {
+      setReloadingTls(false);
+    }
+  }
+
+  const tlsEnableCommand = `${BRAND.cli} daemon start --host 0.0.0.0 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`;
+
+  async function handleCopyTlsCommand() {
+    try {
+      await navigator.clipboard.writeText(tlsEnableCommand);
+      setCopiedTlsCmd(true);
+      window.setTimeout(() => setCopiedTlsCmd(false), 1800);
+    } catch {
+      // Ignore clipboard permission errors
     }
   }
 
@@ -865,6 +921,203 @@ export function GeneralView() {
                 )}
               </div>
 
+              {/* HTTPS & TLS */}
+              {(() => {
+                const isBrowserHttps =
+                  typeof window !== "undefined" && window.location.protocol === "https:";
+                const nativeTls = tlsStatus?.enabled === true;
+                const certExpired = nativeTls && tlsStatus.expired;
+                const certExpiringSoon = nativeTls && !certExpired && tlsStatus.expiringSoon;
+                const tlsBadgeTone = certExpired
+                  ? "failed"
+                  : certExpiringSoon
+                    ? "decision"
+                    : nativeTls || isBrowserHttps
+                      ? "review"
+                      : "decision";
+                const tlsBadgeLabel = certExpired
+                  ? "Expired"
+                  : certExpiringSoon
+                    ? "Expiring soon"
+                    : nativeTls
+                      ? "Native HTTPS"
+                      : isBrowserHttps
+                        ? "HTTPS via proxy"
+                        : "HTTP only";
+
+                const validityPct = (() => {
+                  if (!nativeTls) return 0;
+                  if (certExpired) return 100;
+                  const fromMs = tlsStatus.validFrom ? Date.parse(tlsStatus.validFrom) : Number.NaN;
+                  const toMs = tlsStatus.validTo ? Date.parse(tlsStatus.validTo) : Number.NaN;
+                  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs) {
+                    const remaining = Math.max(0, toMs - Date.now());
+                    return Math.max(
+                      4,
+                      Math.min(100, Math.round((remaining / (toMs - fromMs)) * 100)),
+                    );
+                  }
+                  if (tlsStatus.daysRemaining !== null) {
+                    return Math.max(
+                      4,
+                      Math.min(100, Math.round((tlsStatus.daysRemaining / 90) * 100)),
+                    );
+                  }
+                  return 100;
+                })();
+                const validityTone = certExpired ? "error" : certExpiringSoon ? "warn" : "ok";
+                const validUntilDate = tlsStatus?.validTo ? tlsStatus.validTo.slice(0, 10) : "—";
+                const validUntilText = certExpired
+                  ? `${validUntilDate} · expired`
+                  : tlsStatus?.daysRemaining !== null && tlsStatus?.daysRemaining !== undefined
+                    ? `${validUntilDate} · ${tlsStatus.daysRemaining}d left`
+                    : validUntilDate;
+                const sanSummary =
+                  tlsStatus && tlsStatus.sans.length > 0
+                    ? tlsStatus.sans.join(", ")
+                    : (tlsStatus?.subject ?? "—");
+
+                return (
+                  <div className={styles.rowStack}>
+                    <div className={styles.rowTop}>
+                      <div className={styles.rowCopy}>
+                        <div className={ui.row} style={{ gap: 7 }}>
+                          {nativeTls || isBrowserHttps ? (
+                            <Lock size={14} color="var(--text-muted)" />
+                          ) : (
+                            <LockOpen size={14} color="var(--text-muted)" />
+                          )}
+                          <strong className={styles.rowTitle}>HTTPS &amp; TLS</strong>
+                          <span className={ui.badge} data-tone={tlsBadgeTone}>
+                            {tlsBadgeLabel}
+                          </span>
+                        </div>
+                        <span className={styles.rowDesc}>
+                          {nativeTls
+                            ? "Serving HTTPS and WSS natively from the hub. Certificate paths are managed via CLI and daemon.json."
+                            : isBrowserHttps
+                              ? `Encrypted by your upstream reverse proxy or tunnel. ${BRAND.daemonBin} is listening on plain HTTP locally.`
+                              : `Serving plain HTTP. On LAN hosts, PWA install and Web Push notifications require HTTPS via native TLS or a reverse proxy.`}
+                        </span>
+                      </div>
+
+                      {nativeTls && (
+                        <div className={ui.row} style={{ gap: 8 }}>
+                          <button
+                            type="button"
+                            className={ui.btn}
+                            disabled={reloadingTls}
+                            onClick={() => void handleReloadTls()}
+                          >
+                            <RefreshCw size={13} />
+                            {reloadingTls ? "Reloading..." : "Reload cert"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {nativeTls && tlsStatus && (
+                      <div
+                        className={styles.certStrip}
+                        data-state={certExpired ? "error" : certExpiringSoon ? "warn" : "ok"}
+                      >
+                        <div className={styles.certGrid}>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Domains / SANs</span>
+                            <span className={`${styles.certVal} mono`} title={sanSummary}>
+                              {sanSummary}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Issuer</span>
+                            <span
+                              className={styles.certVal}
+                              title={tlsStatus.issuer ?? "Unknown issuer"}
+                            >
+                              {tlsStatus.issuer ?? "Unknown"}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Valid until</span>
+                            <span
+                              className={`${styles.certVal} mono`}
+                              data-tone={validityTone}
+                              title={tlsStatus.validTo ?? undefined}
+                            >
+                              {validUntilText}
+                            </span>
+                          </div>
+                          <div className={styles.certCell}>
+                            <span className={styles.certLabel}>Auto-reload</span>
+                            <span className={styles.certVal}>
+                              {tlsStatus.watching
+                                ? `Watching · ${formatCheckedAt(tlsStatus.reloadedAt)}`
+                                : `Manual · ${formatCheckedAt(tlsStatus.reloadedAt)}`}
+                            </span>
+                          </div>
+                        </div>
+                        <div className={styles.certValidityTrack}>
+                          <div
+                            className={styles.certValidityFill}
+                            data-tone={validityTone}
+                            style={{ width: `${validityPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {!nativeTls && !isBrowserHttps && (
+                      <div className={styles.cliStrip}>
+                        <span className={styles.cliHint}>
+                          Start the hub with your PEM certificate and private key on the host
+                          machine (private keys are never uploaded through the browser):
+                        </span>
+                        <div className={styles.cmdRow}>
+                          <code className={`${styles.cmdCode} mono`}>{tlsEnableCommand}</code>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnGhost}`}
+                            style={{ padding: "4px 8px", fontSize: 12, flexShrink: 0 }}
+                            onClick={() => void handleCopyTlsCommand()}
+                          >
+                            {copiedTlsCmd ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedTlsCmd ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {certExpired && !tlsNotice && (
+                      <span className={styles.noticeLine} data-kind="error">
+                        The active TLS certificate has expired. Renew the PEM files on the hub host
+                        and click Reload cert (or send SIGHUP to {BRAND.daemonBin}).
+                      </span>
+                    )}
+
+                    {certExpiringSoon && !tlsNotice && (
+                      <span className={styles.noticeLine} data-kind="warn">
+                        Certificate expires in {tlsStatus?.daysRemaining} day
+                        {tlsStatus?.daysRemaining === 1 ? "" : "s"}. Renew the PEM files on the hub
+                        host; {BRAND.daemonBin} reloads automatically when watched files change.
+                      </span>
+                    )}
+
+                    {tlsNotice && (
+                      <span className={styles.noticeLine} data-kind={tlsNotice.kind}>
+                        {tlsNotice.text}
+                      </span>
+                    )}
+
+                    {!tlsNotice && tlsStatus?.lastReloadError && (
+                      <span className={styles.noticeLine} data-kind="error">
+                        Last automatic reload failed (active certificate unchanged):{" "}
+                        {tlsStatus.lastReloadError}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Desktop & Mobile App (PWA Install) */}
               <PwaInstallGeneralRow />
 
@@ -928,8 +1181,9 @@ export function GeneralView() {
 
                 {!pushEnv.isSecureContext && (
                   <span className={styles.noticeLine} data-kind="warn">
-                    Web Push requires HTTPS. Open {BRAND.name} via your HTTPS URL (such as
-                    Cloudflare Tunnel or Tailscale Serve) to enable notifications.
+                    Web Push requires HTTPS. Enable native TLS on {BRAND.daemonBin} (see HTTPS &amp;
+                    TLS above) or open {BRAND.name} via an HTTPS reverse proxy to enable
+                    notifications.
                   </span>
                 )}
 

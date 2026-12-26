@@ -1,6 +1,7 @@
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, type FSWatcher, statSync, watch } from "node:fs";
 import { readFile } from "node:fs/promises";
-import type { Server } from "node:http";
+import type { Server as HttpServer } from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -27,6 +28,7 @@ import {
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
   HUB_CAPABILITIES,
+  type HubTlsStatus,
   isProtocolCompatible,
   isVaelError,
   type JsonRpcErrorResponse,
@@ -87,6 +89,12 @@ import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { UpdateService } from "./services/update-service.js";
+import {
+  type DaemonTlsPaths,
+  disabledHubTlsStatus,
+  loadAndValidateTlsMaterial,
+  refreshHubTlsExpiry,
+} from "./tls.js";
 import { attachWsLiveness, DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS } from "./ws-liveness.js";
 import { constantTimeEquals, parseBearerToken, WsTicketStore } from "./ws-tickets.js";
 
@@ -102,6 +110,8 @@ export interface VaelServerOptions {
   helloGraceMs?: number;
   updateService?: UpdateService;
   disableAutoUpdateCheck?: boolean;
+  /** Optional native TLS certificate/key paths. When set, serves HTTPS and WSS directly. */
+  tls?: DaemonTlsPaths;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -158,7 +168,11 @@ export class VaelServer {
   private readonly wsPingIntervalMs?: number;
   private readonly wsPongTimeoutMs?: number;
   private readonly wsNodeHeartbeatTimeoutMs?: number;
-  private httpServer: Server | null = null;
+  private readonly tlsConfig?: DaemonTlsPaths;
+  private tlsStatus: HubTlsStatus = disabledHubTlsStatus();
+  private tlsWatchers: FSWatcher[] = [];
+  private tlsReloadTimer: NodeJS.Timeout | null = null;
+  private httpServer: HttpServer | https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeTransient: (() => void) | null = null;
@@ -187,6 +201,7 @@ export class VaelServer {
     this.wsPingIntervalMs = options.wsPingIntervalMs;
     this.wsPongTimeoutMs = options.wsPongTimeoutMs;
     this.wsNodeHeartbeatTimeoutMs = options.wsNodeHeartbeatTimeoutMs;
+    this.tlsConfig = options.tls;
     this.updateService =
       options.updateService ??
       new UpdateService({
@@ -316,8 +331,19 @@ export class VaelServer {
         minProtocolVersion: MIN_PROTOCOL_VERSION,
         webBuildHash: this.updateService.currentWebBuildHash,
         hubCapabilities: [...HUB_CAPABILITIES],
+        tls: { enabled: this.tlsStatus.enabled },
         ...this.controlPlane.getRuntimeHealth(),
       });
+    });
+
+    // --- Native TLS Status & Zero-Downtime Reload ---
+    app.get("/api/system/tls", (c) => {
+      return c.json({ tls: this.getTlsStatus() });
+    });
+
+    app.post("/api/system/tls/reload", async (c) => {
+      const tls = await this.reloadTlsCertificate();
+      return c.json({ tls });
     });
 
     // --- System Version & Self-Update ---
@@ -400,6 +426,7 @@ export class VaelServer {
       const discovered = await discoverHostAddresses({
         boundHost: this.host,
         port: listenPort,
+        protocol: this.tlsStatus.enabled ? "https" : "http",
       });
       return c.json({
         listenHost: this.host,
@@ -1483,26 +1510,180 @@ export class VaelServer {
     return app;
   }
 
+  getTlsStatus(): HubTlsStatus {
+    return refreshHubTlsExpiry(this.tlsStatus);
+  }
+
+  /**
+   * Validates the configured PEM files in memory and hot-swaps the active HTTPS server's
+   * TLS context without dropping existing connections. On validation failure, keeps the
+   * current live certificate active and records `lastReloadError`.
+   */
+  async reloadTlsCertificate(): Promise<HubTlsStatus> {
+    if (!this.tlsConfig || !(this.httpServer instanceof https.Server)) {
+      throw new VaelError("VALIDATION_ERROR", "Native HTTPS is not enabled on this hub.");
+    }
+    try {
+      const loaded = await loadAndValidateTlsMaterial(this.tlsConfig);
+      this.httpServer.setSecureContext({
+        cert: loaded.cert,
+        key: loaded.key,
+        ...(loaded.ca ? { ca: loaded.ca } : {}),
+      });
+      this.tlsStatus = {
+        ...loaded.metadata,
+        reloadedAt: Date.now(),
+        watching: this.tlsWatchers.length > 0,
+        lastReloadError: null,
+      };
+      this.controlPlane.logger.info(
+        {
+          subject: loaded.metadata.subject,
+          issuer: loaded.metadata.issuer,
+          validTo: loaded.metadata.validTo,
+          daysRemaining: loaded.metadata.daysRemaining,
+        },
+        "Reloaded TLS certificate",
+      );
+      return this.getTlsStatus();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.tlsStatus = {
+        ...this.tlsStatus,
+        lastReloadError: message,
+      };
+      throw err;
+    }
+  }
+
+  private startTlsWatchers(): void {
+    this.stopTlsWatchers();
+    if (!this.tlsConfig) return;
+
+    const watchedByDir = new Map<string, Set<string>>();
+    const addPath = (filePath: string | undefined) => {
+      if (!filePath) return;
+      const dir = path.dirname(filePath);
+      const base = path.basename(filePath);
+      let set = watchedByDir.get(dir);
+      if (!set) {
+        set = new Set<string>();
+        watchedByDir.set(dir, set);
+      }
+      set.add(base);
+    };
+    addPath(this.tlsConfig.certPath);
+    addPath(this.tlsConfig.keyPath);
+    addPath(this.tlsConfig.caPath);
+
+    const scheduleReload = () => {
+      if (this.tlsReloadTimer) {
+        clearTimeout(this.tlsReloadTimer);
+      }
+      this.tlsReloadTimer = setTimeout(() => {
+        this.tlsReloadTimer = null;
+        void this.reloadTlsCertificate().catch((err) => {
+          this.controlPlane.logger.warn(
+            { err },
+            "Automatic TLS certificate reload failed; keeping active certificate",
+          );
+        });
+      }, 500);
+      this.tlsReloadTimer.unref?.();
+    };
+
+    for (const [dir, basenames] of watchedByDir) {
+      try {
+        const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (typeof filename === "string" && !basenames.has(filename)) {
+            return;
+          }
+          scheduleReload();
+        });
+        watcher.on("error", (err) => {
+          this.controlPlane.logger.warn({ err, dir }, "TLS certificate watcher error");
+        });
+        watcher.unref?.();
+        this.tlsWatchers.push(watcher);
+      } catch (err) {
+        this.controlPlane.logger.warn(
+          { err, dir },
+          "Unable to watch TLS certificate directory for automatic reload",
+        );
+      }
+    }
+
+    this.tlsStatus = {
+      ...this.tlsStatus,
+      watching: this.tlsWatchers.length > 0,
+    };
+  }
+
+  private stopTlsWatchers(): void {
+    if (this.tlsReloadTimer) {
+      clearTimeout(this.tlsReloadTimer);
+      this.tlsReloadTimer = null;
+    }
+    for (const watcher of this.tlsWatchers) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors during shutdown
+      }
+    }
+    this.tlsWatchers = [];
+  }
+
   async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
+    const tlsMaterial = this.tlsConfig ? await loadAndValidateTlsMaterial(this.tlsConfig) : null;
+    if (tlsMaterial) {
+      this.tlsStatus = {
+        ...tlsMaterial.metadata,
+        reloadedAt: Date.now(),
+        watching: false,
+        lastReloadError: null,
+      };
+    } else {
+      this.tlsStatus = disabledHubTlsStatus();
+    }
+
     await this.controlPlane.start();
 
-    const server = await new Promise<Server>((resolve, reject) => {
-      const srv = serve(
-        {
-          fetch: this.app.fetch,
-          hostname: this.host,
-          port: this.port,
-        },
-        () => {
-          (srv as Server).off("error", onError);
-          resolve(srv as Server);
-        },
-      );
+    const server = await new Promise<HttpServer | https.Server>((resolve, reject) => {
+      const srv = tlsMaterial
+        ? serve(
+            {
+              fetch: this.app.fetch,
+              hostname: this.host,
+              port: this.port,
+              createServer: https.createServer,
+              serverOptions: {
+                cert: tlsMaterial.cert,
+                key: tlsMaterial.key,
+                ...(tlsMaterial.ca ? { ca: tlsMaterial.ca } : {}),
+              },
+            },
+            () => {
+              (srv as https.Server).off("error", onError);
+              resolve(srv as https.Server);
+            },
+          )
+        : serve(
+            {
+              fetch: this.app.fetch,
+              hostname: this.host,
+              port: this.port,
+            },
+            () => {
+              (srv as HttpServer).off("error", onError);
+              resolve(srv as HttpServer);
+            },
+          );
       const onError = (err: Error) => {
         this.controlPlane.stop();
         reject(err);
       };
-      (srv as Server).once("error", onError);
+      (srv as HttpServer | https.Server).once("error", onError);
     });
 
     this.httpServer = server;
@@ -1628,16 +1809,21 @@ export class VaelServer {
 
     const addr = server.address() as AddressInfo;
     const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
-    const url = `http://${boundHost}:${addr.port}`;
+    const httpScheme = tlsMaterial ? "https" : "http";
+    const wsScheme = tlsMaterial ? "wss" : "ws";
+    const url = `${httpScheme}://${boundHost}:${addr.port}`;
     this.controlPlane.setHubUrl(url);
     this.outboundNodes.startAll();
     this.updateService.start();
+    if (tlsMaterial) {
+      this.startTlsWatchers();
+    }
 
     return {
       host: boundHost,
       port: addr.port,
       url,
-      wsUrl: `ws://${boundHost}:${addr.port}/ws/client`,
+      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
     };
   }
 
@@ -2312,6 +2498,7 @@ export class VaelServer {
   }
 
   async stop(): Promise<void> {
+    this.stopTlsWatchers();
     this.updateService.stop();
     this.controlPlane.setHubDraining(true);
     this.outboundNodes.stopAll();
