@@ -91,7 +91,7 @@ describe("Vael M3 Cross-Repo & Multi-Device Diff Inspector", () => {
     try {
       await cp.registerLocalOrRemoteRepo({
         localPath: path.join(localReposRoot, "web-app"),
-        nodeId: "node_local",
+        nodeId: cp.localNodeId,
       });
       await cp.registerLocalOrRemoteRepo({
         localPath: path.join(remoteReposRoot, "auth-sdk"),
@@ -137,7 +137,7 @@ describe("Vael M3 Cross-Repo & Multi-Device Diff Inspector", () => {
       expect(body.diffs).toHaveLength(2);
 
       const webDiff = body.diffs.find((d) => d.mountSlug === "web-app");
-      expect(webDiff?.nodeId).toBe("node_local");
+      expect(webDiff?.nodeId).toBe(cp.localNodeId);
       expect(webDiff?.totalAdditions).toBe(2);
       expect(webDiff?.totalDeletions).toBe(1);
       expect(webDiff?.files[0]?.patch).toContain("export const refresh = true;");

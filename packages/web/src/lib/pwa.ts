@@ -1,4 +1,5 @@
 import { BRAND } from "@vael/shared";
+import { getHostBridge } from "../host/index.js";
 
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
@@ -65,6 +66,17 @@ export function getPwaEnvironment(): PwaEnvironment {
     };
   }
 
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return {
+      isSecureContext: window.isSecureContext,
+      isStandalone: true,
+      isIos: false,
+      serviceWorkerSupported: false,
+      pushSupported: false,
+      notificationPermission: "Notification" in window ? Notification.permission : "unsupported",
+    };
+  }
+
   const nav = window.navigator as Navigator & {
     standalone?: boolean;
   };
@@ -93,6 +105,9 @@ export function getPwaEnvironment(): PwaEnvironment {
 
 export function registerVaelServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === "undefined") return Promise.resolve(null);
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return Promise.resolve(null);
+  }
   if (!window.isSecureContext || !("serviceWorker" in window.navigator)) {
     return Promise.resolve(null);
   }
@@ -509,6 +524,19 @@ const pwaInstallListeners = new Set<() => void>();
 function buildPwaInstallSnapshot(): PwaInstallSnapshot {
   if (typeof window === "undefined") {
     return SERVER_PWA_INSTALL_SNAPSHOT;
+  }
+
+  if (getHostBridge().capabilities.skipWebServiceWorker) {
+    return {
+      capability: "installed",
+      isStandalone: true,
+      isSecureContext: window.isSecureContext,
+      isIos: false,
+      isMacosSafari: false,
+      dismissed: false,
+      canShowProactivePrompt: false,
+      installing: false,
+    };
   }
 
   const env = getPwaEnvironment();

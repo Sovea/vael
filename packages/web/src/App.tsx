@@ -84,6 +84,7 @@ const TaskTerminalWorkbench = lazy(() =>
   })),
 );
 
+import { getHostBridge, installHostDocumentSync } from "./host/index.js";
 import { deleteComposerDraft } from "./lib/composer-drafts.js";
 import {
   getVisibleInspectorTabs,
@@ -848,20 +849,17 @@ export function App() {
   }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
 
   useEffect(() => installViewportSync(), []);
+  useEffect(() => installHostDocumentSync(), []);
 
-  // Listen for Service Worker notification click deep-links (focus existing PWA window -> open task)
+  // Listen for host notification / deep-link navigation (Service Worker on web, native shell on desktop)
   useEffect(() => {
-    if (typeof window === "undefined" || !("serviceWorker" in window.navigator)) return;
-    const onSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; taskId?: string } | null;
-      if (data?.type === "vael:open-task" && typeof data.taskId === "string" && data.taskId) {
-        selectTask(data.taskId);
+    return getHostBridge().subscribeNavigation((event) => {
+      if (event.type === "open-task" && event.taskId) {
+        selectTask(event.taskId);
         setMobileDrawerOpen(false);
         setInspectorOpen(false);
       }
-    };
-    window.navigator.serviceWorker.addEventListener("message", onSwMessage);
-    return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    });
   }, [selectTask]);
 
   // Reset scope / machine filters if the selected repo or machine was removed

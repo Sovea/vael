@@ -34,6 +34,7 @@ import {
   setSavedAuthToken,
   vaelApi,
 } from "../api/client.js";
+import { getHostBridge } from "../host/index.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
@@ -48,7 +49,6 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
-import { isWebPushSubscribedInSession, syncBrowserAppBadge } from "../lib/pwa.js";
 import {
   applyResolvedTheme,
   getSystemTheme,
@@ -768,16 +768,15 @@ function maybeNotifyUser(ev: VaelEvent): void {
   }
   if (!title) return;
 
-  if (typeof window === "undefined" || !("Notification" in window)) return;
-  // Avoid duplicate OS notifications when Service Worker Web Push is already subscribed
-  if (isWebPushSubscribedInSession()) return;
-  if (Notification.permission === "granted") {
-    new Notification(title, { body });
-  }
+  void getHostBridge().notify({
+    title,
+    body,
+    ...(ev.taskId ? { taskId: ev.taskId } : {}),
+  });
 }
 
 function syncAppBadge(tasks: readonly TaskDetail[]): void {
-  syncBrowserAppBadge(countAttentionBadge(tasks));
+  void getHostBridge().setBadgeCount(countAttentionBadge(tasks));
 }
 
 type LivePermissionDelta =

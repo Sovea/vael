@@ -340,7 +340,7 @@ describe("P0 lifecycle correctness (locks, outbox recovery, dispatch gaps, termi
       )
       .run(
         "cmd_stuck",
-        "node_local",
+        cp.localNodeId,
         task.id,
         "dsp_stuck",
         JSON.stringify({

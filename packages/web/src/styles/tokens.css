@@ -13,6 +13,9 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
+  --host-inset-left: 0px;
+  --host-inset-right: 0px;
+  --host-inset-top: 0px;
   --vael-parchment: #f3f2fc;
   --vael-iron: #0e0f14;
   --vael-moss: #4ec49c;

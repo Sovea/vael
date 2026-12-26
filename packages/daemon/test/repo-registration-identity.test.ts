@@ -118,7 +118,7 @@ describe("Repository registration identity & collision-free slug allocation", ()
     cp.registerNodeExecutor(remoteNode);
 
     const linuxRepo = cp.registerRepo({
-      nodeId: "node_local",
+      nodeId: cp.localNodeId,
       localPath: "/home/ubuntu/dev/Vael",
       remoteUrl: "git@github.com:Sovea/Vael.git",
     });
@@ -130,7 +130,9 @@ describe("Repository registration identity & collision-free slug allocation", ()
 
     expect(macRepo.id).toBe(linuxRepo.id);
     expect(macRepo.locations).toHaveLength(2);
-    expect(macRepo.locations.map((l) => l.nodeId).sort()).toEqual(["node_local", "node_macbook"]);
+    expect(macRepo.locations.map((l) => l.nodeId).sort()).toEqual(
+      [cp.localNodeId, "node_macbook"].sort(),
+    );
   });
 
   it("idempotently updates metadata when re-registering the exact same local path", () => {

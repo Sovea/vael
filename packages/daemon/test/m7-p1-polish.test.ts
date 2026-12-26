@@ -374,7 +374,7 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
           `INSERT INTO outbox_commands (id, node_id, task_id, run_id, dispatch_id, command_type, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at)
            VALUES (?, ?, ?, NULL, NULL, ?, '{}', 'pending', 0, ?, NULL, ?, ?)`,
         )
-        .run("obx_unsupported", "node_local", task.id, "mount_repo", now - 1000, now, now);
+        .run("obx_unsupported", cp.localNodeId, task.id, "mount_repo", now - 1000, now, now);
 
       const acked = await cp.flushOutbox();
       expect(acked).toBe(0);

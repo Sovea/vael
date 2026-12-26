@@ -53,4 +53,9 @@ export {
   type SchemaStatus,
   TIMESTAMP_MIGRATION_ID_RE,
 } from "./migrations.js";
+export {
+  findExistingInProcessNodeId,
+  type RemapNodeIdResult,
+  remapNodeIdInDatabase,
+} from "./node-identity.js";
 export * from "./schema.js";

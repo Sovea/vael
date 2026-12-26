@@ -3,6 +3,7 @@ export * from "./brand.js";
 export * from "./counsel.js";
 export * from "./domain.js";
 export * from "./errors.js";
+export * from "./host-bridge.js";
 export * from "./ids.js";
 export * from "./model-family.js";
 export * from "./orchestrator.js";

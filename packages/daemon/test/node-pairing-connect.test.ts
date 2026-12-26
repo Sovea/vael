@@ -402,9 +402,9 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
     expect(connectRes.status).toBe(201);
     await waitUntil(() => cp?.getNode("node_gpu_target").status === "online");
 
-    // Register both repos on node_local (one has a remoteUrl, one is local-only)
-    await cp.registerLocalOrRemoteRepo({ localPath: localCheckout, nodeId: "node_local" });
-    await cp.registerLocalOrRemoteRepo({ localPath: localOnlyDir, nodeId: "node_local" });
+    // Register both repos on the local node (one has a remoteUrl, one is local-only)
+    await cp.registerLocalOrRemoteRepo({ localPath: localCheckout, nodeId: cp.localNodeId });
+    await cp.registerLocalOrRemoteRepo({ localPath: localOnlyDir, nodeId: cp.localNodeId });
 
     // Task explicitly targeting node_gpu_target should mount remote-backed repo on node_gpu_target via bare_pool
     const gpuTask = await cp.createTask({
@@ -423,7 +423,7 @@ describe("Server-initiated node pairing, WS MCP tunneling, and NAT one-time code
       repoRef: "local-only-app",
       fetchRemote: false,
     });
-    expect(fallbackMount.nodeId).toBe("node_local");
+    expect(fallbackMount.nodeId).toBe(cp.localNodeId);
   });
 
   it("probes multiple candidate endpoints in parallel, auto-selects a reachable alternate on connect, and exposes /api/hub/addresses", async () => {

@@ -76,6 +76,7 @@ import {
   restoreWorkspaceCheckpoint,
 } from "./checkpoints.js";
 import { collectWorktreeDiff } from "./diff.js";
+import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
 import { detectNodeCapabilities, readRuntimePackageMetadata } from "./package-update.js";
 import {
   AcpAgentAdapter,
@@ -136,8 +137,14 @@ export class LocalInProcessNode implements NodeExecutor {
     const pkgMeta = readRuntimePackageMetadata({ fromModuleUrl: import.meta.url });
     const updateStrategy = options.updateStrategy ?? pkgMeta.updateStrategy;
     const capabilities = options.capabilities ?? detectNodeCapabilities(updateStrategy);
+    const resolvedNodeId =
+      options.nodeId ??
+      resolveOrCreateMachineIdentitySync({
+        dataDir: options.dataDir,
+        hostname: options.name,
+      }).nodeId;
     this.descriptor = {
-      id: options.nodeId ?? "node_local",
+      id: resolvedNodeId,
       name: options.name ?? os.hostname(),
       transport: "in_process",
       os: process.platform,

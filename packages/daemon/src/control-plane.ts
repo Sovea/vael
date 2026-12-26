@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LocalInProcessNode } from "@vael/node";
+import {
+  LEGACY_LOCAL_NODE_ID,
+  LocalInProcessNode,
+  resolveOrCreateMachineIdentitySync,
+} from "@vael/node";
 import type {
   AgentCatalogEntry,
   AgentConfigInput,
@@ -109,10 +113,16 @@ import type {
   VaelEvent,
   WaitRunsInput,
 } from "@vael/shared";
-import { BRAND, readBrandEnv } from "@vael/shared";
+import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
-import { getSchemaStatus, type VaelDrizzleDb } from "./db/index.js";
+import {
+  findExistingInProcessNodeId,
+  getSchemaStatus,
+  type RemapNodeIdResult,
+  remapNodeIdInDatabase,
+  type VaelDrizzleDb,
+} from "./db/index.js";
 import type { HistoryReadField } from "./handoff.js";
 import type { VaelPushService } from "./push.js";
 import { ControlPlaneContext } from "./services/context.js";
@@ -185,16 +195,35 @@ export class VaelControlPlane {
     this.pushService = this.ctx.pushService;
 
     if (this.ctx.disableLocalNode) {
-      this.ctx.localNodeId = "node_local";
+      const existingLocalId = findExistingInProcessNodeId(this.sqlite);
+      this.ctx.localNodeId =
+        options.localNodeId ??
+        existingLocalId ??
+        resolveOrCreateMachineIdentitySync({ dataDir: this.dataDir }).nodeId;
       this.ctx.enableMockAgent =
         options.enableMockAgent ?? readBrandEnv("ENABLE_MOCK_AGENT") === "1";
     } else {
-      const localExecutor =
-        options.localNode ??
-        new LocalInProcessNode({
+      let localExecutor: NodeExecutor;
+      if (options.localNode) {
+        localExecutor = options.localNode;
+      } else {
+        const existingLocalId = findExistingInProcessNodeId(this.sqlite);
+        const resolvedLocalNodeId =
+          options.localNodeId ??
+          existingLocalId ??
+          resolveOrCreateMachineIdentitySync({ dataDir: this.dataDir }).nodeId;
+        if (resolvedLocalNodeId !== LEGACY_LOCAL_NODE_ID) {
+          resolveOrCreateMachineIdentitySync({
+            dataDir: this.dataDir,
+            preferredNodeId: resolvedLocalNodeId,
+          });
+        }
+        localExecutor = new LocalInProcessNode({
+          nodeId: resolvedLocalNodeId,
           dataDir: this.dataDir,
           enableMockAgent: options.enableMockAgent,
         });
+      }
       this.ctx.enableMockAgent =
         options.enableMockAgent ??
         (localExecutor.descriptor.agents.includes("mock") ||
@@ -204,12 +233,32 @@ export class VaelControlPlane {
     }
   }
 
+  get localNodeId(): string {
+    return this.ctx.localNodeId;
+  }
+
   private get services(): ServiceRegistry {
     return this.ctx.services;
   }
 
+  remapNodeId(fromNodeId: string, toNodeId: string): RemapNodeIdResult {
+    const trimmedFrom = fromNodeId.trim();
+    if (this.ctx.executors.has(trimmedFrom)) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot remap active online node '${trimmedFrom}'; disconnect or stop it first.`,
+      );
+    }
+    const result = remapNodeIdInDatabase(this.sqlite, fromNodeId, toNodeId);
+    if (this.ctx.localNodeId === result.fromNodeId) {
+      this.ctx.localNodeId = result.toNodeId;
+    }
+    return result;
+  }
+
   getRuntimeHealth(): {
     mode: "hub-only" | "embedded";
+    localNodeId: string | null;
     draining: boolean;
     nodes: number;
     onlineNodes: number;
@@ -225,6 +274,7 @@ export class VaelControlPlane {
     const schemaStatus = getSchemaStatus(this.sqlite);
     return {
       mode: this.ctx.disableLocalNode ? "hub-only" : "embedded",
+      localNodeId: this.ctx.disableLocalNode ? null : this.ctx.localNodeId,
       draining: this.ctx.hubDraining,
       nodes: allNodes.length,
       onlineNodes,

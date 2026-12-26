@@ -2,6 +2,7 @@ export * from "./control-ipc.js";
 export * from "./diff.js";
 export * from "./git.js";
 export * from "./local-node.js";
+export * from "./machine-identity.js";
 export * from "./mcp-bridge.js";
 export * from "./network-addresses.js";
 export * from "./node-rpc-session.js";

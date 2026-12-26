@@ -33,6 +33,7 @@ import {
   readRuntimePackageMetadata,
   removeNodeConfig,
   removeNodePidFile,
+  resolveOrCreateMachineIdentitySync,
   VaelNodeServer,
   VaelNodeWsClient,
   writeNodeConfig,
@@ -64,7 +65,6 @@ import {
   parsePairingInput,
   readBrandEnv,
   resolveEffectiveRegistry,
-  slugify,
 } from "@vael/shared";
 import { Command } from "commander";
 import { normalizeCliArgv, resolveUpdateTargetVersion } from "./argv.js";
@@ -1098,7 +1098,13 @@ function createProgram(): Command {
         const port = Number(opts.port) || DEFAULT_NODE_LISTEN_PORT;
         const ttlSeconds = Number(opts.ttl) || 600;
         const existingCfg = await readNodeConfig(opts.dataDir);
-        const nodeId = opts.id ?? existingCfg?.nodeId ?? `node_${slugify(opts.name)}`;
+        const nodeId =
+          opts.id ??
+          existingCfg?.nodeId ??
+          resolveOrCreateMachineIdentitySync({
+            dataDir: opts.dataDir,
+            hostname: opts.name,
+          }).nodeId;
         const controlToken =
           existingCfg?.controlToken ?? `vnc_${crypto.randomBytes(24).toString("hex")}`;
         const tags = opts.tags
@@ -1423,7 +1429,14 @@ function createProgram(): Command {
         const globalOpts = program.opts<{ token?: string }>();
         const hubWsUrl = normalizeHubWsUrl(hubUrl);
         const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
-        let nodeId = opts.id ?? `node_${slugify(opts.name)}`;
+        const existingCfg = await readNodeConfig(opts.dataDir);
+        let nodeId =
+          opts.id ??
+          existingCfg?.nodeId ??
+          resolveOrCreateMachineIdentitySync({
+            dataDir: opts.dataDir,
+            hostname: opts.name,
+          }).nodeId;
         const tags = opts.tags
           .split(",")
           .map((t) => t.trim())

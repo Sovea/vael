@@ -36,6 +36,7 @@ export interface ControlPlaneOptions {
   dataDir: string;
   dbPath?: string;
   localNode?: NodeExecutor;
+  localNodeId?: string;
   disableLocalNode?: boolean;
   reattachGraceMs?: number;
   outboxPollIntervalMs?: number;

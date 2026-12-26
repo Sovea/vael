@@ -160,7 +160,7 @@ describe("Universal $skill Discovery, Projection, and Prompt Resolution", () => 
     });
 
     try {
-      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: "node_local" });
+      await cp.registerLocalOrRemoteRepo({ localPath: repoDir, nodeId: cp.localNodeId });
       const task = await cp.createTask({ title: "Skill resolution test" });
       await cp.mountTaskRepo(task.id, { repoRef: "zustron", fetchRemote: false });
 

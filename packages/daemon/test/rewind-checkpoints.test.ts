@@ -424,13 +424,13 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
     await cp.start();
 
     try {
-      await cp.registerRepo({ localPath: repoDir, slug: "sync-repo", nodeId: "node_local" });
+      await cp.registerRepo({ localPath: repoDir, slug: "sync-repo", nodeId: cp.localNodeId });
       const task = await cp.createTask({ title: "Undo code sync test" });
       const mount = await cp.mountTaskRepo(task.id, { repoRef: "sync-repo" });
       wt = mount.worktreePath;
 
       const r1 = await cp.startRun(task.id, {
-        nodeId: "node_local",
+        nodeId: cp.localNodeId,
         agentId: "mock",
         model: "default",
         cwdScope: ".",

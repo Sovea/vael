@@ -29,9 +29,13 @@ async function waitUntil(pred: () => boolean, timeoutMs = 8_000): Promise<void> 
   throw new Error("Timed out waiting for condition");
 }
 
-function readyAgent(defaultModel: string, models: string[]): OrchestratorReadyAgent {
+function readyAgent(
+  nodeId: string,
+  defaultModel: string,
+  models: string[],
+): OrchestratorReadyAgent {
   return {
-    nodeId: "node_local",
+    nodeId,
     nodeName: "local",
     nodeTags: [],
     agentId: "mock",
@@ -118,7 +122,7 @@ describe("Counsel", () => {
       delegationPolicy: "auto",
       onlineNodeCount: 1,
       profiles: [],
-      readyAgents: [readyAgent("gpt-6", models)],
+      readyAgents: [readyAgent(cp.localNodeId, "gpt-6", models)],
     });
   }
 
