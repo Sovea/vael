@@ -14,7 +14,6 @@ import {
   type RepoWithLocations,
   type RunRole,
   reconcileAcpConfigOptions,
-  sanitizeStoredAcpOptions,
   type TaskDetail,
   type TaskRepoRecord,
 } from "@vael/shared";
@@ -47,9 +46,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import {
+  loadStickySelection,
+  resolveComposerConfig,
+  type StickySelection,
+  saveStickySelection,
+} from "../lib/composer-config.js";
+import {
   beginOptimisticComposerSubmit,
+  type ComposerConfigOverride,
   type DraftRepoBaseOverride,
   deleteComposerRetryFile,
+  EMPTY_COMPOSER_CONFIG_OVERRIDE,
   EMPTY_COMPOSER_DRAFT,
   finalizeComposerSubmitSuccess,
   getComposerDraft,
@@ -116,15 +123,6 @@ import {
   resolveModelDisplayName,
   ThinkingEffortSlider,
 } from "./ThinkingEffortSlider.js";
-
-const STICKY_PROVIDER_KEY = "vael_composer_selection";
-
-interface StickySelection {
-  agentId: string;
-  model: string;
-  permissionMode?: PermissionMode;
-  options: Record<string, string>;
-}
 
 function StagedRepoChip({
   slug,
@@ -452,31 +450,6 @@ function StagedRepoChip({
   );
 }
 
-function loadStickySelection(): StickySelection | null {
-  try {
-    const raw = localStorage.getItem(STICKY_PROVIDER_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StickySelection>;
-    if (typeof parsed.agentId !== "string") return null;
-    return {
-      agentId: parsed.agentId,
-      model: typeof parsed.model === "string" ? parsed.model : "default",
-      permissionMode: parsed.permissionMode,
-      options: parsed.options && typeof parsed.options === "object" ? parsed.options : {},
-    };
-  } catch {
-    return null;
-  }
-}
-
-function saveStickySelection(sel: StickySelection): void {
-  try {
-    localStorage.setItem(STICKY_PROVIDER_KEY, JSON.stringify(sel));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 interface ModelListItem {
   value: string;
   label: string;
@@ -522,6 +495,7 @@ export function ChatComposer({
   initialAgentId,
   initialModel,
   initialPermissionMode,
+  initialReadOnly = false,
   initialProviderOptions = null,
   mountedRepos = [],
   preferredCwdScope,
@@ -529,6 +503,7 @@ export function ChatComposer({
   taskMachineMissing = false,
   activeRunId = null,
   activeRunModel = null,
+  activeRunReadOnly = false,
   queuedMessages = [],
   queuePausedReason = null,
   busy = false,
@@ -552,6 +527,7 @@ export function ChatComposer({
   onClearQueuedMessages,
   onResumeQueue,
   onCancelRun,
+  onUpdateActiveRunPermissionMode,
 }: {
   mode: "draft" | "reply";
   docked?: boolean;
@@ -560,6 +536,7 @@ export function ChatComposer({
   initialAgentId?: string | null;
   initialModel?: string | null;
   initialPermissionMode?: PermissionMode | null;
+  initialReadOnly?: boolean;
   initialProviderOptions?: Record<string, string> | null;
   mountedRepos?: TaskRepoRecord[];
   preferredCwdScope?: string | null;
@@ -567,6 +544,7 @@ export function ChatComposer({
   taskMachineMissing?: boolean;
   activeRunId?: string | null;
   activeRunModel?: string | null;
+  activeRunReadOnly?: boolean;
   queuedMessages?: QueuedMessageRecord[];
   queuePausedReason?: QueuePausedReason | null;
   busy?: boolean;
@@ -594,6 +572,10 @@ export function ChatComposer({
   onClearQueuedMessages?: () => Promise<void>;
   onResumeQueue?: () => Promise<void>;
   onCancelRun?: (runId: string) => Promise<void>;
+  onUpdateActiveRunPermissionMode?: (
+    runId: string,
+    permissionMode: PermissionMode,
+  ) => Promise<{ autoApprovedCount: number }>;
 }) {
   const { isCompact } = useViewport();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -624,11 +606,17 @@ export function ChatComposer({
   );
 
   const [localPrompt, setLocalPrompt] = useState("");
-  const [selectedAgentId, setSelectedAgentId] = useState<string>("");
-  const [selectedModel, setSelectedModel] = useState<string>("default");
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edits");
-  const [readOnlyMode, setReadOnlyMode] = useState(false);
-  const [optionValues, setOptionValues] = useState<Record<string, string>>({});
+  const [stickySelection, setStickySelection] = useState<StickySelection | null>(() =>
+    loadStickySelection(),
+  );
+  const [localConfigOverride, setLocalConfigOverride] = useState<ComposerConfigOverride>(
+    EMPTY_COMPOSER_CONFIG_OVERRIDE,
+  );
+  const [updatingLivePerm, setUpdatingLivePerm] = useState(false);
+  const [livePermNotice, setLivePermNotice] = useState<{
+    runId: string;
+    text: string;
+  } | null>(null);
   const [localCwdScope, setLocalCwdScope] = useState<string>(".");
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string>("");
   const [nodePickerOpen, setNodePickerOpen] = useState(false);
@@ -678,6 +666,27 @@ export function ChatComposer({
   const submitting = draftKey ? persistedDraft.submitting : localSubmitting;
   const error = draftKey ? persistedDraft.error : localError;
   const attachments = draftKey ? persistedDraft.attachments : localAttachments;
+  const configOverride = draftKey ? persistedDraft.configOverride : localConfigOverride;
+
+  const setConfigOverride = useCallback(
+    (next: ComposerConfigOverride | ((prev: ComposerConfigOverride) => ComposerConfigOverride)) => {
+      if (draftKey) {
+        updateComposerDraft(draftKey, (prev) => {
+          const resolved = typeof next === "function" ? next(prev.configOverride) : next;
+          if (resolved === prev.configOverride) return prev;
+          return { ...prev, configOverride: resolved, updatedAt: Date.now() };
+        });
+      } else {
+        setLocalConfigOverride(next);
+      }
+    },
+    [draftKey],
+  );
+
+  const persistSticky = useCallback((next: StickySelection) => {
+    saveStickySelection(next);
+    setStickySelection(next);
+  }, []);
 
   const setPrompt = useCallback(
     (next: string) => {
@@ -1125,76 +1134,57 @@ export function ChatComposer({
     }
   }, [preferredCwdScope, setCwdScope]);
 
-  useEffect(() => {
-    const sticky = loadStickySelection();
-    const preferredIds = [
-      initialAgentId ?? "",
-      sticky?.agentId ?? "",
+  const resolvedConfig = useMemo(
+    () =>
+      resolveComposerConfig({
+        enabledProviders,
+        defaultLeadAgentId: settings.defaultLeadAgentId,
+        sticky: stickySelection,
+        initialAgentId,
+        initialModel,
+        initialPermissionMode,
+        initialReadOnly,
+        initialProviderOptions,
+        override: configOverride,
+      }),
+    [
+      enabledProviders,
       settings.defaultLeadAgentId,
-      enabledProviders[0]?.id ?? "",
-    ].filter(Boolean);
+      stickySelection,
+      initialAgentId,
+      initialModel,
+      initialPermissionMode,
+      initialReadOnly,
+      initialProviderOptions,
+      configOverride,
+    ],
+  );
 
-    const matched =
-      preferredIds
-        .map((id) => enabledProviders.find((a) => a.id === id))
-        .find((a): a is AgentCatalogEntry => Boolean(a)) ?? null;
+  const {
+    selectedAgentId,
+    activeProvider,
+    selectedModel,
+    permissionMode,
+    readOnlyMode,
+    optionValues,
+    cleanedStickyOptions,
+  } = resolvedConfig;
 
-    if (matched) {
-      setSelectedAgentId(matched.id);
-      const nextModel =
-        (initialAgentId === matched.id && initialModel) ||
-        (sticky?.agentId === matched.id && sticky.model) ||
-        matched.defaultModel ||
-        matched.models[0] ||
-        "default";
-      setSelectedModel(nextModel);
+  // Self-heal stale/deprecated ACP option values cached in localStorage without touching composer state.
+  useEffect(() => {
+    if (!cleanedStickyOptions || !stickySelection) return;
+    persistSticky({
+      ...stickySelection,
+      options: cleanedStickyOptions,
+    });
+  }, [cleanedStickyOptions, stickySelection, persistSticky]);
 
-      const nextPerm: PermissionMode =
-        initialPermissionMode ??
-        (sticky?.agentId === matched.id ? sticky.permissionMode : undefined) ??
-        matched.permissionMode ??
-        "auto_edits";
-      setPermissionMode(nextPerm);
-
-      const reconciled = reconcileAcpConfigOptions({
-        availableOptions: matched.configOptions,
-        sources: [
-          initialAgentId === matched.id ? initialProviderOptions : null,
-          sticky?.agentId === matched.id ? sticky.options : null,
-          matched.defaultOptions,
-        ],
-        includeCurrentDefaults: true,
-      });
-      setOptionValues(reconciled.options);
-
-      // Self-heal stale/deprecated values cached in browser localStorage so they never resurface.
-      if (sticky?.agentId === matched.id) {
-        const cleanedSticky = sanitizeStoredAcpOptions(sticky.options, matched.configOptions);
-        if (cleanedSticky.changed) {
-          saveStickySelection({
-            ...sticky,
-            options: cleanedSticky.options,
-          });
-        }
-      }
-    } else if (initialAgentId) {
-      setSelectedAgentId(initialAgentId);
-      setSelectedModel(initialModel ?? "default");
-      setPermissionMode(initialPermissionMode ?? "auto_edits");
-      setOptionValues({});
-    } else {
-      setSelectedAgentId("");
-      setSelectedModel("default");
-      setOptionValues({});
+  // Clear transient live-permission feedback when the popover closes.
+  useEffect(() => {
+    if (!pickerOpen) {
+      setLivePermNotice(null);
     }
-  }, [
-    initialAgentId,
-    initialModel,
-    initialPermissionMode,
-    initialProviderOptions,
-    enabledProviders,
-    settings.defaultLeadAgentId,
-  ]);
+  }, [pickerOpen]);
 
   useEffect(() => {
     if (mode === "draft") {
@@ -1255,7 +1245,6 @@ export function ChatComposer({
     }
   }
 
-  const activeProvider = enabledProviders.find((a) => a.id === selectedAgentId) ?? null;
   const isProviderLocked = Boolean(selectedAgentId && !activeProvider);
 
   const promptCatalog = useMemo<PromptReferenceCatalog>(
@@ -1396,21 +1385,31 @@ export function ChatComposer({
   }, [totalVisibleChoices]);
 
   function handleSelectProviderModel(agent: AgentCatalogEntry, model: string, closeAfter = false) {
-    setSelectedAgentId(agent.id);
-    setSelectedModel(model);
-    setReadOnlyMode(false);
-    const nextPerm = agent.id === selectedAgentId ? permissionMode : agent.permissionMode;
-    setPermissionMode(nextPerm);
+    const sameAgent = agent.id === selectedAgentId;
     const nextOpts = reconcileAcpConfigOptions({
       availableOptions: agent.configOptions,
-      sources: [agent.id === selectedAgentId ? optionValues : null, agent.defaultOptions],
+      sources: [sameAgent ? optionValues : null, agent.defaultOptions],
       includeCurrentDefaults: true,
     }).options;
-    setOptionValues(nextOpts);
-    saveStickySelection({
+    setConfigOverride((prev) =>
+      sameAgent
+        ? {
+            ...prev,
+            agentId: agent.id,
+            model,
+            readOnly: false,
+            providerOptions: nextOpts,
+          }
+        : {
+            agentId: agent.id,
+            model,
+            readOnly: false,
+            providerOptions: nextOpts,
+          },
+    );
+    persistSticky({
       agentId: agent.id,
       model,
-      permissionMode: nextPerm,
       options: nextOpts,
     });
     if (closeAfter) {
@@ -1429,16 +1428,58 @@ export function ChatComposer({
     focusIfFinePointer(searchInputRef.current);
   }
 
-  function handlePermissionChange(nextPerm: PermissionMode) {
-    setReadOnlyMode(false);
-    setPermissionMode(nextPerm);
-    if (activeProvider) {
-      saveStickySelection({
-        agentId: activeProvider.id,
-        model: selectedModel,
-        permissionMode: nextPerm,
-        options: optionValues,
+  async function handlePermissionChange(nextPerm: PermissionMode) {
+    const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticRunId(activeRunId));
+    if (isLiveRemoteRun && !activeRunReadOnly && activeRunId && onUpdateActiveRunPermissionMode) {
+      if (updatingLivePerm) return;
+      setUpdatingLivePerm(true);
+      setError(null);
+      try {
+        const res = await onUpdateActiveRunPermissionMode(activeRunId, nextPerm);
+        setConfigOverride((prev) => {
+          const next = { ...prev };
+          delete next.permissionMode;
+          delete next.readOnly;
+          return next;
+        });
+        const feedback =
+          res.autoApprovedCount > 0
+            ? `Applied to active run · ${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved`
+            : `Applied to active run (${PERMISSION_MODE_META[nextPerm].shortLabel})`;
+        setLivePermNotice({ runId: activeRunId, text: feedback });
+        if (res.autoApprovedCount > 0) {
+          toast.success(
+            `Switched active run to ${PERMISSION_MODE_META[nextPerm].shortLabel}`,
+            `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved.`,
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setUpdatingLivePerm(false);
+      }
+      return;
+    }
+
+    setConfigOverride((prev) => ({
+      ...prev,
+      readOnly: false,
+      permissionMode: nextPerm,
+    }));
+  }
+
+  function handleToggleReadOnly() {
+    if (readOnlyMode) {
+      setConfigOverride((prev) => {
+        const next: ComposerConfigOverride = { ...prev, readOnly: false };
+        delete next.permissionMode;
+        return next;
       });
+    } else {
+      setConfigOverride((prev) => ({
+        ...prev,
+        readOnly: true,
+      }));
     }
   }
 
@@ -1476,12 +1517,14 @@ export function ChatComposer({
 
   function handleOptionChange(configId: string, value: string) {
     const next = { ...optionValues, [configId]: value };
-    setOptionValues(next);
+    setConfigOverride((prev) => ({
+      ...prev,
+      providerOptions: { ...(prev.providerOptions ?? {}), [configId]: value },
+    }));
     if (activeProvider) {
-      saveStickySelection({
+      persistSticky({
         agentId: activeProvider.id,
         model: selectedModel,
-        permissionMode,
         options: next,
       });
     }
@@ -3024,6 +3067,37 @@ export function ChatComposer({
                   </>
                 )}
 
+                {readOnlyMode ? (
+                  <>
+                    <span className={styles.capsuleDivider} aria-hidden="true" />
+                    <span
+                      className={styles.capsuleGuard}
+                      data-kind="ro"
+                      title="Hard read-only mode — blocks file edits and mutating tool calls"
+                    >
+                      <Lock size={11} />
+                      <span>RO</span>
+                    </span>
+                  </>
+                ) : activeProvider &&
+                  (permissionMode === "ask" || permissionMode !== activeProvider.permissionMode) ? (
+                  <>
+                    <span className={styles.capsuleDivider} aria-hidden="true" />
+                    <span
+                      className={styles.capsuleGuard}
+                      data-kind={permissionMode}
+                      title={PERMISSION_MODE_META[permissionMode].description}
+                    >
+                      {permissionMode === "ask" ? (
+                        <span className={styles.capsuleGuardDot} aria-hidden="true" />
+                      ) : (
+                        <Shield size={11} />
+                      )}
+                      <span>{PERMISSION_MODE_META[permissionMode].shortLabel}</span>
+                    </span>
+                  </>
+                ) : null}
+
                 <ChevronDown size={12} className={styles.capsuleChevron} />
               </AdaptiveOverlay.Trigger>
 
@@ -3234,6 +3308,18 @@ export function ChatComposer({
                               })}
                             </div>
                           )}
+                          <div className={styles.acpModeCaption}>
+                            {readOnlyMode
+                              ? "Read-only blocks all mutating tool calls."
+                              : permissionMode === "full_auto" &&
+                                  (optionValues[modeOption.id] ?? modeOption.currentValue) !==
+                                    "plan"
+                                ? `${BRAND.name} auto-approves permission prompts from this mode.`
+                                : (optionValues[modeOption.id] ?? modeOption.currentValue) ===
+                                    "plan"
+                                  ? "Agent plans carefully before executing changes."
+                                  : `${BRAND.name} approval is ${PERMISSION_MODE_META[permissionMode].shortLabel}; tools may prompt.`}
+                          </div>
                         </div>
                       )}
 
@@ -3293,63 +3379,139 @@ export function ChatComposer({
 
                 {/* Popover Bottom Utility Bar: Vael Tool Approval + Secondary Context */}
                 <div className={styles.pickerFooter}>
-                  <div className={styles.approvalGroup}>
-                    <span className={styles.approvalLabel}>
-                      <Shield size={12} />
-                      Approval
-                    </span>
-                    <div className={styles.approvalPills}>
-                      <button
-                        type="button"
-                        aria-pressed={readOnlyMode}
-                        className={styles.approvalBtn}
-                        data-active={readOnlyMode ? "true" : "false"}
-                        title="Hard read-only mode — blocks file edits and mutating tool calls"
-                        onClick={() => {
-                          setReadOnlyMode(true);
-                          setPermissionMode("ask");
-                        }}
-                      >
-                        <Lock size={10} /> Read-only
-                      </button>
-                      {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
-                        const active = !readOnlyMode && permissionMode === m;
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            aria-pressed={active}
-                            className={styles.approvalBtn}
-                            data-active={active ? "true" : "false"}
-                            title={PERMISSION_MODE_META[m].description}
-                            onClick={() => handlePermissionChange(m)}
-                          >
-                            {PERMISSION_MODE_META[m].shortLabel}
-                          </button>
-                        );
-                      })}
+                  <div className={styles.pickerFooterMain}>
+                    <div className={styles.approvalGroup}>
+                      <span className={styles.approvalLabel}>
+                        <Shield size={12} />
+                        Approval
+                      </span>
+                      <div className={styles.approvalPills}>
+                        <button
+                          type="button"
+                          aria-pressed={readOnlyMode}
+                          className={styles.approvalBtn}
+                          data-kind="ro"
+                          data-active={readOnlyMode ? "true" : "false"}
+                          disabled={updatingLivePerm}
+                          title="Hard read-only mode — blocks file edits and mutating tool calls"
+                          onClick={handleToggleReadOnly}
+                        >
+                          <Lock size={10} /> Read-only
+                        </button>
+                        {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
+                          const active = !readOnlyMode && permissionMode === m;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              aria-pressed={active}
+                              className={styles.approvalBtn}
+                              data-kind={m}
+                              data-active={active ? "true" : "false"}
+                              disabled={updatingLivePerm}
+                              title={PERMISSION_MODE_META[m].description}
+                              onClick={() => void handlePermissionChange(m)}
+                            >
+                              {m === "ask" && (
+                                <span className={styles.approvalBtnDot} aria-hidden="true" />
+                              )}
+                              {PERMISSION_MODE_META[m].shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className={styles.pickerFooterRight}>
+                      {activeProvider && (
+                        <button
+                          type="button"
+                          className={styles.savePresetTrigger}
+                          title="Save current model, effort, and permissions as an Orchestrator preset"
+                          onClick={() => {
+                            setSavePresetOpen((v) => !v);
+                            if (!savePresetName) {
+                              setSavePresetName(
+                                `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
+                              );
+                            }
+                          }}
+                        >
+                          <Plus size={11} /> Save preset
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  <div className={styles.pickerFooterRight}>
-                    {activeProvider && (
-                      <button
-                        type="button"
-                        className={styles.savePresetTrigger}
-                        title="Save current model, effort, and permissions as an Orchestrator preset"
-                        onClick={() => {
-                          setSavePresetOpen((v) => !v);
-                          if (!savePresetName) {
-                            setSavePresetName(
-                              `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
-                            );
-                          }
-                        }}
-                      >
-                        <Plus size={11} /> Save preset
-                      </button>
-                    )}
-                  </div>
+                  {(() => {
+                    const isLiveRemoteRun = Boolean(activeRunId && !isOptimisticRunId(activeRunId));
+                    const hasPermOverride =
+                      configOverride.permissionMode !== undefined ||
+                      configOverride.readOnly !== undefined;
+                    const visibleLivePermNotice =
+                      livePermNotice && livePermNotice.runId === activeRunId
+                        ? livePermNotice.text
+                        : null;
+                    if (visibleLivePermNotice) {
+                      return (
+                        <div className={styles.pickerFooterScope} data-tone="ok">
+                          <span className={styles.scopeStatus}>
+                            <Check size={11} />
+                            <span>{visibleLivePermNotice}</span>
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (isLiveRemoteRun && onUpdateActiveRunPermissionMode) {
+                      return (
+                        <div
+                          className={styles.pickerFooterScope}
+                          data-tone={activeRunReadOnly ? "muted" : "live"}
+                        >
+                          <span className={styles.scopeStatus}>
+                            {activeRunReadOnly ? (
+                              <>
+                                <Lock size={10} />
+                                <span>
+                                  Active run is Read-only locked · changes apply to next turn
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className={styles.scopeLiveDot} aria-hidden="true" />
+                                <span>Applies immediately to active run &amp; future turns</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (activeProvider && hasPermOverride) {
+                      return (
+                        <div className={styles.pickerFooterScope} data-tone="muted">
+                          <span className={styles.scopeStatus}>
+                            Provider default:{" "}
+                            {PERMISSION_MODE_META[activeProvider.permissionMode].shortLabel}
+                          </span>
+                          <button
+                            type="button"
+                            className={styles.scopeResetBtn}
+                            onClick={() =>
+                              setConfigOverride((prev) => {
+                                const next = { ...prev };
+                                delete next.permissionMode;
+                                delete next.readOnly;
+                                return next;
+                              })
+                            }
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
 
                 {savePresetOpen && activeProvider && (

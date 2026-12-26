@@ -53,6 +53,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   PROTOCOL_VERSION,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
@@ -493,6 +494,19 @@ export class LocalInProcessNode implements NodeExecutor {
       "NOT_FOUND",
       `No pending permission request '${requestId}' for run '${runId}'`,
     );
+  }
+
+  async updateRunPermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    const autoApprovedRequestIds: string[] = [];
+    for (const adapter of this.adapters) {
+      if (!adapter.updatePermissionMode) continue;
+      const result = await adapter.updatePermissionMode(runId, permissionMode);
+      autoApprovedRequestIds.push(...result.autoApprovedRequestIds);
+    }
+    return { autoApprovedRequestIds };
   }
 
   async cancelRun(runId: string): Promise<void> {

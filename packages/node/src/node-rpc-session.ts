@@ -39,6 +39,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
@@ -942,6 +943,20 @@ export class NodeRpcSession {
         managed?.pendingPermissions.delete(p.requestId);
         await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
         return { ok: true };
+      }
+      case "node.updateRunPermissionMode": {
+        const p = params as {
+          runId: string;
+          permissionMode: PermissionMode;
+        };
+        const result = await this.localNode.updateRunPermissionMode(p.runId, p.permissionMode);
+        const managed = this.managedRuns.get(p.runId);
+        if (managed) {
+          for (const reqId of result.autoApprovedRequestIds) {
+            managed.pendingPermissions.delete(reqId);
+          }
+        }
+        return result;
       }
       case "node.cancelRun": {
         const p = params as { runId: string };

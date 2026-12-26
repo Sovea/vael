@@ -19,12 +19,14 @@ import {
   MountModeSchema,
   type PendingPermissionRequest,
   PendingPermissionRequestSchema,
+  type PermissionMode,
   PermissionModeSchema,
   type RepoRefsResult,
   RepoSourceModeSchema,
   RetargetMountModeSchema,
   RewindRepoPreviewSchema,
   RunCheckpointRepoSnapshotSchema,
+  type RunRecord,
   RunRoleSchema,
   RunTriggerKindSchema,
   type TaskRepoDiff,
@@ -822,6 +824,16 @@ export const RespondPermissionInputSchema = z.object({
 });
 export type RespondPermissionInput = z.infer<typeof RespondPermissionInputSchema>;
 
+export const UpdateRunPermissionModeInputSchema = z.object({
+  permissionMode: PermissionModeSchema,
+});
+export type UpdateRunPermissionModeInput = z.infer<typeof UpdateRunPermissionModeInputSchema>;
+
+export interface UpdateRunPermissionModeResult {
+  run: RunRecord;
+  autoApprovedCount: number;
+}
+
 export const NodeGetMountGitStatusRequestSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
@@ -1190,6 +1202,10 @@ export interface NodeExecutor {
     requestId: string,
     response: RespondPermissionInput,
   ): Promise<void>;
+  updateRunPermissionMode?(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }>;
   cancelRun(runId: string): Promise<void>;
   openTerminal?(input: NodeOpenTerminalRequest): Promise<TerminalSessionRecord>;
   listTerminals?(taskId?: string): Promise<TerminalSessionRecord[]>;

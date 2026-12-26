@@ -885,6 +885,12 @@ export const vaelApi = {
       `/api/runs/${encodeURIComponent(runId)}/permissions/${encodeURIComponent(requestId)}/respond`,
       input,
     ),
+  updateRunPermissionMode: (runId: string, permissionMode: "ask" | "auto_edits" | "full_auto") =>
+    apiFetch<{ run: RunRecord; autoApprovedCount: number }>(
+      "PATCH",
+      `/api/runs/${encodeURIComponent(runId)}/permission-mode`,
+      { permissionMode },
+    ),
   createTask: (input: {
     title?: string;
     prompt?: string;

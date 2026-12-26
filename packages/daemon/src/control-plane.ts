@@ -99,6 +99,8 @@ import type {
   UpdateNodeInput,
   UpdateQueuedMessageInput,
   UpdateRepoInput,
+  UpdateRunPermissionModeInput,
+  UpdateRunPermissionModeResult,
   UpdateTaskInput,
   UpsertAgentProfileInput,
   VaelEvent,
@@ -719,6 +721,13 @@ export class VaelControlPlane {
     ok: boolean;
   }> {
     return this.services.runs.respondRunPermission(runId, requestId, response);
+  }
+
+  updateRunPermissionMode(
+    runId: string,
+    input: UpdateRunPermissionModeInput,
+  ): Promise<UpdateRunPermissionModeResult> {
+    return this.services.runs.updateRunPermissionMode(runId, input);
   }
 
   unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch?: boolean): Promise<void> {

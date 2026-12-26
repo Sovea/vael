@@ -54,6 +54,7 @@ import {
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
+  type PermissionMode,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
   type RespondAuthElicitationInput,
@@ -527,6 +528,17 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     response: RespondPermissionInput,
   ): Promise<void> {
     await this.call("node.respondRunPermission", { runId, requestId, response }, 30_000);
+  }
+
+  async updateRunPermissionMode(
+    runId: string,
+    permissionMode: PermissionMode,
+  ): Promise<{ autoApprovedRequestIds: string[] }> {
+    return this.call<{ autoApprovedRequestIds: string[] }>(
+      "node.updateRunPermissionMode",
+      { runId, permissionMode },
+      30_000,
+    );
   }
 
   async cancelRun(runId: string): Promise<void> {

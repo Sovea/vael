@@ -67,6 +67,7 @@ import {
   UpdateNodeInputSchema,
   UpdateQueuedMessageInputSchema,
   UpdateRepoInputSchema,
+  UpdateRunPermissionModeInputSchema,
   type UpdateStrategy,
   UpdateTaskInputSchema,
   UpsertAgentProfileInputSchema,
@@ -765,6 +766,12 @@ export class VaelServer {
         c.req.param("requestId"),
         body,
       );
+      return c.json(result);
+    });
+
+    app.patch("/api/runs/:runId/permission-mode", async (c) => {
+      const body = UpdateRunPermissionModeInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.updateRunPermissionMode(c.req.param("runId"), body);
       return c.json(result);
     });
 

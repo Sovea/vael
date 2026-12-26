@@ -130,4 +130,26 @@ describe("composer-drafts", () => {
     deleteComposerDraft("tsk_a");
     expect(getComposerDraft("tsk_a")).toBe(EMPTY_COMPOSER_DRAFT);
   });
+
+  it("isolates per-task configOverride, clears on submit, and restores on failure", () => {
+    patchComposerDraft("tsk_a", {
+      prompt: "Upgrade mode",
+      configOverride: { permissionMode: "full_auto", providerOptions: { thought_level: "xhigh" } },
+    });
+    expect(getComposerDraft("tsk_a").configOverride).toEqual({
+      permissionMode: "full_auto",
+      providerOptions: { thought_level: "xhigh" },
+    });
+    expect(getComposerDraft("tsk_b").configOverride).toEqual({});
+
+    const snapshot = beginOptimisticComposerSubmit("tsk_a");
+    expect(snapshot.configOverride.permissionMode).toBe("full_auto");
+    expect(getComposerDraft("tsk_a").configOverride).toEqual({});
+
+    restoreComposerSubmitFailure("tsk_a", snapshot, "Timeout");
+    expect(getComposerDraft("tsk_a").configOverride).toEqual({
+      permissionMode: "full_auto",
+      providerOptions: { thought_level: "xhigh" },
+    });
+  });
 });

@@ -680,4 +680,30 @@ describe("optimistic task launch and reconciliation", () => {
     const afterRemove = removeTaskPermission(afterUpsert, "perm_1", "tsk_1");
     expect(afterRemove[0]?.pendingPermissions).toEqual([]);
   });
+
+  it("propagates live run permissionMode updates via applyRunUpdate and run.permission_mode_updated snapshots", () => {
+    const initial = [
+      task({
+        id: "tsk_1",
+        status: "active",
+        runs: [run("run_1", { status: "running", permissionMode: "ask" })],
+      }),
+    ];
+
+    const updated = applyRunUpdate(
+      initial,
+      run("run_1", { status: "running", permissionMode: "full_auto" }),
+    );
+    expect(updated[0]?.runs[0]?.permissionMode).toBe("full_auto");
+
+    const fromEvent = applyEventSnapshot(
+      initial,
+      { tsk_1: true },
+      event("run.permission_mode_updated", {
+        run: run("run_1", { status: "running", permissionMode: "auto_edits" }),
+      }),
+    );
+    expect(fromEvent.complete).toBe(true);
+    expect(fromEvent.tasks[0]?.runs[0]?.permissionMode).toBe("auto_edits");
+  });
 });

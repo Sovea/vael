@@ -716,6 +716,10 @@ interface VaelStoreState {
     requestId: string,
     input: RespondPermissionInput,
   ) => Promise<void>;
+  updateRunPermissionMode: (
+    runId: string,
+    permissionMode: "ask" | "auto_edits" | "full_auto",
+  ) => Promise<{ run: RunRecord; autoApprovedCount: number }>;
   refreshTasks: () => Promise<void>;
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
@@ -2003,6 +2007,25 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       tasks: removeTaskPermission(s.tasks, requestId),
     }));
     syncAppBadge(get().tasks);
+  },
+
+  async updateRunPermissionMode(runId, permissionMode) {
+    const result = await vaelApi.updateRunPermissionMode(runId, permissionMode);
+    set((s) => {
+      let nextTasks = applyRunUpdate(s.tasks, result.run);
+      if (permissionMode === "full_auto") {
+        // Optimistically clear pending permissions for this run while WS events arrive.
+        const owningTask = nextTasks.find((t) => t.id === result.run.taskId);
+        const matchingPerms = owningTask?.pendingPermissions.filter((p) => p.runId === runId) ?? [];
+        for (const perm of matchingPerms) {
+          recordPermissionDelta({ kind: "remove", requestId: perm.requestId, at: Date.now() });
+          nextTasks = removeTaskPermission(nextTasks, perm.requestId);
+        }
+      }
+      return { tasks: nextTasks };
+    });
+    syncAppBadge(get().tasks);
+    return result;
   },
 
   async refreshTasks() {

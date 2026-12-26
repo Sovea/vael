@@ -28,6 +28,8 @@ import type {
   SteerTaskInput,
   TaskDetail,
   UpdateQueuedMessageInput,
+  UpdateRunPermissionModeInput,
+  UpdateRunPermissionModeResult,
   VaelEvent,
 } from "@vael/shared";
 import {
@@ -538,6 +540,90 @@ export class RunService extends ControlPlaneService {
     });
     await executor.respondRunPermission(runId, requestId, response);
     return { ok: true };
+  }
+
+  async updateRunPermissionMode(
+    runId: string,
+    input: UpdateRunPermissionModeInput,
+  ): Promise<UpdateRunPermissionModeResult> {
+    const initial = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!initial) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+
+    const updated = await this.ctx.withTaskLock(initial.taskId, async () => {
+      const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (!fresh) {
+        throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+      }
+      const updatableStatuses = new Set([
+        "queued",
+        "starting",
+        "running",
+        "waiting_decision",
+        "waiting_children",
+      ]);
+      if (!updatableStatuses.has(fresh.status)) {
+        throw new VaelError(
+          "CONFLICT",
+          `Cannot change permission mode on run '${runId}' with status '${fresh.status}'`,
+        );
+      }
+      if (fresh.readOnly === 1) {
+        throw new VaelError("CONFLICT", "Cannot change permission mode on a read-only run");
+      }
+
+      const previousPermissionMode = fresh.permissionMode as PermissionMode;
+      const now = Date.now();
+      if (previousPermissionMode !== input.permissionMode) {
+        this.ctx.uow.run((tx) => {
+          this.ctx.db
+            .update(runs)
+            .set({ permissionMode: input.permissionMode })
+            .where(eq(runs.id, runId))
+            .run();
+          this.ctx.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, fresh.taskId)).run();
+          tx.event({
+            taskId: fresh.taskId,
+            runId,
+            nodeId: fresh.nodeId,
+            type: "run.permission_mode_updated",
+            payload: {
+              runId,
+              previousPermissionMode,
+              permissionMode: input.permissionMode,
+            },
+            now,
+          });
+        });
+      }
+
+      let autoApprovedRequestIds: string[] = [];
+      const executor = this.ctx.executors.get(fresh.nodeId);
+      if (executor?.updateRunPermissionMode) {
+        const res = await executor.updateRunPermissionMode(runId, input.permissionMode);
+        autoApprovedRequestIds = res.autoApprovedRequestIds;
+      }
+
+      for (const reqId of autoApprovedRequestIds) {
+        const pending = this.pendingPermissions.get(reqId);
+        if (!pending) continue;
+        this.pendingPermissions.delete(reqId);
+        this.ctx.emitTransient("vael.permissionResolved", {
+          requestId: reqId,
+          taskId: pending.taskId,
+          runId,
+        });
+      }
+
+      const latest = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get() ?? fresh;
+      return {
+        run: this.mapRunRow(latest, false),
+        autoApprovedCount: autoApprovedRequestIds.length,
+      };
+    });
+
+    return updated;
   }
 
   clearPendingPermissionsForRun(runId: string): void {
@@ -2181,12 +2267,27 @@ export class RunService extends ControlPlaneService {
         }
       }
     }
+    const previousOptions = parseConfigOptions(cfgRow.discoveredOptionsJson);
+    const previousById = new Map(previousOptions.map((opt) => [opt.id, opt]));
+    // Live runs report configOptions AFTER applying per-run overrides (e.g. a one-off `plan` mode).
+    // Refresh the discovered schema/choices without overwriting the baseline `currentValue` when
+    // the previously discovered baseline value is still supported.
+    const mergedOptions: AgentConfigOption[] = configOptions.map((opt) => {
+      const prev = previousById.get(opt.id);
+      if (
+        prev?.currentValue &&
+        (opt.options.length === 0 || opt.options.some((ch) => ch.value === prev.currentValue))
+      ) {
+        return { ...opt, currentValue: prev.currentValue };
+      }
+      return opt;
+    });
     const storedDefaults = parseStringRecord(cfgRow.defaultOptionsJson);
-    const cleanedDefaults = sanitizeStoredAcpOptions(storedDefaults, configOptions);
+    const cleanedDefaults = sanitizeStoredAcpOptions(storedDefaults, mergedOptions);
     this.ctx.db
       .update(nodeAgentConfigs)
       .set({
-        discoveredOptionsJson: JSON.stringify(configOptions),
+        discoveredOptionsJson: JSON.stringify(mergedOptions),
         discoveredModelsJson:
           discoveredModels.length > 0
             ? JSON.stringify(discoveredModels)
@@ -2882,7 +2983,13 @@ export class RunService extends ControlPlaneService {
     task: typeof tasks.$inferSelect,
     input: Pick<
       EnqueueMessageInput,
-      "profileId" | "agentId" | "model" | "permissionMode" | "readOnly" | "providerOptions"
+      | "profileId"
+      | "agentId"
+      | "model"
+      | "permissionMode"
+      | "readOnly"
+      | "providerOptions"
+      | "nodeId"
     >,
   ): {
     profileId: string | null;
@@ -2898,9 +3005,17 @@ export class RunService extends ControlPlaneService {
       input.agentId ?? profile?.agentId ?? task.defaultAgentId ?? settings.defaultLeadAgentId;
     const model =
       input.model ?? profile?.model ?? task.defaultModel ?? settings.defaultLeadModel ?? "default";
-    const permissionMode: PermissionMode =
-      input.permissionMode ?? profile?.permissionMode ?? "auto_edits";
+    const targetNodeId = input.nodeId ?? task.preferredNodeId ?? null;
+    const agentCfg = targetNodeId
+      ? this.services.agents.getAgentConfigRow(targetNodeId, agentId)
+      : null;
     const readOnly = input.readOnly ?? profile?.readOnly ?? false;
+    const permissionMode: PermissionMode = readOnly
+      ? "ask"
+      : (input.permissionMode ??
+        profile?.permissionMode ??
+        (agentCfg?.permissionMode as PermissionMode) ??
+        "auto_edits");
     const providerOptions = {
       ...(profile?.providerOptions ?? {}),
       ...(input.providerOptions ?? {}),

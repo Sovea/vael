@@ -12,6 +12,7 @@ import {
   type MountMode,
   modelFamilyLabel,
   type PendingPermissionRequest,
+  type PermissionMode,
   parseCounselWeighing,
   type QueuedMessageRecord,
   type ReopenTaskSkippedMount,
@@ -59,6 +60,7 @@ import {
   Scale,
   Search,
   Shield,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -118,7 +120,7 @@ import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox } from "../ui/index.js";
+import { AlertDialog, Checkbox, toast } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
@@ -316,8 +318,15 @@ function formatToolPayload(val: unknown): string {
   }
 }
 
-function PermissionApprovalCard({ request }: { request: PendingPermissionRequest }) {
+function PermissionApprovalCard({
+  request,
+  canSwitchToFullAuto = false,
+}: {
+  request: PendingPermissionRequest;
+  canSwitchToFullAuto?: boolean;
+}) {
   const respondRunPermission = useVaelStore((s) => s.respondRunPermission);
+  const updateRunPermissionMode = useVaelStore((s) => s.updateRunPermissionMode);
   const [submitting, setSubmitting] = useState(false);
   const inputText = formatToolPayload(request.rawInput);
 
@@ -333,15 +342,30 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
     }
   }
 
+  async function switchTurnToAutoAll() {
+    setSubmitting(true);
+    try {
+      const res = await updateRunPermissionMode(request.runId, "full_auto");
+      toast.success(
+        "Switched turn to Auto-All",
+        res.autoApprovedCount > 0
+          ? `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved; future turns stay on Auto-All.`
+          : "Current turn and future turns are now set to Auto-All.",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
-    <div className={ui.decisionCard}>
+    <div className={ui.decisionCard} data-tone="approval">
       <div className={ui.rowBetween}>
         <div className={ui.row} style={{ gap: 7 }}>
-          <Shield size={14} color="var(--brand-gold)" />
+          <Shield size={14} color="var(--status-approval)" />
           <strong style={{ fontSize: 13.5 }}>Tool approval needed</strong>
           {request.toolKind && <span className={ui.monoChip}>{request.toolKind}</span>}
         </div>
-        <span className={ui.badge} data-tone="decision">
+        <span className={ui.badge} data-tone="approval">
           Waiting for approval
         </span>
       </div>
@@ -371,7 +395,7 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
         </pre>
       )}
 
-      <div className={ui.row}>
+      <div className={ui.row} style={{ flexWrap: "wrap", gap: 6 }}>
         {request.options.length > 0 ? (
           request.options.map((opt) => {
             const isAllow = opt.kind.startsWith("allow");
@@ -421,6 +445,18 @@ function PermissionApprovalCard({ request }: { request: PendingPermissionRequest
               Reject
             </button>
           </>
+        )}
+        {canSwitchToFullAuto && (
+          <button
+            type="button"
+            className={ui.btn}
+            disabled={submitting}
+            title="Approves pending tool requests and switches this turn and future turns to Auto-All"
+            onClick={() => void switchTurnToAutoAll()}
+          >
+            <ShieldCheck size={12} color="var(--accent-interactive)" />
+            <span>Switch turn to Auto-All</span>
+          </button>
         )}
       </div>
     </div>
@@ -2230,6 +2266,7 @@ export function TaskDetailView({
   const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
   const removeOptimisticRun = useVaelStore((s) => s.removeOptimisticRun);
   const applyTaskSnapshot = useVaelStore((s) => s.applyTaskSnapshot);
+  const updateRunPermissionMode = useVaelStore((s) => s.updateRunPermissionMode);
   const timelineFocusTarget = useVaelStore((s) => s.timelineFocusTarget);
   const clearTimelineFocusTarget = useVaelStore((s) => s.clearTimelineFocusTarget);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
@@ -3207,6 +3244,14 @@ export function TaskDetailView({
   async function handleCancelRun(runId: string) {
     await vaelApi.cancelRun(runId);
     await refreshTasks();
+  }
+
+  async function handleUpdateActiveRunPermissionMode(
+    runId: string,
+    nextMode: PermissionMode,
+  ): Promise<{ autoApprovedCount: number }> {
+    const res = await updateRunPermissionMode(runId, nextMode);
+    return { autoApprovedCount: res.autoApprovedCount };
   }
 
   async function handleQueueMessage(payload: ChatComposerSubmitPayload): Promise<boolean> {
@@ -5747,9 +5792,16 @@ export function TaskDetailView({
                 />
               ))}
 
-              {taskPermissions.map((perm) => (
-                <PermissionApprovalCard key={perm.requestId} request={perm} />
-              ))}
+              {taskPermissions.map((perm) => {
+                const owningRun = task.runs.find((r) => r.id === perm.runId);
+                return (
+                  <PermissionApprovalCard
+                    key={perm.requestId}
+                    request={perm}
+                    canSwitchToFullAuto={!owningRun?.readOnly}
+                  />
+                );
+              })}
 
               {closeWarning && (
                 <div className={ui.decisionCard}>
@@ -5912,6 +5964,7 @@ export function TaskDetailView({
               initialPermissionMode={
                 editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
               }
+              initialReadOnly={editingTurn?.run.readOnly ?? lastRun?.readOnly ?? false}
               initialProviderOptions={
                 editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
               }
@@ -5921,6 +5974,7 @@ export function TaskDetailView({
               taskMachineMissing={taskMachineMissing}
               activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
               activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
+              activeRunReadOnly={editingTurn ? false : Boolean(activeRun?.readOnly)}
               queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
               queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
               busy={rewindBusy || isOptimisticTaskId(task.id)}
@@ -5940,6 +5994,9 @@ export function TaskDetailView({
               onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
               onResumeQueue={editingTurn ? undefined : handleResumeQueue}
               onCancelRun={handleCancelRun}
+              onUpdateActiveRunPermissionMode={
+                editingTurn ? undefined : handleUpdateActiveRunPermissionMode
+              }
             />
           </>
         )}

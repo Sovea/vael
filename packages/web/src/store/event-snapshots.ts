@@ -30,6 +30,7 @@ const SNAPSHOT_COVERED_EVENT_TYPES = new Set([
   "run.suspended",
   "run.waiting_children",
   "run.children_settled",
+  "run.permission_mode_updated",
 ]);
 
 /** Per-run detail events: they never change task or run records. */
@@ -119,7 +120,11 @@ export function mergeTaskSnapshot(
         const incoming = summaryById.get(existing.id);
         if (!incoming) return existing;
         const nextRun = mergeFresherRun(existing, incoming);
-        if (nextRun.status !== existing.status || nextRun.endedAt !== existing.endedAt) {
+        if (
+          nextRun.status !== existing.status ||
+          nextRun.endedAt !== existing.endedAt ||
+          nextRun.permissionMode !== existing.permissionMode
+        ) {
           runsChanged = true;
           return nextRun;
         }
@@ -225,7 +230,8 @@ export function applyRunUpdate(tasks: TaskDetail[], run: RunRecord): TaskDetail[
   if (
     mergedRun.status === prevRun.status &&
     mergedRun.providerSessionId === prevRun.providerSessionId &&
-    mergedRun.endedAt === prevRun.endedAt
+    mergedRun.endedAt === prevRun.endedAt &&
+    mergedRun.permissionMode === prevRun.permissionMode
   ) {
     return tasks;
   }
