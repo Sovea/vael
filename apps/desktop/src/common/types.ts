@@ -21,9 +21,29 @@ export interface DesktopHubEntry {
   readonly label: string;
   readonly url: string;
   readonly kind: HubKind;
+  readonly hasStoredToken?: boolean;
   readonly lastConnectedAt: number | null;
   readonly lastVersion: string | null;
   readonly lastLocalNodeId: string | null;
+}
+
+export interface DesktopTrustedCert {
+  readonly origin: string;
+  readonly fingerprint: string;
+  readonly subjectName: string;
+  readonly issuerName: string;
+  readonly validExpiry: number;
+  readonly trustedAt: number;
+}
+
+export interface DesktopPendingCert {
+  readonly origin: string;
+  readonly fingerprint: string;
+  readonly subjectName: string;
+  readonly issuerName: string;
+  readonly validExpiry: number;
+  readonly mismatch: boolean;
+  readonly previousFingerprint: string | null;
 }
 
 export interface DesktopRuntimeState {
@@ -44,6 +64,10 @@ export interface DesktopRuntimeState {
   readonly sidecarKind: "bundled" | "monorepo" | "none";
   readonly sidecarAvailable: boolean;
   readonly upgradingLocalService: boolean;
+  readonly keychainAvailable: boolean;
+  readonly trustedCerts: DesktopTrustedCert[];
+  readonly pendingCert: DesktopPendingCert | null;
+  readonly globalShortcut: string | null;
   readonly lastCheckedAt: number | null;
   readonly lastError: string | null;
 }
@@ -95,6 +119,11 @@ export interface UpgradeLocalServiceResult {
   readonly message: string;
 }
 
+export interface SetHubTokenInput {
+  readonly hubId: string;
+  readonly token: string;
+}
+
 export interface DesktopAdminApi {
   readonly platform: HostPlatform;
   readonly appVersion: string;
@@ -111,5 +140,11 @@ export interface DesktopAdminApi {
   addHub(input: AddHubInput): Promise<DesktopHubEntry>;
   removeHub(hubId: string): Promise<void>;
   connectHub(hubId: string): Promise<void>;
+  openNewWindow(hubId?: string): Promise<void>;
+  setHubToken(input: SetHubTokenInput): Promise<void>;
+  deleteHubToken(hubId: string): Promise<void>;
+  trustPendingCertificate(): Promise<void>;
+  dismissPendingCertificate(): Promise<void>;
+  revokeCertificate(origin: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
 }

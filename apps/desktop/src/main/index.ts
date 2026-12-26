@@ -2,22 +2,45 @@ import path from "node:path";
 import { createService, type MainService } from "@sovea/electron-ipc-service/main";
 import { createRuntime } from "@sovea/mirel/main";
 import { BRAND } from "@vael/shared";
-import { app, Notification, shell } from "electron";
+import {
+  app,
+  dialog,
+  globalShortcut,
+  Menu,
+  type MenuItemConstructorOptions,
+  Notification,
+  safeStorage,
+  shell,
+} from "electron";
 import { DESKTOP_IPC_NAMESPACE, DESKTOP_MIREL_NAMESPACE } from "../common/constants/window.js";
 import type { DesktopIpcSchema } from "../common/ipc-schema.js";
 import { extractOrigin } from "../common/utils/window.js";
 import { applyLocalProbeToStores, registerDesktopIpcHandlers } from "./ipc/index.js";
 import { handleAppSchema } from "./modules/protocol/privilege/app.js";
 import { registerSchemesAsPrivileged } from "./modules/protocol/privilege/index.js";
+import {
+  extractDeepLinkFromArgv,
+  type ParsedDesktopDeepLink,
+  parseDesktopDeepLink,
+} from "./native/deep-links.js";
+import {
+  launchExternalEditor,
+  launchExternalTerminal,
+  validateExistingAbsolutePath,
+} from "./native/external-apps.js";
 import { getRendererDevUrl } from "./runtime/dev-server.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
 import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
 import { SidecarSupervisor } from "./runtime/sidecar-supervisor.js";
+import { CertTrustStore } from "./security/cert-trust-store.js";
+import { HubKeychainStore } from "./security/keychain-store.js";
 import { OriginAuthorizer } from "./security/origin-authorizer.js";
 import { createDesktopStores } from "./stores/index.js";
 import { DesktopTrayManager } from "./tray/index.js";
 import { DesktopWindowManager } from "./windows/window-manager.js";
+
+const DEFAULT_GLOBAL_SHORTCUT = "CommandOrControl+Shift+V";
 
 registerSchemesAsPrivileged();
 
@@ -27,18 +50,128 @@ if (!hasSingleInstanceLock) {
 }
 
 let isQuitting = false;
+let pendingDeepLink: ParsedDesktopDeepLink | null = extractDeepLinkFromArgv(process.argv);
+let handleDeepLinkFn: ((link: ParsedDesktopDeepLink) => void) | null = null;
 
 app.setName(BRAND.name);
+
+// Register OS protocol handlers for `<cli>://`, `<pairScheme>://`, and `<pairScheme>s://`
+for (const scheme of [BRAND.cli, BRAND.pairScheme, `${BRAND.pairScheme}s`]) {
+  try {
+    app.setAsDefaultProtocolClient(scheme);
+  } catch {
+    // Non-fatal in unpackaged dev builds
+  }
+}
+
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  const parsed = parseDesktopDeepLink(url);
+  if (!parsed) return;
+  if (handleDeepLinkFn) {
+    handleDeepLinkFn(parsed);
+  } else {
+    pendingDeepLink = parsed;
+  }
+});
 
 app.on("before-quit", () => {
   isQuitting = true;
 });
 
+function installApplicationMenu(handlers: {
+  onNewWindow: () => void;
+  onOpenLauncher: () => void;
+}): void {
+  const isMac = process.platform === "darwin";
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: BRAND.name,
+            submenu: [
+              { role: "about" as const },
+              { type: "separator" as const },
+              { role: "services" as const },
+              { type: "separator" as const },
+              { role: "hide" as const },
+              { role: "hideOthers" as const },
+              { role: "unhide" as const },
+              { type: "separator" as const },
+              { role: "quit" as const },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "File",
+      submenu: [
+        {
+          label: "New Window",
+          accelerator: "CommandOrControl+N",
+          click: () => handlers.onNewWindow(),
+        },
+        {
+          label: "Switch Hub / Launcher…",
+          accelerator: "CommandOrControl+Shift+H",
+          click: () => handlers.onOpenLauncher(),
+        },
+        { type: "separator" },
+        isMac ? { role: "close" } : { role: "quit" },
+      ],
+    },
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        { role: "toggleDevTools" },
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: [
+        { role: "minimize" },
+        { role: "zoom" },
+        ...(isMac ? [{ type: "separator" as const }, { role: "front" as const }] : []),
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 app.whenReady().then(async () => {
   handleAppSchema();
 
-  const configStore = new DesktopConfigStore(app.getPath("userData"));
+  const userDataDir = app.getPath("userData");
+  const configStore = new DesktopConfigStore(userDataDir);
   const persisted = configStore.load();
+  const keychainStore = new HubKeychainStore(userDataDir, safeStorage);
+  const certTrustStore = new CertTrustStore(userDataDir);
+
+  const initialHubs = persisted.hubs.map((hub) => ({
+    ...hub,
+    hasStoredToken: keychainStore.hasHubToken(hub.id),
+  }));
 
   const sidecarPaths = locateSidecarRuntime({
     resourcesPath: process.resourcesPath,
@@ -50,17 +183,19 @@ app.whenReady().then(async () => {
 
   let storesRef: ReturnType<typeof createDesktopStores> | null = null;
 
+  const getTrustedHubOrigins = (): ReadonlySet<string> => {
+    const origins = new Set<string>();
+    const hubs = storesRef ? storesRef.hubsStore.getState().hubs : initialHubs;
+    for (const hub of hubs) {
+      const origin = extractOrigin(hub.url);
+      if (origin) origins.add(origin);
+    }
+    return origins;
+  };
+
   const authorizer = new OriginAuthorizer({
     devLauncherUrl: getRendererDevUrl(),
-    getTrustedHubOrigins: () => {
-      const origins = new Set<string>();
-      const hubs = storesRef ? storesRef.hubsStore.getState().hubs : persisted.hubs;
-      for (const hub of hubs) {
-        const origin = extractOrigin(hub.url);
-        if (origin) origins.add(origin);
-      }
-      return origins;
-    },
+    getTrustedHubOrigins,
   });
 
   const mirelRuntime = createRuntime({
@@ -70,11 +205,14 @@ app.whenReady().then(async () => {
 
   const stores = createDesktopStores({
     runtime: mirelRuntime,
-    initialHubs: persisted.hubs,
+    initialHubs,
     initialActiveHubId: persisted.lastActiveHubId,
     initialPrefs: persisted.prefs,
     sidecarKind: sidecarPaths.kind,
     bundledVersion: sidecarPaths.bundledVersion,
+    keychainAvailable: keychainStore.isAvailable(),
+    initialTrustedCerts: certTrustStore.listTrusted(),
+    globalShortcut: null,
     onPersist: (snapshot) => {
       configStore.save(snapshot);
     },
@@ -109,6 +247,35 @@ app.whenReady().then(async () => {
   });
   ipcRef = ipc;
 
+  // LAN self-signed HTTPS TOFU certificate verification (strictly scoped to registered Hubs)
+  app.on("certificate-error", (event, webContents, url, _error, certificate, callback) => {
+    const evaluation = certTrustStore.evaluate(
+      url,
+      {
+        fingerprint: certificate.fingerprint,
+        subjectName: certificate.subjectName,
+        issuerName: certificate.issuerName,
+        validExpiry: certificate.validExpiry,
+      },
+      getTrustedHubOrigins(),
+    );
+
+    if (evaluation.decision === "allow") {
+      event.preventDefault();
+      callback(true);
+      return;
+    }
+
+    if (evaluation.decision === "prompt") {
+      stores.runtimeStore.actions.updateLocalProbe({
+        pendingCert: evaluation.prompt,
+      });
+      void windowManager.openLauncherInWindow(webContents.id);
+    }
+
+    callback(false);
+  });
+
   const runLocalProbe = async () => {
     stores.runtimeStore.actions.updateLocalProbe({
       localHubStatus: "probing",
@@ -122,6 +289,14 @@ app.whenReady().then(async () => {
       sidecarSupervisor.getManagedNode(),
     );
     return probe;
+  };
+
+  const openNewWindowForHub = async (hubId?: string) => {
+    const targetId = hubId ?? stores.hubsStore.getState().activeHubId;
+    const hub = targetId
+      ? (stores.hubsStore.getState().hubs.find((h) => h.id === targetId) ?? null)
+      : null;
+    windowManager.createWindow(hub ? { hub } : null);
   };
 
   registerDesktopIpcHandlers({
@@ -143,11 +318,63 @@ app.whenReady().then(async () => {
       sidecarSupervisor.startManagedNodeForHub({
         hubUrl: hub.url,
         pairingCode: input.pairingCode,
-        hubToken: input.hubToken,
+        hubToken: input.hubToken ?? keychainStore.getHubToken(hub.id) ?? undefined,
         keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
         signal,
       }),
     disableLocalNode: () => sidecarSupervisor.stopManagedNode(),
+    openNewWindow: openNewWindowForHub,
+    setHubToken: (hubId, token) => keychainStore.setHubToken(hubId, token),
+    deleteHubToken: (hubId) => keychainStore.deleteHubToken(hubId),
+    trustPendingCertificate: async () => {
+      const pending = stores.runtimeStore.getState().pendingCert;
+      if (!pending) return;
+      certTrustStore.trustCertificate({
+        origin: pending.origin,
+        fingerprint: pending.fingerprint,
+        subjectName: pending.subjectName,
+        issuerName: pending.issuerName,
+        validExpiry: pending.validExpiry,
+      });
+      stores.runtimeStore.actions.updateLocalProbe({
+        pendingCert: null,
+        trustedCerts: certTrustStore.listTrusted(),
+      });
+      const matchedHub = stores.hubsStore
+        .getState()
+        .hubs.find((h) => extractOrigin(h.url) === pending.origin);
+      const primary = windowManager.getPrimaryWindow();
+      if (matchedHub && primary) {
+        await windowManager.connectWindowToHub(primary.window.webContents.id, matchedHub);
+      }
+    },
+    dismissPendingCertificate: () => {
+      stores.runtimeStore.actions.updateLocalProbe({ pendingCert: null });
+    },
+    revokeCertificate: (origin) => {
+      certTrustStore.revokeCertificate(origin);
+      stores.runtimeStore.actions.updateLocalProbe({
+        trustedCerts: certTrustStore.listTrusted(),
+      });
+    },
+    pickLocalDirectory: async (webContentsId, options) => {
+      const parent = windowManager.getWindowByWebContentsId(webContentsId);
+      const dialogOptions = {
+        title: options?.title ?? `Select Folder — ${BRAND.name}`,
+        properties: ["openDirectory" as const],
+      };
+      const result = parent
+        ? await dialog.showOpenDialog(parent, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+      if (result.canceled) return null;
+      return result.filePaths[0] ?? null;
+    },
+    revealInFileManager: async (absolutePath) => {
+      const resolved = validateExistingAbsolutePath(absolutePath);
+      shell.showItemInFolder(resolved);
+    },
+    openInEditor: (input) => launchExternalEditor(input),
+    openInTerminal: (absolutePath) => launchExternalTerminal(absolutePath),
     connectWindowToHub: (webContentsId, hub) =>
       windowManager.connectWindowToHub(webContentsId, hub),
     openLauncherInWindow: (webContentsId) => windowManager.openLauncherInWindow(webContentsId),
@@ -173,9 +400,54 @@ app.whenReady().then(async () => {
     },
   });
 
+  installApplicationMenu({
+    onNewWindow: () => {
+      void openNewWindowForHub();
+    },
+    onOpenLauncher: () => {
+      stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
+      void windowManager.openLauncherInWindow();
+    },
+  });
+
+  try {
+    const ok = globalShortcut.register(DEFAULT_GLOBAL_SHORTCUT, () => {
+      windowManager.togglePrimaryWindowFocus();
+    });
+    if (ok) {
+      stores.runtimeStore.actions.updateLocalProbe({
+        globalShortcut: DEFAULT_GLOBAL_SHORTCUT,
+      });
+    }
+  } catch {
+    // Non-fatal if OS rejects global shortcut registration
+  }
+
+  handleDeepLinkFn = (link: ParsedDesktopDeepLink) => {
+    if (link.kind === "open-task") {
+      windowManager.focusWindowAndTask(undefined, link.taskId);
+      return;
+    }
+    if (link.kind === "open-hub") {
+      const matched = stores.hubsStore.getState().hubs.find((h) => h.url === link.url);
+      const primary = windowManager.getPrimaryWindow();
+      if (matched && primary) {
+        void windowManager.connectWindowToHub(primary.window.webContents.id, matched);
+      } else {
+        void windowManager.openLauncherInWindow();
+      }
+      return;
+    }
+    // `pair-machine`: focus active Hub window or Launcher so user can review/confirm pairing
+    windowManager.focusOrCreatePrimaryWindow();
+  };
+
   const tray = new DesktopTrayManager({
     stores,
     onShowWindow: () => windowManager.focusOrCreatePrimaryWindow(),
+    onNewWindow: () => {
+      void openNewWindowForHub();
+    },
     onOpenLauncher: () => {
       stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
       void windowManager.openLauncherInWindow();
@@ -190,8 +462,10 @@ app.whenReady().then(async () => {
   });
   tray.start();
 
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
     windowManager.focusOrCreatePrimaryWindow();
+    const link = extractDeepLinkFromArgv(argv);
+    if (link) handleDeepLinkFn?.(link);
   });
 
   app.on("activate", () => {
@@ -205,6 +479,7 @@ app.whenReady().then(async () => {
   });
 
   app.once("will-quit", () => {
+    globalShortcut.unregisterAll();
     tray.dispose();
     ipc.dispose();
     mirelRuntime.dispose();
@@ -229,5 +504,11 @@ app.whenReady().then(async () => {
   } else {
     stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
     windowManager.createWindow(null);
+  }
+
+  if (pendingDeepLink) {
+    const initialLink = pendingDeepLink;
+    pendingDeepLink = null;
+    setTimeout(() => handleDeepLinkFn?.(initialLink), 600);
   }
 });

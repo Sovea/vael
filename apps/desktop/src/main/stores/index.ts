@@ -44,6 +44,9 @@ export interface CreateDesktopStoresOptions {
   readonly initialPrefs?: DesktopPrefsState;
   readonly sidecarKind?: SidecarKind;
   readonly bundledVersion?: string | null;
+  readonly keychainAvailable?: boolean;
+  readonly initialTrustedCerts?: DesktopRuntimeState["trustedCerts"];
+  readonly globalShortcut?: string | null;
   readonly onPersist?: (snapshot: {
     hubs: DesktopHubEntry[];
     lastActiveHubId: string | null;
@@ -140,6 +143,10 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
     sidecarKind,
     sidecarAvailable: sidecarKind !== "none",
     upgradingLocalService: false,
+    keychainAvailable: options.keychainAvailable ?? false,
+    trustedCerts: options.initialTrustedCerts ? [...options.initialTrustedCerts] : [],
+    pendingCert: null,
+    globalShortcut: options.globalShortcut ?? null,
     lastCheckedAt: null,
     lastError: null,
   };

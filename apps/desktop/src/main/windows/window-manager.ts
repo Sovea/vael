@@ -65,6 +65,13 @@ export class DesktopWindowManager {
 
   constructor(private readonly options: WindowManagerOptions) {}
 
+  getWindowByWebContentsId(webContentsId: number): BrowserWindow | null {
+    const key = this.keyByWebContentsId.get(webContentsId);
+    const rec = key ? this.windowsByKey.get(key) : undefined;
+    if (!rec || rec.window.isDestroyed()) return null;
+    return rec.window;
+  }
+
   getPrimaryWindow(): ManagedWindowRecord | null {
     return this.windowsByKey.get("main") ?? this.windowsByKey.values().next().value ?? null;
   }
@@ -262,8 +269,22 @@ export class DesktopWindowManager {
     primary.window.focus();
   }
 
-  focusWindowAndTask(webContentsId: number, taskId?: string): void {
-    const key = this.keyByWebContentsId.get(webContentsId);
+  togglePrimaryWindowFocus(): void {
+    const primary = this.getPrimaryWindow();
+    if (!primary || primary.window.isDestroyed()) {
+      this.createWindow(null);
+      return;
+    }
+    if (primary.window.isVisible() && primary.window.isFocused()) {
+      primary.window.hide();
+      return;
+    }
+    this.focusOrCreatePrimaryWindow();
+  }
+
+  focusWindowAndTask(webContentsId?: number, taskId?: string): void {
+    const key =
+      webContentsId !== undefined ? this.keyByWebContentsId.get(webContentsId) : undefined;
     const rec = (key ? this.windowsByKey.get(key) : null) ?? this.getPrimaryWindow();
     if (!rec || rec.window.isDestroyed()) return;
     if (rec.window.isMinimized()) rec.window.restore();

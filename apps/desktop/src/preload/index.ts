@@ -10,7 +10,7 @@ import {
   type HostPlatform,
   type HostWindowChromeState,
 } from "@vael/shared";
-import { contextBridge } from "electron";
+import { contextBridge, webUtils } from "electron";
 import {
   DESKTOP_ADMIN_GLOBAL_KEY,
   DESKTOP_IPC_NAMESPACE,
@@ -60,6 +60,12 @@ if (isLauncherPage()) {
     addHub: (input) => ipc.invoke("admin:addHub", input),
     removeHub: (hubId) => ipc.invoke("admin:removeHub", hubId),
     connectHub: (hubId) => ipc.invoke("admin:connectHub", hubId),
+    openNewWindow: (hubId) => ipc.invoke("admin:openNewWindow", hubId),
+    setHubToken: (input) => ipc.invoke("admin:setHubToken", input),
+    deleteHubToken: (hubId) => ipc.invoke("admin:deleteHubToken", hubId),
+    trustPendingCertificate: () => ipc.invoke("admin:trustPendingCertificate"),
+    dismissPendingCertificate: () => ipc.invoke("admin:dismissPendingCertificate"),
+    revokeCertificate: (origin) => ipc.invoke("admin:revokeCertificate", origin),
     openExternalUrl: (url) => ipc.invoke("host:openExternalUrl", url),
   };
 
@@ -121,9 +127,9 @@ if (isLauncherPage()) {
       customTitlebar,
       nativeNotifications: true,
       nativeBadge: hostPlatform === "macos" || hostPlatform === "windows",
-      nativeDirectoryPicker: false,
-      nativeFileDropPath: false,
-      openInExternalApp: false,
+      nativeDirectoryPicker: true,
+      nativeFileDropPath: true,
+      openInExternalApp: true,
       multiHubManagement: true,
       skipWebServiceWorker: true,
     }),
@@ -144,6 +150,18 @@ if (isLauncherPage()) {
     notify: (input) => ipc.invoke("host:notify", input),
     setBadgeCount: (count) => ipc.invoke("host:setBadgeCount", count),
     openHubSwitcher: () => ipc.invoke("host:openHubSwitcher"),
+    pickLocalDirectory: (options) => ipc.invoke("host:pickLocalDirectory", options),
+    resolveDroppedFilePath: (file) => {
+      try {
+        const resolved = webUtils.getPathForFile(file);
+        return typeof resolved === "string" && resolved.trim().length > 0 ? resolved : null;
+      } catch {
+        return null;
+      }
+    },
+    revealInFileManager: (absolutePath) => ipc.invoke("host:revealInFileManager", absolutePath),
+    openInEditor: (input) => ipc.invoke("host:openInEditor", input),
+    openInTerminal: (absolutePath) => ipc.invoke("host:openInTerminal", absolutePath),
   };
 
   contextBridge.exposeInMainWorld(HOST_BRIDGE_GLOBAL_KEY, Object.freeze(hostBridge));

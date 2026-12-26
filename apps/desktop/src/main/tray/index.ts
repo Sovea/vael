@@ -7,6 +7,7 @@ import type { DesktopStores } from "../stores/index.js";
 export interface DesktopTrayOptions {
   readonly stores: DesktopStores;
   readonly onShowWindow: () => void;
+  readonly onNewWindow: () => void;
   readonly onOpenLauncher: () => void;
   readonly onProbeLocal: () => void;
   readonly onQuit: () => void;
@@ -73,6 +74,7 @@ export class DesktopTrayManager {
       { label: `${BRAND.name} — ${statusLine}`, enabled: false },
       { type: "separator" },
       { label: `Open ${BRAND.name}`, click: () => this.options.onShowWindow() },
+      { label: "New Window", click: () => this.options.onNewWindow() },
       { label: "Switch Hub / Launcher…", click: () => this.options.onOpenLauncher() },
       { label: "Re-check Local Hub", click: () => this.options.onProbeLocal() },
       { type: "separator" },

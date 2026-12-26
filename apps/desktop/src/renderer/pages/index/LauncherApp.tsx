@@ -2,11 +2,15 @@ import {
   ArrowRight,
   ArrowUpCircle,
   Cpu,
+  ExternalLink,
   Globe,
+  KeyRound,
   Laptop,
   Play,
   Plus,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Trash2,
 } from "lucide-react";
@@ -124,6 +128,9 @@ export function LauncherApp() {
     setNodeJoinBusy(true);
     setFormError(null);
     try {
+      if (nodeHubToken.trim() && runtimeState.keychainAvailable) {
+        await adminApi.setHubToken({ hubId, token: nodeHubToken.trim() });
+      }
       await adminApi.enableLocalNodeForHub({
         hubId,
         ...(nodePairingCode.trim() ? { pairingCode: nodePairingCode.trim() } : {}),
@@ -221,6 +228,59 @@ export function LauncherApp() {
             your LAN, Tailscale, or VPS — with optional local execution node registration.
           </p>
         </div>
+
+        {runtimeState.pendingCert && (
+          <section className="panel" data-alert="cert">
+            <div className="panel-header">
+              <div className="panel-title">
+                <ShieldAlert size={15} />
+                <span>
+                  {runtimeState.pendingCert.mismatch
+                    ? "Certificate Fingerprint Changed — Verify Before Trusting"
+                    : "Untrusted Self-Signed HTTPS Certificate"}
+                </span>
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void adminApi?.dismissPendingCertificate()}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void adminApi?.trustPendingCertificate()}
+                >
+                  <ShieldCheck size={13} />
+                  Trust Fingerprint &amp; Connect
+                </button>
+              </div>
+            </div>
+            <div
+              className="notice"
+              data-tone={runtimeState.pendingCert.mismatch ? "error" : "warn"}
+            >
+              <div>
+                Origin: <span className="mono">{runtimeState.pendingCert.origin}</span>
+              </div>
+              <div>
+                Subject: <span className="mono">{runtimeState.pendingCert.subjectName}</span> ·
+                Issuer: <span className="mono">{runtimeState.pendingCert.issuerName}</span>
+              </div>
+              <div>
+                SHA-256: <span className="mono">{runtimeState.pendingCert.fingerprint}</span>
+              </div>
+              {runtimeState.pendingCert.previousFingerprint && (
+                <div>
+                  Previous pinned:{" "}
+                  <span className="mono">{runtimeState.pendingCert.previousFingerprint}</span>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
         <section className="panel">
           <div className="panel-header">
@@ -452,7 +512,15 @@ export function LauncherApp() {
                   <div className="hub-item-wrap" key={hub.id}>
                     <div className="hub-item">
                       <div className="hub-item-info">
-                        <span className="hub-item-name">{hub.label}</span>
+                        <span className="hub-item-name">
+                          {hub.label}
+                          {hub.hasStoredToken && (
+                            <span className="token-badge" title="Bearer token saved in OS Keychain">
+                              <KeyRound size={11} />
+                              Keychain
+                            </span>
+                          )}
+                        </span>
                         <span className="hub-item-url">
                           {hub.url}
                           {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
@@ -470,6 +538,14 @@ export function LauncherApp() {
                             Mount as Node
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="btn"
+                          title="Open in new window"
+                          onClick={() => void adminApi?.openNewWindow(hub.id)}
+                        >
+                          <ExternalLink size={13} />
+                        </button>
                         <button
                           type="button"
                           className="btn btn-danger"
@@ -533,7 +609,22 @@ export function LauncherApp() {
         </section>
 
         <section className="panel">
-          <div className="panel-title">Desktop Behavior</div>
+          <div className="panel-title">Desktop Behavior &amp; Native Tools</div>
+          <label className="pref-toggle">
+            <span>Default external code editor</span>
+            <select
+              className="input input-compact"
+              value={prefsState.preferredEditor}
+              onChange={(e) => {
+                void useDesktopPrefs.actions.updatePrefs({ preferredEditor: e.target.value });
+              }}
+            >
+              <option value="vscode">VS Code</option>
+              <option value="cursor">Cursor</option>
+              <option value="zed">Zed</option>
+              <option value="windsurf">Windsurf</option>
+            </select>
+          </label>
           <label className="pref-toggle">
             <span>Close window hides to system tray instead of quitting</span>
             <input
@@ -556,6 +647,30 @@ export function LauncherApp() {
               }}
             />
           </label>
+          <div className="muted">
+            Global toggle shortcut:{" "}
+            <span className="mono">{runtimeState.globalShortcut ?? "Unavailable"}</span> · OS
+            Keychain: {runtimeState.keychainAvailable ? "Active" : "Unavailable"}
+          </div>
+          {runtimeState.trustedCerts.length > 0 && (
+            <div className="hub-list">
+              {runtimeState.trustedCerts.map((cert) => (
+                <div className="hub-item" key={cert.origin}>
+                  <div className="hub-item-info">
+                    <span className="hub-item-name">Trusted cert: {cert.origin}</span>
+                    <span className="hub-item-url">{cert.fingerprint}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => void adminApi?.revokeCertificate(cert.origin)}
+                  >
+                    Revoke
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </main>
     </div>

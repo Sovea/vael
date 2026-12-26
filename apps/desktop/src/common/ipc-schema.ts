@@ -1,9 +1,14 @@
-import type { HostNotificationInput, HostWindowChromeState } from "@vael/shared";
+import type {
+  HostNotificationInput,
+  HostOpenInEditorInput,
+  HostWindowChromeState,
+} from "@vael/shared";
 import type {
   AddHubInput,
   DesktopHubEntry,
   EnableLocalNodeForHubInput,
   HubProbeResult,
+  SetHubTokenInput,
   StartLocalHubInput,
   UpgradeLocalServiceResult,
 } from "./types.js";
@@ -28,11 +33,21 @@ export interface DesktopIpcSchema {
       "admin:addHub": (input: AddHubInput) => DesktopHubEntry;
       "admin:removeHub": (hubId: string) => void;
       "admin:connectHub": (hubId: string) => void;
+      "admin:openNewWindow": (hubId?: string) => void;
+      "admin:setHubToken": (input: SetHubTokenInput) => void;
+      "admin:deleteHubToken": (hubId: string) => void;
+      "admin:trustPendingCertificate": () => void;
+      "admin:dismissPendingCertificate": () => void;
+      "admin:revokeCertificate": (origin: string) => void;
       "host:getChromeState": () => HostWindowChromeState;
       "host:openExternalUrl": (url: string) => void;
       "host:notify": (input: HostNotificationInput) => void;
       "host:setBadgeCount": (count: number) => void;
       "host:openHubSwitcher": () => void;
+      "host:pickLocalDirectory": (options?: { readonly title?: string }) => string | null;
+      "host:revealInFileManager": (absolutePath: string) => void;
+      "host:openInEditor": (input: HostOpenInEditorInput) => void;
+      "host:openInTerminal": (absolutePath: string) => void;
     };
   };
   renderers: {
@@ -55,6 +70,10 @@ export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "host:notify",
   "host:setBadgeCount",
   "host:openHubSwitcher",
+  "host:pickLocalDirectory",
+  "host:revealInFileManager",
+  "host:openInEditor",
+  "host:openInTerminal",
 ]);
 
 export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
@@ -68,4 +87,10 @@ export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "admin:addHub",
   "admin:removeHub",
   "admin:connectHub",
+  "admin:openNewWindow",
+  "admin:setHubToken",
+  "admin:deleteHubToken",
+  "admin:trustPendingCertificate",
+  "admin:dismissPendingCertificate",
+  "admin:revokeCertificate",
 ]);

@@ -368,6 +368,29 @@ body,
   gap: 8px;
 }
 
+.token-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--status-online);
+  border: 1px solid rgba(78, 196, 156, 0.35);
+}
+
+.input-compact {
+  height: 28px;
+  font-size: 12px;
+  min-width: 128px;
+}
+
+.panel[data-alert="cert"] {
+  border-color: rgba(212, 154, 58, 0.45);
+}
+
 @media (max-width: 620px) {
   .join-auth-row {
     grid-template-columns: 1fr;

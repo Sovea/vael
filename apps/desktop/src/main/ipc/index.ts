@@ -1,12 +1,17 @@
 import crypto from "node:crypto";
 import type { MainService } from "@sovea/electron-ipc-service/main";
-import type { HostNotificationInput, HostWindowChromeState } from "@vael/shared";
+import type {
+  HostNotificationInput,
+  HostOpenInEditorInput,
+  HostWindowChromeState,
+} from "@vael/shared";
 import type { DesktopIpcSchema } from "../../common/ipc-schema.js";
 import type {
   AddHubInput,
   DesktopHubEntry,
   EnableLocalNodeForHubInput,
   HubProbeResult,
+  SetHubTokenInput,
   StartLocalHubInput,
   UpgradeLocalServiceResult,
 } from "../../common/types.js";
@@ -38,6 +43,19 @@ export interface RegisterDesktopIpcDeps {
     signal?: AbortSignal,
   ) => Promise<ManagedNodeInfo>;
   readonly disableLocalNode?: () => Promise<void>;
+  readonly openNewWindow?: (hubId?: string) => Promise<void>;
+  readonly setHubToken?: (hubId: string, token: string) => void;
+  readonly deleteHubToken?: (hubId: string) => void;
+  readonly trustPendingCertificate?: () => Promise<void>;
+  readonly dismissPendingCertificate?: () => void;
+  readonly revokeCertificate?: (origin: string) => void;
+  readonly pickLocalDirectory?: (
+    webContentsId: number,
+    options?: { readonly title?: string },
+  ) => Promise<string | null>;
+  readonly revealInFileManager?: (absolutePath: string) => Promise<void>;
+  readonly openInEditor?: (input: HostOpenInEditorInput) => Promise<void>;
+  readonly openInTerminal?: (absolutePath: string) => Promise<void>;
   readonly connectWindowToHub: (webContentsId: number, hub: DesktopHubEntry) => Promise<void>;
   readonly openLauncherInWindow: (webContentsId: number) => Promise<void>;
   readonly getWindowChromeState: (webContentsId: number) => HostWindowChromeState;
@@ -359,6 +377,67 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     }
   });
 
+  ipc.handle("admin:openNewWindow", async (_ctx, hubId) => {
+    if (!deps.openNewWindow) {
+      throw new Error("Multi-window support is not configured.");
+    }
+    await deps.openNewWindow(typeof hubId === "string" && hubId.trim() ? hubId.trim() : undefined);
+  });
+
+  ipc.handle("admin:setHubToken", (_ctx, input: SetHubTokenInput) => {
+    if (!deps.setHubToken) {
+      throw new Error("OS keychain storage is not configured.");
+    }
+    if (
+      !input ||
+      typeof input !== "object" ||
+      typeof input.hubId !== "string" ||
+      typeof input.token !== "string"
+    ) {
+      throw new TypeError("Invalid Hub token payload.");
+    }
+    deps.setHubToken(input.hubId.trim(), input.token.trim());
+    const hub = stores.hubsStore.getState().hubs.find((h) => h.id === input.hubId.trim());
+    if (hub) {
+      stores.hubsStore.actions.upsertHub({ ...hub, hasStoredToken: true });
+    }
+  });
+
+  ipc.handle("admin:deleteHubToken", (_ctx, hubId) => {
+    if (!deps.deleteHubToken) {
+      throw new Error("OS keychain storage is not configured.");
+    }
+    if (typeof hubId !== "string" || !hubId.trim()) {
+      throw new TypeError("Hub ID must be a non-empty string.");
+    }
+    deps.deleteHubToken(hubId.trim());
+    const hub = stores.hubsStore.getState().hubs.find((h) => h.id === hubId.trim());
+    if (hub) {
+      stores.hubsStore.actions.upsertHub({ ...hub, hasStoredToken: false });
+    }
+  });
+
+  ipc.handle("admin:trustPendingCertificate", async () => {
+    if (!deps.trustPendingCertificate) {
+      throw new Error("Certificate trust management is not configured.");
+    }
+    await deps.trustPendingCertificate();
+  });
+
+  ipc.handle("admin:dismissPendingCertificate", () => {
+    deps.dismissPendingCertificate?.();
+  });
+
+  ipc.handle("admin:revokeCertificate", (_ctx, origin) => {
+    if (!deps.revokeCertificate) {
+      throw new Error("Certificate trust management is not configured.");
+    }
+    if (typeof origin !== "string" || !origin.trim()) {
+      throw new TypeError("Origin must be a non-empty string.");
+    }
+    deps.revokeCertificate(origin.trim());
+  });
+
   ipc.handle("host:getChromeState", (ctx) => {
     return deps.getWindowChromeState(ctx.source.webContentsId);
   });
@@ -396,5 +475,56 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
   ipc.handle("host:openHubSwitcher", async (ctx) => {
     stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
     await deps.openLauncherInWindow(ctx.source.webContentsId);
+  });
+
+  ipc.handle("host:pickLocalDirectory", async (ctx, options) => {
+    if (!deps.pickLocalDirectory) return null;
+    const title =
+      options && typeof options === "object" && typeof options.title === "string"
+        ? options.title.slice(0, 120)
+        : undefined;
+    return deps.pickLocalDirectory(ctx.source.webContentsId, title ? { title } : undefined);
+  });
+
+  ipc.handle("host:revealInFileManager", async (_ctx, absolutePath) => {
+    if (!deps.revealInFileManager) {
+      throw new Error("Reveal in file manager is unavailable.");
+    }
+    if (typeof absolutePath !== "string" || !absolutePath.trim()) {
+      throw new TypeError("Path must be a non-empty string.");
+    }
+    await deps.revealInFileManager(absolutePath);
+  });
+
+  ipc.handle("host:openInEditor", async (_ctx, input: HostOpenInEditorInput) => {
+    if (!deps.openInEditor) {
+      throw new Error("Opening external editors is unavailable.");
+    }
+    if (
+      !input ||
+      typeof input !== "object" ||
+      typeof input.path !== "string" ||
+      !input.path.trim()
+    ) {
+      throw new TypeError("Editor target path must be a non-empty string.");
+    }
+    const preferred = stores.prefsStore.getState().preferredEditor;
+    await deps.openInEditor({
+      path: input.path,
+      editorId: typeof input.editorId === "string" && input.editorId ? input.editorId : preferred,
+      ...(typeof input.line === "number" && Number.isInteger(input.line) && input.line > 0
+        ? { line: input.line }
+        : {}),
+    });
+  });
+
+  ipc.handle("host:openInTerminal", async (_ctx, absolutePath) => {
+    if (!deps.openInTerminal) {
+      throw new Error("Opening external terminal is unavailable.");
+    }
+    if (typeof absolutePath !== "string" || !absolutePath.trim()) {
+      throw new TypeError("Terminal path must be a non-empty string.");
+    }
+    await deps.openInTerminal(absolutePath);
   });
 }
