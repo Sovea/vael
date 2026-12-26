@@ -44,6 +44,7 @@ import type {
   NodeProxyConfig,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
@@ -647,6 +648,13 @@ export class VaelControlPlane {
 
   readTaskFile(taskId: string, input: ReadTaskFileInput): Promise<NodeReadTaskFileResult> {
     return this.services.tasks.readTaskFile(taskId, input);
+  }
+
+  readTaskFileRaw(
+    taskId: string,
+    input: { filePath: string; nodeId?: string; maxBytes?: number; ifNoneMatch?: string },
+  ): Promise<NodeReadTaskFileRawResult> {
+    return this.services.tasks.readTaskFileRaw(taskId, input);
   }
 
   openTaskTerminal(taskId: string, input: CreateTerminalInput): Promise<TerminalSessionRecord> {

@@ -14,6 +14,7 @@ import type {
   NodeCleanupTaskRequest,
   NodeExecutor,
   NodeListTaskFilesResult,
+  NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRetargetMountResult,
   NodeTerminalAttachResult,
@@ -1113,6 +1114,97 @@ export class TaskService extends ControlPlaneService {
           filePath: input.filePath,
           maxBytes: input.maxBytes,
         });
+      } catch (err) {
+        if (err instanceof VaelError && err.code === "NOT_FOUND") {
+          lastNotFoundErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (lastNotFoundErr) {
+      throw lastNotFoundErr;
+    }
+    throw new VaelError("NOT_FOUND", `File not found in task workspace: '${input.filePath}'`);
+  }
+
+  async readTaskFileRaw(
+    taskId: string,
+    input: { filePath: string; nodeId?: string; maxBytes?: number; ifNoneMatch?: string },
+  ): Promise<NodeReadTaskFileRawResult> {
+    const candidateNodes = this.resolveTaskFileNodeIds(taskId, input.filePath, input.nodeId);
+    let lastNotFoundErr: unknown = null;
+
+    for (const nodeId of candidateNodes) {
+      const executor = this.ctx.executors.get(nodeId);
+      if (!executor) continue;
+      if (executor.readTaskFileRaw) {
+        try {
+          return await executor.readTaskFileRaw({
+            taskId,
+            filePath: input.filePath,
+            maxBytes: input.maxBytes,
+            ifNoneMatch: input.ifNoneMatch,
+          });
+        } catch (err) {
+          if (err instanceof VaelError && err.code === "NOT_FOUND") {
+            lastNotFoundErr = err;
+            continue;
+          }
+          // Graceful fallback when talking to an older remote node without `node.readTaskFileRaw`
+          const msg = err instanceof Error ? err.message : String(err);
+          const isUnsupportedMethod =
+            /method not found|unknown method|not supported/i.test(msg) &&
+            Boolean(executor.readTaskFile);
+          if (!isUnsupportedMethod) {
+            throw err;
+          }
+        }
+      }
+
+      if (!executor.readTaskFile) continue;
+      try {
+        const legacy = await executor.readTaskFile({
+          taskId,
+          filePath: input.filePath,
+        });
+        if (legacy.kind === "image" && legacy.content) {
+          const commaIdx = legacy.content.indexOf(",");
+          const base64Body = commaIdx !== -1 ? legacy.content.slice(commaIdx + 1) : legacy.content;
+          return {
+            taskId: legacy.taskId,
+            displayPath: legacy.displayPath,
+            absolutePath: legacy.absolutePath,
+            mountSlug: legacy.mountSlug,
+            repoRelativePath: legacy.repoRelativePath,
+            mimeType: legacy.mimeType,
+            sizeBytes: legacy.sizeBytes,
+            etag: `W/"legacy-${legacy.sizeBytes.toString(16)}"`,
+            notModified: false,
+            localFilePath: null,
+            contentBase64: base64Body,
+          };
+        }
+        if (legacy.kind === "text" && legacy.content !== null) {
+          return {
+            taskId: legacy.taskId,
+            displayPath: legacy.displayPath,
+            absolutePath: legacy.absolutePath,
+            mountSlug: legacy.mountSlug,
+            repoRelativePath: legacy.repoRelativePath,
+            mimeType: legacy.mimeType,
+            sizeBytes: legacy.sizeBytes,
+            etag: `W/"legacy-${legacy.sizeBytes.toString(16)}"`,
+            notModified: false,
+            localFilePath: null,
+            contentBase64: Buffer.from(legacy.content, "utf8").toString("base64"),
+          };
+        }
+        throw new VaelError(
+          "VALIDATION_ERROR",
+          `File '${legacy.displayPath}' exceeds legacy node preview limit (${legacy.mimeType}).`,
+        );
       } catch (err) {
         if (err instanceof VaelError && err.code === "NOT_FOUND") {
           lastNotFoundErr = err;

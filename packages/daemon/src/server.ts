@@ -854,6 +854,52 @@ export class VaelServer {
       return c.json({ file });
     });
 
+    app.get("/api/tasks/:id/files/raw", async (c) => {
+      const filePath = c.req.query("path")?.trim() ?? "";
+      if (!filePath) {
+        throw new VaelError("VALIDATION_ERROR", "Query parameter 'path' is required");
+      }
+      const nodeId = c.req.query("nodeId")?.trim() || undefined;
+      const ifNoneMatch = c.req.header("if-none-match") ?? undefined;
+      const result = await this.controlPlane.readTaskFileRaw(c.req.param("id"), {
+        filePath,
+        nodeId,
+        ifNoneMatch,
+      });
+
+      const headers: Record<string, string> = {
+        ETag: result.etag,
+        "Cache-Control": "private, no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy":
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+        "X-Vael-Display-Path": encodeURIComponent(result.displayPath),
+        "X-Vael-Size-Bytes": String(result.sizeBytes),
+      };
+      if (result.mountSlug) {
+        headers["X-Vael-Mount-Slug"] = encodeURIComponent(result.mountSlug);
+      }
+      if (result.repoRelativePath) {
+        headers["X-Vael-Repo-Relative-Path"] = encodeURIComponent(result.repoRelativePath);
+      }
+
+      if (result.notModified) {
+        return new Response(null, { status: 304, headers });
+      }
+
+      headers["Content-Type"] = result.mimeType || "application/octet-stream";
+      headers["Content-Length"] = String(result.sizeBytes);
+
+      if (result.localFilePath) {
+        const stream = Readable.toWeb(createReadStream(result.localFilePath)) as ReadableStream;
+        return new Response(stream, { status: 200, headers });
+      }
+
+      const buf = Buffer.from(result.contentBase64 ?? "", "base64");
+      headers["Content-Length"] = String(buf.byteLength);
+      return new Response(buf, { status: 200, headers });
+    });
+
     app.get("/api/tasks/:id/terminals", async (c) => {
       const terminals = await this.controlPlane.listTaskTerminals(c.req.param("id"));
       return c.json({ terminals });

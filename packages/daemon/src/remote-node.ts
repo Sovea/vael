@@ -35,6 +35,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodeReadTaskFileRawRequest,
+  type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
   type NodeReadTaskFileResult,
   type NodeReattachRunRequest,
@@ -465,6 +467,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   readTaskFile(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult> {
     return this.call<NodeReadTaskFileResult>("node.readTaskFile", input, 30_000);
+  }
+
+  readTaskFileRaw(input: NodeReadTaskFileRawRequest): Promise<NodeReadTaskFileRawResult> {
+    return this.call<NodeReadTaskFileRawResult>("node.readTaskFileRaw", input, 30_000);
   }
 
   captureCheckpoint(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult> {

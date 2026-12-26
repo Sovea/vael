@@ -14,7 +14,14 @@ import {
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invalidateTaskImageCache, vaelApi } from "../api/client.js";
+import {
+  type CachedTaskImageEntry,
+  fetchTaskImage,
+  getCachedTaskImage,
+  invalidateTaskImageCache,
+  isPreviewableImagePath,
+  vaelApi,
+} from "../api/client.js";
 import { getParentDirectory, resolveRelativeFileReference } from "../lib/markdown-file-links.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
@@ -40,6 +47,24 @@ function getRichPreviewKind(p: string): RichPreviewKind | null {
   return null;
 }
 
+function cachedImageToFileResult(
+  taskId: string,
+  entry: CachedTaskImageEntry,
+): NodeReadTaskFileResult {
+  return {
+    taskId,
+    displayPath: entry.resolvedPath,
+    absolutePath: entry.resolvedPath,
+    mountSlug: entry.mountSlug ?? null,
+    repoRelativePath: entry.repoRelativePath ?? null,
+    kind: "image",
+    mimeType: entry.mimeType,
+    sizeBytes: entry.sizeBytes,
+    truncated: false,
+    content: entry.blobUrl,
+  };
+}
+
 export function FilePreviewPane({
   task,
   payload,
@@ -62,25 +87,70 @@ export function FilePreviewPane({
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrolledLineRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const filePayload = payload.kind === "file" ? payload : null;
 
-  const loadFile = useCallback(async () => {
-    if (!filePayload) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await vaelApi.readTaskFile(filePayload.taskId, {
-        filePath: filePayload.filePath,
-      });
-      setFileData(res.file);
-    } catch (err) {
-      setFileData(null);
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [filePayload]);
+  const loadFile = useCallback(
+    async (options?: { forceReload?: boolean }) => {
+      if (!filePayload) return;
+      const forceReload = Boolean(options?.forceReload);
+      const isImage = isPreviewableImagePath(filePayload.filePath);
+
+      if (isImage && !forceReload) {
+        const cached = getCachedTaskImage(filePayload.taskId, [filePayload.filePath]);
+        if (cached) {
+          abortRef.current?.abort();
+          abortRef.current = null;
+          loadSeqRef.current += 1;
+          setError(null);
+          setLoading(false);
+          setFileData(cachedImageToFileResult(filePayload.taskId, cached));
+          return;
+        }
+      }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = ++loadSeqRef.current;
+
+      setLoading(true);
+      setError(null);
+      if (!forceReload) {
+        setFileData(null);
+      }
+
+      try {
+        if (isImage) {
+          const entry = await fetchTaskImage(filePayload.taskId, [filePayload.filePath], {
+            forceReload,
+          });
+          if (loadSeqRef.current !== seq) return;
+          setFileData(cachedImageToFileResult(filePayload.taskId, entry));
+          return;
+        }
+
+        const res = await vaelApi.readTaskFile(
+          filePayload.taskId,
+          { filePath: filePayload.filePath },
+          { signal: controller.signal },
+        );
+        if (loadSeqRef.current !== seq) return;
+        setFileData(res.file);
+      } catch (err) {
+        if (loadSeqRef.current !== seq || controller.signal.aborted) return;
+        setFileData(null);
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    [filePayload],
+  );
 
   useEffect(() => {
     if (filePayload) {
@@ -92,10 +162,18 @@ export function FilePreviewPane({
       scrolledLineRef.current = null;
       void loadFile();
     } else {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      loadSeqRef.current += 1;
       setFileData(null);
       setError(null);
+      setLoading(false);
       setExpanded(false);
     }
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [filePayload, loadFile]);
 
   useEffect(() => {
@@ -160,7 +238,7 @@ export function FilePreviewPane({
 
   const pierreFile = useMemo(
     () =>
-      fileData
+      fileData && fileData.kind === "text"
         ? {
             name: fileData.displayPath,
             contents: fileData.content ?? "",
@@ -378,9 +456,16 @@ export function FilePreviewPane({
             disabled={loading}
             onClick={() => {
               if (filePayload) {
-                invalidateTaskImageCache(filePayload.taskId);
+                if (isPreviewableImagePath(filePayload.filePath)) {
+                  invalidateTaskImageCache(filePayload.taskId, filePayload.filePath);
+                  if (fileData?.displayPath && fileData.displayPath !== filePayload.filePath) {
+                    invalidateTaskImageCache(filePayload.taskId, fileData.displayPath);
+                  }
+                } else {
+                  invalidateTaskImageCache(filePayload.taskId);
+                }
               }
-              void loadFile();
+              void loadFile({ forceReload: true });
             }}
           >
             <RefreshCw size={12} />
@@ -410,7 +495,12 @@ export function FilePreviewPane({
           <div className={ui.emptyState}>Select a file to preview.</div>
         ) : fileData.kind === "image" && fileData.content ? (
           <div className={styles.imageFrame}>
-            <img src={fileData.content} alt={fileData.displayPath} className={styles.imageCanvas} />
+            <img
+              src={fileData.content}
+              alt={fileData.displayPath}
+              decoding="async"
+              className={styles.imageCanvas}
+            />
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {fileData.mimeType} · {formatByteSize(fileData.sizeBytes)}
             </span>

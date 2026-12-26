@@ -972,6 +972,29 @@ export const NodeReadTaskFileResultSchema = z.object({
 });
 export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema>;
 
+export const NodeReadTaskFileRawRequestSchema = z.object({
+  taskId: z.string(),
+  filePath: z.string().min(1),
+  maxBytes: z.number().int().positive().max(25_000_000).optional(),
+  ifNoneMatch: z.string().optional(),
+});
+export type NodeReadTaskFileRawRequest = z.infer<typeof NodeReadTaskFileRawRequestSchema>;
+
+export const NodeReadTaskFileRawResultSchema = z.object({
+  taskId: z.string(),
+  displayPath: z.string(),
+  absolutePath: z.string(),
+  mountSlug: z.string().nullable(),
+  repoRelativePath: z.string().nullable(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  etag: z.string(),
+  notModified: z.boolean(),
+  localFilePath: z.string().nullable().optional(),
+  contentBase64: z.string().nullable().optional(),
+});
+export type NodeReadTaskFileRawResult = z.infer<typeof NodeReadTaskFileRawResultSchema>;
+
 export const NodeBufferedRunEventSchema = z.object({
   seq: z.number().int().positive(),
   ts: z.number().int(),
@@ -1251,6 +1274,7 @@ export interface NodeExecutor {
   getMountGitStatus?(input: NodeGetMountGitStatusRequest): Promise<MountGitStatus>;
   listTaskFiles?(input: NodeListTaskFilesRequest): Promise<NodeListTaskFilesResult>;
   readTaskFile?(input: NodeReadTaskFileRequest): Promise<NodeReadTaskFileResult>;
+  readTaskFileRaw?(input: NodeReadTaskFileRawRequest): Promise<NodeReadTaskFileRawResult>;
   captureCheckpoint?(input: NodeCaptureCheckpointRequest): Promise<NodeCaptureCheckpointResult>;
   inspectCheckpointDiff?(
     input: NodeInspectCheckpointDiffRequest,

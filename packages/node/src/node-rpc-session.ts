@@ -28,6 +28,7 @@ import {
   type NodeOpenTerminalRequest,
   type NodeProxyConfig,
   type NodePruneCheckpointsRequest,
+  type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRequest,
   type NodeReattachRunRequest,
   type NodeReattachRunResult,
@@ -886,6 +887,11 @@ export class NodeRpcSession {
         return await this.localNode.listTaskFiles(params as NodeListTaskFilesRequest);
       case "node.readTaskFile":
         return await this.localNode.readTaskFile(params as NodeReadTaskFileRequest);
+
+      case "node.readTaskFileRaw":
+        return await this.localNode.readTaskFileRaw(params as NodeReadTaskFileRawRequest, {
+          localStreamOnly: false,
+        });
       case "node.captureCheckpoint":
         return await this.localNode.captureCheckpoint(params as NodeCaptureCheckpointRequest);
       case "node.inspectCheckpointDiff":

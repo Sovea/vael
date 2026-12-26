@@ -175,8 +175,76 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
       expect(readRes.kind).toBe("text");
       expect(readRes.mountSlug).toBe("ios-client");
       expect(readRes.content).toContain("import SwiftUI");
+
+      // Remote WS node binary image streaming + conditional 304
+      const remoteImgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+      const remoteArtifactDir = path.join(remoteDataDir, "tasks", task.id, "artifacts");
+      await mkdir(remoteArtifactDir, { recursive: true });
+      await writeFile(path.join(remoteArtifactDir, "shot.png"), remoteImgBytes);
+
+      const rawRemote = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/shot.png")}&nodeId=node_remote_files`,
+      );
+      expect(rawRemote.status).toBe(200);
+      expect(rawRemote.headers.get("content-type")).toBe("image/png");
+      expect(rawRemote.headers.get("x-vael-display-path")).toBe(
+        encodeURIComponent("artifacts/shot.png"),
+      );
+      const remoteEtag = rawRemote.headers.get("etag");
+      expect(remoteEtag).toBeTruthy();
+      expect(Buffer.from(await rawRemote.arrayBuffer())).toEqual(remoteImgBytes);
+
+      const rawRemote304 = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/shot.png")}&nodeId=node_remote_files`,
+        { headers: { "If-None-Match": remoteEtag ?? "" } },
+      );
+      expect(rawRemote304.status).toBe(304);
     } finally {
       await remoteClient.disconnect();
+      await server.stop();
+    }
+  });
+
+  it("streams local task images over GET /api/tasks/:id/files/raw with ETag/304 revalidation and sandbox enforcement", async () => {
+    const server = new VaelServer(cp, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const listening = await server.start();
+    try {
+      const task = await cp.createTask({ title: "Raw image streaming", specMd: "" });
+      const artifactPath = path.join(dataDir, "tasks", task.id, "artifacts", "diagram.png");
+      const pngV1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb]);
+      await writeFile(artifactPath, pngV1);
+
+      const url = `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/diagram.png")}`;
+      const res1 = await fetch(url);
+      expect(res1.status).toBe(200);
+      expect(res1.headers.get("content-type")).toBe("image/png");
+      expect(res1.headers.get("cache-control")).toBe("private, no-cache");
+      expect(res1.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res1.headers.get("content-security-policy")).toContain("sandbox");
+      expect(res1.headers.get("x-vael-size-bytes")).toBe(String(pngV1.byteLength));
+      const etag1 = res1.headers.get("etag");
+      expect(etag1).toBeTruthy();
+      expect(Buffer.from(await res1.arrayBuffer())).toEqual(pngV1);
+
+      // Matching If-None-Match short-circuits with 304 Not Modified
+      const res304 = await fetch(url, { headers: { "If-None-Match": etag1 ?? "" } });
+      expect(res304.status).toBe(304);
+      expect((await res304.arrayBuffer()).byteLength).toBe(0);
+
+      // Updating the file changes ETag and streams fresh bytes
+      const pngV2 = Buffer.concat([pngV1, Buffer.from([0xcc, 0xdd, 0xee])]);
+      await writeFile(artifactPath, pngV2);
+      const res2 = await fetch(url, { headers: { "If-None-Match": etag1 ?? "" } });
+      expect(res2.status).toBe(200);
+      expect(res2.headers.get("etag")).not.toBe(etag1);
+      expect(Buffer.from(await res2.arrayBuffer())).toEqual(pngV2);
+
+      // Sandbox restriction still blocks .env.task on raw route
+      const forbiddenRes = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent(".env.task")}`,
+      );
+      expect(forbiddenRes.status).toBe(403);
+    } finally {
       await server.stop();
     }
   });

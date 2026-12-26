@@ -106,7 +106,12 @@ export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED");
 }
 
-async function apiFetch<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function apiFetch<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
   const token = getSavedAuthToken();
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -122,6 +127,7 @@ async function apiFetch<T>(method: string, path: string, body?: unknown): Promis
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: options?.signal,
   });
 
   const payload = (await res.json().catch(() => ({}))) as T & {
@@ -236,8 +242,37 @@ export interface CachedTaskImageEntry {
   resolvedPath: string;
   mimeType: string;
   sizeBytes: number;
+  mountSlug?: string | null;
+  repoRelativePath?: string | null;
   width?: number;
   height?: number;
+}
+
+const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".ico",
+  ".avif",
+]);
+
+export function isPreviewableImagePath(filePath: string): boolean {
+  const stripped = filePath.trim().split("#")[0]?.split("?")[0] ?? "";
+  const dotIdx = stripped.lastIndexOf(".");
+  if (dotIdx === -1) return false;
+  return PREVIEWABLE_IMAGE_EXTENSIONS.has(stripped.slice(dotIdx).toLowerCase());
+}
+
+function decodeHeaderValue(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 export interface TaskImageDimensions {
@@ -287,27 +322,6 @@ function storeTaskImageEntry(
   }
 
   return entry;
-}
-
-function dataUrlToBlobUrl(dataUrl: string, fallbackMime: string): string {
-  const commaIdx = dataUrl.indexOf(",");
-  if (commaIdx === -1) {
-    throw new Error("Invalid image data payload");
-  }
-  const header = dataUrl.slice(0, commaIdx);
-  const body = dataUrl.slice(commaIdx + 1);
-  const mimeMatch = /^data:([^;,]+)/i.exec(header);
-  const mimeType = mimeMatch?.[1] || fallbackMime || "application/octet-stream";
-  const isBase64 = /;base64$/i.test(header);
-  if (isBase64) {
-    const binary = atob(body);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
-  }
-  return URL.createObjectURL(new Blob([decodeURIComponent(body)], { type: mimeType }));
 }
 
 export function getCachedTaskImage(
@@ -387,41 +401,83 @@ export function invalidateTaskImageCache(taskId?: string, filePath?: string): vo
 export async function fetchTaskImage(
   taskId: string,
   candidates: readonly string[],
+  options?: { forceReload?: boolean },
 ): Promise<CachedTaskImageEntry> {
   if (candidates.length === 0) {
     throw new Error("No image path provided");
   }
-  const existing = getCachedTaskImage(taskId, candidates);
-  if (existing) return existing;
+  const forceReload = Boolean(options?.forceReload);
+  if (!forceReload) {
+    const existing = getCachedTaskImage(taskId, candidates);
+    if (existing) return existing;
+  }
 
   const candidateKey = candidates.join("|");
   const inflightKey = taskImageKey(taskId, candidateKey);
-  const inflight = taskImageInflight.get(inflightKey);
-  if (inflight) return inflight;
+  if (!forceReload) {
+    const inflight = taskImageInflight.get(inflightKey);
+    if (inflight) return inflight;
+  }
 
   const job = (async () => {
     let lastError: Error | null = null;
+    const token = getSavedAuthToken();
     for (const filePath of candidates) {
       try {
-        const { file } = await vaelApi.readTaskFile(taskId, { filePath });
-        if (file.kind === "image" && file.content) {
-          const blobUrl = dataUrlToBlobUrl(file.content, file.mimeType);
-          const resolvedPath = file.displayPath || filePath;
-          return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
-            blobUrl,
-            resolvedPath,
-            mimeType: file.mimeType,
-            sizeBytes: file.sizeBytes,
-          });
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
         }
-        throw new Error(
-          file.kind === "binary"
-            ? `Image exceeds inline preview limit or is not previewable (${file.mimeType})`
-            : `File is not an image (${file.mimeType})`,
-        );
+        const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}`;
+        const res = await fetch(url, {
+          method: "GET",
+          headers,
+          credentials: "same-origin",
+          cache: forceReload ? "reload" : "default",
+        });
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
+          };
+          const apiErr = new ApiError(
+            errBody.error?.message ?? `HTTP ${res.status}`,
+            undefined,
+            res.status,
+            errBody.error?.code,
+          );
+          if (res.status === 404 || apiErr.code === "NOT_FOUND") {
+            lastError = apiErr;
+            continue;
+          }
+          throw apiErr;
+        }
+
+        const contentType = res.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+        if (!contentType.startsWith("image/")) {
+          throw new Error(`File is not an image (${contentType || "unknown"})`);
+        }
+
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const resolvedPath = decodeHeaderValue(res.headers.get("x-vael-display-path")) ?? filePath;
+        const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
+        const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
+        const mountSlug = decodeHeaderValue(res.headers.get("x-vael-mount-slug"));
+        const repoRelativePath = decodeHeaderValue(res.headers.get("x-vael-repo-relative-path"));
+
+        return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
+          blobUrl,
+          resolvedPath,
+          mimeType: contentType || blob.type || "image/png",
+          sizeBytes,
+          mountSlug,
+          repoRelativePath,
+        });
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
-        const isNotFound = err instanceof ApiError && err.code === "NOT_FOUND";
+        const isNotFound =
+          err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND");
         if (!isNotFound) {
           throw lastError;
         }
@@ -430,11 +486,15 @@ export async function fetchTaskImage(
     throw lastError ?? new Error(`Image not found: ${candidates[0]}`);
   })();
 
-  taskImageInflight.set(inflightKey, job);
+  if (!forceReload) {
+    taskImageInflight.set(inflightKey, job);
+  }
   try {
     return await job;
   } finally {
-    taskImageInflight.delete(inflightKey);
+    if (taskImageInflight.get(inflightKey) === job) {
+      taskImageInflight.delete(inflightKey);
+    }
   }
 }
 
@@ -849,11 +909,16 @@ export const vaelApi = {
       `/api/tasks/${encodeURIComponent(taskId)}/files/list`,
       input ?? {},
     ),
-  readTaskFile: (taskId: string, input: { filePath: string; maxBytes?: number; nodeId?: string }) =>
+  readTaskFile: (
+    taskId: string,
+    input: { filePath: string; maxBytes?: number; nodeId?: string },
+    options?: { signal?: AbortSignal },
+  ) =>
     apiFetch<{ file: NodeReadTaskFileResult }>(
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/files/read`,
       input,
+      options,
     ),
   listTaskTerminals: (taskId: string) =>
     apiFetch<{ terminals: TerminalSessionRecord[] }>(
