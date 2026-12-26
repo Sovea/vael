@@ -2,8 +2,7 @@ import { BRAND } from "@vael/shared";
 
 /**
  * PWA helpers: Service Worker registration, Web Push subscription lifecycle,
- * dynamic theme-color sync, Window Controls Overlay sync, install prompts,
- * and App Badging API.
+ * dynamic theme-color sync, install prompts, and App Badging API.
  */
 
 export interface BeforeInstallPromptEvent extends Event {
@@ -23,47 +22,20 @@ export type PwaInstallCapability =
 export interface PwaInstallSnapshot {
   capability: PwaInstallCapability;
   isStandalone: boolean;
-  isWindowControlsOverlay: boolean;
-  supportsWindowControlsOverlay: boolean;
   isSecureContext: boolean;
   isIos: boolean;
   isMacosSafari: boolean;
   dismissed: boolean;
   canShowProactivePrompt: boolean;
-  wcoHintDismissed: boolean;
-  canShowWcoHint: boolean;
   installing: boolean;
 }
 
 export const PWA_INSTALL_DISMISS_STORAGE_KEY = "vael.pwa.installDismissedUntil.v1";
 export const PWA_INSTALL_DISMISS_COOLDOWN_MS = 14 * 24 * 60 * 60 * 1000;
-export const PWA_WCO_HINT_DISMISS_STORAGE_KEY = "vael.pwa.wcoHintDismissed.v1";
-
-export interface WindowControlsOverlayRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface WindowControlsOverlayMetrics {
-  active: boolean;
-  leftInset: number;
-  rightInset: number;
-  height: number;
-}
-
-export interface WindowControlsOverlayLike {
-  readonly visible: boolean;
-  getTitlebarAreaRect(): WindowControlsOverlayRect;
-  addEventListener?(type: "geometrychange", listener: EventListenerOrEventListenerObject): void;
-  removeEventListener?(type: "geometrychange", listener: EventListenerOrEventListenerObject): void;
-}
 
 export interface PwaEnvironment {
   isSecureContext: boolean;
   isStandalone: boolean;
-  isWindowControlsOverlay: boolean;
   isIos: boolean;
   serviceWorkerSupported: boolean;
   pushSupported: boolean;
@@ -86,7 +58,6 @@ export function getPwaEnvironment(): PwaEnvironment {
     return {
       isSecureContext: false,
       isStandalone: false,
-      isWindowControlsOverlay: false,
       isIos: false,
       serviceWorkerSupported: false,
       pushSupported: false,
@@ -96,19 +67,13 @@ export function getPwaEnvironment(): PwaEnvironment {
 
   const nav = window.navigator as Navigator & {
     standalone?: boolean;
-    windowControlsOverlay?: WindowControlsOverlayLike;
   };
   const ua = nav.userAgent ?? "";
   const isIos =
     /iPad|iPhone|iPod/i.test(ua) ||
     (ua.includes("Macintosh") && typeof document !== "undefined" && "ontouchend" in document);
-  const isWindowControlsOverlay =
-    Boolean(nav.windowControlsOverlay?.visible) ||
-    window.matchMedia("(display-mode: window-controls-overlay)").matches;
   const isStandalone =
-    Boolean(nav.standalone) ||
-    isWindowControlsOverlay ||
-    window.matchMedia("(display-mode: standalone)").matches;
+    Boolean(nav.standalone) || window.matchMedia("(display-mode: standalone)").matches;
   const serviceWorkerSupported = "serviceWorker" in nav;
   const pushSupported =
     window.isSecureContext &&
@@ -119,7 +84,6 @@ export function getPwaEnvironment(): PwaEnvironment {
   return {
     isSecureContext: window.isSecureContext,
     isStandalone,
-    isWindowControlsOverlay,
     isIos,
     serviceWorkerSupported,
     pushSupported,
@@ -442,120 +406,6 @@ export function installMobileViewportSync(): () => void {
   };
 }
 
-export function computeWindowControlsOverlayMetrics(
-  visible: boolean,
-  rect: WindowControlsOverlayRect | null | undefined,
-  viewportWidth: number,
-): WindowControlsOverlayMetrics {
-  if (!visible || !rect) {
-    return { active: false, leftInset: 0, rightInset: 0, height: 0 };
-  }
-
-  const height = Number.isFinite(rect.height) ? Math.max(0, Math.round(rect.height)) : 0;
-  if (height <= 0) {
-    return { active: false, leftInset: 0, rightInset: 0, height: 0 };
-  }
-
-  const x = Number.isFinite(rect.x) ? Math.max(0, rect.x) : 0;
-  const width = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
-  const safeViewportWidth = Number.isFinite(viewportWidth) ? Math.max(0, viewportWidth) : 0;
-  const leftInset = Math.round(x);
-  const rightInset =
-    safeViewportWidth > 0 ? Math.max(0, Math.round(safeViewportWidth - (x + width))) : 0;
-
-  return {
-    active: true,
-    leftInset,
-    rightInset,
-    height,
-  };
-}
-
-interface WcoTargetRoot {
-  dataset: Record<string, string | undefined>;
-  style: {
-    setProperty(name: string, value: string): void;
-    removeProperty(name: string): void;
-  };
-}
-
-export function applyWindowControlsOverlayMetrics(
-  root: WcoTargetRoot,
-  metrics: WindowControlsOverlayMetrics,
-): void {
-  if (metrics.active) {
-    root.dataset.windowControlsOverlay = "true";
-    if (metrics.leftInset > 0) {
-      root.dataset.wcoLeft = "true";
-    } else {
-      delete root.dataset.wcoLeft;
-    }
-    if (metrics.rightInset > 0) {
-      root.dataset.wcoRight = "true";
-    } else {
-      delete root.dataset.wcoRight;
-    }
-    root.style.setProperty("--wco-left", `${metrics.leftInset}px`);
-    root.style.setProperty("--wco-right", `${metrics.rightInset}px`);
-    root.style.setProperty("--wco-height", `${metrics.height}px`);
-  } else {
-    delete root.dataset.windowControlsOverlay;
-    delete root.dataset.wcoLeft;
-    delete root.dataset.wcoRight;
-    root.style.setProperty("--wco-left", "0px");
-    root.style.setProperty("--wco-right", "0px");
-    root.style.setProperty("--wco-height", "0px");
-  }
-}
-
-/**
- * Keeps desktop PWA Window Controls Overlay insets (`--wco-left`, `--wco-right`,
- * `--wco-height`) and root data attributes in sync with OS window controls across
- * macOS (left traffic lights + right browser menu) and Windows (right window buttons).
- */
-export function installWindowControlsOverlaySync(): () => void {
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return () => {};
-  }
-
-  const nav = window.navigator as Navigator & {
-    windowControlsOverlay?: WindowControlsOverlayLike;
-  };
-  const wco = nav.windowControlsOverlay;
-  if (!wco || typeof wco.getTitlebarAreaRect !== "function") {
-    return () => {};
-  }
-
-  const docEl = document.documentElement;
-  const sync = () => {
-    let rect: WindowControlsOverlayRect | null = null;
-    if (wco.visible) {
-      try {
-        rect = wco.getTitlebarAreaRect();
-      } catch {
-        rect = null;
-      }
-    }
-    const metrics = computeWindowControlsOverlayMetrics(wco.visible, rect, window.innerWidth);
-    applyWindowControlsOverlayMetrics(docEl, metrics);
-  };
-
-  wco.addEventListener?.("geometrychange", sync);
-  window.addEventListener("resize", sync);
-  sync();
-
-  return () => {
-    wco.removeEventListener?.("geometrychange", sync);
-    window.removeEventListener("resize", sync);
-    delete docEl.dataset.windowControlsOverlay;
-    delete docEl.dataset.wcoLeft;
-    delete docEl.dataset.wcoRight;
-    docEl.style.removeProperty("--wco-left");
-    docEl.style.removeProperty("--wco-right");
-    docEl.style.removeProperty("--wco-height");
-  };
-}
-
 export interface PwaPlatformSignals {
   userAgent: string;
   maxTouchPoints?: number;
@@ -638,56 +488,14 @@ export function savePwaInstallDismissal(
   return until;
 }
 
-export function isPwaWcoHintDismissed(
-  storage: StorageLike | null = getBrowserLocalStorage(),
-): boolean {
-  if (!storage) return false;
-  try {
-    return storage.getItem(PWA_WCO_HINT_DISMISS_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function savePwaWcoHintDismissal(
-  storage: StorageLike | null = getBrowserLocalStorage(),
-): void {
-  if (!storage) return;
-  try {
-    storage.setItem(PWA_WCO_HINT_DISMISS_STORAGE_KEY, "1");
-  } catch {
-    // Ignore storage quota / privacy mode errors
-  }
-}
-
-export function shouldShowPwaWcoHint(input: {
-  isStandalone: boolean;
-  supportsWindowControlsOverlay: boolean;
-  isWindowControlsOverlay: boolean;
-  isIos: boolean;
-  wcoHintDismissed: boolean;
-}): boolean {
-  return (
-    input.isStandalone &&
-    input.supportsWindowControlsOverlay &&
-    !input.isWindowControlsOverlay &&
-    !input.isIos &&
-    !input.wcoHintDismissed
-  );
-}
-
 const SERVER_PWA_INSTALL_SNAPSHOT: PwaInstallSnapshot = {
   capability: "unsupported",
   isStandalone: false,
-  isWindowControlsOverlay: false,
-  supportsWindowControlsOverlay: false,
   isSecureContext: false,
   isIos: false,
   isMacosSafari: false,
   dismissed: false,
   canShowProactivePrompt: false,
-  wcoHintDismissed: false,
-  canShowWcoHint: false,
   installing: false,
 };
 
@@ -704,10 +512,6 @@ function buildPwaInstallSnapshot(): PwaInstallSnapshot {
   }
 
   const env = getPwaEnvironment();
-  const nav = window.navigator as Navigator & {
-    windowControlsOverlay?: WindowControlsOverlayLike;
-  };
-  const supportsWindowControlsOverlay = Boolean(nav.windowControlsOverlay);
   const { isIos, isMacosSafari } = detectSafariPlatform({
     userAgent: window.navigator.userAgent ?? "",
     maxTouchPoints: window.navigator.maxTouchPoints ?? 0,
@@ -725,28 +529,15 @@ function buildPwaInstallSnapshot(): PwaInstallSnapshot {
   const canShowProactivePrompt =
     !dismissed &&
     (capability === "native" || capability === "safari-ios" || capability === "safari-macos");
-  const wcoHintDismissed = isPwaWcoHintDismissed();
-  const isStandalone = env.isStandalone || pwaInstalledInSession;
-  const canShowWcoHint = shouldShowPwaWcoHint({
-    isStandalone,
-    supportsWindowControlsOverlay,
-    isWindowControlsOverlay: env.isWindowControlsOverlay,
-    isIos,
-    wcoHintDismissed,
-  });
 
   return {
     capability,
-    isStandalone,
-    isWindowControlsOverlay: env.isWindowControlsOverlay,
-    supportsWindowControlsOverlay,
+    isStandalone: env.isStandalone,
     isSecureContext: env.isSecureContext,
     isIos,
     isMacosSafari,
     dismissed,
     canShowProactivePrompt,
-    wcoHintDismissed,
-    canShowWcoHint,
     installing: pwaInstalling,
   };
 }
@@ -755,15 +546,11 @@ function snapshotsEqual(a: PwaInstallSnapshot, b: PwaInstallSnapshot): boolean {
   return (
     a.capability === b.capability &&
     a.isStandalone === b.isStandalone &&
-    a.isWindowControlsOverlay === b.isWindowControlsOverlay &&
-    a.supportsWindowControlsOverlay === b.supportsWindowControlsOverlay &&
     a.isSecureContext === b.isSecureContext &&
     a.isIos === b.isIos &&
     a.isMacosSafari === b.isMacosSafari &&
     a.dismissed === b.dismissed &&
     a.canShowProactivePrompt === b.canShowProactivePrompt &&
-    a.wcoHintDismissed === b.wcoHintDismissed &&
-    a.canShowWcoHint === b.canShowWcoHint &&
     a.installing === b.installing
   );
 }
@@ -802,24 +589,13 @@ export function initPwaInstallController(): void {
   });
 
   window.addEventListener("storage", (event) => {
-    if (
-      event.key === null ||
-      event.key === PWA_INSTALL_DISMISS_STORAGE_KEY ||
-      event.key === PWA_WCO_HINT_DISMISS_STORAGE_KEY
-    ) {
+    if (event.key === null || event.key === PWA_INSTALL_DISMISS_STORAGE_KEY) {
       refreshPwaInstallSnapshot();
     }
   });
 
-  const nav = window.navigator as Navigator & {
-    windowControlsOverlay?: WindowControlsOverlayLike;
-  };
-  nav.windowControlsOverlay?.addEventListener?.("geometrychange", refreshPwaInstallSnapshot);
-
   const standaloneMq = window.matchMedia?.("(display-mode: standalone)");
   standaloneMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
-  const wcoMq = window.matchMedia?.("(display-mode: window-controls-overlay)");
-  wcoMq?.addEventListener?.("change", refreshPwaInstallSnapshot);
 
   currentInstallSnapshot = buildPwaInstallSnapshot();
 }
@@ -843,11 +619,6 @@ export function getServerPwaInstallSnapshot(): PwaInstallSnapshot {
 
 export function dismissPwaInstallPrompt(): void {
   savePwaInstallDismissal();
-  refreshPwaInstallSnapshot();
-}
-
-export function dismissPwaWcoHint(): void {
-  savePwaWcoHintDismissal();
   refreshPwaInstallSnapshot();
 }
 

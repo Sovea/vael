@@ -112,9 +112,15 @@ export function HubAuthGate() {
                   ref={inputRef}
                   id="vael-hub-token-input"
                   className={styles.tokenInput}
-                  type={revealed ? "text" : "password"}
+                  type="text"
+                  data-masked={revealed ? "false" : "true"}
                   autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
                   placeholder={`${BRAND.tokenPrefix}...`}
                   value={token}
                   onChange={(e) => {

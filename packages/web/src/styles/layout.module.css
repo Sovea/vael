@@ -1,11 +1,4 @@
 .shell {
-  --wco-rail-left: 0px;
-  --wco-main-left: 0px;
-  --wco-stage-left: 0px;
-  --wco-stage-right: 0px;
-  --wco-stage-top: 0px;
-  --wco-detail-right: 0px;
-  --wco-inspector-right: 0px;
   display: grid;
   grid-template-columns:
     clamp(200px, var(--sidebar-width, 248px), max(200px, min(420px, calc(100% - 360px))))
@@ -1571,8 +1564,6 @@
   z-index: 25;
   touch-action: none;
   outline: none;
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
 }
 
 .splitSash:focus-visible {
@@ -1959,147 +1950,5 @@
 
   .splitSash[data-edge="left"] {
     left: -8px;
-  }
-}
-
-/* Desktop PWA Window Controls Overlay (macOS traffic lights + Windows caption buttons) */
-:global(html[data-window-controls-overlay="true"]) .shell {
-  --wco-rail-left: var(--wco-left);
-  --wco-main-left: 0px;
-}
-
-:global(html[data-window-controls-overlay="true"]) .shell[data-sidebar-collapsed="true"] {
-  --wco-main-left: var(--wco-left);
-}
-
-:global(html[data-window-controls-overlay="true"]) .main {
-  --wco-stage-left: var(--wco-main-left);
-  --wco-stage-right: var(--wco-right);
-  --wco-stage-top: var(--wco-height);
-}
-
-:global(html[data-window-controls-overlay="true"]) .main[data-has-top-banner="true"] {
-  --wco-stage-left: 0px;
-  --wco-stage-right: 0px;
-  --wco-stage-top: 0px;
-}
-
-:global(html[data-window-controls-overlay="true"]) .stageGrid {
-  --wco-detail-right: var(--wco-stage-right);
-  --wco-inspector-right: 0px;
-}
-
-:global(html[data-window-controls-overlay="true"]) .stageGrid[data-inspector-open="true"] {
-  --wco-detail-right: 0px;
-  --wco-inspector-right: var(--wco-stage-right);
-}
-
-:global(html[data-window-controls-overlay="true"]) .railInner {
-  padding-top: 0;
-}
-
-:global(html[data-window-controls-overlay="true"]) .brandRow {
-  height: max(40px, var(--wco-height));
-  padding-left: max(6px, calc(var(--wco-rail-left) - 4px));
-  margin-bottom: 8px;
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-:global(html[data-window-controls-overlay="true"])
-  .brandRow
-  :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-
-@container rail (max-width: 264px) {
-  :global(html[data-window-controls-overlay="true"][data-wco-left="true"]) .brandName {
-    display: none;
-  }
-}
-
-:global(html[data-window-controls-overlay="true"]) .main[data-has-top-banner="false"] .draftTopBar {
-  display: flex;
-  min-height: max(44px, var(--wco-stage-top));
-  padding: 0 calc(20px + var(--wco-detail-right)) 0 calc(14px + var(--wco-stage-left));
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-:global(html[data-window-controls-overlay="true"])
-  .main[data-has-top-banner="false"]
-  .draftTopBar
-  :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-
-:global(html[data-window-controls-overlay="true"])
-  .main[data-has-top-banner="false"]
-  .settingsHeader {
-  min-height: max(44px, var(--wco-stage-top));
-  padding: 4px calc(14px + var(--wco-stage-right)) 0 calc(14px + var(--wco-stage-left));
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-:global(html[data-window-controls-overlay="true"])
-  .main[data-has-top-banner="false"]
-  .settingsHeader
-  :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-
-:global(html[data-window-controls-overlay="true"]) .main > .attentionBar:first-child,
-:global(html[data-window-controls-overlay="true"]) .main > .errorBanner:first-child {
-  min-height: var(--wco-height);
-  padding-left: calc(20px + var(--wco-main-left));
-  padding-right: calc(20px + var(--wco-right));
-  -webkit-app-region: drag;
-  app-region: drag;
-}
-
-:global(html[data-window-controls-overlay="true"])
-  .main
-  > :is(.attentionBar, .errorBanner):first-child
-  :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-
-@media (max-width: 900px) {
-  :global(html[data-window-controls-overlay="true"]) .shell,
-  :global(html[data-window-controls-overlay="true"]) .shell[data-sidebar-collapsed="true"] {
-    --wco-main-left: var(--wco-left);
-  }
-
-  :global(html[data-window-controls-overlay="true"]) .stageGrid[data-inspector-open="true"] {
-    --wco-detail-right: var(--wco-stage-right);
-    --wco-inspector-right: var(--wco-right);
-  }
-
-  :global(html[data-window-controls-overlay="true"]) .railInner,
-  :global(html[data-window-controls-overlay="true"])
-    .shell[data-sidebar-collapsed="true"]
-    .railInner {
-    padding-top: 0;
-  }
-
-  :global(html[data-window-controls-overlay="true"]) .brandRow {
-    padding-left: max(6px, calc(var(--wco-left) - 6px));
-  }
-
-  :global(html[data-window-controls-overlay="true"])
-    .main[data-has-top-banner="false"]
-    .draftTopBar {
-    padding: 0 calc(12px + var(--wco-stage-right)) 0 calc(12px + var(--wco-stage-left));
-  }
-
-  :global(html[data-window-controls-overlay="true"]) .main > .attentionBar:first-child,
-  :global(html[data-window-controls-overlay="true"]) .main > .errorBanner:first-child {
-    padding-left: calc(12px + var(--wco-left));
-    padding-right: calc(12px + var(--wco-right));
   }
 }

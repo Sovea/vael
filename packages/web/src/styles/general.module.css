@@ -370,3 +370,7 @@
   flex: 1;
   min-width: 0;
 }
+
+.tokenMaskedInput[data-masked="true"] {
+  -webkit-text-security: disc;
+}

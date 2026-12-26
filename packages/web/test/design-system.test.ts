@@ -83,14 +83,4 @@ describe("Vael Design System guardrails", () => {
       ).toBeGreaterThanOrEqual(2);
     }
   });
-
-  it("reserves Window Controls Overlay safe insets on expanded fullscreen file previews", () => {
-    const previewCss = readFileSync(path.join(webSrcDir, "styles/file-preview.module.css"), "utf8");
-    expect(previewCss).toMatch(/data-window-controls-overlay="true"/);
-    expect(previewCss).toContain("--wco-right");
-    expect(previewCss).toContain("--wco-left");
-    expect(previewCss).toContain("--wco-height");
-    expect(previewCss).toMatch(/app-region:\s*drag/);
-    expect(previewCss).toMatch(/app-region:\s*no-drag/);
-  });
 });

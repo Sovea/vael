@@ -49,7 +49,6 @@ import {
   PwaInstallGuideDialog,
   PwaInstallMobileBanner,
   PwaInstallSidebarCard,
-  PwaWcoTitlebarHint,
 } from "./components/PwaInstallPrompt.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
@@ -97,7 +96,7 @@ import {
   resolvePreferredNodeIdForRepos,
 } from "./lib/machines.js";
 import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.js";
-import { installWindowControlsOverlaySync, registerVaelServiceWorker } from "./lib/pwa.js";
+import { registerVaelServiceWorker } from "./lib/pwa.js";
 import { deriveSidebarTaskDisplay, isTaskWorking } from "./lib/sidebar-task-status.js";
 import { formatCompactElapsedDuration, formatCompactRelativeTime } from "./lib/sidebar-time.js";
 import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
@@ -849,7 +848,6 @@ export function App() {
   }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
 
   useEffect(() => installViewportSync(), []);
-  useEffect(() => installWindowControlsOverlaySync(), []);
 
   // Listen for Service Worker notification click deep-links (focus existing PWA window -> open task)
   useEffect(() => {
@@ -2515,8 +2513,6 @@ export function App() {
           />
         </Suspense>
       )}
-
-      {!isCompactViewport && <PwaWcoTitlebarHint />}
 
       {pwaGuideTarget && (
         <PwaInstallGuideDialog

@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Vael" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <link rel="manifest" href="/manifest.webmanifest?v=8" crossorigin="use-credentials" />
+    <link rel="manifest" href="/manifest.webmanifest?v=9" crossorigin="use-credentials" />
     <link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=5" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon-v4.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-v4.png" />
@@ -50,29 +50,19 @@
             }
           }
 
-          let meta = document.querySelector('meta[name="theme-color"]:not([media])');
+          const existingThemeMetas = Array.from(
+            document.querySelectorAll('meta[name="theme-color"]'),
+          );
+          let meta = existingThemeMetas.find((el) => !el.media) ?? null;
+          for (const el of existingThemeMetas) {
+            if (el !== meta) el.remove();
+          }
           if (!meta) {
             meta = document.createElement("meta");
             meta.name = "theme-color";
-            document.head.appendChild(meta);
+            document.head.prepend(meta);
           }
           meta.content = themeColor;
-
-          const wco = window.navigator.windowControlsOverlay;
-          if (wco?.visible && typeof wco.getTitlebarAreaRect === "function") {
-            const rect = wco.getTitlebarAreaRect();
-            const h = Math.max(0, Math.round(rect.height));
-            if (h > 0) {
-              const left = Math.max(0, Math.round(rect.x));
-              const right = Math.max(0, Math.round(window.innerWidth - (rect.x + rect.width)));
-              root.setAttribute("data-window-controls-overlay", "true");
-              if (left > 0) root.setAttribute("data-wco-left", "true");
-              if (right > 0) root.setAttribute("data-wco-right", "true");
-              root.style.setProperty("--wco-left", `${left}px`);
-              root.style.setProperty("--wco-right", `${right}px`);
-              root.style.setProperty("--wco-height", `${h}px`);
-            }
-          }
         } catch {}
       })();
     </script>
@@ -102,8 +92,6 @@
         padding: 24px 24px 10vh;
         background: var(--bg-canvas, #0e0f14);
         -webkit-font-smoothing: antialiased;
-        -webkit-app-region: drag;
-        app-region: drag;
       }
       html[data-theme="light"] #vael-boot-splash {
         background: var(--bg-canvas, #fdfdff);

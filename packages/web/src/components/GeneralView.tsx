@@ -876,9 +876,17 @@ export function GeneralView() {
                   >
                     <div style={{ position: "relative", flex: 1, minWidth: 220 }}>
                       <input
-                        className={`${ui.input} mono`}
+                        className={`${ui.input} mono ${styles.tokenMaskedInput}`}
                         style={{ paddingRight: 34 }}
-                        type={hubTokenRevealed ? "text" : "password"}
+                        type="text"
+                        data-masked={hubTokenRevealed ? "false" : "true"}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        data-1p-ignore="true"
+                        data-lpignore="true"
+                        data-bwignore="true"
                         placeholder={`Paste new bearer token (${BRAND.tokenPrefix}...)`}
                         value={hubTokenDraft}
                         onChange={(e) => setHubTokenDraft(e.target.value)}
