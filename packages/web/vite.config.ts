@@ -110,8 +110,9 @@ function brandAssetsPlugin(brand: BrandConfig, iconOverrides: BrandIconOverrides
   };
 }
 
+const publicDir = path.join(webDir, "public");
 const { brand, brandBaseDir } = loadBuildBrand();
-const iconOverrides = resolveBrandIconOverrides(brand, { repoRoot, brandBaseDir });
+const iconOverrides = resolveBrandIconOverrides(brand, { repoRoot, brandBaseDir, publicDir });
 
 export default defineConfig({
   plugins: [react(), brandAssetsPlugin(brand, iconOverrides)],

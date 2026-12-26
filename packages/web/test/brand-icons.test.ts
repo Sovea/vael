@@ -102,6 +102,24 @@ describe("multi-brand icon overrides", () => {
 
   it("resolves icons relative to brandBaseDir, rewrites HTML/manifest/SW, and writes all dist icon targets", () => {
     const repoRoot = makeTempDir("vael-icons-repo-");
+    const publicDir = path.join(repoRoot, "public");
+    mkdirSync(path.join(publicDir, "icons"), { recursive: true });
+    for (const existing of [
+      "icon.svg",
+      "icon-512.png",
+      "icon-512-v4.png",
+      "icon-512-v5.png",
+      "icon-maskable-512.png",
+      "icon-maskable-512-v4.png",
+      "icon-192.png",
+      "icon-192-v4.png",
+      "icon-192-v5.png",
+      "apple-touch-icon.png",
+      "apple-touch-icon-v4.png",
+    ]) {
+      writeFileSync(path.join(publicDir, "icons", existing), Buffer.from("default"));
+    }
+
     const externalBrandDir = makeTempDir("vael-icons-auren-");
     const iconsDir = path.join(externalBrandDir, "brand-icons");
     mkdirSync(iconsDir, { recursive: true });
@@ -123,6 +141,7 @@ describe("multi-brand icon overrides", () => {
     const overrides = resolveBrandIconOverrides(brand, {
       repoRoot,
       brandBaseDir: externalBrandDir,
+      publicDir,
     });
 
     expect(overrides.iconsDir).toBe(iconsDir);
@@ -165,10 +184,12 @@ describe("multi-brand icon overrides", () => {
     );
     expect(readFileSync(path.join(distDir, "icons/icon-512.png"))).toEqual(png512);
     expect(readFileSync(path.join(distDir, "icons/icon-512-v4.png"))).toEqual(png512);
+    expect(readFileSync(path.join(distDir, "icons/icon-512-v5.png"))).toEqual(png512);
     expect(readFileSync(path.join(distDir, "icons/icon-maskable-512.png"))).toEqual(pngMaskable);
     expect(readFileSync(path.join(distDir, "icons/icon-maskable-512-v4.png"))).toEqual(pngMaskable);
     expect(readFileSync(path.join(distDir, "icons/icon-192.png"))).toEqual(png192);
     expect(readFileSync(path.join(distDir, "icons/icon-192-v4.png"))).toEqual(png192);
+    expect(readFileSync(path.join(distDir, "icons/icon-192-v5.png"))).toEqual(png192);
     expect(readFileSync(path.join(distDir, "apple-touch-icon.png"))).toEqual(pngApple);
     expect(readFileSync(path.join(distDir, "icons/apple-touch-icon.png"))).toEqual(pngApple);
     expect(readFileSync(path.join(distDir, "icons/apple-touch-icon-v4.png"))).toEqual(pngApple);
@@ -184,9 +205,9 @@ describe("multi-brand icon overrides", () => {
     const overrides = resolveBrandIconOverrides(brand, { repoRoot });
 
     expect(overrides.svgFile).toBeNull();
-    expect(overrides.brandMarkUrl).toBe(`/icons/icon-192-v4.png?v=${overrides.cacheVersion}`);
+    expect(overrides.brandMarkUrl).toBe(`/icons/icon-192.png?v=${overrides.cacheVersion}`);
 
     const html = renderBrandedIndexHtml(SAMPLE_INDEX_HTML, brand, overrides);
-    expect(html).toContain(`<img src="/icons/icon-192-v4.png?v=${overrides.cacheVersion}"`);
+    expect(html).toContain(`<img src="/icons/icon-192.png?v=${overrides.cacheVersion}"`);
   });
 });

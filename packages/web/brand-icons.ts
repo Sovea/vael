@@ -3,6 +3,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   statSync,
   writeFileSync,
@@ -12,48 +13,42 @@ import type { BrandConfig } from "@vael/shared";
 
 interface IconSlotSpec {
   readonly sourceName: string;
-  readonly routes: readonly string[];
-  readonly distTargets: readonly string[];
+  /** Matches versioned and unversioned icon filenames inside `public/icons/`. */
+  readonly publicIconPattern: RegExp;
+  /** Always-included routes and dist targets even when `publicDir` is not scanned. */
+  readonly defaultTargets: readonly string[];
 }
 
 /**
  * Standard icon files recognized inside a brand's `iconsDir`.
- * Each entry maps a clean source filename to every versioned and legacy route/output
- * expected by `index.html`, `manifest.webmanifest`, `sw.js`, and daemon iOS probes.
+ * Each entry maps a clean source filename to every matching versioned (`-vN`) and legacy
+ * route/output present in `packages/web/public/icons/` (and root `apple-touch-icon.png`).
  */
 const ICON_SLOTS: readonly IconSlotSpec[] = [
   {
     sourceName: "icon.svg",
-    routes: ["/icons/icon.svg"],
-    distTargets: ["icons/icon.svg"],
+    publicIconPattern: /^icon\.svg$/i,
+    defaultTargets: ["icons/icon.svg"],
   },
   {
     sourceName: "icon-512.png",
-    routes: ["/icons/icon-512.png", "/icons/icon-512-v4.png"],
-    distTargets: ["icons/icon-512.png", "icons/icon-512-v4.png"],
+    publicIconPattern: /^icon-512(?:-v\d+)?\.png$/i,
+    defaultTargets: ["icons/icon-512.png"],
   },
   {
     sourceName: "icon-maskable-512.png",
-    routes: ["/icons/icon-maskable-512.png", "/icons/icon-maskable-512-v4.png"],
-    distTargets: ["icons/icon-maskable-512.png", "icons/icon-maskable-512-v4.png"],
+    publicIconPattern: /^icon-maskable-512(?:-v\d+)?\.png$/i,
+    defaultTargets: ["icons/icon-maskable-512.png"],
   },
   {
     sourceName: "icon-192.png",
-    routes: ["/icons/icon-192.png", "/icons/icon-192-v4.png"],
-    distTargets: ["icons/icon-192.png", "icons/icon-192-v4.png"],
+    publicIconPattern: /^icon-192(?:-v\d+)?\.png$/i,
+    defaultTargets: ["icons/icon-192.png"],
   },
   {
     sourceName: "apple-touch-icon.png",
-    routes: [
-      "/apple-touch-icon.png",
-      "/icons/apple-touch-icon.png",
-      "/icons/apple-touch-icon-v4.png",
-    ],
-    distTargets: [
-      "apple-touch-icon.png",
-      "icons/apple-touch-icon.png",
-      "icons/apple-touch-icon-v4.png",
-    ],
+    publicIconPattern: /^apple-touch-icon(?:-v\d+)?\.png$/i,
+    defaultTargets: ["apple-touch-icon.png", "icons/apple-touch-icon.png"],
   },
 ];
 
@@ -105,14 +100,25 @@ function isReadableFile(filePath: string): boolean {
   }
 }
 
+function listPublicIconNames(publicDir?: string | null): string[] {
+  if (!publicDir) return [];
+  const iconsSubdir = path.join(publicDir, "icons");
+  if (!isReadableDirectory(iconsSubdir)) return [];
+  try {
+    return readdirSync(iconsSubdir).sort();
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Resolves a brand's optional `iconsDir` relative to the directory containing `brand.json`
- * (falling back to `repoRoot`), discovers recognized icon overrides, and computes a stable
- * content hash for cache busting.
+ * (falling back to `repoRoot`), discovers recognized icon overrides plus all matching versioned
+ * filenames under `publicDir/icons`, and computes a stable content hash for cache busting.
  */
 export function resolveBrandIconOverrides(
   brand: BrandConfig,
-  options: { repoRoot: string; brandBaseDir?: string | null },
+  options: { repoRoot: string; brandBaseDir?: string | null; publicDir?: string | null },
 ): BrandIconOverrides {
   const rawDir = brand.iconsDir?.trim();
   if (!rawDir) return EMPTY_OVERRIDES;
@@ -131,6 +137,7 @@ export function resolveBrandIconOverrides(
     );
   }
 
+  const publicIconNames = listPublicIconNames(options.publicDir);
   const routeToFile = new Map<string, string>();
   const distTargets = new Map<string, string>();
   const hash = createHash("sha256");
@@ -150,11 +157,16 @@ export function resolveBrandIconOverrides(
     if (slot.sourceName === "icon-192.png") hasIcon192 = true;
     if (slot.sourceName === "icon-512.png") hasIcon512 = true;
 
-    for (const route of slot.routes) {
-      routeToFile.set(route, candidate);
+    const targetRelPaths = new Set<string>(slot.defaultTargets);
+    for (const existingName of publicIconNames) {
+      if (slot.publicIconPattern.test(existingName)) {
+        targetRelPaths.add(`icons/${existingName}`);
+      }
     }
-    for (const target of slot.distTargets) {
-      distTargets.set(target, candidate);
+
+    for (const relTarget of targetRelPaths) {
+      distTargets.set(relTarget, candidate);
+      routeToFile.set(`/${relTarget}`, candidate);
     }
   }
 
@@ -169,9 +181,9 @@ export function resolveBrandIconOverrides(
   const brandMarkUrl = svgFile
     ? `/icons/icon.svg?v=${cacheVersion}`
     : hasIcon192
-      ? `/icons/icon-192-v4.png?v=${cacheVersion}`
+      ? `/icons/icon-192.png?v=${cacheVersion}`
       : hasIcon512
-        ? `/icons/icon-512-v4.png?v=${cacheVersion}`
+        ? `/icons/icon-512.png?v=${cacheVersion}`
         : null;
 
   return {
@@ -234,8 +246,8 @@ export function renderBrandedIndexHtml(
       .replace(/href="\/manifest\.webmanifest\?v=[^"]*"/, `href="/manifest.webmanifest?v=${ver}"`)
       .replace(/href="\/icons\/icon\.svg\?v=[^"]*"/, `href="/icons/icon.svg?v=${ver}"`)
       .replace(
-        /href="\/icons\/apple-touch-icon-v4\.png(?:\?v=[^"]*)?"/g,
-        `href="/icons/apple-touch-icon-v4.png?v=${ver}"`,
+        /href="(\/icons\/apple-touch-icon(?:-v\d+)?\.png)(?:\?v=[^"]*)?"/g,
+        `href="$1?v=${ver}"`,
       );
   }
 
