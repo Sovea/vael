@@ -27,7 +27,10 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { formatAttachedFilesPromptBlock } from "../../attachments.js";
+import {
+  formatAttachedFilesPromptBlock,
+  resolveInlineAttachmentTokens,
+} from "../../attachments.js";
 import type { AgentRunExecutionContext, AgentRuntimeAdapter } from "../types.js";
 import {
   type AcpConnection,
@@ -808,12 +811,17 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           ? (fallbackContext ?? ctx.request.deltaContextMd)
           : ctx.request.deltaContextMd;
 
-    const attachmentsBlock = formatAttachedFilesPromptBlock(ctx.materializedAttachments ?? []);
+    const materializedAttachments = ctx.materializedAttachments ?? [];
+    const attachmentsBlock = formatAttachedFilesPromptBlock(materializedAttachments);
+    const resolvedUserPrompt = resolveInlineAttachmentTokens(
+      ctx.request.prompt,
+      materializedAttachments,
+    );
     const userPromptWithAttachments = attachmentsBlock
-      ? ctx.request.prompt.trim().length > 0
-        ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+      ? resolvedUserPrompt.trim().length > 0
+        ? `${attachmentsBlock}\n\n${resolvedUserPrompt}`
         : `${attachmentsBlock}\n\nInspect the attached files above.`
-      : ctx.request.prompt;
+      : resolvedUserPrompt;
 
     const effectivePrompt = composeEffectivePrompt(
       userPromptWithAttachments,

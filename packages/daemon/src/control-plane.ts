@@ -802,12 +802,36 @@ export class VaelControlPlane {
     name?: string;
     mimeType?: string;
     source?: AttachmentSource;
+    maxBytes?: number;
   }): Promise<AttachmentRecord> {
     return this.services.attachments.createAttachment(input);
   }
 
+  createAttachmentFromStream(input: {
+    stream: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
+    name?: string;
+    mimeType?: string;
+    source?: AttachmentSource;
+    maxBytes?: number;
+  }): Promise<AttachmentRecord> {
+    return this.services.attachments.createAttachmentFromStream(input);
+  }
+
   getAttachment(attachmentId: string): AttachmentRecord {
     return this.services.attachments.getAttachment(attachmentId);
+  }
+
+  openAttachmentFile(
+    attachmentId: string,
+    options?: {
+      requiredTaskId?: string;
+    },
+  ): Promise<{
+    record: AttachmentRecord;
+    filePath: string;
+    sizeBytes: number;
+  }> {
+    return this.services.attachments.openAttachmentFile(attachmentId, options);
   }
 
   readAttachmentContent(
@@ -826,6 +850,13 @@ export class VaelControlPlane {
     removed: boolean;
   }> {
     return this.services.attachments.discardAttachment(attachmentId);
+  }
+
+  discardAttachmentsBatch(ids: readonly string[]): Promise<{
+    removedIds: string[];
+    skippedIds: string[];
+  }> {
+    return this.services.attachments.discardAttachmentsBatch(ids);
   }
 
   pruneOrphanAttachments(maxAgeMs?: number): Promise<number> {

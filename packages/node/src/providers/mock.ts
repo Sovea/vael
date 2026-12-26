@@ -6,7 +6,7 @@ import {
   type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
-import { formatAttachedFilesPromptBlock } from "../attachments.js";
+import { formatAttachedFilesPromptBlock, resolveInlineAttachmentTokens } from "../attachments.js";
 import type {
   AgentRunExecutionContext,
   AgentRuntimeAdapter,
@@ -99,11 +99,12 @@ export class MockProviderAdapter implements AgentRuntimeAdapter {
 
     const materialized = ctx.materializedAttachments ?? [];
     const attachmentsBlock = formatAttachedFilesPromptBlock(materialized);
+    const resolvedPrompt = resolveInlineAttachmentTokens(ctx.request.prompt, materialized);
     const effectivePrompt = attachmentsBlock
-      ? ctx.request.prompt.trim().length > 0
-        ? `${attachmentsBlock}\n\n${ctx.request.prompt}`
+      ? resolvedPrompt.trim().length > 0
+        ? `${attachmentsBlock}\n\n${resolvedPrompt}`
         : `${attachmentsBlock}\n\nInspect the attached files above.`
-      : ctx.request.prompt;
+      : resolvedPrompt;
 
     this.traces.push({
       providerSessionId,

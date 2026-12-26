@@ -1,8 +1,14 @@
 import path from "node:path";
-import type { AttachmentKind, AttachmentSource } from "@vael/shared";
+import {
+  type AttachmentKind,
+  type AttachmentSource,
+  DEFAULT_MAX_ATTACHMENT_SIZE_MB,
+  DEFAULT_MAX_ATTACHMENTS_PER_TURN,
+} from "@vael/shared";
 
-export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MiB
-export const MAX_ATTACHMENTS_PER_RUN = 20;
+export const MAX_ATTACHMENT_BYTES = DEFAULT_MAX_ATTACHMENT_SIZE_MB * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_RUN = DEFAULT_MAX_ATTACHMENTS_PER_TURN;
+export const TEXT_STATS_MAX_SAMPLE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const ATTACHMENT_WORKSPACE_SUBDIR = ".vael/attachments";
 export const ORPHAN_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -132,8 +138,9 @@ export function isTextLikeAttachment(mimeType: string, source: AttachmentSource)
   );
 }
 
-export function extractTextAttachmentStats(
-  buffer: Buffer,
+export function extractTextAttachmentStatsFromSample(
+  sample: Buffer,
+  totalBytes: number,
   mimeType: string,
   source: AttachmentSource,
 ): { lineCount: number | null; previewText: string | null } {
@@ -141,8 +148,8 @@ export function extractTextAttachmentStats(
     return { lineCount: null, previewText: null };
   }
   // Avoid decoding massive multi-MB files synchronously just for a small preview
-  if (buffer.byteLength > 2 * 1024 * 1024) {
-    const head = buffer.subarray(0, 512).toString("utf8").replace(/\0/g, "");
+  if (totalBytes > TEXT_STATS_MAX_SAMPLE_BYTES || sample.byteLength < totalBytes) {
+    const head = sample.subarray(0, 512).toString("utf8").replace(/\0/g, "");
     const preview = head
       .split(/\r?\n/)
       .map((line) => line.trimEnd())
@@ -152,7 +159,7 @@ export function extractTextAttachmentStats(
       .slice(0, 220);
     return { lineCount: null, previewText: preview || null };
   }
-  const text = buffer.toString("utf8");
+  const text = sample.toString("utf8");
   const lines = text.length === 0 ? [] : text.split(/\r?\n/);
   const preview = lines
     .map((line) => line.trimEnd())
@@ -166,6 +173,68 @@ export function extractTextAttachmentStats(
   };
 }
 
+export function extractTextAttachmentStats(
+  buffer: Buffer,
+  mimeType: string,
+  source: AttachmentSource,
+): { lineCount: number | null; previewText: string | null } {
+  return extractTextAttachmentStatsFromSample(buffer, buffer.byteLength, mimeType, source);
+}
+
+export type ParsedByteRange =
+  | { kind: "valid"; start: number; end: number }
+  | { kind: "unsatisfiable" };
+
+/**
+ * Parse a single HTTP `Range: bytes=start-end` header against a file of `totalBytes`.
+ * Returns `null` when the header is missing or syntactically non-bytes (caller serves full 200).
+ */
+export function parseByteRangeHeader(
+  rangeHeader: string | undefined,
+  totalBytes: number,
+): ParsedByteRange | null {
+  if (!rangeHeader) return null;
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return null;
+  const spec = trimmed.slice("bytes=".length).trim();
+  // Multi-range requests fall back to full 200 response
+  if (!spec || spec.includes(",")) return null;
+  if (totalBytes <= 0) return { kind: "unsatisfiable" };
+
+  const dashIdx = spec.indexOf("-");
+  if (dashIdx < 0) return null;
+  const startRaw = spec.slice(0, dashIdx).trim();
+  const endRaw = spec.slice(dashIdx + 1).trim();
+
+  if (startRaw === "" && endRaw === "") return null;
+
+  if (startRaw === "") {
+    // Suffix byte-range: bytes=-500
+    const suffixLen = Number(endRaw);
+    if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    const start = Math.max(0, totalBytes - suffixLen);
+    return { kind: "valid", start, end: totalBytes - 1 };
+  }
+
+  const start = Number(startRaw);
+  if (!Number.isInteger(start) || start < 0 || start >= totalBytes) {
+    return { kind: "unsatisfiable" };
+  }
+
+  if (endRaw === "") {
+    return { kind: "valid", start, end: totalBytes - 1 };
+  }
+
+  const end = Number(endRaw);
+  if (!Number.isInteger(end) || end < start) {
+    return { kind: "unsatisfiable" };
+  }
+
+  return { kind: "valid", start, end: Math.min(end, totalBytes - 1) };
+}
+
 export function isInlineSafeMimeType(mimeType: string): boolean {
   // Never serve SVG or HTML inline from the daemon origin to prevent stored XSS
   if (mimeType === "image/svg+xml" || mimeType === "text/html") {
@@ -173,6 +242,8 @@ export function isInlineSafeMimeType(mimeType: string): boolean {
   }
   return (
     mimeType.startsWith("image/") ||
+    mimeType.startsWith("video/") ||
+    mimeType.startsWith("audio/") ||
     mimeType === "application/pdf" ||
     mimeType.startsWith("text/") ||
     mimeType === "application/json"

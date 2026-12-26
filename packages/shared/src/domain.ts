@@ -941,6 +941,14 @@ export const DEFAULT_UTILITY_MODEL_CONFIG: UtilityModelConfig = {
   model: null,
 };
 
+export const DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100;
+export const MIN_ATTACHMENT_SIZE_MB = 1;
+export const MAX_ATTACHMENT_SIZE_MB = 2048;
+
+export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 50;
+export const MIN_ATTACHMENTS_PER_TURN = 5;
+export const MAX_ATTACHMENTS_PER_TURN = 200;
+
 export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
   defaultLeadModel: z.string().default("default"),
@@ -953,6 +961,20 @@ export const GlobalSettingsSchema = z.object({
   counselEnabled: z.boolean().default(false),
   /** Lightweight stateless ACP model policy used for background utility inference (e.g. task titles). */
   utilityModel: UtilityModelConfigSchema.default(DEFAULT_UTILITY_MODEL_CONFIG),
+  /** Maximum size in MiB allowed for a single uploaded attachment (enforced client + daemon). */
+  maxAttachmentSizeMb: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENT_SIZE_MB)
+    .max(MAX_ATTACHMENT_SIZE_MB)
+    .default(DEFAULT_MAX_ATTACHMENT_SIZE_MB),
+  /** Maximum number of attachments permitted in a single turn. */
+  maxAttachmentsPerTurn: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENTS_PER_TURN)
+    .max(MAX_ATTACHMENTS_PER_TURN)
+    .default(DEFAULT_MAX_ATTACHMENTS_PER_TURN),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 

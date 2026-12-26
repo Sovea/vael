@@ -1,8 +1,9 @@
-import { existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import {
@@ -10,6 +11,7 @@ import {
   type AgentSetupProgress,
   AttachmentSourceSchema,
   type AuthSessionState,
+  BatchDiscardAttachmentsInputSchema,
   BRAND,
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
@@ -77,7 +79,7 @@ import {
 import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
-import { isInlineSafeMimeType, MAX_ATTACHMENT_BYTES } from "./attachments.js";
+import { isInlineSafeMimeType, parseByteRangeHeader } from "./attachments.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
@@ -1154,39 +1156,82 @@ export class VaelServer {
       return c.json({ artifact }, 201);
     });
 
+    const streamAttachmentResponse = (
+      filePath: string,
+      sizeBytes: number,
+      rangeHeader: string | undefined,
+      baseHeaders: Record<string, string>,
+    ): Response => {
+      const parsedRange = parseByteRangeHeader(rangeHeader, sizeBytes);
+      if (parsedRange?.kind === "unsatisfiable") {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes */${sizeBytes}`,
+          },
+        });
+      }
+      if (parsedRange?.kind === "valid") {
+        const { start, end } = parsedRange;
+        const chunkLen = end - start + 1;
+        const webStream = Readable.toWeb(
+          createReadStream(filePath, { start, end }),
+        ) as ReadableStream<Uint8Array>;
+        return new Response(webStream, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${sizeBytes}`,
+            "Content-Length": String(chunkLen),
+          },
+        });
+      }
+      const webStream = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>;
+      return new Response(webStream, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(sizeBytes),
+        },
+      });
+    };
+
     app.get("/api/mcp/attachments/:id", async (c) => {
       const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
         allowAdviser: true,
       });
-      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"), {
-        requiredTaskId: claims.taskId,
-      });
-      return c.body(new Uint8Array(buffer), 200, {
+      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
+        c.req.param("id"),
+        { requiredTaskId: claims.taskId },
+      );
+      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
         "Content-Type": record.mimeType || "application/octet-stream",
-        "Content-Length": String(buffer.byteLength),
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
       });
     });
 
-    // --- Attachments (Two-Stage Binary Upload & Authenticated Serving) ---
+    // --- Attachments (Streaming Binary Upload & Authenticated Serving) ---
     app.post("/api/attachments", async (c) => {
+      const maxSizeMb = this.controlPlane.getSettings().maxAttachmentSizeMb;
+      const maxBytes = maxSizeMb * 1024 * 1024;
       const contentLengthHeader = c.req.header("content-length");
       if (contentLengthHeader) {
         const declared = Number(contentLengthHeader);
-        if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
+        if (Number.isFinite(declared) && declared > maxBytes + 1024 * 1024) {
           throw new VaelError(
             "VALIDATION_ERROR",
-            "Attachment payload exceeds maximum allowed size",
+            `Attachment payload exceeds maximum size of ${maxSizeMb} MB`,
           );
         }
       }
 
       const contentType = (c.req.header("content-type") ?? "").toLowerCase();
-      let buffer: Buffer;
-      let rawName: string | undefined;
-      let rawMime: string | undefined;
-      let rawSource: string | undefined;
+      let attachment: Awaited<ReturnType<VaelControlPlane["createAttachmentFromStream"]>>;
 
       if (contentType.includes("multipart/form-data")) {
         const form = await c.req.formData();
@@ -1194,16 +1239,22 @@ export class VaelServer {
         if (!fileEntry || typeof fileEntry === "string") {
           throw new VaelError("VALIDATION_ERROR", "Multipart upload must include a 'file' field");
         }
-        const arrayBuf = await fileEntry.arrayBuffer();
-        buffer = Buffer.from(arrayBuf);
         const nameField = form.get("name");
-        rawName = typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
-        rawMime = fileEntry.type || undefined;
+        const rawName =
+          typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
+        const rawMime = fileEntry.type || undefined;
         const sourceField = form.get("source");
-        rawSource = typeof sourceField === "string" ? sourceField : undefined;
+        const rawSource = typeof sourceField === "string" ? sourceField : undefined;
+        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
+        attachment = await this.controlPlane.createAttachmentFromStream({
+          stream: fileEntry.stream(),
+          name: rawName,
+          mimeType: rawMime,
+          source: parsedSource,
+          maxBytes,
+        });
       } else {
-        const arrayBuf = await c.req.arrayBuffer();
-        buffer = Buffer.from(arrayBuf);
+        let rawName: string | undefined;
         const encodedHeaderName = c.req.header("x-vael-filename");
         if (encodedHeaderName) {
           try {
@@ -1214,27 +1265,39 @@ export class VaelServer {
         } else {
           rawName = c.req.query("name") || undefined;
         }
-        rawMime = contentType || c.req.query("mimeType") || undefined;
-        rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
+        const rawMime = contentType || c.req.query("mimeType") || undefined;
+        const rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
+        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
+        const bodyStream = c.req.raw.body;
+        if (!bodyStream) {
+          throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
+        }
+        attachment = await this.controlPlane.createAttachmentFromStream({
+          stream: bodyStream,
+          name: rawName,
+          mimeType: rawMime,
+          source: parsedSource,
+          maxBytes,
+        });
       }
 
-      const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
-      const attachment = await this.controlPlane.createAttachment({
-        buffer,
-        name: rawName,
-        mimeType: rawMime,
-        source: parsedSource,
-      });
       return c.json({ attachment }, 201);
     });
 
+    app.post("/api/attachments/batch-discard", async (c) => {
+      const body = BatchDiscardAttachmentsInputSchema.parse(await c.req.json());
+      const result = await this.controlPlane.discardAttachmentsBatch(body.ids);
+      return c.json(result);
+    });
+
     app.get("/api/attachments/:id", async (c) => {
-      const { record, buffer } = await this.controlPlane.readAttachmentContent(c.req.param("id"));
+      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
+        c.req.param("id"),
+      );
       const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
       const inline = !forceDownload && isInlineSafeMimeType(record.mimeType);
-      return c.body(new Uint8Array(buffer), 200, {
+      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
         "Content-Type": record.mimeType || "application/octet-stream",
-        "Content-Length": String(buffer.byteLength),
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": buildSafeContentDisposition(
           inline ? "inline" : "attachment",

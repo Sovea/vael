@@ -14,6 +14,7 @@ import {
   DefaultBaseStrategySchema,
   DiscoveredSkillSchema,
   type GlobalSkillRecord,
+  MAX_ATTACHMENTS_PER_TURN,
   MAX_COUNSEL_ADVISERS,
   type MountGitStatus,
   MountModeSchema,
@@ -182,7 +183,7 @@ export const CreateTaskInputSchema = z
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     autoStart: z.boolean().default(false),
     asyncStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
@@ -193,6 +194,11 @@ export const CreateTaskInputSchema = z
     "Either title, prompt, or at least one attachment must be provided",
   );
 export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+
+export const BatchDiscardAttachmentsInputSchema = z.object({
+  ids: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN),
+});
+export type BatchDiscardAttachmentsInput = z.infer<typeof BatchDiscardAttachmentsInputSchema>;
 
 export const UpdateTaskInputSchema = z.object({
   title: z.string().min(1).optional(),
@@ -287,7 +293,7 @@ export const StartRunInputSchema = z
     model: z.string().min(1).optional(),
     cwdScope: z.string().min(1).default("."),
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     permissionMode: PermissionModeSchema.optional(),
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
@@ -303,7 +309,7 @@ export type StartRunInput = z.infer<typeof StartRunInputSchema>;
 export const EnqueueMessageInputSchema = z
   .object({
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     profileId: z.string().min(1).optional(),
     agentId: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -323,7 +329,7 @@ export type EnqueueMessageInput = z.infer<typeof EnqueueMessageInputSchema>;
 export const UpdateQueuedMessageInputSchema = z
   .object({
     prompt: z.string().optional(),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     profileId: z.string().min(1).nullable().optional(),
     agentId: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -1022,7 +1028,7 @@ export type NodeTerminalExitEvent = z.infer<typeof NodeTerminalExitEventSchema>;
 export const RewindRunInputSchema = z
   .object({
     prompt: z.string().default(""),
-    attachmentIds: z.array(z.string().min(1)).max(20).optional(),
+    attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
     restoreCode: z.boolean().default(true),
     profileId: z.string().min(1).max(64).optional(),
     agentId: z.string().min(1).optional(),

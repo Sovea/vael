@@ -48,7 +48,7 @@ import {
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
-import { buildWorkspaceAttachmentRelPath, MAX_ATTACHMENTS_PER_RUN } from "../attachments.js";
+import { buildWorkspaceAttachmentRelPath } from "../attachments.js";
 import type { outboxCommands } from "../db/index.js";
 import {
   attachments,
@@ -887,10 +887,11 @@ export class RunService extends ControlPlaneService {
     }
     const effectiveProviderOptions: Record<string, string> = reconciledOptions.options;
     const requestedAttachmentIds = [...new Set(input.attachmentIds ?? [])];
-    if (requestedAttachmentIds.length > MAX_ATTACHMENTS_PER_RUN) {
+    const maxAttachmentsPerTurn = this.services.agents.getSettings().maxAttachmentsPerTurn;
+    if (requestedAttachmentIds.length > maxAttachmentsPerTurn) {
       throw new VaelError(
         "VALIDATION_ERROR",
-        `Too many attachments (${requestedAttachmentIds.length}); maximum is ${MAX_ATTACHMENTS_PER_RUN} per turn`,
+        `Too many attachments (${requestedAttachmentIds.length}); maximum is ${maxAttachmentsPerTurn} per turn`,
       );
     }
 
