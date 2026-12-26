@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-pkg/
 /brand.json
+/brand-icons/
 *.tsbuildinfo
 .vael-test/
 *.db

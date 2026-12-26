@@ -108,11 +108,13 @@ async function main() {
   // Stage packages/web/dist under dist-pkg/web so daemon's defaultWebDistDir() resolves ../web/index.html
   cpSync(path.join(repoRoot, "packages/web/dist"), path.join(outDir, "web"), { recursive: true });
 
-  // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime
+  // Persist resolved brand.json into the package root so Node entrypoints pick it up at runtime.
+  // Clear build-time local iconsDir because custom icons are already baked into dist-pkg/web.
   const stagedBrand = {
     ...brand,
     packageName: pkgName,
     publishRegistry,
+    iconsDir: null,
   };
   writeFileSync(
     path.join(outDir, "brand.json"),
@@ -175,6 +177,9 @@ async function main() {
   console.log(
     `  Brand:    ${brand.name} (cli=${brand.cli}, mcp=${brand.mcpServerName}/${brand.mcpToolPrefix}*)`,
   );
+  if (brand.iconsDir) {
+    console.log(`  Icons:    ${brand.iconsDir}`);
+  }
   console.log(`  Name:     ${pkgName}@${version}`);
   console.log(`  Bins:     ${Object.keys(binManifest).join(", ")}`);
   console.log(`  Registry: ${publishRegistry ?? "https://registry.npmjs.org (default)"}`);

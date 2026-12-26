@@ -77,6 +77,12 @@ export const BrandConfigInputSchema = z.object({
     .string()
     .regex(/^[a-z][a-z0-9-]{0,31}$/)
     .optional(),
+  /**
+   * Optional directory containing custom web/PWA icon overrides
+   * (`icon.svg`, `icon-512.png`, `icon-maskable-512.png`, `icon-192.png`, `apple-touch-icon.png`).
+   * Resolved relative to the directory containing `brand.json` (or the repository root).
+   */
+  iconsDir: z.string().min(1).max(240).nullable().optional(),
 });
 
 export type BrandConfigInput = z.infer<typeof BrandConfigInputSchema>;
@@ -100,6 +106,7 @@ export interface BrandConfig {
   readonly tokenPrefix: string;
   readonly envPrefix: string;
   readonly branchPrefix: string;
+  readonly iconsDir: string | null;
 }
 
 function toCliSlug(name: string): string {
@@ -141,6 +148,7 @@ export function resolveBrandConfig(input?: BrandConfigInput | null): BrandConfig
   const envPrefix = parsed.envPrefix ?? `${identUpper}_`;
   const tokenPrefix = parsed.tokenPrefix ?? `${identLower}_tok_`;
   const branchPrefix = parsed.branchPrefix ?? cli;
+  const iconsDir = parsed.iconsDir?.trim() || null;
   const description =
     parsed.description?.trim() || `${name} — Task-Centric Multi-Agent & Multi-Device Orchestrator`;
 
@@ -163,6 +171,7 @@ export function resolveBrandConfig(input?: BrandConfigInput | null): BrandConfig
     tokenPrefix,
     envPrefix,
     branchPrefix,
+    iconsDir,
   });
 }
 
