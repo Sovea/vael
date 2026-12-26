@@ -1,6 +1,17 @@
-import { ArrowRight, Globe, Laptop, Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ArrowRight,
+  ArrowUpCircle,
+  Cpu,
+  Globe,
+  Laptop,
+  Play,
+  Plus,
+  RefreshCw,
+  Square,
+  Trash2,
+} from "lucide-react";
 import { type FormEvent, useState } from "react";
-import type { HubProbeResult } from "../../../common/types.js";
+import type { DesktopRoleSummary, HubProbeResult } from "../../../common/types.js";
 import {
   getDesktopAdminApi,
   useDesktopHubs,
@@ -18,6 +29,13 @@ function AstralVeilMark() {
   );
 }
 
+const ROLE_LABELS: Readonly<Record<DesktopRoleSummary, string>> = {
+  "all-in-one": "All-in-One · Hub + Local Node",
+  "panel-node": "Panel + Local Node",
+  "panel-server": "Panel + Hub Only",
+  "panel-only": "Panel Only",
+};
+
 export function LauncherApp() {
   const adminApi = getDesktopAdminApi();
   const hubsState = useDesktopHubs();
@@ -27,17 +45,65 @@ export function LauncherApp() {
   const [hubUrlInput, setHubUrlInput] = useState("");
   const [hubLabelInput, setHubLabelInput] = useState("");
   const [probePreview, setProbePreview] = useState<HubProbeResult | null>(null);
+  const [hubOnlyStart, setHubOnlyStart] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [upgradeNotice, setUpgradeNotice] = useState<string | null>(null);
   const [connectingHubId, setConnectingHubId] = useState<string | null>(null);
+
+  // Remote Hub -> Mount This Machine as Node inline pairing prompt
+  const [nodeJoinHubId, setNodeJoinHubId] = useState<string | null>(null);
+  const [nodePairingCode, setNodePairingCode] = useState("");
+  const [nodeHubToken, setNodeHubToken] = useState("");
+  const [nodeJoinBusy, setNodeJoinBusy] = useState(false);
 
   const localHub = hubsState.hubs.find((h) => h.kind === "local");
   const remoteHubs = hubsState.hubs.filter((h) => h.kind !== "local");
+  const localHubRunning =
+    runtimeState.localHubStatus === "attached" || runtimeState.localHubStatus === "managed";
+  const localHubBusy =
+    runtimeState.localHubStatus === "probing" || runtimeState.localHubStatus === "starting";
 
   const handleProbeLocal = async () => {
     if (!adminApi) return;
     setFormError(null);
     await adminApi.probeLocalHub();
+  };
+
+  const handleStartLocalHub = async () => {
+    if (!adminApi) return;
+    setFormError(null);
+    try {
+      await adminApi.startLocalHub({ includeLocalNode: !hubOnlyStart });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopLocalHub = async () => {
+    if (!adminApi) return;
+    setFormError(null);
+    try {
+      await adminApi.stopLocalHub();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUpgradeLocalService = async () => {
+    if (!adminApi) return;
+    setFormError(null);
+    setUpgradeNotice(null);
+    try {
+      const result = await adminApi.upgradeLocalService();
+      if (result.ok) {
+        setUpgradeNotice(result.message);
+      } else {
+        setFormError(result.message);
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleConnectHub = async (hubId: string) => {
@@ -50,6 +116,38 @@ export function LauncherApp() {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setConnectingHubId(null);
+    }
+  };
+
+  const handleEnableLocalNode = async (hubId: string) => {
+    if (!adminApi) return;
+    setNodeJoinBusy(true);
+    setFormError(null);
+    try {
+      await adminApi.enableLocalNodeForHub({
+        hubId,
+        ...(nodePairingCode.trim() ? { pairingCode: nodePairingCode.trim() } : {}),
+        ...(nodeHubToken.trim() ? { hubToken: nodeHubToken.trim() } : {}),
+      });
+      setNodeJoinHubId(null);
+      setNodePairingCode("");
+      setNodeHubToken("");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setFormError(message);
+      setNodeJoinHubId(hubId);
+    } finally {
+      setNodeJoinBusy(false);
+    }
+  };
+
+  const handleDisableLocalNode = async () => {
+    if (!adminApi) return;
+    setFormError(null);
+    try {
+      await adminApi.disableLocalNode();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -108,6 +206,7 @@ export function LauncherApp() {
         <div className="launcher-brand">
           <AstralVeilMark />
           <span>{adminApi?.brandName ?? "Vael"} Desktop</span>
+          <span className="role-pill">{ROLE_LABELS[runtimeState.roleSummary]}</span>
         </div>
         <span className="launcher-meta">
           v{adminApi?.appVersion ?? "0.1.0"} · {adminApi?.platform ?? "browser"}
@@ -118,8 +217,8 @@ export function LauncherApp() {
         <div className="launcher-header">
           <h1>Connect to a Hub</h1>
           <p>
-            Attach to a local Vael daemon on this machine or connect to a remote Hub across your
-            LAN, Tailscale, or VPS.
+            Start or attach to a local Vael Hub on this machine, or connect to a remote Hub across
+            your LAN, Tailscale, or VPS — with optional local execution node registration.
           </p>
         </div>
 
@@ -134,19 +233,32 @@ export function LauncherApp() {
               <button
                 type="button"
                 className="btn"
-                disabled={!adminApi || runtimeState.localHubStatus === "probing"}
+                disabled={!adminApi || localHubBusy}
                 onClick={() => void handleProbeLocal()}
               >
                 <RefreshCw size={13} />
                 {runtimeState.localHubStatus === "probing" ? "Checking…" : "Re-check"}
               </button>
-              {localHub && (
+
+              {runtimeState.localHubStatus === "managed" && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!adminApi}
+                  onClick={() => void handleStopLocalHub()}
+                >
+                  <Square size={12} />
+                  Stop
+                </button>
+              )}
+
+              {localHubRunning && localHub ? (
                 <button
                   type="button"
                   className="btn btn-primary"
                   disabled={
                     !adminApi ||
-                    runtimeState.localHubStatus !== "attached" ||
+                    runtimeState.localHubIncompatible ||
                     connectingHubId === localHub.id
                   }
                   onClick={() => void handleConnectHub(localHub.id)}
@@ -154,22 +266,117 @@ export function LauncherApp() {
                   Open Local Hub
                   <ArrowRight size={13} />
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!adminApi || !runtimeState.sidecarAvailable || localHubBusy}
+                  onClick={() => void handleStartLocalHub()}
+                >
+                  <Play size={12} />
+                  {runtimeState.localHubStatus === "starting" ? "Starting…" : "Start Local Hub"}
+                </button>
               )}
             </div>
           </div>
 
-          {runtimeState.localHubStatus === "attached" ? (
+          {localHubRunning ? (
             <div className="notice" data-tone="ok">
-              Attached to <span className="mono">{runtimeState.localHubUrl}</span>
+              {runtimeState.localHubSource === "managed" ? "Managed sidecar" : "Attached"} at{" "}
+              <span className="mono">{runtimeState.localHubUrl}</span>
               {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
               {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
               {runtimeState.localNodeId ? ` · ${runtimeState.localNodeId}` : ""}
             </div>
           ) : (
+            <div className="stack-tight">
+              <div className="muted">
+                No running local daemon on <span className="mono">{runtimeState.localHubUrl}</span>.
+                {runtimeState.sidecarAvailable
+                  ? " Click Start Local Hub to launch the bundled Node sidecar."
+                  : " Start one with `vael up` or stage the sidecar bundle (`pnpm stage:sidecar`)."}
+              </div>
+              {runtimeState.sidecarAvailable && (
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={hubOnlyStart}
+                    onChange={(e) => setHubOnlyStart(e.target.checked)}
+                  />
+                  <span>Start as Hub-only without local execution node (`--no-local-node`)</span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {(runtimeState.localHubUpdateAvailable || runtimeState.localHubIncompatible) && (
+            <div
+              className="notice row-between"
+              data-tone={runtimeState.localHubIncompatible ? "error" : "warn"}
+            >
+              <span>
+                {runtimeState.localHubIncompatible
+                  ? runtimeState.localHubIncompatibilityReason
+                  : `Local service v${runtimeState.localHubVersion ?? "?"} is older than v${runtimeState.bundledVersion ?? "latest"}.`}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={!adminApi || runtimeState.upgradingLocalService}
+                onClick={() => void handleUpgradeLocalService()}
+              >
+                <ArrowUpCircle size={13} />
+                {runtimeState.upgradingLocalService ? "Updating…" : "Update Service"}
+              </button>
+            </div>
+          )}
+
+          {upgradeNotice && (
+            <div className="notice" data-tone="ok">
+              {upgradeNotice}
+            </div>
+          )}
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <div className="panel-title">
+              <Cpu size={15} />
+              <span>Local Execution Node</span>
+            </div>
+            {runtimeState.localNodeStatus === "managed" && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleDisableLocalNode()}
+              >
+                <Square size={12} />
+                Disconnect Node
+              </button>
+            )}
+          </div>
+
+          {runtimeState.localNodeStatus === "embedded_in_server" ? (
             <div className="muted">
-              No local daemon detected on <span className="mono">{runtimeState.localHubUrl}</span>.
-              Start one with <span className="mono">vael up</span> and click Re-check (built-in
-              one-click sidecar startup arrives in Phase 2).
+              Local execution is already embedded in the active local Hub (
+              <span className="mono">{runtimeState.localNodeId ?? "embedded"}</span>). A duplicate
+              standalone node is not needed.
+            </div>
+          ) : runtimeState.localNodeStatus === "managed" ? (
+            <div className="notice" data-tone="ok">
+              Standalone node <span className="mono">{runtimeState.localNodeId}</span> connected to{" "}
+              <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
+            </div>
+          ) : (
+            <div className="muted">
+              Idle. When using a remote Hub (or a Hub-only local server), click{" "}
+              <strong>Mount as Node</strong> on any Hub below to execute tasks on this machine.
+            </div>
+          )}
+
+          {runtimeState.localNodeError && (
+            <div className="notice" data-tone="error">
+              {runtimeState.localNodeError}
             </div>
           )}
         </section>
@@ -228,43 +435,97 @@ export function LauncherApp() {
             </div>
           )}
 
-          {(formError || hubsState.lastError) && (
+          {(formError || hubsState.lastError || runtimeState.lastError) && (
             <div className="notice" data-tone="error">
-              {formError ?? hubsState.lastError}
+              {formError ?? hubsState.lastError ?? runtimeState.lastError}
             </div>
           )}
 
           {remoteHubs.length > 0 ? (
             <div className="hub-list">
-              {remoteHubs.map((hub) => (
-                <div className="hub-item" key={hub.id}>
-                  <div className="hub-item-info">
-                    <span className="hub-item-name">{hub.label}</span>
-                    <span className="hub-item-url">
-                      {hub.url}
-                      {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
-                    </span>
+              {remoteHubs.map((hub) => {
+                const isNodeTarget =
+                  runtimeState.localNodeStatus === "managed" &&
+                  runtimeState.localNodeTargetHubUrl === hub.url;
+                const showJoinAuth = nodeJoinHubId === hub.id;
+                return (
+                  <div className="hub-item-wrap" key={hub.id}>
+                    <div className="hub-item">
+                      <div className="hub-item-info">
+                        <span className="hub-item-name">{hub.label}</span>
+                        <span className="hub-item-url">
+                          {hub.url}
+                          {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
+                        </span>
+                      </div>
+                      <div className="row">
+                        {runtimeState.sidecarAvailable && !isNodeTarget && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={nodeJoinBusy}
+                            onClick={() => void handleEnableLocalNode(hub.id)}
+                          >
+                            <Cpu size={13} />
+                            Mount as Node
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => void handleRemoveHub(hub.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={connectingHubId === hub.id}
+                          onClick={() => void handleConnectHub(hub.id)}
+                        >
+                          {connectingHubId === hub.id ? "Connecting…" : "Open"}
+                          <ArrowRight size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {showJoinAuth && (
+                      <div className="join-auth-box">
+                        <div className="muted">
+                          Provide a one-time pairing code (or Hub bearer token) to register this
+                          machine as a node on <strong>{hub.label}</strong>:
+                        </div>
+                        <div className="join-auth-row">
+                          <input
+                            className="input"
+                            type="text"
+                            placeholder="Pairing code (e.g. ABCD-EFGH-IJKL)"
+                            value={nodePairingCode}
+                            onChange={(e) => setNodePairingCode(e.target.value)}
+                          />
+                          <input
+                            className="input"
+                            type="password"
+                            placeholder="Or Hub bearer token"
+                            value={nodeHubToken}
+                            onChange={(e) => setNodeHubToken(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={
+                              nodeJoinBusy || (!nodePairingCode.trim() && !nodeHubToken.trim())
+                            }
+                            onClick={() => void handleEnableLocalNode(hub.id)}
+                          >
+                            {nodeJoinBusy ? "Joining…" : "Join as Node"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void handleRemoveHub(hub.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={connectingHubId === hub.id}
-                      onClick={() => void handleConnectHub(hub.id)}
-                    >
-                      {connectingHubId === hub.id ? "Connecting…" : "Open"}
-                      <ArrowRight size={13} />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="muted">No remote Hubs saved yet.</div>

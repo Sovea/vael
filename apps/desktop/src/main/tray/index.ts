@@ -54,12 +54,20 @@ export class DesktopTrayManager {
     const runtimeState = this.options.stores.runtimeStore.getState();
     const activeHub = hubsState.hubs.find((h) => h.id === hubsState.activeHubId);
 
+    const roleLabels = {
+      "all-in-one": "Hub + Local Node",
+      "panel-node": "Panel + Local Node",
+      "panel-server": "Hub Only",
+      "panel-only": "Panel Only",
+    } as const;
+    const roleLabel = roleLabels[runtimeState.roleSummary];
+
     const statusLine =
       hubsState.activeWindowMode === "hub" && activeHub
-        ? `Connected: ${activeHub.label}`
-        : runtimeState.localHubStatus === "attached"
-          ? `Local Hub ready (${runtimeState.localHubVersion ?? "online"})`
-          : "Launcher (Not connected)";
+        ? `${activeHub.label} (${roleLabel})`
+        : runtimeState.localHubStatus === "attached" || runtimeState.localHubStatus === "managed"
+          ? `Local Hub ready · ${roleLabel}`
+          : `Launcher · ${roleLabel}`;
 
     const menu = Menu.buildFromTemplate([
       { label: `${BRAND.name} — ${statusLine}`, enabled: false },

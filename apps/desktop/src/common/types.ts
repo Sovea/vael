@@ -3,6 +3,19 @@ import type { HostPlatform } from "@vael/shared";
 
 export type HubKind = "local" | "remote";
 
+export type DesktopRoleSummary = "panel-only" | "panel-node" | "all-in-one" | "panel-server";
+
+export type LocalHubStatus =
+  | "unknown"
+  | "probing"
+  | "starting"
+  | "attached"
+  | "managed"
+  | "unavailable"
+  | "error";
+
+export type LocalNodeStatus = "idle" | "embedded_in_server" | "starting" | "managed" | "error";
+
 export interface DesktopHubEntry {
   readonly id: string;
   readonly label: string;
@@ -13,14 +26,24 @@ export interface DesktopHubEntry {
   readonly lastLocalNodeId: string | null;
 }
 
-export type LocalHubStatus = "unknown" | "probing" | "attached" | "unavailable";
-
 export interface DesktopRuntimeState {
+  readonly roleSummary: DesktopRoleSummary;
   readonly localHubStatus: LocalHubStatus;
+  readonly localHubSource: "external" | "managed" | null;
   readonly localHubUrl: string;
   readonly localHubVersion: string | null;
+  readonly bundledVersion: string | null;
+  readonly localHubUpdateAvailable: boolean;
+  readonly localHubIncompatible: boolean;
+  readonly localHubIncompatibilityReason: string | null;
   readonly localNodeId: string | null;
   readonly localHubMode: "embedded" | "hub-only" | null;
+  readonly localNodeStatus: LocalNodeStatus;
+  readonly localNodeTargetHubUrl: string | null;
+  readonly localNodeError: string | null;
+  readonly sidecarKind: "bundled" | "monorepo" | "none";
+  readonly sidecarAvailable: boolean;
+  readonly upgradingLocalService: boolean;
   readonly lastCheckedAt: number | null;
   readonly lastError: string | null;
 }
@@ -57,6 +80,21 @@ export interface AddHubInput {
   readonly kind?: HubKind;
 }
 
+export interface StartLocalHubInput {
+  readonly includeLocalNode: boolean;
+}
+
+export interface EnableLocalNodeForHubInput {
+  readonly hubId: string;
+  readonly pairingCode?: string;
+  readonly hubToken?: string;
+}
+
+export interface UpgradeLocalServiceResult {
+  readonly ok: boolean;
+  readonly message: string;
+}
+
 export interface DesktopAdminApi {
   readonly platform: HostPlatform;
   readonly appVersion: string;
@@ -65,6 +103,11 @@ export interface DesktopAdminApi {
   readonly mirel: MirelBridge;
   probeHub(url: string): Promise<HubProbeResult>;
   probeLocalHub(): Promise<HubProbeResult>;
+  startLocalHub(input: StartLocalHubInput): Promise<void>;
+  stopLocalHub(): Promise<void>;
+  upgradeLocalService(): Promise<UpgradeLocalServiceResult>;
+  enableLocalNodeForHub(input: EnableLocalNodeForHubInput): Promise<void>;
+  disableLocalNode(): Promise<void>;
   addHub(input: AddHubInput): Promise<DesktopHubEntry>;
   removeHub(hubId: string): Promise<void>;
   connectHub(hubId: string): Promise<void>;

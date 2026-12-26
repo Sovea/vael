@@ -36,6 +36,7 @@ function loadBrand() {
 
 const brand = loadBrand();
 const iconPngPath = path.join(brand.iconsDir, "icon-512.png");
+const sidecarDir = path.join(import.meta.dirname, "resources/sidecar");
 
 /** @type {import('electron-builder').Configuration} */
 const config = {
@@ -46,6 +47,17 @@ const config = {
     output: "release",
   },
   files: ["dist/**/*", "package.json"],
+  ...(existsSync(sidecarDir)
+    ? {
+        extraResources: [
+          {
+            from: "resources/sidecar",
+            to: "sidecar",
+            filter: ["**/*"],
+          },
+        ],
+      }
+    : {}),
   protocols: [
     {
       name: `${brand.name} Deep Link`,

@@ -1,5 +1,12 @@
 import type { HostNotificationInput, HostWindowChromeState } from "@vael/shared";
-import type { AddHubInput, DesktopHubEntry, HubProbeResult } from "./types.js";
+import type {
+  AddHubInput,
+  DesktopHubEntry,
+  EnableLocalNodeForHubInput,
+  HubProbeResult,
+  StartLocalHubInput,
+  UpgradeLocalServiceResult,
+} from "./types.js";
 
 /**
  * Strongly-typed IPC contract for `@sovea/electron-ipc-service`.
@@ -13,6 +20,11 @@ export interface DesktopIpcSchema {
     requests: {
       "admin:probeHub": (url: string) => HubProbeResult;
       "admin:probeLocalHub": () => HubProbeResult;
+      "admin:startLocalHub": (input: StartLocalHubInput) => void;
+      "admin:stopLocalHub": () => void;
+      "admin:upgradeLocalService": () => UpgradeLocalServiceResult;
+      "admin:enableLocalNodeForHub": (input: EnableLocalNodeForHubInput) => void;
+      "admin:disableLocalNode": () => void;
       "admin:addHub": (input: AddHubInput) => DesktopHubEntry;
       "admin:removeHub": (hubId: string) => void;
       "admin:connectHub": (hubId: string) => void;
@@ -48,6 +60,11 @@ export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
 export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "admin:probeHub",
   "admin:probeLocalHub",
+  "admin:startLocalHub",
+  "admin:stopLocalHub",
+  "admin:upgradeLocalService",
+  "admin:enableLocalNodeForHub",
+  "admin:disableLocalNode",
   "admin:addHub",
   "admin:removeHub",
   "admin:connectHub",

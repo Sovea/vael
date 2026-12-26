@@ -6,12 +6,14 @@ import { app, Notification, shell } from "electron";
 import { DESKTOP_IPC_NAMESPACE, DESKTOP_MIREL_NAMESPACE } from "../common/constants/window.js";
 import type { DesktopIpcSchema } from "../common/ipc-schema.js";
 import { extractOrigin } from "../common/utils/window.js";
-import { registerDesktopIpcHandlers } from "./ipc/index.js";
+import { applyLocalProbeToStores, registerDesktopIpcHandlers } from "./ipc/index.js";
 import { handleAppSchema } from "./modules/protocol/privilege/app.js";
 import { registerSchemesAsPrivileged } from "./modules/protocol/privilege/index.js";
 import { getRendererDevUrl } from "./runtime/dev-server.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
+import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
+import { SidecarSupervisor } from "./runtime/sidecar-supervisor.js";
 import { OriginAuthorizer } from "./security/origin-authorizer.js";
 import { createDesktopStores } from "./stores/index.js";
 import { DesktopTrayManager } from "./tray/index.js";
@@ -38,6 +40,14 @@ app.whenReady().then(async () => {
   const configStore = new DesktopConfigStore(app.getPath("userData"));
   const persisted = configStore.load();
 
+  const sidecarPaths = locateSidecarRuntime({
+    resourcesPath: process.resourcesPath,
+    appRoot: app.getAppPath(),
+  });
+  const sidecarSupervisor = new SidecarSupervisor({
+    sidecar: sidecarPaths,
+  });
+
   let storesRef: ReturnType<typeof createDesktopStores> | null = null;
 
   const authorizer = new OriginAuthorizer({
@@ -63,6 +73,8 @@ app.whenReady().then(async () => {
     initialHubs: persisted.hubs,
     initialActiveHubId: persisted.lastActiveHubId,
     initialPrefs: persisted.prefs,
+    sidecarKind: sidecarPaths.kind,
+    bundledVersion: sidecarPaths.bundledVersion,
     onPersist: (snapshot) => {
       configStore.save(snapshot);
     },
@@ -103,36 +115,12 @@ app.whenReady().then(async () => {
       lastError: null,
     });
     const probe = await probeLocalHub();
-    const now = Date.now();
-    if (probe.reachable) {
-      stores.runtimeStore.actions.updateLocalProbe({
-        localHubStatus: "attached",
-        localHubUrl: probe.url,
-        localHubVersion: probe.appVersion,
-        localNodeId: probe.localNodeId,
-        localHubMode: probe.mode,
-        lastCheckedAt: now,
-        lastError: null,
-      });
-      const existingLocal = stores.hubsStore.getState().hubs.find((h) => h.id === LOCAL_HUB_ID);
-      if (existingLocal) {
-        stores.hubsStore.actions.upsertHub({
-          ...existingLocal,
-          url: probe.url,
-          lastVersion: probe.appVersion,
-          lastLocalNodeId: probe.localNodeId,
-        });
-      }
-    } else {
-      stores.runtimeStore.actions.updateLocalProbe({
-        localHubStatus: "unavailable",
-        localHubVersion: null,
-        localNodeId: null,
-        localHubMode: null,
-        lastCheckedAt: now,
-        lastError: probe.error,
-      });
-    }
+    applyLocalProbeToStores(
+      stores,
+      probe,
+      sidecarSupervisor.getManagedServer(),
+      sidecarSupervisor.getManagedNode(),
+    );
     return probe;
   };
 
@@ -141,6 +129,25 @@ app.whenReady().then(async () => {
     stores,
     probeHub: (url, signal) => probeHubHealth(url, { signal }),
     probeLocal: (signal) => probeLocalHub({ signal }),
+    getManagedServer: () => sidecarSupervisor.getManagedServer(),
+    getManagedNode: () => sidecarSupervisor.getManagedNode(),
+    startLocalHub: (input, signal) =>
+      sidecarSupervisor.startManagedServer({
+        includeLocalNode: input.includeLocalNode,
+        keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
+        signal,
+      }),
+    stopLocalHub: () => sidecarSupervisor.stopManagedServer(),
+    upgradeLocalService: () => sidecarSupervisor.upgradeExternalLocalService(),
+    enableLocalNodeForHub: (hub, input, signal) =>
+      sidecarSupervisor.startManagedNodeForHub({
+        hubUrl: hub.url,
+        pairingCode: input.pairingCode,
+        hubToken: input.hubToken,
+        keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
+        signal,
+      }),
+    disableLocalNode: () => sidecarSupervisor.stopManagedNode(),
     connectWindowToHub: (webContentsId, hub) =>
       windowManager.connectWindowToHub(webContentsId, hub),
     openLauncherInWindow: (webContentsId) => windowManager.openLauncherInWindow(webContentsId),
@@ -201,15 +208,22 @@ app.whenReady().then(async () => {
     tray.dispose();
     ipc.dispose();
     mirelRuntime.dispose();
+    void sidecarSupervisor.shutdownOnAppQuit(stores.prefsStore.getState().keepLocalServiceOnQuit);
   });
 
-  // Attach-first startup: if a local `vaeld` is already running, jump straight into it unless
-  // the user explicitly requested the Launcher via `--launcher`.
+  // Attach-first startup: if a compatible local `vaeld` is already running, jump straight into it
+  // unless `--launcher` was explicitly passed or the service requires an incompatible protocol upgrade.
   const forceLauncher = process.argv.includes("--launcher");
   const localProbe = await runLocalProbe();
   const localEntry = stores.hubsStore.getState().hubs.find((h) => h.id === LOCAL_HUB_ID);
+  const runtimeSnapshot = stores.runtimeStore.getState();
 
-  if (!forceLauncher && localProbe.reachable && localEntry) {
+  if (
+    !forceLauncher &&
+    localProbe.reachable &&
+    localEntry &&
+    !runtimeSnapshot.localHubIncompatible
+  ) {
     stores.hubsStore.actions.setActiveHub(localEntry.id, "hub");
     windowManager.createWindow({ hub: localEntry });
   } else {

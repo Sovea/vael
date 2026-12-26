@@ -14,3 +14,4 @@ dist-pkg/
 coverage/
 apps/desktop/release/
 apps/desktop/dist-electron/
+apps/desktop/resources/sidecar/

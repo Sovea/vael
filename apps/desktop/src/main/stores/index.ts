@@ -11,6 +11,7 @@ import type {
   DesktopHubEntry,
   DesktopHubsState,
   DesktopPrefsState,
+  DesktopRoleSummary,
   DesktopRuntimeState,
 } from "../../common/types.js";
 import {
@@ -19,12 +20,30 @@ import {
   LOCAL_HUB_ID,
 } from "../runtime/hub-persistence.js";
 import { defaultLocalHubUrl } from "../runtime/hub-probe.js";
+import type { SidecarKind } from "../runtime/sidecar-locator.js";
+
+export function deriveDesktopRoleSummary(
+  state: Pick<DesktopRuntimeState, "localHubStatus" | "localHubMode" | "localNodeStatus">,
+): DesktopRoleSummary {
+  const serverActive = state.localHubStatus === "attached" || state.localHubStatus === "managed";
+  const nodeActive =
+    state.localNodeStatus === "embedded_in_server" ||
+    state.localNodeStatus === "managed" ||
+    (serverActive && state.localHubMode === "embedded");
+
+  if (serverActive && nodeActive) return "all-in-one";
+  if (serverActive && !nodeActive) return "panel-server";
+  if (!serverActive && nodeActive) return "panel-node";
+  return "panel-only";
+}
 
 export interface CreateDesktopStoresOptions {
   readonly runtime: MirelRuntime;
   readonly initialHubs?: DesktopHubEntry[];
   readonly initialActiveHubId?: string | null;
   readonly initialPrefs?: DesktopPrefsState;
+  readonly sidecarKind?: SidecarKind;
+  readonly bundledVersion?: string | null;
   readonly onPersist?: (snapshot: {
     hubs: DesktopHubEntry[];
     lastActiveHubId: string | null;
@@ -37,6 +56,7 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
     ? options.initialHubs
     : [createDefaultLocalHubEntry()];
   const initialPrefs: DesktopPrefsState = options.initialPrefs ?? { ...DEFAULT_DESKTOP_PREFS };
+  const sidecarKind: SidecarKind = options.sidecarKind ?? "none";
 
   const persist = () => {
     options.onPersist?.({
@@ -103,11 +123,23 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
   });
 
   const initialRuntimeState: DesktopRuntimeState = {
+    roleSummary: "panel-only",
     localHubStatus: "unknown",
+    localHubSource: null,
     localHubUrl: defaultLocalHubUrl(),
     localHubVersion: null,
+    bundledVersion: options.bundledVersion ?? null,
+    localHubUpdateAvailable: false,
+    localHubIncompatible: false,
+    localHubIncompatibilityReason: null,
     localNodeId: null,
     localHubMode: null,
+    localNodeStatus: "idle",
+    localNodeTargetHubUrl: null,
+    localNodeError: null,
+    sidecarKind,
+    sidecarAvailable: sidecarKind !== "none",
+    upgradingLocalService: false,
     lastCheckedAt: null,
     lastError: null,
   };
@@ -119,6 +151,7 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
       updateLocalProbe(patch: Partial<DesktopRuntimeState>): void {
         set((draft) => {
           Object.assign(draft, patch);
+          draft.roleSummary = deriveDesktopRoleSummary(draft);
         });
       },
     }),
