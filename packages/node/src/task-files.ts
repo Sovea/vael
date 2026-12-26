@@ -15,6 +15,7 @@ import {
 const DEFAULT_MAX_TEXT_BYTES = 512_000;
 const MAX_IMAGE_BYTES = 4_000_000;
 const DEFAULT_MAX_RAW_BYTES = 20_000_000;
+const MAX_REMOTE_RAW_BYTES = 25_000_000;
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -556,7 +557,10 @@ export async function readTaskFileRaw(
   options?: { localStreamOnly?: boolean },
 ): Promise<NodeReadTaskFileRawResult> {
   const resolved = await resolveSafeReadableTarget(dataDir, input.taskId, input.filePath);
-  const maxBytes = input.maxBytes ?? DEFAULT_MAX_RAW_BYTES;
+  const requestedMax = input.maxBytes ?? DEFAULT_MAX_RAW_BYTES;
+  const maxBytes = options?.localStreamOnly
+    ? requestedMax
+    : Math.min(requestedMax, MAX_REMOTE_RAW_BYTES);
   if (resolved.sizeBytes > maxBytes) {
     throw new VaelError(
       "VALIDATION_ERROR",

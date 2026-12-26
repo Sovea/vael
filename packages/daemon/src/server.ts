@@ -860,10 +860,12 @@ export class VaelServer {
         throw new VaelError("VALIDATION_ERROR", "Query parameter 'path' is required");
       }
       const nodeId = c.req.query("nodeId")?.trim() || undefined;
-      const ifNoneMatch = c.req.header("if-none-match") ?? undefined;
+      const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
+      const ifNoneMatch = forceDownload ? undefined : (c.req.header("if-none-match") ?? undefined);
       const result = await this.controlPlane.readTaskFileRaw(c.req.param("id"), {
         filePath,
         nodeId,
+        maxBytes: forceDownload ? 100_000_000 : undefined,
         ifNoneMatch,
       });
 
@@ -881,6 +883,12 @@ export class VaelServer {
       }
       if (result.repoRelativePath) {
         headers["X-Vael-Repo-Relative-Path"] = encodeURIComponent(result.repoRelativePath);
+      }
+      if (forceDownload) {
+        headers["Content-Disposition"] = buildSafeContentDisposition(
+          "attachment",
+          path.basename(result.displayPath) || "download",
+        );
       }
 
       if (result.notModified) {

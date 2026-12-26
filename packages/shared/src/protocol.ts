@@ -975,7 +975,7 @@ export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema
 export const NodeReadTaskFileRawRequestSchema = z.object({
   taskId: z.string(),
   filePath: z.string().min(1),
-  maxBytes: z.number().int().positive().max(25_000_000).optional(),
+  maxBytes: z.number().int().positive().max(250_000_000).optional(),
   ifNoneMatch: z.string().optional(),
 });
 export type NodeReadTaskFileRawRequest = z.infer<typeof NodeReadTaskFileRawRequestSchema>;

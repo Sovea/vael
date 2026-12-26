@@ -239,6 +239,19 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
       expect(res2.headers.get("etag")).not.toBe(etag1);
       expect(Buffer.from(await res2.arrayBuffer())).toEqual(pngV2);
 
+      // Explicit download=1 sets attachment Content-Disposition (including UTF-8 filenames) and streams full bytes
+      const pdfBytes = Buffer.from("%PDF-1.7\n%binary-sample\n", "utf8");
+      const utf8PdfPath = path.join(dataDir, "tasks", task.id, "artifacts", "季度报告.pdf");
+      await writeFile(utf8PdfPath, pdfBytes);
+      const dlRes = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/季度报告.pdf")}&download=1`,
+      );
+      expect(dlRes.status).toBe(200);
+      const disposition = dlRes.headers.get("content-disposition") ?? "";
+      expect(disposition).toContain("attachment;");
+      expect(disposition).toContain(`filename*=UTF-8''${encodeURIComponent("季度报告.pdf")}`);
+      expect(Buffer.from(await dlRes.arrayBuffer())).toEqual(pdfBytes);
+
       // Sandbox restriction still blocks .env.task on raw route
       const forbiddenRes = await fetch(
         `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent(".env.task")}`,

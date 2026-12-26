@@ -498,6 +498,76 @@ export async function fetchTaskImage(
   }
 }
 
+function triggerBrowserDownload(href: string, filename: string): void {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = filename;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+/**
+ * Downloads a task workspace/repo/artifact file via `GET /api/tasks/:id/files/raw?download=1`.
+ * Streams directly via browser navigation for large unauthenticated local files (>25 MB), and
+ * uses authenticated `fetch` + `Blob` otherwise so Bearer auth and HTTP error toasts work cleanly.
+ */
+export async function downloadTaskFile(
+  taskId: string,
+  filePath: string,
+  options?: { filename?: string; sizeBytes?: number | null },
+): Promise<{ filename: string; sizeBytes: number | null }> {
+  const fallbackName =
+    options?.filename?.trim() || filePath.trim().split(/[\\/]/).filter(Boolean).pop() || "download";
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  const token = getSavedAuthToken();
+
+  if (!token && typeof options?.sizeBytes === "number" && options.sizeBytes > 25_000_000) {
+    triggerBrowserDownload(url, fallbackName);
+    return { filename: fallbackName, sizeBytes: options.sizeBytes };
+  }
+
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, {
+    method: "GET",
+    headers,
+    credentials: "same-origin",
+    cache: "no-cache",
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as {
+      error?: { code?: string; message?: string };
+    };
+    throw new ApiError(
+      errBody.error?.message ?? `Failed to download file (HTTP ${res.status})`,
+      undefined,
+      res.status,
+      errBody.error?.code,
+    );
+  }
+
+  const displayPath = decodeHeaderValue(res.headers.get("x-vael-display-path"));
+  const resolvedName =
+    options?.filename?.trim() || displayPath?.split(/[\\/]/).filter(Boolean).pop() || fallbackName;
+  const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
+  const blob = await res.blob();
+  const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
+
+  const blobUrl = URL.createObjectURL(blob);
+  triggerBrowserDownload(blobUrl, resolvedName);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 60_000);
+
+  return { filename: resolvedName, sizeBytes };
+}
+
 export async function fetchAttachmentTextPreview(
   attachmentId: string,
   maxBytes = 512_000,
