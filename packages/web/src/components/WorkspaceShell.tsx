@@ -5,6 +5,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -89,6 +90,39 @@ export function WorkspaceShell({
 
   const hasInspector = Boolean(inspector);
   const desktopInspectorShowing = hasInspector && !isCompact;
+
+  // When toggling the right inspector simultaneously auto-collapses or restores the
+  // left sidebar (on <1280px desktop viewports), snap the sidebar track in the same
+  // frame so the center conversation column reflows once instead of oscillating between
+  // an 180ms sidebar transition and an instant inspector layout change.
+  const prevPaneStateRef = useRef({
+    inspector: desktopInspectorShowing,
+    sidebarCollapsed: desktopSidebarCollapsed,
+  });
+  useLayoutEffect(() => {
+    const prev = prevPaneStateRef.current;
+    prevPaneStateRef.current = {
+      inspector: desktopInspectorShowing,
+      sidebarCollapsed: desktopSidebarCollapsed,
+    };
+    if (
+      isCompact ||
+      prev.inspector === desktopInspectorShowing ||
+      prev.sidebarCollapsed === desktopSidebarCollapsed
+    ) {
+      return;
+    }
+    const shell = shellRef.current;
+    if (!shell) return;
+    shell.style.transition = "none";
+    const rafId = window.requestAnimationFrame(() => {
+      shell.style.transition = "";
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      shell.style.transition = "";
+    };
+  }, [isCompact, desktopInspectorShowing, desktopSidebarCollapsed]);
 
   useEffect(() => {
     if (!isCompact || !mobileDrawerOpen) return;

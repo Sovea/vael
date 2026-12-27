@@ -86,6 +86,12 @@ import {
   type GroupedRunChain,
   groupRunsIntoTimelineTree,
 } from "../lib/timeline-grouping.js";
+import {
+  captureReadingAnchor,
+  createElementTopAnchor,
+  restoreReadingAnchor,
+  type TimelineScrollAnchor,
+} from "../lib/timeline-scroll-anchor.js";
 import { useViewport } from "../lib/viewport.js";
 import {
   isOptimisticRunId,
@@ -341,6 +347,10 @@ export function TaskDetailView({
     })(),
   );
   const prevScrollTopRef = useRef(0);
+  const lastInnerWidthRef = useRef(0);
+  const readingAnchorRef = useRef<TimelineScrollAnchor | null>(null);
+  const lastTimelinePointerTargetRef = useRef<{ element: HTMLElement; at: number } | null>(null);
+  const anchorOnPreviewOpenRef = useRef<() => void>(() => {});
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const lastUserDownwardGestureAtRef = useRef(0);
@@ -502,6 +512,7 @@ export function TaskDetailView({
 
   const handleOpenFilePreview = useCallback(
     (ref: ParsedFileReference) => {
+      anchorOnPreviewOpenRef.current();
       const label = fileBasename(ref.path) || ref.path;
       onOpenPreview({
         kind: "file",
@@ -522,6 +533,7 @@ export function TaskDetailView({
       inputText: string | null;
       outputText: string | null;
     }) => {
+      anchorOnPreviewOpenRef.current();
       onOpenPreview({
         kind: "tool_output",
         taskId: task.id,
@@ -1684,6 +1696,7 @@ export function TaskDetailView({
 
   const enterFollowing = useCallback(() => {
     scrollModeRef.current = "following_bottom";
+    readingAnchorRef.current = null;
     setShowScrollToBottom(false);
     setHasUnreadBelow(false);
     if (timelineScrollRef.current) {
@@ -1697,9 +1710,63 @@ export function TaskDetailView({
   const detachFromBottom = useCallback(() => {
     scrollModeRef.current = "user_reading";
     cancelPendingFollowFrames();
+    const scrollEl = timelineScrollRef.current;
+    if (scrollEl) {
+      readingAnchorRef.current = captureReadingAnchor(scrollEl);
+    }
     const dist = getDistanceFromBottom();
     setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
   }, [cancelPendingFollowFrames, getDistanceFromBottom]);
+
+  anchorOnPreviewOpenRef.current = () => {
+    const scrollEl = timelineScrollRef.current;
+    if (!scrollEl) return;
+    const recent = lastTimelinePointerTargetRef.current;
+    const pointerTarget =
+      recent && performance.now() - recent.at < 800 && recent.element.isConnected
+        ? recent.element
+        : null;
+    const activeTarget =
+      document.activeElement instanceof HTMLElement && scrollEl.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const target = pointerTarget && scrollEl.contains(pointerTarget) ? pointerTarget : activeTarget;
+    if (!target) return;
+
+    if (scrollModeRef.current === "user_reading") {
+      readingAnchorRef.current = captureReadingAnchor(scrollEl, target);
+      return;
+    }
+
+    if (scrollModeRef.current === "following_bottom") {
+      const containerRect = scrollEl.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const overflows = scrollEl.scrollHeight > scrollEl.clientHeight + 40;
+      const inUpperPortion = targetRect.top - containerRect.top < containerRect.height * 0.65;
+      // When idle or when clicking a citation/tool card in the upper portion of a tall view,
+      // anchor on that clicked block so opening the side preview never pushes it out of view.
+      if (overflows && (!activeRunRef.current || inUpperPortion)) {
+        readingAnchorRef.current = captureReadingAnchor(scrollEl, target);
+        scrollModeRef.current = "user_reading";
+        cancelPendingFollowFrames();
+        const dist = getDistanceFromBottom();
+        setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+      }
+    }
+  };
+
+  const handleAboveViewportChunkShift = useCallback(
+    (deltaPx: number) => {
+      const el = timelineScrollRef.current;
+      if (!el || deltaPx === 0) return;
+      markProgrammaticScroll();
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop + deltaPx));
+      prevScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+    },
+    [markProgrammaticScroll],
+  );
 
   // Explicit user-intent listeners (wheel, touch, scrollbar pointer drag, keyboard nav, <details> toggle)
   useEffect(() => {
@@ -1713,6 +1780,7 @@ export function TaskDetailView({
       scrollModeRef.current = "user_reading";
       isProgrammaticScrollRef.current = false;
       cancelPendingFollowFrames();
+      readingAnchorRef.current = captureReadingAnchor(scrollEl);
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -1749,9 +1817,15 @@ export function TaskDetailView({
       dismissedKeyboardThisTouch = false;
     };
 
-    const onPointerDown = () => {
+    const onPointerDown = (e: PointerEvent) => {
       // Covers native scrollbar thumb dragging in either direction
       lastUserDownwardGestureAtRef.current = performance.now();
+      if (e.target instanceof HTMLElement) {
+        lastTimelinePointerTargetRef.current = {
+          element: e.target,
+          at: performance.now(),
+        };
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1783,7 +1857,7 @@ export function TaskDetailView({
     scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
     scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
     scrollEl.addEventListener("touchend", onTouchEnd, { passive: true });
-    scrollEl.addEventListener("pointerdown", onPointerDown, { passive: true });
+    scrollEl.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
     scrollEl.addEventListener("keydown", onKeyDown);
     scrollEl.addEventListener("toggle", onDetailsToggleCapture, true);
 
@@ -1792,44 +1866,68 @@ export function TaskDetailView({
       scrollEl.removeEventListener("touchstart", onTouchStart);
       scrollEl.removeEventListener("touchmove", onTouchMove);
       scrollEl.removeEventListener("touchend", onTouchEnd);
-      scrollEl.removeEventListener("pointerdown", onPointerDown);
+      scrollEl.removeEventListener("pointerdown", onPointerDown, true);
       scrollEl.removeEventListener("keydown", onKeyDown);
       scrollEl.removeEventListener("toggle", onDetailsToggleCapture, true);
     };
   }, [cancelPendingFollowFrames]);
 
-  // Single persistent ResizeObserver keeps bottom anchored synchronously before paint
-  // during streaming growth, image decodes, webfont swaps, or viewport resizes.
+  // Single persistent ResizeObserver keeps either the bottom frontier (in `following_bottom`
+  // mode) or the captured block-level reading anchor (in `user_reading` mode) pinned
+  // synchronously before paint during streaming growth, inspector/sidebar resizes, or reflows.
   useEffect(() => {
     const scrollEl = timelineScrollRef.current;
     const innerEl = timelineInnerRef.current;
     if (!scrollEl || !innerEl || typeof ResizeObserver === "undefined") return;
 
     let prevInnerHeight = innerEl.offsetHeight;
+    let prevInnerWidth = innerEl.clientWidth;
+    lastInnerWidthRef.current = prevInnerWidth;
+
     const ro = new ResizeObserver(() => {
       const nextInnerHeight = innerEl.offsetHeight;
+      const nextInnerWidth = innerEl.clientWidth;
+      const widthChanged = Math.abs(nextInnerWidth - prevInnerWidth) > 0.5;
       const contentGrew = nextInnerHeight > prevInnerHeight + 1;
       prevInnerHeight = nextInnerHeight;
+      prevInnerWidth = nextInnerWidth;
+      lastInnerWidthRef.current = nextInnerWidth;
       lastScrollHeightRef.current = scrollEl.scrollHeight;
 
       const now = performance.now();
-      if (now < detailsToggleSuppressedUntilRef.current) return;
+      if (!widthChanged && now < detailsToggleSuppressedUntilRef.current) return;
 
-      const dist = getDistanceFromBottom();
       if (suppressUnreadOnPrependRef.current) {
         suppressUnreadOnPrependRef.current = false;
+        const dist = getDistanceFromBottom();
         setShowScrollToBottom(
           scrollModeRef.current !== "following_bottom" && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX,
         );
         return;
       }
+
       if (scrollModeRef.current === "following_bottom") {
+        const dist = getDistanceFromBottom();
         if (dist > 1) {
           snapToBottomSync();
         }
+        if (widthChanged) {
+          scheduleSyncVisibleRunIds();
+        }
       } else {
+        if (widthChanged) {
+          if (!readingAnchorRef.current) {
+            readingAnchorRef.current = captureReadingAnchor(scrollEl);
+          }
+          if (restoreReadingAnchor(scrollEl, readingAnchorRef.current)) {
+            markProgrammaticScroll();
+            prevScrollTopRef.current = scrollEl.scrollTop;
+          }
+          scheduleSyncVisibleRunIds();
+        }
+        const dist = getDistanceFromBottom();
         setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
-        if (contentGrew && activeRunRef.current) {
+        if (!widthChanged && contentGrew && activeRunRef.current) {
           setHasUnreadBelow(true);
         }
       }
@@ -1838,19 +1936,28 @@ export function TaskDetailView({
     ro.observe(innerEl);
     ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [getDistanceFromBottom, snapToBottomSync]);
+  }, [getDistanceFromBottom, markProgrammaticScroll, scheduleSyncVisibleRunIds, snapToBottomSync]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineScrollRef.current;
     if (!el) return;
+    const innerEl = timelineInnerRef.current;
     const currentTop = el.scrollTop;
     const dist = getDistanceFromBottom();
     const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
     prevScrollTopRef.current = currentTop;
 
+    // If a width change caused the browser to clamp `scrollTop` before ResizeObserver
+    // ran, do not treat it as a user scroll gesture or overwrite the reading anchor.
+    const widthPendingReflow = Boolean(
+      innerEl &&
+        lastInnerWidthRef.current > 0 &&
+        Math.abs(innerEl.clientWidth - lastInnerWidthRef.current) > 0.5,
+    );
+
     const now = performance.now();
 
-    if (!isProgrammaticScrollRef.current) {
+    if (!isProgrammaticScrollRef.current && !widthPendingReflow) {
       if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
         scrollModeRef.current = "user_reading";
       } else if (
@@ -1859,7 +1966,12 @@ export function TaskDetailView({
         now - lastUserDownwardGestureAtRef.current < USER_GESTURE_REATTACH_WINDOW_MS
       ) {
         scrollModeRef.current = "following_bottom";
+        readingAnchorRef.current = null;
         setHasUnreadBelow(false);
+      }
+
+      if (scrollModeRef.current === "user_reading") {
+        readingAnchorRef.current = captureReadingAnchor(el);
       }
     }
 
@@ -1872,6 +1984,7 @@ export function TaskDetailView({
       wasScrollingUp &&
       scrollModeRef.current !== "following_bottom" &&
       !isProgrammaticScrollRef.current &&
+      !widthPendingReflow &&
       detailLoaded &&
       hasMoreRuns &&
       !loadingOlderRuns
@@ -1904,6 +2017,11 @@ export function TaskDetailView({
       markProgrammaticScroll();
       targetEl.scrollIntoView({ behavior: "auto", block: "start" });
       prevScrollTopRef.current = scrollEl.scrollTop;
+      const actualOffset = Math.max(
+        0,
+        targetEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top,
+      );
+      readingAnchorRef.current = createElementTopAnchor(targetEl, itemKey, actualOffset);
       setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
       syncVisibleRunIds();
       triggerRunHighlight(highlightId);
@@ -2906,7 +3024,7 @@ export function TaskDetailView({
   }
 
   return (
-    <div className={styles.threadShell}>
+    <div className={styles.threadShell} data-inspector-open={inspectorOpen ? "true" : "false"}>
       {/* Two-Tier Precision Instrument Header */}
       <header className={styles.threadHeader}>
         <div className={styles.threadHeaderTop} data-titlebar-drag="true">
@@ -3003,6 +3121,7 @@ export function TaskDetailView({
             <AdaptiveOverlay.Root open={ambientPopoverOpen} onOpenChange={setAmbientPopoverOpen}>
               <AdaptiveOverlay.Trigger
                 className={ambientStyles.headerContextBtn}
+                data-inspector-open={inspectorOpen ? "true" : "false"}
                 title="Task context"
               >
                 <Info size={13} />
@@ -3835,6 +3954,7 @@ export function TaskDetailView({
                     chunks={timelineChunks}
                     scrollRef={timelineScrollRef}
                     pinnedChunkIds={pinnedChunkIds}
+                    onAboveViewportHeightShift={handleAboveViewportChunkShift}
                     renderItem={renderTimelineItem}
                   />
                 )}
@@ -4081,7 +4201,11 @@ export function TaskDetailView({
         </div>
 
         {/* Floating Ambient Context Card in Right Whitespace (3-tier responsive geometry) */}
-        <aside className={ambientStyles.ambientRail} aria-label="Task context">
+        <aside
+          className={ambientStyles.ambientRail}
+          data-inspector-open={inspectorOpen ? "true" : "false"}
+          aria-label="Task context"
+        >
           <TaskAmbientCard
             task={task}
             primaryNode={primaryNode ?? null}

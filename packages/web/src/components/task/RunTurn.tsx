@@ -76,7 +76,7 @@ function DelegatedBranchCard({
 
   return (
     <div className={styles.delegationBranch} data-status={status}>
-      <div className={styles.delegationCard} data-status={status}>
+      <div className={styles.delegationCard} data-status={status} data-scroll-anchor-block="true">
         <button
           type="button"
           className={styles.delegationSummary}
@@ -1186,6 +1186,7 @@ export const RunTurn = memo(function RunTurn({
                 <div
                   className={styles.userTurn}
                   data-editing={isEditingThisTurn ? "true" : undefined}
+                  data-scroll-anchor-block="true"
                 >
                   <div className={styles.userTurnContent}>
                     {handedReview ? (
@@ -1308,7 +1309,7 @@ export const RunTurn = memo(function RunTurn({
 
       {/* Borderless Editorial Agent Turn */}
       <div className={styles.agentTurn}>
-        <div className={styles.agentTurnHeader}>
+        <div className={styles.agentTurnHeader} data-scroll-anchor-block="true">
           <div className={ui.row} style={{ gap: 8 }}>
             <strong
               style={{ color: "var(--text-primary)", fontSize: 13 }}

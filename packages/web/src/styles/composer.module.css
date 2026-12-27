@@ -2397,7 +2397,7 @@
 }
 
 @container threadStage (min-width: 1100px) {
-  .headerHostWrap {
+  .threadShell:not([data-inspector-open="true"]) .headerHostWrap {
     display: none;
   }
 }

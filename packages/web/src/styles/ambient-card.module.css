@@ -362,6 +362,16 @@
   color: var(--text-primary);
 }
 
+/* When the right inspector drawer is open, yield the right margin cleanly to it and
+   surface the header Context trigger immediately instead of bouncing through Tier 2. */
+.ambientRail[data-inspector-open="true"] {
+  display: none;
+}
+
+.headerContextBtn[data-inspector-open="true"] {
+  display: inline-flex;
+}
+
 /* Tier 2 (1100px..1279px): Participate in flex flow so the ambient card never
    overlaps the 740px reading column while keeping main column >= 860px (> 840px scrubber threshold). */
 @container threadStage (max-width: 1279px) {

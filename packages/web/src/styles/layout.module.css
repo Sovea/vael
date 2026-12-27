@@ -1610,7 +1610,6 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 0px;
-  transition: grid-template-columns 220ms var(--ease-out);
 }
 
 .stageGrid[data-resizing="true"] {
