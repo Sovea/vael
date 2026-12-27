@@ -28,6 +28,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   Fragment,
   lazy,
@@ -62,6 +64,7 @@ import {
   FloatingActionMenu,
   Tooltip,
   toast,
+  VAEL_SPRING_SNAPPY,
 } from "./ui/index.js";
 
 const UiKitShowcase = lazy(() =>
@@ -1521,7 +1524,7 @@ export function App() {
 
   const sidebarContent = (
     <>
-      <div className={layout.brandRow}>
+      <div className={layout.brandRow} data-titlebar-drag="true">
         <div className={layout.brand}>
           <VaelBrandMark size={20} className={layout.brandMark} />
           <span className={layout.brandName}>{BRAND.name}</span>
@@ -2255,166 +2258,206 @@ export function App() {
     </>
   );
 
-  const hasTopBanner = Boolean(
-    errorBanner ||
-      sidebarActionError ||
-      proxyAuthRequired ||
-      hubMigrated ||
-      staleWebUi ||
-      (showAttentionBar && nextAttentionTask),
-  );
+  const bannerMotion = {
+    initial: { opacity: 0, y: -6, scale: 0.985 },
+    animate: { opacity: 1, y: 0, scale: 1 },
+    exit: { opacity: 0, y: -6, scale: 0.985 },
+    transition: VAEL_SPRING_SNAPPY,
+  } as const;
 
   const bannersContent = (
     <>
-      {(errorBanner || sidebarActionError) && (
-        <div className={layout.errorBanner}>
-          <span>{errorBanner ?? sidebarActionError}</span>
-          <button
-            type="button"
-            className={ui.btn}
-            onClick={() => {
-              clearError();
-              setSidebarActionError(null);
-            }}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {proxyAuthRequired && (
-        <div className={layout.attentionBar} aria-live="polite">
-          <span className={ui.row} style={{ gap: 8, minWidth: 0 }}>
-            <span
-              className={layout.attentionDot}
-              style={{ background: "var(--status-decision)" }}
-              aria-hidden="true"
-            />
-            <strong>Proxy session expired</strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              Sign in again to resume syncing — your current task and draft are preserved.
+      <AnimatePresence initial={false}>
+        {(errorBanner || sidebarActionError) && (
+          <m.div key="banner-error" className={layout.errorBanner} role="alert" {...bannerMotion}>
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-failed)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>{errorBanner ?? sidebarActionError}</span>
             </span>
-          </span>
-          <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              disabled={reauthenticatingProxy}
-              onClick={() => void reauthenticateProxySession()}
-            >
-              {reauthenticatingProxy ? "Signing in…" : "Sign in to resume"}
-            </button>
-          </span>
-        </div>
-      )}
-
-      {hubMigrated && (
-        <div className={layout.attentionBar} aria-live="polite">
-          <span className={ui.row} style={{ gap: 8, minWidth: 0 }}>
-            <span
-              className={layout.attentionDot}
-              style={{ background: "var(--status-decision)" }}
-              aria-hidden="true"
-            />
-            <strong>Hub migrated</strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              Moved to <span className="mono">{hubMigrated.migratedToUrl}</span> — this Hub is
-              read-only to prevent split-brain.
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                onClick={() => {
+                  clearError();
+                  setSidebarActionError(null);
+                }}
+              >
+                Dismiss
+              </button>
             </span>
-          </span>
-          <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className={ui.btn}
-              style={{ padding: "4px 9px", fontSize: 12 }}
-              onClick={() => openSettingsAndCloseDrawer("backup")}
-            >
-              Manage
-            </button>
-            <a
-              href={hubMigrated.migratedToUrl}
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              style={{ padding: "4px 10px", fontSize: 12, textDecoration: "none" }}
-            >
-              <ExternalLink size={12} /> Open new Hub
-            </a>
-          </span>
-        </div>
-      )}
+          </m.div>
+        )}
 
-      {staleWebUi && (
-        <div className={layout.attentionBar} data-reload-state={reloadUiState} aria-live="polite">
-          <span className={ui.row} style={{ gap: 8 }}>
-            <span className={layout.attentionDot} aria-hidden="true" />
-            <strong>
-              {reloadUiState === "reloading"
-                ? serverVersion
-                  ? `Switching to v${serverVersion}…`
-                  : `Updating ${BRAND.name}…`
-                : reloadUiState === "stalled"
-                  ? "Still waiting for server"
-                  : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
-            </strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              {reloadUiState === "reloading"
-                ? "Loading latest interface…"
-                : reloadUiState === "stalled"
-                  ? "Check connection or retry."
-                  : "Reload to switch to the latest interface."}
+        {proxyAuthRequired && (
+          <m.div
+            key="banner-proxy-auth"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-decision)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>Proxy session expired</strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Sign in again to resume syncing — your current task and draft are preserved.
+                </span>
+              </span>
             </span>
-          </span>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnPrimary}`}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-            disabled={reloadUiState === "reloading"}
-            onClick={handleReloadWebUi}
-          >
-            <RefreshCw
-              size={12}
-              className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
-            />
-            {reloadUiState === "reloading"
-              ? "Reloading…"
-              : reloadUiState === "stalled"
-                ? "Retry"
-                : "Reload"}
-          </button>
-          <div className={layout.reloadProgressTrack} aria-hidden="true">
-            <div className={layout.reloadProgressBar} />
-          </div>
-        </div>
-      )}
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reauthenticatingProxy}
+                onClick={() => void reauthenticateProxySession()}
+              >
+                {reauthenticatingProxy ? "Signing in…" : "Sign in to resume"}
+              </button>
+            </span>
+          </m.div>
+        )}
 
-      {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
-        <div className={layout.attentionBar}>
-          <span className={ui.row} style={{ gap: 8 }}>
-            <span
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: "50%",
-                background: nextAttentionMeta.cssColorVar,
-              }}
-            />
-            <strong>
-              {allNeedsAttentionTasks.length === 1
-                ? nextAttentionMeta.singleBannerTitle
-                : `${allNeedsAttentionTasks.length} tasks need attention`}
-            </strong>
-            <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
-          </span>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnPrimary}`}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-            onClick={() => selectTask(nextAttentionTask.id)}
+        {hubMigrated && (
+          <m.div
+            key="banner-hub-migrated"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
           >
-            {nextAttentionMeta.reviewActionLabel}
-          </button>
-        </div>
-      )}
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-decision)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>Hub migrated</strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Moved to <span className="mono">{hubMigrated.migratedToUrl}</span> — this Hub is
+                  read-only to prevent split-brain.
+                </span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                onClick={() => openSettingsAndCloseDrawer("backup")}
+              >
+                Manage
+              </button>
+              <a
+                href={hubMigrated.migratedToUrl}
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12, textDecoration: "none" }}
+              >
+                <ExternalLink size={12} /> Open new Hub
+              </a>
+            </span>
+          </m.div>
+        )}
+
+        {staleWebUi && (
+          <m.div
+            key="banner-stale-ui"
+            className={layout.attentionBar}
+            data-reload-state={reloadUiState}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span className={layout.attentionDot} aria-hidden="true" />
+              <span className={layout.bannerCopy}>
+                <strong>
+                  {reloadUiState === "reloading"
+                    ? serverVersion
+                      ? `Switching to v${serverVersion}…`
+                      : `Updating ${BRAND.name}…`
+                    : reloadUiState === "stalled"
+                      ? "Still waiting for server"
+                      : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
+                </strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  {reloadUiState === "reloading"
+                    ? "Loading latest interface…"
+                    : reloadUiState === "stalled"
+                      ? "Check connection or retry."
+                      : "Reload to switch to the latest interface."}
+                </span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reloadUiState === "reloading"}
+                onClick={handleReloadWebUi}
+              >
+                <RefreshCw
+                  size={12}
+                  className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
+                />
+                {reloadUiState === "reloading"
+                  ? "Reloading…"
+                  : reloadUiState === "stalled"
+                    ? "Retry"
+                    : "Reload"}
+              </button>
+            </span>
+            <div className={layout.reloadProgressTrack} aria-hidden="true">
+              <div className={layout.reloadProgressBar} />
+            </div>
+          </m.div>
+        )}
+
+        {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
+          <m.div
+            key="banner-task-attention"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: nextAttentionMeta.cssColorVar }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>
+                  {allNeedsAttentionTasks.length === 1
+                    ? nextAttentionMeta.singleBannerTitle
+                    : `${allNeedsAttentionTasks.length} tasks need attention`}
+                </strong>
+                <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() => selectTask(nextAttentionTask.id)}
+              >
+                {nextAttentionMeta.reviewActionLabel}
+              </button>
+            </span>
+          </m.div>
+        )}
+      </AnimatePresence>
 
       {isCompactViewport && !isSettingsView && (
         <PwaInstallMobileBanner onOpenGuide={(target) => setPwaGuideTarget(target)} />
@@ -2746,7 +2789,6 @@ export function App() {
       inspectorWidth={uiPreferences.inspectorWidth}
       onInspectorWidthChange={handleInspectorWidthChange}
       banners={bannersContent}
-      hasTopBanner={hasTopBanner}
       fullPage={fullPageContent}
       stage={stageContent}
       bottomTerminal={bottomTerminalContent}

@@ -60,7 +60,11 @@ export function SettingsView({
 
   return (
     <div className={styles.stageWrap}>
-      <header className={styles.stageBar} data-desktop-hidden={showDesktopBar ? "false" : "true"}>
+      <header
+        className={styles.stageBar}
+        data-desktop-hidden={showDesktopBar ? "false" : "true"}
+        data-titlebar-drag="true"
+      >
         <div className={styles.stageBarLead}>
           {onToggleSidebar && (
             <button

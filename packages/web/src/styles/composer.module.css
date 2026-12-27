@@ -2244,11 +2244,6 @@
 :global(html[data-host-titlebar="custom"]) .threadHeaderTop {
   padding-left: calc(20px + var(--host-stage-inset-left, 0px));
   padding-right: calc(20px + var(--host-stage-inset-right, 0px));
-  -webkit-app-region: drag;
-}
-
-:global(html[data-host-titlebar="custom"]) .threadHeaderTop :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
 }
 
 .headerIdentity {
@@ -2455,6 +2450,12 @@
     min-height: 40px;
     padding: 4px 10px;
     gap: 8px;
+  }
+
+  :global(html[data-host-titlebar="custom"]) .threadHeaderTop {
+    min-height: 44px;
+    padding: 4px calc(10px + var(--host-stage-inset-right, 0px)) 4px
+      calc(10px + var(--host-stage-inset-left, 0px));
   }
 
   .headerBtnLabel {

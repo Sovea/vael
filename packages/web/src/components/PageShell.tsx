@@ -29,7 +29,7 @@ export function StageTopBar({
   const showToggle = sidebarCollapsed && Boolean(onToggleSidebar);
   if (!showToggle && !leading && !trailing) {
     return (
-      <div className={styles.stageTopBarAnchor}>
+      <div className={styles.stageTopBarAnchor} data-titlebar-drag="true">
         <FrontierSyncIndicator context={syncContext} />
       </div>
     );
@@ -39,6 +39,7 @@ export function StageTopBar({
     <header
       className={className ? `${styles.stageTopBar} ${className}` : styles.stageTopBar}
       data-bordered={bordered ? "true" : undefined}
+      data-titlebar-drag="true"
     >
       <div className={styles.stageTopBarLeft}>
         {showToggle && onToggleSidebar && (

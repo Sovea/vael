@@ -239,7 +239,7 @@ export function TaskInspectorDrawer({
   return (
     <aside className={styles.drawer}>
       {/* Dynamic Multi-Tab Tool Bar */}
-      <div className={styles.tabBar}>
+      <div className={styles.tabBar} data-titlebar-drag="true">
         <button
           type="button"
           className={styles.mobileBackBtn}

@@ -29,6 +29,16 @@
   flex-shrink: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .stageTopBarAnchor {
+  height: 44px;
+}
+
+:global(html[data-host-titlebar="custom"]) .stageTopBar {
+  min-height: 44px;
+  padding: 6px calc(24px + var(--host-stage-inset-right, 0px)) 6px
+    calc(24px + var(--host-stage-inset-left, 0px));
+}
+
 .stageTopBar[data-bordered="true"] {
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border-hairline);
@@ -74,6 +84,11 @@
 @media (max-width: 900px) {
   .stageTopBar {
     padding: 8px 16px 0;
+  }
+
+  :global(html[data-host-titlebar="custom"]) .stageTopBar {
+    padding: 6px calc(16px + var(--host-stage-inset-right, 0px)) 6px
+      calc(16px + var(--host-stage-inset-left, 0px));
   }
 
   /* Optical alignment: pull the 36px touch target left so the 15px glyph aligns with the 16px page column */

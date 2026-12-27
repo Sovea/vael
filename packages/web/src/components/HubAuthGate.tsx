@@ -65,7 +65,7 @@ export function HubAuthGate() {
 
   return (
     <div className={styles.page}>
-      <header className={styles.topBar}>
+      <header className={styles.topBar} data-titlebar-drag="true">
         <div className={styles.brand}>
           <VaelBrandMark size={22} className={styles.brandMark} />
           <span>{BRAND.name}</span>

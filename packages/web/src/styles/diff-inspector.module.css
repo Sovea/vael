@@ -129,11 +129,6 @@
 :global(html[data-host-titlebar="custom"]) .tabBar {
   min-height: 44px;
   padding-right: calc(10px + var(--host-inset-right, 0px));
-  -webkit-app-region: drag;
-}
-
-:global(html[data-host-titlebar="custom"]) .tabBar :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
 }
 
 .tabStrip {
@@ -361,6 +356,12 @@
   .tabBar {
     padding: 8px 10px 0;
     gap: 6px;
+  }
+
+  :global(html[data-host-titlebar="custom"]) .drawer:not([data-embedded="true"]) > .tabBar {
+    min-height: 44px;
+    padding: 8px calc(10px + var(--host-inset-right, 0px)) 0
+      calc(10px + var(--host-inset-left, 0px));
   }
 
   .mobileBackBtn {

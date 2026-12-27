@@ -78,12 +78,7 @@
 }
 
 :global(html[data-host-titlebar="custom"]) .brandRow {
-  -webkit-app-region: drag;
   padding-left: calc(6px + var(--host-inset-left, 0px));
-}
-
-:global(html[data-host-titlebar="custom"]) .brandRow :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
 }
 
 .brandActions {
@@ -154,30 +149,6 @@
 
 .sidebarToggleDot[data-tone="approval"] {
   background: var(--status-approval);
-}
-
-.draftTopBar {
-  display: flex;
-  align-items: center;
-  padding: 12px 24px 0;
-  flex-shrink: 0;
-}
-
-.draftTopBar[data-empty="true"] {
-  display: none;
-}
-
-:global(html[data-host-titlebar="custom"]) .draftTopBar,
-:global(html[data-host-titlebar="custom"]) .draftTopBar[data-empty="true"] {
-  display: flex;
-  min-height: 44px;
-  padding: 6px calc(24px + var(--host-stage-inset-right, 0px)) 6px
-    calc(24px + var(--host-stage-inset-left, 0px));
-  -webkit-app-region: drag;
-}
-
-:global(html[data-host-titlebar="custom"]) .draftTopBar :is(button, a, input, [role="button"]) {
-  -webkit-app-region: no-drag;
 }
 
 .drawerBackdrop {
@@ -1377,6 +1348,7 @@
 }
 
 .main {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1384,6 +1356,50 @@
   overflow: hidden;
   background: var(--bg-canvas);
   padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
+}
+
+/* Floating glass notification dock positioned below the 44px integrated titlebar band */
+.bannerDock {
+  position: absolute;
+  top: calc(var(--safe-top) + 52px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 34;
+  width: min(620px, calc(100% - 32px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.bannerDock:empty {
+  display: none;
+}
+
+.bannerLead {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bannerCopy {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.bannerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 @keyframes reloadProgressSweep {
@@ -1407,29 +1423,36 @@
   }
 }
 
-/* Signature Forged Brass Attention Triage Bar (clean surface + 2px left edge) */
+/* Floating translucent attention card (never competes with integrated titlebar chrome) */
 .attentionBar {
   position: relative;
-  padding: 9px 20px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-hairline);
-  border-left: 2.5px solid var(--brand-gold);
+  width: 100%;
+  pointer-events: auto;
+  padding: 8px 10px 8px 14px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    var(--shadow-popup),
+    inset 0 1px 0 color-mix(in srgb, var(--text-primary) 6%, transparent);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 13px;
+  font-size: 12.5px;
   flex-shrink: 0;
   overflow: hidden;
-  transition: border-left-color 180ms var(--ease-out);
+  transition: border-color 180ms var(--ease-out);
 }
 
 .attentionBar[data-reload-state="reloading"] {
-  border-left-color: var(--accent-theme);
+  border-color: var(--accent-theme-border);
 }
 
 .attentionBar[data-reload-state="stalled"] {
-  border-left-color: var(--status-failed);
+  border-color: color-mix(in srgb, var(--status-failed) 34%, var(--border-subtle));
 }
 
 .attentionDot {
@@ -1604,14 +1627,37 @@
 }
 
 .errorBanner {
-  padding: 9px 16px;
-  background: var(--status-failed-bg);
+  position: relative;
+  width: 100%;
+  pointer-events: auto;
+  padding: 8px 10px 8px 14px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--status-failed-bg) 76%, var(--bg-surface) 90%);
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
   color: var(--status-failed);
-  border-bottom: 1px solid var(--border-hairline);
+  border: 1px solid color-mix(in srgb, var(--status-failed) 28%, var(--border-subtle));
+  box-shadow: var(--shadow-popup);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .attentionBar {
+    background: var(--bg-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .errorBanner {
+    background: color-mix(in srgb, var(--status-failed-bg) 32%, var(--bg-surface));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 
 @keyframes skelShimmer {
@@ -1761,6 +1807,7 @@
 @media (max-width: 900px) {
   .shell,
   .shell[data-sidebar-collapsed="true"] {
+    --host-stage-inset-left: var(--host-inset-left, 0px);
     grid-template-columns: minmax(0, 1fr);
     height: 100%;
   }
@@ -1815,12 +1862,14 @@
     background: rgba(0, 0, 0, 0.48);
   }
 
-  .draftTopBar {
-    padding: 10px 12px 0;
+  .bannerDock {
+    top: calc(var(--safe-top) + 48px);
+    width: calc(100% - 20px);
   }
 
-  .attentionBar {
-    padding: 8px 12px;
+  .attentionBar,
+  .errorBanner {
+    padding: 8px 10px 8px 12px;
     gap: 8px;
     font-size: 12.5px;
   }
@@ -1832,6 +1881,7 @@
 
   .stageGrid,
   .stageGrid[data-inspector-open="true"] {
+    --host-stage-inset-right: var(--host-inset-right, 0px);
     grid-template-columns: minmax(0, 1fr);
     transition: none;
   }

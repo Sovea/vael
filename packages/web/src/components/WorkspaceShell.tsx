@@ -38,10 +38,8 @@ export interface WorkspaceShellProps {
   /** Persisted inspector width (px or null for auto) for Desktop shell. */
   inspectorWidth: number | null;
   onInspectorWidthChange: (nextWidth: number | null) => void;
-  /** Top banners rendered above the stage (errors, update notice, attention bar). */
+  /** Floating workspace notifications rendered below the integrated titlebar band. */
   banners?: ReactNode;
-  /** Whether a visible top banner currently occupies the window top edge. */
-  hasTopBanner?: boolean;
   /** Full-page mode (e.g. Settings view) bypasses the task/inspector split stage grid. */
   fullPage?: ReactNode;
   /** Primary task or draft stage rendered in the main column. */
@@ -74,7 +72,6 @@ export function WorkspaceShell({
   inspectorWidth,
   onInspectorWidthChange,
   banners,
-  hasTopBanner = false,
   fullPage,
   stage,
   bottomTerminal,
@@ -244,8 +241,8 @@ export function WorkspaceShell({
         )}
       </aside>
 
-      <main className={layout.main} data-has-top-banner={hasTopBanner ? "true" : "false"}>
-        {banners}
+      <main className={layout.main}>
+        {banners && <div className={layout.bannerDock}>{banners}</div>}
         {fullPage ? (
           fullPage
         ) : (

@@ -150,7 +150,7 @@ export function SettingsSidebar({
 
   return (
     <>
-      <div className={styles.railTopRow}>
+      <div className={styles.railTopRow} data-titlebar-drag="true">
         <button
           type="button"
           className={styles.backBtn}

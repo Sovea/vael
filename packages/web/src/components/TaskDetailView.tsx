@@ -5029,7 +5029,7 @@ export function TaskDetailView({
     <div className={styles.threadShell}>
       {/* Two-Tier Precision Instrument Header */}
       <header className={styles.threadHeader}>
-        <div className={styles.threadHeaderTop}>
+        <div className={styles.threadHeaderTop} data-titlebar-drag="true">
           <div className={styles.headerIdentity}>
             {sidebarCollapsed && (
               <button
