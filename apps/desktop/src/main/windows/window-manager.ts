@@ -13,6 +13,7 @@ import {
 import { getRendererDevUrl } from "../runtime/dev-server.js";
 import type { OriginAuthorizer } from "../security/origin-authorizer.js";
 import type { DesktopStores } from "../stores/index.js";
+import { resolveDesktopIconPath } from "../utils/app-icon.js";
 
 export interface ManagedWindowRecord {
   readonly key: string;
@@ -200,9 +201,11 @@ export class DesktopWindowManager {
     const prefTheme = this.options.stores.prefsStore.getState().theme;
     const isInitialLight =
       prefTheme === "light" || (prefTheme === "system" && !nativeTheme.shouldUseDarkColors);
+    const windowIconPath = isMac ? null : resolveDesktopIconPath(["icon-512.png", "icon-192.png"]);
 
     const win = new BrowserWindow({
       title: BRAND.name,
+      ...(windowIconPath ? { icon: windowIconPath } : {}),
       width: options?.bounds?.width ?? 1320,
       height: options?.bounds?.height ?? 860,
       ...(options?.bounds ? { x: options.bounds.x, y: options.bounds.y } : {}),

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { ensureWindowsIco } from "./scripts/prepare-icons.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
@@ -65,6 +66,12 @@ export function resolveDesktopAppIcons(iconsDir) {
 
 const brand = loadBrand();
 const appIcons = resolveDesktopAppIcons(brand.iconsDir);
+const generatedWinIcoPath = path.join(import.meta.dirname, "dist/build/icon.ico");
+const winIconPath = appIcons.win?.toLowerCase().endsWith(".ico")
+  ? appIcons.win
+  : appIcons.win
+    ? (ensureWindowsIco(appIcons.win, generatedWinIcoPath) ?? appIcons.win)
+    : undefined;
 const sidecarDir = path.join(import.meta.dirname, "resources/sidecar");
 
 /** @type {import('electron-builder').Configuration} */
@@ -75,7 +82,7 @@ const config = {
   directories: {
     output: "release",
   },
-  files: ["dist/**/*", "package.json"],
+  files: ["dist/**/*", "!dist/build/**", "package.json"],
   ...(existsSync(sidecarDir)
     ? {
         extraResources: [
@@ -102,12 +109,19 @@ const config = {
     ],
   },
   win: {
-    icon: appIcons.win,
+    icon: winIconPath,
     target: [{ target: "nsis", arch: ["x64"] }],
   },
   nsis: {
     oneClick: false,
     allowToChangeInstallationDirectory: true,
+    ...(winIconPath?.toLowerCase().endsWith(".ico")
+      ? {
+          installerIcon: winIconPath,
+          uninstallerIcon: winIconPath,
+          installerHeaderIcon: winIconPath,
+        }
+      : {}),
   },
 };
 

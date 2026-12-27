@@ -1,6 +1,8 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveDesktopAppIcons } from "../electron-builder.config.mjs";
 import {
@@ -8,6 +10,18 @@ import {
   type NativeImageInstanceLike,
   resolveTrayIconCandidate,
 } from "../src/main/tray/tray-icon.js";
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(testDir, "..");
+const repoRoot = path.resolve(desktopRoot, "../..");
+const defaultIcon512 = path.join(repoRoot, "packages/web/public/icons/icon-512.png");
+const prepareIconsUrl = pathToFileURL(path.join(desktopRoot, "scripts/prepare-icons.mjs")).href;
+const builderConfigUrl = pathToFileURL(path.join(desktopRoot, "electron-builder.config.mjs")).href;
+
+interface PrepareIconsModule {
+  buildWindowsIcoFromPng: (pngBuffer: Buffer) => Buffer;
+  ensureWindowsIco: (sourcePngPath: string, outIcoPath: string) => string | null;
+}
 
 const tempDirs: string[] = [];
 
@@ -47,6 +61,78 @@ describe("resolveDesktopAppIcons (electron-builder packaging)", () => {
       mac: path.join(dir, "icon.icns"),
       win: path.join(dir, "icon.ico"),
     });
+  });
+});
+
+describe("desktop Windows ICO packaging & icon wiring", () => {
+  it("generates a Vista/Win11 & NSIS-compliant multi-resolution ICO (BMP/DIB <=128px + PNG 256px)", async () => {
+    const mod = (await import(prepareIconsUrl)) as PrepareIconsModule;
+    const ico = mod.buildWindowsIcoFromPng(readFileSync(defaultIcon512));
+
+    expect(ico.readUInt16LE(0)).toBe(0); // Reserved
+    expect(ico.readUInt16LE(2)).toBe(1); // Type = ICO
+    const count = ico.readUInt16LE(4);
+    expect(count).toBe(7);
+
+    const expectedSizes = [16, 24, 32, 48, 64, 128, 256];
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    for (let i = 0; i < count; i++) {
+      const off = 6 + i * 16;
+      const expected = expectedSizes[i];
+      const w = ico[off] === 0 ? 256 : ico[off];
+      const h = ico[off + 1] === 0 ? 256 : ico[off + 1];
+      const bpp = ico.readUInt16LE(off + 6);
+      const dataSize = ico.readUInt32LE(off + 8);
+      const dataOff = ico.readUInt32LE(off + 12);
+
+      expect(w).toBe(expected);
+      expect(h).toBe(expected);
+      expect(bpp).toBe(32);
+      expect(dataOff + dataSize).toBeLessThanOrEqual(ico.length);
+
+      const entryData = ico.subarray(dataOff, dataOff + dataSize);
+      if (expected === 256) {
+        expect(entryData.subarray(0, 8).equals(pngSig)).toBe(true);
+        expect(entryData.readUInt32BE(16)).toBe(256);
+        expect(entryData.readUInt32BE(20)).toBe(256);
+      } else {
+        // Must be uncompressed 32-bit BGRA BITMAPINFOHEADER for NSIS MUI_ICON compatibility
+        expect(entryData.readUInt32LE(0)).toBe(40);
+        expect(entryData.readInt32LE(4)).toBe(expected);
+        expect(entryData.readInt32LE(8)).toBe((expected ?? 0) * 2);
+        expect(entryData.readUInt16LE(12)).toBe(1);
+        expect(entryData.readUInt16LE(14)).toBe(32);
+        expect(entryData.readUInt32LE(16)).toBe(0);
+      }
+    }
+  });
+
+  it("writes dist/build/icon.ico and wires win.icon + nsis installer/uninstaller icons in electron-builder config", async () => {
+    const tmpDir = await makeTempDir("vael-ico-unit-");
+    const mod = (await import(prepareIconsUrl)) as PrepareIconsModule;
+    const outPath = path.join(tmpDir, "icon.ico");
+    expect(mod.ensureWindowsIco(defaultIcon512, outPath)).toBe(outPath);
+    expect(existsSync(outPath)).toBe(true);
+
+    const cfgMod = (await import(builderConfigUrl)) as {
+      default: {
+        files?: string[];
+        win?: { icon?: string };
+        nsis?: {
+          installerIcon?: string;
+          uninstallerIcon?: string;
+          installerHeaderIcon?: string;
+        };
+      };
+    };
+    const cfg = cfgMod.default;
+    expect(cfg.win?.icon).toMatch(/\.ico$/);
+    expect(cfg.win?.icon && existsSync(cfg.win.icon)).toBe(true);
+    expect(cfg.nsis?.installerIcon).toBe(cfg.win?.icon);
+    expect(cfg.nsis?.uninstallerIcon).toBe(cfg.win?.icon);
+    expect(cfg.nsis?.installerHeaderIcon).toBe(cfg.win?.icon);
+    expect(cfg.files).toContain("!dist/build/**");
   });
 });
 
