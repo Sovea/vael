@@ -212,6 +212,7 @@ export const runs = sqliteTable("runs", {
   tokenUsageJson: text("token_usage_json"),
   createdAt: integer("created_at").notNull(),
   startedAt: integer("started_at"),
+  dispatchedAt: integer("dispatched_at"),
   endedAt: integer("ended_at"),
 });
 

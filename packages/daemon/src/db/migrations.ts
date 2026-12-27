@@ -929,6 +929,13 @@ ALTER TABLE tasks ADD COLUMN title_context_hash TEXT;
 ALTER TABLE provider_sessions ADD COLUMN profiles_fingerprint TEXT;
 `,
   },
+  {
+    id: "202612271500_run_dispatched_at",
+    kind: "additive",
+    sql: `
+ALTER TABLE runs ADD COLUMN dispatched_at INTEGER;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

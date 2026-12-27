@@ -513,6 +513,13 @@ export class TaskTitleService extends ControlPlaneService {
           const postFirstTurnUpgrade = prevSettled === 0 && snapshot.settledTurnCount >= 1;
           const multiTurnMilestone = snapshot.settledTurnCount >= prevSettled + 2;
           if (!postFirstTurnUpgrade && !multiTurnMilestone) return;
+        } else if (trigger === "rewind") {
+          // Only refine an already-named task immediately on rewind when settled conversation
+          // history actually changed. Rewinding an unsettled cancelled/failed turn defers
+          // refinement until its replacement turn settles.
+          if (prevFp && currentFp && prevFp.settledTurns === currentFp.settledTurns) {
+            return;
+          }
         }
         promptMode = "refine";
       }

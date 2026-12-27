@@ -1068,6 +1068,7 @@ export class RunService extends ControlPlaneService {
         tokenUsageJson: null,
         createdAt: now,
         startedAt: now,
+        dispatchedAt: null,
         endedAt: null,
       })
       .run();
@@ -1241,7 +1242,7 @@ export class RunService extends ControlPlaneService {
     // Deliver now (the commit already kicked delivery; this waits for the first attempt) so
     // callers still see deterministic dispatch failures as errors. Transient failures (node
     // briefly unreachable) stay queued in the outbox and are retried until the dispatch deadline.
-    await this.services.outbox.flushNodeOutbox(admission.nodeId);
+    await this.services.outbox.flushNodeOutbox(admission.nodeId, { taskId });
     const dispatchError = this.takeDispatchError(admission.runId);
     if (dispatchError) {
       throw dispatchError;
@@ -1261,7 +1262,7 @@ export class RunService extends ControlPlaneService {
     this.dispatchErrors.set(runId, { error, at: now });
   }
 
-  private takeDispatchError(runId: string): unknown {
+  takeDispatchError(runId: string): unknown {
     const entry = this.dispatchErrors.get(runId);
     this.dispatchErrors.delete(runId);
     return entry?.error;
@@ -1431,11 +1432,19 @@ export class RunService extends ControlPlaneService {
       });
     }
 
+    // Re-check dispatch fence before running a potentially expensive remote Git checkpoint so a
+    // run cancelled during repo mounting or workspace setup never stalls checkpoint locks.
+    if (!this.isDispatchCurrent(runId, dispatchId)) {
+      return;
+    }
+
     // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
     // can time-travel ("Edit from here") and restore multi-repo workspace state later.
     if (!input.parentRunId && !this.services.rewind.hasPreRunCheckpoint(runId)) {
       try {
-        await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run");
+        await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run", {
+          shouldPersist: () => this.isDispatchCurrent(runId, dispatchId),
+        });
       } catch (err) {
         this.ctx.logger.warn(
           { err, taskId, runId },
@@ -1458,7 +1467,10 @@ export class RunService extends ControlPlaneService {
       ) {
         return false;
       }
-      const tokenPatch = { runTokenHash: hashRunToken(runToken) };
+      const tokenPatch = {
+        runTokenHash: hashRunToken(runToken),
+        dispatchedAt: fresh.dispatchedAt ?? Date.now(),
+      };
       if (fresh.status === "queued") {
         this.transitionRunAndBroadcastInTx(tx, fresh, "starting", tokenPatch);
       } else {
@@ -2519,7 +2531,7 @@ export class RunService extends ControlPlaneService {
 
   // The prompt and run.started are committed together. Never advance a session
   // over events that arrived during dispatch, execution or reattachment.
-  private admissionSeq(runId: string): number {
+  admissionSeq(runId: string): number {
     return (
       this.ctx.db
         .select({ seq: events.seq })
@@ -2760,7 +2772,9 @@ export class RunService extends ControlPlaneService {
     if (cancelled) {
       // Wait (outside the task lock) for the first delivery attempt so callers such as rewind can
       // rely on the agent process being stopped when the node is reachable.
-      await this.services.outbox.flushNodeOutbox(cancelled.nodeId);
+      await this.services.outbox.flushNodeOutbox(cancelled.nodeId, {
+        commandTypes: ["cancel_run"],
+      });
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(cancelled.taskId));
     }
     return this.getRun(runId);
@@ -3495,7 +3509,7 @@ export class RunService extends ControlPlaneService {
     // Wait outside the task lock for the node to stop the redirected turn before launching the
     // steered turn so tool writes never collide.
     for (const nodeId of prep.cancelNodeIds) {
-      await this.services.outbox.flushNodeOutbox(nodeId);
+      await this.services.outbox.flushNodeOutbox(nodeId, { commandTypes: ["cancel_run"] });
     }
 
     const run = await this.startRun(

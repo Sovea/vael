@@ -504,7 +504,7 @@ export const RunCheckpointRecordSchema = z.object({
 });
 export type RunCheckpointRecord = z.infer<typeof RunCheckpointRecordSchema>;
 
-export const TaskRewindSessionModeSchema = z.enum(["acp_fork", "context_replay"]);
+export const TaskRewindSessionModeSchema = z.enum(["acp_fork", "session_reuse", "context_replay"]);
 export type TaskRewindSessionMode = z.infer<typeof TaskRewindSessionModeSchema>;
 
 export const TaskRewindRecordSchema = z.object({

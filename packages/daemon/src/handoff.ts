@@ -508,7 +508,12 @@ export function buildDeltaProviderHandoff(input: {
   excludeRunId?: string;
   maxChars?: number;
 }): BuiltProviderHandoff | null {
-  const relevantEvents = input.missedEvents.filter((e) => HANDOFF_DELTA_EVENT_TYPES.has(e.type));
+  const supersededRunIds = new Set(
+    input.allRuns.filter((r) => Boolean(r.supersededByRewindId)).map((r) => r.id),
+  );
+  const relevantEvents = input.missedEvents.filter(
+    (e) => HANDOFF_DELTA_EVENT_TYPES.has(e.type) && !(e.runId && supersededRunIds.has(e.runId)),
+  );
   if (relevantEvents.length === 0) return null;
 
   const terminalRunEventIds = new Set<string>();

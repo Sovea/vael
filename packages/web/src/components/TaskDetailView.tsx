@@ -2488,6 +2488,10 @@ export function TaskDetailView({
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const rewindPreviewRequestRef = useRef<{
+    runId: string;
+    promise: Promise<RunRewindPreview>;
+  } | null>(null);
   const timelineInnerRef = useRef<HTMLDivElement | null>(null);
   const prevTimelineCountRef = useRef<number>(0);
   const prevFirstItemKeyRef = useRef<string | null>(null);
@@ -3119,6 +3123,7 @@ export function TaskDetailView({
 
   useEffect(() => {
     if (!task.id) return;
+    rewindPreviewRequestRef.current = null;
     setEditingTurn(null);
     setPendingRewindConfirm(null);
     setPendingUndoConfirm(null);
@@ -3130,6 +3135,7 @@ export function TaskDetailView({
     if (!editingTurn) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !pendingRewindConfirm) {
+        rewindPreviewRequestRef.current = null;
         setEditingTurn(null);
         setRewindError(null);
       }
@@ -3137,6 +3143,21 @@ export function TaskDetailView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editingTurn, pendingRewindConfirm]);
+
+  const loadRunRewindPreview = useCallback((runId: string): Promise<RunRewindPreview> => {
+    const inflight = rewindPreviewRequestRef.current;
+    if (inflight && inflight.runId === runId) {
+      return inflight.promise;
+    }
+    const promise = vaelApi.getRunRewindPreview(runId).then(({ preview }) => preview);
+    rewindPreviewRequestRef.current = { runId, promise };
+    void promise.finally(() => {
+      if (rewindPreviewRequestRef.current?.promise === promise) {
+        rewindPreviewRequestRef.current = null;
+      }
+    });
+    return promise;
+  }, []);
 
   const handleStartEditFromHere = useCallback(
     (run: RunRecord) => {
@@ -3146,9 +3167,8 @@ export function TaskDetailView({
       setEditingTurn({ run, preview: null, loadingPreview: true });
       setPrefillPrompt(run.prompt);
       setPrefillAttachments(run.attachments ?? []);
-      void vaelApi
-        .getRunRewindPreview(run.id)
-        .then(({ preview }) => {
+      void loadRunRewindPreview(run.id)
+        .then((preview) => {
           setEditingTurn((curr) =>
             curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
           );
@@ -3160,7 +3180,7 @@ export function TaskDetailView({
           setRewindError(err instanceof Error ? err.message : String(err));
         });
     },
-    [activeRun],
+    [activeRun, loadRunRewindPreview],
   );
 
   const executeRewindSubmit = useCallback(
@@ -3244,8 +3264,7 @@ export function TaskDetailView({
       let preview = editingTurn.preview;
       if (!preview) {
         try {
-          const res = await vaelApi.getRunRewindPreview(editingTurn.run.id);
-          preview = res.preview;
+          preview = await loadRunRewindPreview(editingTurn.run.id);
         } catch (err) {
           setRewindError(err instanceof Error ? err.message : String(err));
           return false;
@@ -6198,7 +6217,9 @@ export function TaskDetailView({
                       : `This will replace turn #${pendingRewindConfirm.preview.turnNumber} with your edited prompt.`}{" "}
                     {pendingRewindConfirm.preview.sessionMode === "acp_fork"
                       ? "Agent context will fork natively from the ACP turn cursor."
-                      : "A fresh session will reconstruct prior turns as context."}
+                      : pendingRewindConfirm.preview.sessionMode === "session_reuse"
+                        ? "The existing warm agent session will be reused directly."
+                        : "A fresh session will reconstruct prior turns as context."}
                   </Dialog.Description>
                 </div>
 

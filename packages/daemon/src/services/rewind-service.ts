@@ -9,6 +9,7 @@ import type {
   RunRecord,
   RunRewindPreview,
   RunRole,
+  StartRunInput,
   TaskDetail,
   TaskRewindRecord,
   TaskRewindSessionMode,
@@ -27,7 +28,30 @@ import {
 } from "../db/index.js";
 import { LIVE_RUN_STATUSES } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
-import { parseStringRecord } from "./support.js";
+import { parseStringRecord, type StartRunInternalOptions } from "./support.js";
+
+function hasSubstantiveTranscript(raw: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as { blocks?: unknown[]; summary?: unknown };
+    if (Array.isArray(parsed.blocks) && parsed.blocks.length > 0) return true;
+    if (typeof parsed.summary === "string" && parsed.summary.trim().length > 0) return true;
+    return false;
+  } catch {
+    return raw.trim().length > 0;
+  }
+}
+
+function isSettledOrSubstantiveRun(run: typeof runs.$inferSelect): boolean {
+  if (
+    run.status === "completed" ||
+    run.status === "waiting_decision" ||
+    run.status === "waiting_children"
+  ) {
+    return true;
+  }
+  return Boolean(run.summary?.trim()) || hasSubstantiveTranscript(run.transcriptJson);
+}
 
 export class RewindService extends ControlPlaneService {
   hasPreRunCheckpoint(runId: string): boolean {
@@ -90,6 +114,7 @@ export class RewindService extends ControlPlaneService {
     taskId: string,
     runId: string | null,
     kind: RunCheckpointKind,
+    options?: { shouldPersist?: () => boolean },
   ): Promise<RunCheckpointRecord> {
     const checkpointId = createPrefixedId("ckpt");
     const mounted = this.ctx.db
@@ -113,6 +138,16 @@ export class RewindService extends ControlPlaneService {
 
     const snapshots: RunCheckpointRepoSnapshot[] = [];
     for (const [nodeId, mounts] of byNode.entries()) {
+      if (options?.shouldPersist && !options.shouldPersist()) {
+        return {
+          id: checkpointId,
+          taskId,
+          runId,
+          kind,
+          repos: snapshots,
+          createdAt: Date.now(),
+        };
+      }
       const exec = this.ctx.executors.get(nodeId);
       const supportsCheckpoints =
         Boolean(exec?.captureCheckpoint) &&
@@ -139,17 +174,19 @@ export class RewindService extends ControlPlaneService {
     }
 
     const now = Date.now();
-    this.ctx.db
-      .insert(runCheckpoints)
-      .values({
-        id: checkpointId,
-        taskId,
-        runId,
-        kind,
-        reposJson: JSON.stringify(snapshots),
-        createdAt: now,
-      })
-      .run();
+    if (!options?.shouldPersist || options.shouldPersist()) {
+      this.ctx.db
+        .insert(runCheckpoints)
+        .values({
+          id: checkpointId,
+          taskId,
+          runId,
+          kind,
+          reposJson: JSON.stringify(snapshots),
+          createdAt: now,
+        })
+        .run();
+    }
 
     return {
       id: checkpointId,
@@ -159,6 +196,27 @@ export class RewindService extends ControlPlaneService {
       repos: snapshots,
       createdAt: now,
     };
+  }
+
+  /**
+   * Returns true only when every superseded run never reached provider dispatch, guaranteeing
+   * that the existing warm ACP session on the node is completely untouched and safe to reuse.
+   */
+  private areSupersededRunsUndispatched(
+    syncedUntilSeq: number,
+    supersededRuns: readonly (typeof runs.$inferSelect)[],
+  ): boolean {
+    if (supersededRuns.length === 0) return false;
+    for (const r of supersededRuns) {
+      if (r.dispatchedAt !== null) return false;
+      if (r.lastNodeEventSeq > 0) return false;
+      if (r.status !== "cancelled" && r.status !== "failed") return false;
+      if (r.providerCursorBefore) return false;
+      if (r.summary?.trim() || hasSubstantiveTranscript(r.transcriptJson)) return false;
+      const startSeq = this.services.runs.admissionSeq(r.id);
+      if (startSeq > 0 && syncedUntilSeq >= startSeq) return false;
+    }
+    return true;
   }
 
   private async restoreCheckpointRecord(checkpoint: RunCheckpointRecord): Promise<void> {
@@ -448,8 +506,17 @@ export class RewindService extends ControlPlaneService {
       )
       .get();
 
-    const sessionMode: TaskRewindSessionMode =
-      target.providerCursorBefore && existingSession ? "acp_fork" : "context_replay";
+    const canAcpFork = Boolean(target.providerCursorBefore && existingSession);
+    const canReuseWarmSession = Boolean(
+      !canAcpFork &&
+        existingSession &&
+        this.areSupersededRunsUndispatched(existingSession.syncedUntilSeq, supersededRuns),
+    );
+    const sessionMode: TaskRewindSessionMode = canAcpFork
+      ? "acp_fork"
+      : canReuseWarmSession
+        ? "session_reuse"
+        : "context_replay";
 
     return {
       runId: target.id,
@@ -513,7 +580,7 @@ export class RewindService extends ControlPlaneService {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
 
-    return this.ctx.withTaskLock(initialTarget.taskId, async () => {
+    const committed = await this.ctx.withTaskLock(initialTarget.taskId, async () => {
       const target = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (!target) {
         throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
@@ -563,6 +630,22 @@ export class RewindService extends ControlPlaneService {
         codeRestored = true;
       }
 
+      // Reuse the exact workspace state already known right now as the replacement run's
+      // `pre_run` checkpoint so `deliverStartRun` does not re-snapshot identical trees 150ms later.
+      const preRunReposForReplacement: RunCheckpointRepoSnapshot[] =
+        codeRestored && targetCheckpoint
+          ? safetyCheckpoint.repos.map((safetySnap) => {
+              const restoredSnap = targetCheckpoint.repos.find(
+                (t) =>
+                  t.mountSlug === safetySnap.mountSlug &&
+                  t.nodeId === safetySnap.nodeId &&
+                  !t.skippedReason &&
+                  Boolean(t.treeSha),
+              );
+              return restoredSnap ?? safetySnap;
+            })
+          : safetyCheckpoint.repos;
+
       const activeRuns = this.ctx.db
         .select()
         .from(runs)
@@ -601,11 +684,20 @@ export class RewindService extends ControlPlaneService {
         : undefined;
 
       const canAcpFork = Boolean(sameBrain && target.providerCursorBefore && existingSession);
-      const sessionMode: TaskRewindSessionMode = canAcpFork ? "acp_fork" : "context_replay";
-      const priorContextMd = this.services.prompts.buildPriorConversationContextMd(
-        task.id,
-        priorRuns,
+      const canReuseWarmSession = Boolean(
+        !canAcpFork &&
+          sameBrain &&
+          existingSession &&
+          this.areSupersededRunsUndispatched(existingSession.syncedUntilSeq, supersededRuns),
       );
+      const sessionMode: TaskRewindSessionMode = canAcpFork
+        ? "acp_fork"
+        : canReuseWarmSession
+          ? "session_reuse"
+          : "context_replay";
+      const priorContextMd = canReuseWarmSession
+        ? null
+        : this.services.prompts.buildPriorConversationContextMd(task.id, priorRuns);
 
       const prevSessions = this.ctx.db
         .select()
@@ -613,10 +705,67 @@ export class RewindService extends ControlPlaneService {
         .where(eq(providerSessions.taskId, task.id))
         .all();
 
+      const replacementInput: StartRunInput = {
+        profileId: effectiveProfileId,
+        nodeId: target.nodeId,
+        alias: target.alias,
+        role: target.role as RunRole,
+        triggerKind: "user",
+        agentId: effectiveAgentId,
+        model: effectiveModel,
+        cwdScope: effectiveCwdScope,
+        prompt: input.prompt,
+        attachmentIds: input.attachmentIds,
+        permissionMode: effectivePermissionMode,
+        readOnly: target.readOnly === 1,
+        providerOptions: effectiveProviderOptions,
+        reuseSession: canReuseWarmSession,
+      };
+
       const rewindId = createPrefixedId("rw");
       const now = Date.now();
+      const replacementInternalOptions: StartRunInternalOptions = {
+        ...(canAcpFork && existingSession && target.providerCursorBefore
+          ? {
+              forkFromSessionId: existingSession.providerSessionId,
+              forkCursorId: target.providerCursorBefore,
+              forkFallbackContextMd: priorContextMd,
+            }
+          : canReuseWarmSession
+            ? {}
+            : {
+                initialDeltaContextMd: priorContextMd,
+              }),
+        afterRunInsertInTx: (replacementRunId, insertedAt) => {
+          this.ctx.db
+            .update(taskRewinds)
+            .set({ replacementRunId })
+            .where(eq(taskRewinds.id, rewindId))
+            .run();
 
-      this.ctx.uow.run(() => {
+          if (!target.parentRunId) {
+            this.ctx.db
+              .insert(runCheckpoints)
+              .values({
+                id: createPrefixedId("ckpt"),
+                taskId: task.id,
+                runId: replacementRunId,
+                kind: "pre_run",
+                reposJson: JSON.stringify(preRunReposForReplacement),
+                createdAt: insertedAt,
+              })
+              .run();
+          }
+        },
+      };
+
+      const prepared = this.services.runs.prepareRunAdmission(
+        task,
+        replacementInput,
+        replacementInternalOptions,
+      );
+
+      const admission = this.ctx.uow.run((tx) => {
         if (supersededRunIds.length > 0) {
           this.ctx.db
             .update(runs)
@@ -640,8 +789,8 @@ export class RewindService extends ControlPlaneService {
             .run();
         }
 
-        // Clear stale post-rewind provider sessions for this alias when not forking directly
-        if (!canAcpFork) {
+        // Clear stale post-rewind provider sessions for this alias when neither forking nor reusing
+        if (!canAcpFork && !canReuseWarmSession) {
           this.ctx.db
             .delete(providerSessions)
             .where(
@@ -668,7 +817,7 @@ export class RewindService extends ControlPlaneService {
           })
           .run();
 
-        this.ctx.insertEventInTx({
+        tx.event({
           taskId: task.id,
           runId: target.id,
           nodeId: target.nodeId,
@@ -682,42 +831,15 @@ export class RewindService extends ControlPlaneService {
           },
           now,
         });
+
+        return this.services.runs.admitRunInTx(
+          tx,
+          task,
+          prepared,
+          replacementInput,
+          replacementInternalOptions,
+        );
       });
-
-      const replacementRun = await this.services.runs.startRun(
-        task.id,
-        {
-          profileId: effectiveProfileId,
-          nodeId: target.nodeId,
-          alias: target.alias,
-          role: target.role as RunRole,
-          triggerKind: "user",
-          agentId: effectiveAgentId,
-          model: effectiveModel,
-          cwdScope: effectiveCwdScope,
-          prompt: input.prompt,
-          attachmentIds: input.attachmentIds,
-          permissionMode: effectivePermissionMode,
-          readOnly: target.readOnly === 1,
-          providerOptions: effectiveProviderOptions,
-          reuseSession: false,
-        },
-        canAcpFork && existingSession && target.providerCursorBefore
-          ? {
-              forkFromSessionId: existingSession.providerSessionId,
-              forkCursorId: target.providerCursorBefore,
-              forkFallbackContextMd: priorContextMd,
-            }
-          : {
-              initialDeltaContextMd: priorContextMd,
-            },
-      );
-
-      this.ctx.db
-        .update(taskRewinds)
-        .set({ replacementRunId: replacementRun.id })
-        .where(eq(taskRewinds.id, rewindId))
-        .run();
 
       const updatedRewind = this.ctx.db
         .select()
@@ -725,16 +847,20 @@ export class RewindService extends ControlPlaneService {
         .where(eq(taskRewinds.id, rewindId))
         .get();
 
-      this.services.titles.scheduleRefinementCheck(task.id, "rewind");
+      const shouldRefineTitle = supersededRuns.some((r) => isSettledOrSubstantiveRun(r));
 
       return {
+        taskId: task.id,
+        nodeId: admission.nodeId,
+        runId: admission.runId,
+        shouldRefineTitle,
         rewind: updatedRewind
           ? this.mapTaskRewindRow(updatedRewind)
           : {
               id: rewindId,
               taskId: task.id,
               targetRunId: target.id,
-              replacementRunId: replacementRun.id,
+              replacementRunId: admission.runId,
               restoredCheckpointId: codeRestored && targetCheckpoint ? targetCheckpoint.id : null,
               safetyCheckpointId: safetyCheckpoint.id,
               codeRestored,
@@ -743,9 +869,25 @@ export class RewindService extends ControlPlaneService {
               undoneAt: null,
               createdAt: now,
             },
-        run: replacementRun,
       };
     });
+
+    // Deliver outside the task lock so concurrent Stop or task actions are never blocked by
+    // outbox delivery of the replacement run.
+    await this.services.outbox.flushNodeOutbox(committed.nodeId, { taskId: committed.taskId });
+    const dispatchError = this.services.runs.takeDispatchError(committed.runId);
+    if (dispatchError) {
+      throw dispatchError;
+    }
+
+    if (committed.shouldRefineTitle) {
+      this.services.titles.scheduleRefinementCheck(committed.taskId, "rewind");
+    }
+
+    return {
+      rewind: committed.rewind,
+      run: this.services.runs.getRun(committed.runId),
+    };
   }
 
   async undoRewind(rewindId: string): Promise<{ rewind: TaskRewindRecord; task: TaskDetail }> {
