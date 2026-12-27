@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -140,12 +140,20 @@ describe("git helpers", () => {
     await execGit(["worktree", "add", "--detach", detachedPath, "main"], repoDir);
 
     const wts = await listWorktrees(repoDir);
+    const canonicalAttached = await realpath(attachedPath);
+    const canonicalDetached = await realpath(detachedPath);
+    const canonicalWts = await Promise.all(
+      wts.map(async (w) => ({
+        ...w,
+        canonicalPath: await realpath(w.path).catch(() => path.resolve(w.path)),
+      })),
+    );
     expect(wts).toHaveLength(3);
-    expect(wts.find((w) => path.resolve(w.path) === path.resolve(attachedPath))).toMatchObject({
+    expect(canonicalWts.find((w) => w.canonicalPath === canonicalAttached)).toMatchObject({
       branch: "vael/t1/app",
       bare: false,
     });
-    expect(wts.find((w) => path.resolve(w.path) === path.resolve(detachedPath))).toMatchObject({
+    expect(canonicalWts.find((w) => w.canonicalPath === canonicalDetached)).toMatchObject({
       branch: null,
       bare: false,
     });
