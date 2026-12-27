@@ -936,6 +936,14 @@ ALTER TABLE provider_sessions ADD COLUMN profiles_fingerprint TEXT;
 ALTER TABLE runs ADD COLUMN dispatched_at INTEGER;
 `,
   },
+  {
+    id: "202612271530_add_artifact_repo_heads",
+    kind: "additive",
+    sql: `
+ALTER TABLE artifacts ADD COLUMN repo_head_shas_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE task_repos ADD COLUMN last_head_sha TEXT;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

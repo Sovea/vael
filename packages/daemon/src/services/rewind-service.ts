@@ -173,6 +173,10 @@ export class RewindService extends ControlPlaneService {
       }
     }
 
+    this.services.tasks.recordMountHeadShas(
+      snapshots.map((s) => ({ mountId: s.mountId, headSha: s.headSha })),
+    );
+
     const now = Date.now();
     if (!options?.shouldPersist || options.shouldPersist()) {
       this.ctx.db
@@ -248,6 +252,9 @@ export class RewindService extends ControlPlaneService {
       }
       await exec.restoreCheckpoint({ taskId: checkpoint.taskId, snapshots });
     }
+    this.services.tasks.recordMountHeadShas(
+      checkpoint.repos.map((s) => ({ mountId: s.mountId, headSha: s.headSha })),
+    );
   }
 
   private findPreRunCheckpointForRun(runRow: typeof runs.$inferSelect): RunCheckpointRecord | null {

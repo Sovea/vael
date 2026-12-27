@@ -18,7 +18,7 @@
 
 <br />
 
-Vael separates the durable task ledger (`vaeld`), interchangeable coding agents over [ACP](https://agentclientprotocol.com), and local or remote execution machines (`vael-node`). Start work from plain intent on any device, mount one or many repositories on demand, switch models mid-task without losing prompt cache, and steer active runs in real time.
+Vael separates the durable task ledger (`vaeld`), interchangeable coding agents over [ACP](https://agentclientprotocol.com), and local or remote execution machines (`vael-node`). Start work from plain intent on any device, mount one or many repositories on demand, switch models mid-task while preserving reusable provider sessions and prompt-cache locality, and steer active runs in real time.
 
 <p align="center">
   <picture>
@@ -70,14 +70,14 @@ pnpm vael node connect <vael-pair://...>
 
 ## What Vael does
 
-| Area                            | Capabilities                                                                                                                                                                                                                                                                          |
-| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Task-first workspaces**       | Start tasks without picking a repo first. Mount one or multiple repositories on demand—defaulting to direct local checkouts with automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                                            |
-| **Multi-repo context & skills** | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills automatically, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                                        |
-| **ACP agents & routing**        | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other agents from the Official ACP Registry via `@agentclientprotocol/sdk`. Route work with `@preset` chips, live schedulability filtering, parallel fan-out, and cache-preserving model handoffs. |
-| **Live run control**            | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, and preview or download workspace files, diffs, images, and sandboxed HTML deliverables.  |
-| **Browser-native PWA**          | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld` over HTTP or native HTTPS/WSS (with zero-downtime cert hot-reload), standalone desktop & mobile windows, browser badges, Web Push, and curated or custom OKLCH themes.                       |
-| **Fault-tolerant & isolated**   | Synchronous SQLite WAL transactions with a Transactional Outbox, dispatch fencing, timestamped migrations with atomic pre-migration backups, per-machine outbound proxies, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens so credentials never enter the sandbox.       |
+| Area                            | Capabilities                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Task-first workspaces**       | Start tasks without picking a repo first. Mount one or multiple repositories on demand—defaulting to direct local checkouts with automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                                                                                                                                                                                                   |
+| **Multi-repo context & skills** | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills automatically, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                                                                                                                                                                                               |
+| **ACP agents & routing**        | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other agents from the Official ACP Registry via `@agentclientprotocol/sdk`. Route work with `@preset` chips, live schedulability filtering, parallel fan-out, on-demand cross-family review, and session-preserving model handoffs.                                                                                                                       |
+| **Live run control**            | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, track commit-anchored evidence artifacts with staleness detection, and preview or download workspace files, diffs, images, and sandboxed HTML deliverables.                                                                                      |
+| **Browser-first PWA & Desktop** | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld` over HTTP or native HTTPS/WSS (with zero-downtime cert hot-reload), standalone desktop & mobile windows, browser badges, Web Push, curated or custom OKLCH themes, plus an optional Electron desktop shell (`apps/desktop`) with multi-Hub Launcher, sidecar supervisor, OS keychain, TOFU cert pinning, and authenticating reverse-proxy sessions. |
+| **Fault-tolerant & isolated**   | Synchronous SQLite WAL transactions with a Transactional Outbox, dispatch fencing, timestamped migrations with atomic pre-migration backups, Hub-to-Hub Handoff migration with split-brain locking, per-machine outbound proxies, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens so credentials never enter the sandbox.                                                                                                       |
 
 > **Experimental:** Cross-family **Counsel** (querying independent model families side-by-side on a Lead answer) can be enabled in **Settings → Experimental**.
 
@@ -93,6 +93,8 @@ packages/
 ├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP/HTTPS + WS/WSS)
 ├── cli/      # vael CLI (daemon, node, repo, task, run, inbox, decide, agent, update)
 └── web/      # React 19 + Vite Mission Control PWA
+apps/
+└── desktop/  # Optional Electron shell (multi-Hub Launcher, sidecar supervisor, OS keychain)
 ```
 
 Run the full verification suite before submitting changes:

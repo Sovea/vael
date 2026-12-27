@@ -115,6 +115,9 @@ export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 export const ArtifactStatusSchema = z.enum(["pass", "fail", "info"]);
 export type ArtifactStatus = z.infer<typeof ArtifactStatusSchema>;
 
+export const ArtifactFreshnessSchema = z.enum(["fresh", "stale", "unanchored"]);
+export type ArtifactFreshness = z.infer<typeof ArtifactFreshnessSchema>;
+
 export const OutboxCommandTypeSchema = z.enum([
   "mount_repo",
   "unmount_repo",
@@ -216,6 +219,7 @@ export const TaskRepoRecordSchema = z.object({
   status: TaskRepoStatusSchema,
   discoveredInstructions: z.array(z.string()).default([]),
   discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
+  lastHeadSha: z.string().nullable().default(null),
   mountedAt: z.number().int(),
   unmountedAt: z.number().int().nullable(),
 });
@@ -395,6 +399,9 @@ export const ArtifactRecordSchema = z.object({
   status: ArtifactStatusSchema.nullable(),
   pathOrUrl: z.string().nullable(),
   metadata: z.record(z.string(), z.unknown()),
+  repoHeadShas: z.record(z.string(), z.string()).default({}),
+  freshness: ArtifactFreshnessSchema.default("unanchored"),
+  staleRepos: z.array(z.string()).default([]),
   createdAt: z.number().int(),
 });
 export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;

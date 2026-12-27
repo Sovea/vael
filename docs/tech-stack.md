@@ -56,27 +56,27 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 ---
 
-## ADR-006: Frontend UI, Rich Rendering & Browser-Native Client
+## ADR-006: Frontend UI, Rich Rendering & Browser-First Client Shells
 
 - **Decision**:
   - **Core Web UI (`packages/web`)**: **React 19 + Vite 8 + `@base-ui/react` + semantic `tokens.css` + CSS Modules**, styled in Vael's **Forged Iron (`#1C1E21`) / Parchment (`#F3EFE6`) / Deep Moss (`#233D32`) / Amber Gold (`#D49A3A`)** palette.
   - **Diff & Streaming Markdown (Zero Tailwind)**: **`@pierre/diffs`** for the collapsible multi-repo Git Diff Inspector (virtualized, Unified/Split, Shiki highlighting) and **`@pierre/words`** (WASM incremental parser with native CJK support, isolated behind `<MarkdownView>`), sharing `@pierre/highlights`.
   - **State Management**: **Zustand** store consuming `/ws/client` monotonic event streams with fine-grained subscriptions.
-  - **No Native Shell**: The UI ships as an installable PWA. OS integration uses standard Web platform APIs only: the Badging API for attention counts, browser notifications, and Service Worker Web Push. (An earlier thin Electron shell was removed: it was never packaged and duplicated what the PWA already provides.)
-  - **Notifications & Extensibility**: Core notifications stay strictly client-native (browser + Web Push). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
-  - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers and mobile devices over Tailscale share one exact UI codebase.
+  - **Browser-First PWA + Optional Desktop Shell (`apps/desktop`)**: `packages/web` MUST NOT depend on any native shell; it ships as a same-origin installable PWA using standard Web platform APIs (Badging API, browser notifications, Service Worker Web Push). For desktop users connecting to local or multiple remote Hubs, `apps/desktop` provides an optional Electron shell interacting exclusively through a `HostBridge` seam—adding a multi-Hub Launcher, opt-in local Hub / standalone Node sidecar supervisor, OS keychain credential storage, TOFU certificate pinning, authenticating reverse-proxy sessions, and Hub Handoff migration.
+  - **Notifications & Extensibility**: Core notifications stay strictly client-native (browser + Web Push, or native desktop bridge). Non-core integrations (IM bots, external verifiers) are deferred to future **out-of-process Event/RPC plugins** subscribing to `/ws/client`.
+  - **Multi-Device Reuse**: `vaeld` directly serves the built `packages/web/dist` bundle so desktop browsers, the optional Electron shell, and mobile devices over Tailscale share one exact UI codebase.
 
 ---
 
 ## Summary Matrix
 
-| Layer              | Selection                                                  | Primary Benefit                                                |
-| :----------------- | :--------------------------------------------------------- | :------------------------------------------------------------- |
-| Runtime / Monorepo | Node.js 24 LTS + pnpm + ESM + TS `strict`                  | Stable native ecosystem, strict workspace isolation            |
-| Lint / Test        | Biome + Vitest                                             | Sub-100ms formatting/lint + fast real Git/WS tests             |
-| Control Plane DB   | `better-sqlite3` (WAL) + Drizzle ORM                       | Synchronous atomic transactions + typed SQL migrations         |
-| Wire Protocol      | Hono HTTP + Bidirectional JSON-RPC 2.0 over WS             | NAT-friendly multi-device RPC, aligned with ACP/MCP            |
-| Fault Tolerance    | Keyed Lock + Transactional Outbox + Dispatch Fencing       | Eliminates Git lock races, split-brain crashes & stale writes  |
-| Agent Engine       | ACP v2/v1 + Official Registry + `vael-mcp` + `MockAdapter` | 46+ coding agents out of the box + zero-token regression suite |
-| Frontend UI        | React 19 + `@base-ui/react` + CSS Modules                  | Accessible headless primitives + bespoke visual identity       |
-| Client Shell       | Installable PWA (no native wrapper)                        | One codebase for desktop and mobile, Web Push & app badges     |
+| Layer              | Selection                                                      | Primary Benefit                                                |
+| :----------------- | :------------------------------------------------------------- | :------------------------------------------------------------- |
+| Runtime / Monorepo | Node.js 24 LTS + pnpm + ESM + TS `strict`                      | Stable native ecosystem, strict workspace isolation            |
+| Lint / Test        | Biome + Vitest                                                 | Sub-100ms formatting/lint + fast real Git/WS tests             |
+| Control Plane DB   | `better-sqlite3` (WAL) + Drizzle ORM                           | Synchronous atomic transactions + typed SQL migrations         |
+| Wire Protocol      | Hono HTTP + Bidirectional JSON-RPC 2.0 over WS                 | NAT-friendly multi-device RPC, aligned with ACP/MCP            |
+| Fault Tolerance    | Keyed Lock + Transactional Outbox + Dispatch Fencing           | Eliminates Git lock races, split-brain crashes & stale writes  |
+| Agent Engine       | ACP v2/v1 + Official Registry + `vael-mcp` + `MockAdapter`     | 46+ coding agents out of the box + zero-token regression suite |
+| Frontend UI        | React 19 + `@base-ui/react` + CSS Modules                      | Accessible headless primitives + bespoke visual identity       |
+| Client Shell       | Browser-first PWA + optional Electron Desktop (`apps/desktop`) | One UI codebase across web/mobile + optional desktop launcher  |

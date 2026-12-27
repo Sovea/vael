@@ -444,7 +444,7 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
 
   app.post("/api/tasks/:id/artifacts", async (c) => {
     const body = PublishArtifactInputSchema.parse(await c.req.json());
-    const artifact = ctx.controlPlane.publishArtifact(c.req.param("id"), body);
+    const artifact = await ctx.controlPlane.publishArtifact(c.req.param("id"), body);
     return c.json({ artifact }, 201);
   });
 }

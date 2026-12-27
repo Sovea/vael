@@ -156,7 +156,7 @@ export function registerMcpRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.post("/api/mcp/artifacts", async (c) => {
     const claims = ctx.authenticateMcpHeader(c.req.header("authorization"));
     const body = PublishArtifactInputSchema.parse(await c.req.json());
-    const artifact = ctx.controlPlane.publishArtifact(claims.taskId, body, {
+    const artifact = await ctx.controlPlane.publishArtifact(claims.taskId, body, {
       runId: claims.runId,
       nodeId: claims.nodeId,
     });

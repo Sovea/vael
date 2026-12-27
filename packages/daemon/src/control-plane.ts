@@ -1255,7 +1255,7 @@ export class VaelControlPlane {
       runId?: string | null;
       nodeId?: string | null;
     },
-  ): ArtifactRecord {
+  ): Promise<ArtifactRecord> {
     return this.services.tasks.publishArtifact(taskId, input, refs);
   }
 

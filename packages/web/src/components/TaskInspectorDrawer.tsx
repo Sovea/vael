@@ -716,8 +716,21 @@ export function TaskInspectorDrawer({
                         a.status === "pass" ? "review" : a.status === "fail" ? "failed" : "active"
                       }
                     >
-                      {a.kind}
+                      {a.status ? `${a.kind} · ${a.status}` : a.kind}
                     </span>
+                    {a.freshness === "stale" && (
+                      <span
+                        className={ui.badge}
+                        data-tone="decision"
+                        title={
+                          a.staleRepos.length > 0
+                            ? `Code changed since this artifact was published (${a.staleRepos.join(", ")})`
+                            : "Code changed since this artifact was published"
+                        }
+                      >
+                        stale
+                      </span>
+                    )}
                     <span style={{ fontSize: 12.5 }}>{a.title}</span>
                   </div>
                   {a.pathOrUrl &&

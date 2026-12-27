@@ -1233,6 +1233,9 @@ export class RunService extends ControlPlaneService {
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
       }
+      if (!input.parentRunId && this.services.tasks.hasAnchoredArtifacts(taskId)) {
+        await this.services.tasks.refreshTaskMountHeadShas(taskId);
+      }
       const prepared = this.prepareRunAdmission(task, input, internalOptions);
       return this.ctx.uow.run((tx) =>
         this.admitRunInTx(tx, task, prepared, input, internalOptions),
@@ -2177,6 +2180,15 @@ export class RunService extends ControlPlaneService {
               dispatchQueueTaskId = fresh.taskId;
               tx.afterCommit(() => {
                 this.services.titles.scheduleRefinementCheck(fresh.taskId, "turn_settled");
+              });
+            }
+            if (fresh.readOnly === 0) {
+              tx.afterCommit(() => {
+                this.ctx.runDetached(async () => {
+                  if (this.services.tasks.hasAnchoredArtifacts(fresh.taskId)) {
+                    await this.services.tasks.refreshTaskMountHeadShas(fresh.taskId);
+                  }
+                });
               });
             }
           } else if (!fresh.parentRunId && !isSideRunTrigger(fresh.triggerKind)) {

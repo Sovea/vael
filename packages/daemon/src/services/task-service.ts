@@ -1,5 +1,6 @@
 import path from "node:path";
 import type {
+  ArtifactFreshness,
   ArtifactRecord,
   CloseTaskInput,
   CreateTaskInput,
@@ -79,7 +80,45 @@ import {
   normalizeRemoteUrl,
   parseJsonArray,
   parseJsonRecord,
+  parseStringRecord,
 } from "./support.js";
+
+const GIT_SHA_PREFIX_RE = /^[0-9a-f]{7,40}$/;
+
+function sameGitSha(a: string, b: string): boolean {
+  const left = a.trim().toLowerCase();
+  const right = b.trim().toLowerCase();
+  if (left === right) return true;
+  if (GIT_SHA_PREFIX_RE.test(left) && GIT_SHA_PREFIX_RE.test(right)) {
+    return left.startsWith(right) || right.startsWith(left);
+  }
+  return false;
+}
+
+export function computeArtifactFreshness(
+  repoHeadShas: Readonly<Record<string, string>>,
+  currentMountHeads: ReadonlyMap<string, string | null>,
+): { freshness: ArtifactFreshness; staleRepos: string[] } {
+  const entries = Object.entries(repoHeadShas);
+  if (entries.length === 0) {
+    return { freshness: "unanchored", staleRepos: [] };
+  }
+  const staleRepos: string[] = [];
+  let matchedAny = false;
+  for (const [mountSlug, anchoredSha] of entries) {
+    const currentSha = currentMountHeads.get(mountSlug);
+    if (!currentSha) continue;
+    if (!sameGitSha(currentSha, anchoredSha)) {
+      staleRepos.push(mountSlug);
+    } else {
+      matchedAny = true;
+    }
+  }
+  if (staleRepos.length > 0) {
+    return { freshness: "stale", staleRepos };
+  }
+  return { freshness: matchedAny ? "fresh" : "unanchored", staleRepos: [] };
+}
 
 export class TaskService extends ControlPlaneService {
   private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
@@ -897,6 +936,22 @@ export class TaskService extends ControlPlaneService {
         }
 
         let mountId = createPrefixedId("mnt");
+        let initialHeadSha: string | null = null;
+        if (executor.getMountGitStatus) {
+          try {
+            const st = await executor.getMountGitStatus({
+              mountId,
+              mountSlug,
+              nodeId: targetNodeId,
+              worktreePath: mountResult.worktreePath,
+              branchName: mountResult.branchName,
+              baseRef: mountResult.baseRef,
+            });
+            initialHeadSha = st.headSha ?? null;
+          } catch {
+            // Best-effort HEAD capture at mount time
+          }
+        }
         const mountedAt = refs.mountedAt ?? Date.now();
 
         this.ctx.uow.run(() => {
@@ -956,6 +1011,7 @@ export class TaskService extends ControlPlaneService {
                   mountResult.discoveredInstructions ?? [],
                 ),
                 discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
+                lastHeadSha: initialHeadSha,
                 mountedAt,
                 unmountedAt: null,
                 pendingReviewRunId: null,
@@ -984,6 +1040,7 @@ export class TaskService extends ControlPlaneService {
                   mountResult.discoveredInstructions ?? [],
                 ),
                 discoveredSkillsJson: JSON.stringify(mountResult.discoveredSkills ?? []),
+                lastHeadSha: initialHeadSha,
                 mountedAt,
                 unmountedAt: null,
               })
@@ -1572,6 +1629,7 @@ export class TaskService extends ControlPlaneService {
             baseRef: retargetResult.baseRef,
             discoveredInstructionsJson: JSON.stringify(retargetResult.discoveredInstructions ?? []),
             discoveredSkillsJson: JSON.stringify(retargetResult.discoveredSkills ?? []),
+            ...(retargetResult.headSha ? { lastHeadSha: retargetResult.headSha } : {}),
           })
           .where(eq(taskRepos.id, mount.id))
           .run();
@@ -1706,7 +1764,7 @@ export class TaskService extends ControlPlaneService {
             error: `Execution node '${mount.nodeId}' is offline`,
           };
         }
-        return executor.getMountGitStatus({
+        const gitStatus = await executor.getMountGitStatus({
           mountId: mount.id,
           mountSlug: mount.mountSlug,
           nodeId: mount.nodeId,
@@ -1714,6 +1772,10 @@ export class TaskService extends ControlPlaneService {
           branchName: mount.branchName,
           baseRef: mount.baseRef,
         });
+        if (gitStatus.headSha && gitStatus.headSha !== mount.lastHeadSha) {
+          this.recordMountHeadShas([{ mountId: mount.id, headSha: gitStatus.headSha }]);
+        }
+        return gitStatus;
       }),
     );
   }
@@ -1770,16 +1832,95 @@ export class TaskService extends ControlPlaneService {
     });
   }
 
-  // --- Evidence Artifacts & Ready-for-Review ---
+  // --- Evidence Artifacts & Commit Anchoring ---
 
-  publishArtifact(
+  recordMountHeadShas(updates: ReadonlyArray<{ mountId: string; headSha: string | null }>): void {
+    if (!this.ctx.sqlite.open || updates.length === 0) return;
+    for (const item of updates) {
+      if (!item.headSha) continue;
+      this.ctx.db
+        .update(taskRepos)
+        .set({ lastHeadSha: item.headSha })
+        .where(eq(taskRepos.id, item.mountId))
+        .run();
+    }
+  }
+
+  hasAnchoredArtifacts(taskId: string): boolean {
+    const rows = this.ctx.db
+      .select({ repoHeadShasJson: artifacts.repoHeadShasJson })
+      .from(artifacts)
+      .where(eq(artifacts.taskId, taskId))
+      .all();
+    return rows.some((r) => r.repoHeadShasJson !== "{}" && r.repoHeadShasJson.trim().length > 2);
+  }
+
+  async refreshTaskMountHeadShas(taskId: string): Promise<Record<string, string>> {
+    if (!this.ctx.sqlite.open) return {};
+    const activeMounts = this.ctx.db
+      .select()
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .orderBy(asc(taskRepos.mountedAt))
+      .all();
+    if (activeMounts.length === 0) return {};
+
+    const results = await Promise.all(
+      activeMounts.map(async (mount) => {
+        let headSha = mount.lastHeadSha ?? null;
+        const executor = this.ctx.executors.get(mount.nodeId);
+        const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
+        if (executor?.getMountGitStatus && nodeRow?.status === "online") {
+          try {
+            const st = await executor.getMountGitStatus({
+              mountId: mount.id,
+              mountSlug: mount.mountSlug,
+              nodeId: mount.nodeId,
+              worktreePath: mount.worktreePath,
+              branchName: mount.branchName,
+              baseRef: mount.baseRef,
+            });
+            if (st.headSha) {
+              headSha = st.headSha;
+            }
+          } catch {
+            // Fall back to last known HEAD when transient git status inspection fails
+          }
+        }
+        return {
+          mountId: mount.id,
+          mountSlug: mount.mountSlug,
+          prevHeadSha: mount.lastHeadSha,
+          headSha,
+        };
+      }),
+    );
+
+    const changed = results
+      .filter((r) => r.headSha && r.headSha !== r.prevHeadSha)
+      .map((r) => ({ mountId: r.mountId, headSha: r.headSha }));
+    if (changed.length > 0) {
+      this.recordMountHeadShas(changed);
+    }
+
+    const headMap: Record<string, string> = {};
+    for (const r of results) {
+      if (r.headSha) {
+        headMap[r.mountSlug] = r.headSha;
+      }
+    }
+    return headMap;
+  }
+
+  async publishArtifact(
     taskId: string,
     input: PublishArtifactInput,
     refs: { runId?: string | null; nodeId?: string | null } = {},
-  ): ArtifactRecord {
+  ): Promise<ArtifactRecord> {
     const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
 
+    const repoHeadShas = await this.refreshTaskMountHeadShas(taskId);
     const id = createPrefixedId("art");
     const now = Date.now();
 
@@ -1796,6 +1937,7 @@ export class TaskService extends ControlPlaneService {
           status: input.status ?? null,
           pathOrUrl: input.pathOrUrl ?? null,
           metadataJson: JSON.stringify(input.metadata ?? {}),
+          repoHeadShasJson: JSON.stringify(repoHeadShas),
           createdAt: now,
         })
         .run();
@@ -1813,6 +1955,7 @@ export class TaskService extends ControlPlaneService {
           title: input.title,
           status: input.status ?? null,
           pathOrUrl: input.pathOrUrl ?? null,
+          ...(Object.keys(repoHeadShas).length > 0 ? { repoHeadShas } : {}),
         },
         now,
       });
@@ -1822,17 +1965,37 @@ export class TaskService extends ControlPlaneService {
     if (!row) {
       throw new VaelError("INTERNAL_ERROR", `Failed to load newly inserted artifact '${id}'`);
     }
-    return this.mapArtifactRow(row);
+    const currentMountHeads = new Map<string, string | null>(Object.entries(repoHeadShas));
+    return this.mapArtifactRow(row, currentMountHeads);
   }
 
   listArtifacts(taskId: string): ArtifactRecord[] {
+    const activeRunIds = new Set(
+      this.ctx.db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .all()
+        .map((r) => r.id),
+    );
+    const currentMountHeads = new Map<string, string | null>();
+    const activeMounts = this.ctx.db
+      .select({ mountSlug: taskRepos.mountSlug, lastHeadSha: taskRepos.lastHeadSha })
+      .from(taskRepos)
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+    for (const m of activeMounts) {
+      currentMountHeads.set(m.mountSlug, m.lastHeadSha ?? null);
+    }
+
     return this.ctx.db
       .select()
       .from(artifacts)
       .where(eq(artifacts.taskId, taskId))
       .orderBy(asc(artifacts.createdAt))
       .all()
-      .map((r) => this.mapArtifactRow(r));
+      .filter((r) => r.runId === null || activeRunIds.has(r.runId))
+      .map((r) => this.mapArtifactRow(r, currentMountHeads));
   }
 
   // --- Close & Burn-After-Use GC ---
@@ -2589,12 +2752,20 @@ export class TaskService extends ControlPlaneService {
       status: row.status as TaskRepoRecord["status"],
       discoveredInstructions: parseJsonArray(row.discoveredInstructionsJson),
       discoveredSkills,
+      lastHeadSha: row.lastHeadSha ?? null,
       mountedAt: row.mountedAt,
       unmountedAt: row.unmountedAt,
     };
   }
 
-  private mapArtifactRow(row: typeof artifacts.$inferSelect): ArtifactRecord {
+  private mapArtifactRow(
+    row: typeof artifacts.$inferSelect,
+    currentMountHeads?: ReadonlyMap<string, string | null>,
+  ): ArtifactRecord {
+    const repoHeadShas = parseStringRecord(row.repoHeadShasJson);
+    const { freshness, staleRepos } = currentMountHeads
+      ? computeArtifactFreshness(repoHeadShas, currentMountHeads)
+      : { freshness: "unanchored" as ArtifactFreshness, staleRepos: [] };
     return {
       id: row.id,
       taskId: row.taskId,
@@ -2605,6 +2776,9 @@ export class TaskService extends ControlPlaneService {
       status: row.status as ArtifactRecord["status"],
       pathOrUrl: row.pathOrUrl,
       metadata: parseJsonRecord(row.metadataJson),
+      repoHeadShas,
+      freshness,
+      staleRepos,
       createdAt: row.createdAt,
     };
   }

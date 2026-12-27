@@ -134,6 +134,7 @@ export const taskRepos = sqliteTable(
     status: text("status").notNull(),
     discoveredInstructionsJson: text("discovered_instructions_json").notNull().default("[]"),
     discoveredSkillsJson: text("discovered_skills_json").notNull().default("[]"),
+    lastHeadSha: text("last_head_sha"),
     mountedAt: integer("mounted_at").notNull(),
     unmountedAt: integer("unmounted_at"),
     pendingReviewRunId: text("pending_review_run_id"),
@@ -248,6 +249,7 @@ export const artifacts = sqliteTable("artifacts", {
   status: text("status"),
   pathOrUrl: text("path_or_url"),
   metadataJson: text("metadata_json").notNull().default("{}"),
+  repoHeadShasJson: text("repo_head_shas_json").notNull().default("{}"),
   createdAt: integer("created_at").notNull(),
 });
 

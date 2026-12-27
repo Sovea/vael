@@ -9,7 +9,7 @@ import type {
 } from "@vael/shared";
 import { BRAND, formatPresetRuntimeParts, mcpToolName, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
-import { artifacts, decisions, events, runs, taskRepos, tasks } from "../db/index.js";
+import { events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
 import {
   buildCounselContext,
@@ -250,18 +250,8 @@ export class PromptComposer extends ControlPlaneService {
       .from(taskRepos)
       .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
       .all();
-    const taskDecisions = this.ctx.db
-      .select()
-      .from(decisions)
-      .where(eq(decisions.taskId, taskId))
-      .orderBy(asc(decisions.createdAt))
-      .all();
-    const taskArtifacts = this.ctx.db
-      .select()
-      .from(artifacts)
-      .where(eq(artifacts.taskId, taskId))
-      .orderBy(asc(artifacts.createdAt))
-      .all();
+    const taskDecisions = this.services.decisions.listDecisions(taskId);
+    const taskArtifacts = this.services.tasks.listArtifacts(taskId);
 
     return buildFullProviderHandoff({
       taskId,
@@ -305,6 +295,10 @@ export class PromptComposer extends ControlPlaneService {
       .from(events)
       .where(and(eq(events.seq, syncedUntilSeq), eq(events.type, "run.started")))
       .get();
+    const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
+    const rewoundRunIds = new Set(
+      taskRunRows.filter((r) => Boolean(r.supersededByRewindId)).map((r) => r.id),
+    );
     const missedEvents = this.ctx.db
       .select()
       .from(events)
@@ -317,10 +311,13 @@ export class PromptComposer extends ControlPlaneService {
       )
       .orderBy(asc(events.seq))
       .all()
-      .filter((e) => !(prior?.runId && e.runId === prior.runId && e.type.startsWith("run.")))
+      .filter(
+        (e) =>
+          !(prior?.runId && e.runId === prior.runId && e.type.startsWith("run.")) &&
+          !(e.runId && rewoundRunIds.has(e.runId)),
+      )
       .map(({ payloadJson, ...event }) => ({ ...event, payload: parseJsonRecord(payloadJson) }));
     if (missedEvents.length === 0) return null;
-    const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
     const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
     return buildDeltaProviderHandoff({
       taskId,
@@ -328,6 +325,7 @@ export class PromptComposer extends ControlPlaneService {
       syncedUntilSeq,
       missedEvents,
       allRuns: enrichedRuns,
+      decisions: this.services.decisions.listDecisions(taskId),
       excludeRunId,
       maxChars: this.ctx.handoffMaxChars,
     });

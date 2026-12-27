@@ -115,6 +115,18 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           synced_until_seq INTEGER NOT NULL DEFAULT 0,
           last_active_at INTEGER NOT NULL
         );
+        CREATE TABLE artifacts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          run_id TEXT,
+          node_id TEXT,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT,
+          path_or_url TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at INTEGER NOT NULL
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite
