@@ -2424,6 +2424,8 @@ export function TaskDetailView({
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [regeneratingTitle, setRegeneratingTitle] = useState(false);
+  const titleDirtyRef = useRef(false);
+  const regeneratingTitleRef = useRef(false);
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2558,11 +2560,13 @@ export function TaskDetailView({
   useEffect(() => {
     if (lastTitleTaskIdRef.current !== task.id) {
       lastTitleTaskIdRef.current = task.id;
+      titleDirtyRef.current = false;
       setEditingTitle(false);
       setTitleDraft(task.title);
       return;
     }
-    if (!editingTitle) {
+    if (!editingTitle || !titleDirtyRef.current) {
+      titleDirtyRef.current = false;
       setTitleDraft(task.title);
     }
   }, [task.id, task.title, editingTitle]);
@@ -3041,10 +3045,19 @@ export function TaskDetailView({
     [refreshTasks],
   );
 
+  function startEditingTitle() {
+    titleDirtyRef.current = false;
+    setTitleDraft(task.title);
+    setEditingTitle(true);
+  }
+
   async function commitTitle() {
+    if (regeneratingTitleRef.current) return;
+    const wasDirty = titleDirtyRef.current;
     const trimmed = titleDraft.trim();
+    titleDirtyRef.current = false;
     setEditingTitle(false);
-    if (!trimmed || trimmed === task.title) {
+    if (!wasDirty || !trimmed || trimmed === task.title) {
       setTitleDraft(task.title);
       return;
     }
@@ -3053,16 +3066,20 @@ export function TaskDetailView({
   }
 
   async function handleRegenerateTitle() {
-    if (regeneratingTitle) return;
+    if (regeneratingTitleRef.current) return;
+    regeneratingTitleRef.current = true;
     setRegeneratingTitle(true);
     try {
       const res = await vaelApi.regenerateTaskTitle(task.id);
       upsertTaskDetail(res.task);
+      titleDirtyRef.current = false;
       setTitleDraft(res.task.title);
       setEditingTitle(false);
-    } catch {
-      // Keep current title if utility completion is disabled or unavailable
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error("Failed to regenerate task title", message);
     } finally {
+      regeneratingTitleRef.current = false;
       setRegeneratingTitle(false);
     }
   }
@@ -5040,11 +5057,15 @@ export function TaskDetailView({
                   className={ui.input}
                   style={{ maxWidth: 460, padding: "3px 8px", fontSize: 14.5, fontWeight: 600 }}
                   value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onChange={(e) => {
+                    titleDirtyRef.current = true;
+                    setTitleDraft(e.target.value);
+                  }}
                   onBlur={() => void commitTitle()}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitTitle();
                     if (e.key === "Escape") {
+                      titleDirtyRef.current = false;
                       setTitleDraft(task.title);
                       setEditingTitle(false);
                     }
@@ -5073,7 +5094,7 @@ export function TaskDetailView({
                   title={isNarrow ? task.title : "Click to rename task"}
                   onClick={() => {
                     if (!isCoarsePointerDevice()) {
-                      setEditingTitle(true);
+                      startEditingTitle();
                     }
                   }}
                 >
@@ -5206,7 +5227,7 @@ export function TaskDetailView({
                   className={prim.menuItem}
                   onClick={() => {
                     setMenuOpen(false);
-                    setEditingTitle(true);
+                    startEditingTitle();
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>

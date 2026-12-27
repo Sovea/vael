@@ -34,6 +34,8 @@ function requestClient(method, params) {
 }
 
 const sessionMeta = new Map();
+let receivedClientCapabilities = null;
+const closedSessions = [];
 
 rl.on("line", async (line) => {
   const trimmed = line.trim();
@@ -58,13 +60,18 @@ rl.on("line", async (line) => {
   const { id, method, params } = msg;
 
   if (method === "initialize") {
+    receivedClientCapabilities = params?.clientCapabilities ?? null;
     send({
       jsonrpc: "2.0",
       id,
       result: {
         protocolVersion: params?.protocolVersion ?? 1,
         agentInfo: { name: "fake-utility-acp", version: "1.0.0" },
-        agentCapabilities: {},
+        agentCapabilities: {
+          sessionCapabilities: {
+            close: {},
+          },
+        },
       },
     });
     return;
@@ -104,7 +111,31 @@ rl.on("line", async (line) => {
     if (meta && params?.configId) {
       meta.options[params.configId] = params.value;
     }
+    // Simulate a v1 agent emitting a setup-phase fallback notice as an assistant chunk
+    // during model/option switching — completeText must ignore setup-phase updates.
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: params?.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "\\n\\n> **Auto mode unavailable:** setup notice should not leak\\n\\n",
+          },
+        },
+      },
+    });
     send({ jsonrpc: "2.0", id, result: { configOptions: [] } });
+    return;
+  }
+
+  if (method === "session/close") {
+    if (params?.sessionId) {
+      closedSessions.push(params.sessionId);
+    }
+    send({ jsonrpc: "2.0", id, result: {} });
     return;
   }
 
@@ -131,6 +162,33 @@ rl.on("line", async (line) => {
       permOutcome = resp?.outcome?.optionId ?? resp?.outcome?.outcome ?? "unknown";
     }
 
+    // Late update from another pooled session must be ignored by sessionId filtering
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "usess-stale-other",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "STALE_SESSION_SHOULD_NOT_LEAK" },
+        },
+      },
+    });
+
+    // Structured notice update must also be ignored
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Auto mode unavailable",
+        },
+      },
+    });
+
     // Thought chunk must be ignored by completeText
     send({
       jsonrpc: "2.0",
@@ -151,6 +209,8 @@ rl.on("line", async (line) => {
       mcpCount: meta.mcpCount,
       options: meta.options,
       permOutcome,
+      clientCapabilities: receivedClientCapabilities,
+      closedSessions: [...closedSessions],
     });
 
     send({
@@ -206,6 +266,8 @@ describe("AcpAgentAdapter.completeText & warm utility pool", () => {
     });
 
     expect(first.text).not.toContain("INTERNAL_THOUGHT_SHOULD_NOT_LEAK");
+    expect(first.text).not.toContain("Auto mode unavailable");
+    expect(first.text).not.toContain("STALE_SESSION_SHOULD_NOT_LEAK");
     const parsed1 = JSON.parse(first.text) as {
       pid: number;
       sessionId: string;
@@ -213,14 +275,18 @@ describe("AcpAgentAdapter.completeText & warm utility pool", () => {
       mcpCount: number;
       options: Record<string, string>;
       permOutcome: string;
+      clientCapabilities: { session?: { notices?: Record<string, unknown> } } | null;
+      closedSessions: string[];
     };
     expect(parsed1.cwd).toBe(utilityCwd);
     expect(parsed1.mcpCount).toBe(0);
     expect(parsed1.permOutcome).toBe("reject");
     expect(parsed1.options.thought_level).toBe("low");
+    expect(parsed1.clientCapabilities?.session?.notices).toEqual({});
     expect(await readdir(utilityCwd)).toEqual([]);
 
     // Second call with same agent/env should reuse the warm ACP child process (same PID, new session)
+    // and observe that the previous utility session was closed cleanly.
     const second = await adapter.completeText({
       agentId: "custom-fake-util",
       model: "gemini-2.5-flash-lite",
@@ -229,9 +295,14 @@ describe("AcpAgentAdapter.completeText & warm utility pool", () => {
       commandOverride: process.execPath,
       argsOverride: [fakeScriptPath],
     });
-    const parsed2 = JSON.parse(second.text) as { pid: number; sessionId: string };
+    const parsed2 = JSON.parse(second.text) as {
+      pid: number;
+      sessionId: string;
+      closedSessions: string[];
+    };
     expect(parsed2.pid).toBe(parsed1.pid);
     expect(parsed2.sessionId).not.toBe(parsed1.sessionId);
+    expect(parsed2.closedSessions).toContain(parsed1.sessionId);
 
     // Disposing the utility pool tears down the warm child process cleanly
     await adapter.disposeUtilityPool();

@@ -47,7 +47,7 @@ describe("isPromptInformativeForImmediateTitle", () => {
 });
 
 describe("buildTaskTitlePrompt & parseTaskTitleResponse", () => {
-  it("builds initial and KEEP-or-replace refine prompts and parses responses cleanly", () => {
+  it("builds structured JSON initial and refine prompts", () => {
     const initialPrompt = buildTaskTitlePrompt({
       mode: "initial",
       currentTitle: "help me check...",
@@ -55,7 +55,7 @@ describe("buildTaskTitlePrompt & parseTaskTitleResponse", () => {
       turns: [{ userPrompt: "现在的实现，task的命名，不是动态摘要，分析一下" }],
     });
     expect(initialPrompt).toContain("Mounted repositories: vael");
-    expect(initialPrompt).toContain("Generate a concise, high-signal title");
+    expect(initialPrompt).toContain('{"title":"<concise title>"}');
 
     const refinePrompt = buildTaskTitlePrompt({
       mode: "refine",
@@ -73,17 +73,62 @@ describe("buildTaskTitlePrompt & parseTaskTitleResponse", () => {
       ],
     });
     expect(refinePrompt).toContain("Current title: 分析 Task 命名机制");
-    expect(refinePrompt).toContain("Output exactly KEEP");
+    expect(refinePrompt).toContain('{"action":"keep"}');
+    expect(refinePrompt).toContain('{"action":"replace","title":"<concise title>"}');
+  });
 
-    expect(parseTaskTitleResponse("KEEP", "refine")).toEqual({ action: "keep" });
-    expect(parseTaskTitleResponse("`KEEP`.", "refine")).toEqual({ action: "keep" });
-    expect(parseTaskTitleResponse("KEEP", "initial")).toEqual({ action: "invalid" });
-    expect(parseTaskTitleResponse('Title: "实现 Task 动态摘要命名方案"。', "refine")).toEqual({
+  it("parses valid JSON envelopes even when wrapped in fences or preceded by provider notices", () => {
+    expect(parseTaskTitleResponse('{"action":"keep"}', "refine")).toEqual({ action: "keep" });
+    expect(parseTaskTitleResponse('```json\n{"action": "KEEP"}\n```', "refine")).toEqual({
+      action: "keep",
+    });
+    expect(parseTaskTitleResponse('{"action":"keep"}', "initial")).toEqual({ action: "invalid" });
+    expect(
+      parseTaskTitleResponse(
+        '{"action":"replace","title":"Title: \\"实现 Task 动态摘要命名方案\\"。"}',
+        "refine",
+      ),
+    ).toEqual({
       action: "replace",
       title: "实现 Task 动态摘要命名方案",
+    });
+    expect(
+      parseTaskTitleResponse(
+        '> **Auto mode unavailable:** {unbalanced brace notice\n\n```json\n{"title":"动态标题报错分析"}\n```',
+        "initial",
+      ),
+    ).toEqual({
+      action: "replace",
+      title: "动态标题报错分析",
     });
     expect(sanitizeGeneratedTitle("**Fix OAuth token refresh race.**")).toBe(
       "Fix OAuth token refresh race",
     );
+  });
+
+  it("fails closed on free-form notices, prose, and non-envelope JSON objects", () => {
+    expect(
+      parseTaskTitleResponse(
+        "> **Auto mode unavailable:** the selected model does not support Auto mode; using Accept edits instead.",
+        "initial",
+      ),
+    ).toEqual({ action: "invalid" });
+    expect(
+      parseTaskTitleResponse(
+        "Auto mode unavailable: the selected model does not support Auto mode",
+        "refine",
+      ),
+    ).toEqual({ action: "invalid" });
+    expect(parseTaskTitleResponse("KEEP", "refine")).toEqual({ action: "invalid" });
+    expect(
+      parseTaskTitleResponse('{"severity":"warning","title":"Auto mode unavailable"}', "initial"),
+    ).toEqual({ action: "invalid" });
+    expect(
+      parseTaskTitleResponse('{"error":"rate_limit","title":"Retry later"}', "refine"),
+    ).toEqual({ action: "invalid" });
+    expect(parseTaskTitleResponse('{"action":"keep","title":"Should not pass"}', "refine")).toEqual(
+      { action: "invalid" },
+    );
+    expect(parseTaskTitleResponse('{"title":"KEEP"}', "initial")).toEqual({ action: "invalid" });
   });
 });

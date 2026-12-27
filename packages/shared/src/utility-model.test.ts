@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AgentConfigOption, OrchestratorReadyAgent } from "./domain.js";
 import {
   pickLowestReasoningOptions,
+  rankUtilityModelCandidates,
   selectUtilityModelCandidate,
   utilityModelSpeedTier,
 } from "./utility-model.js";
@@ -29,6 +30,8 @@ describe("utilityModelSpeedTier", () => {
     expect(utilityModelSpeedTier("gpt-5-nano")).toBe(0);
     expect(utilityModelSpeedTier("gpt-4.1-mini")).toBe(1);
     expect(utilityModelSpeedTier("gemini-2.5-flash")).toBe(1);
+    expect(utilityModelSpeedTier("gemini-2.5-pro")).toBe(2);
+    expect(utilityModelSpeedTier("gemini-4-neon")).toBe(2);
     expect(utilityModelSpeedTier("claude-sonnet-4-6")).toBe(2);
     expect(utilityModelSpeedTier("default")).toBe(2);
     expect(utilityModelSpeedTier("claude-opus-4-6")).toBe(3);
@@ -136,6 +139,60 @@ describe("selectUtilityModelCandidate", () => {
       agentId: "codex-acp",
       model: "gpt-5.3-codex",
     });
+  });
+
+  it("ranks one fastest model per provider and recognizes fast model descriptions from ACP options", () => {
+    const agents: OrchestratorReadyAgent[] = [
+      makeReadyAgent({
+        nodeId: "node_local",
+        agentId: "claude-acp",
+        defaultModel: "opus",
+        models: ["opus", "claude-haiku-4-5", "haiku"],
+      }),
+      makeReadyAgent({
+        nodeId: "node_local",
+        agentId: "codex-acp",
+        defaultModel: "gpt-6.3-astra",
+        models: ["gpt-6.3-astra", "gpt-6-luna"],
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "gpt-6.3-astra",
+            options: [
+              {
+                value: "gpt-6.3-astra",
+                name: "6.3 Astra",
+                description: "Most capable model for complex coding.",
+              },
+              {
+                value: "gpt-6-luna",
+                name: "6 Luna",
+                description: "Fast and affordable model for easier tasks.",
+              },
+            ],
+          },
+        ],
+      }),
+      makeReadyAgent({
+        nodeId: "node_local",
+        agentId: "antigravity-acp",
+        defaultModel: "gemini-4-neon",
+        models: ["gemini-4-neon"],
+      }),
+    ];
+
+    const ranked = rankUtilityModelCandidates(
+      agents,
+      { mode: "auto", nodeId: null, agentId: null, model: null },
+      "node_local",
+    );
+    expect(ranked.map((c) => `${c.agentId}:${c.model}`)).toEqual([
+      "claude-acp:claude-haiku-4-5",
+      "codex-acp:gpt-6-luna",
+      "antigravity-acp:gemini-4-neon",
+    ]);
   });
 });
 
