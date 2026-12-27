@@ -1,3 +1,4 @@
+import { BRAND } from "@vael/shared";
 import { describe, expect, it } from "vitest";
 import {
   downloadHubBundle,
@@ -59,7 +60,7 @@ describe("hub-migration-client", () => {
     expect(uploaded.tasksImported).toBe(4);
     expect(uploaded.restartRequired).toBe(true);
     expect(uploaded.reattachCommand).toContain(
-      "vael node join https://mac-mini.ts.net --code ABCD-EFGH-IJKL",
+      `${BRAND.cli} node join https://mac-mini.ts.net --code ABCD-EFGH-IJKL`,
     );
   });
 
@@ -81,8 +82,7 @@ describe("hub-migration-client", () => {
             importedSourceNodeId: "node_macbook",
             promotedExistingNode: true,
             reattachPairingCode: "WXYZ-2345-6789",
-            reattachCommand:
-              "vael down && vael node join https://mac-mini.ts.net --code WXYZ-2345-6789 --id node_macbook --data-dir ~/.vael",
+            reattachCommand: `${BRAND.cli} down && ${BRAND.cli} node join https://mac-mini.ts.net --code WXYZ-2345-6789 --id node_macbook --data-dir ~/${BRAND.dataDirName}`,
             tasksImported: 5,
             nodesImported: 2,
             reposImported: 3,
@@ -96,7 +96,7 @@ describe("hub-migration-client", () => {
     });
     expect(res.reloaded).toBe(true);
     expect(res.promotedExistingNode).toBe(true);
-    expect(res.reattachCommand).toContain("vael node join");
+    expect(res.reattachCommand).toContain(`${BRAND.cli} node join`);
 
     // Fallback when older local Hub returns 404 for /api/system/hub-handoff/push
     let calls = 0;
@@ -134,6 +134,6 @@ describe("hub-migration-client", () => {
     });
     expect(calls).toBe(3);
     expect(fallback.reloaded).toBe(true);
-    expect(fallback.reattachCommand).toContain("vael node join");
+    expect(fallback.reattachCommand).toContain(`${BRAND.cli} node join`);
   });
 });

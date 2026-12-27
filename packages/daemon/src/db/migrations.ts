@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { readBrandEnv } from "@vael/shared";
+import { BRAND, readBrandEnv } from "@vael/shared";
 import type Database from "better-sqlite3";
 
 export type MigrationKind = "additive" | "breaking";
@@ -55,7 +55,7 @@ export class DatabaseSchemaIncompatibleError extends Error {
     super(
       `Database requires schema epoch ${params.dbBreakingEpoch}${versionHint}, ` +
         `but this binary only supports up to epoch ${params.supportedBreakingEpoch}. ` +
-        `Upgrade your daemon binary, or restore a pre-migration backup (vael.db.bak-*) to downgrade.`,
+        `Upgrade your daemon binary, or restore a pre-migration backup (${BRAND.cli}.db.bak-*) to downgrade.`,
     );
     this.name = "DatabaseSchemaIncompatibleError";
     this.dbBreakingEpoch = params.dbBreakingEpoch;

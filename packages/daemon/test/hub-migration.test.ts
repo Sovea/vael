@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { LEGACY_LOCAL_NODE_ID } from "@vael/node";
 import {
+  BRAND,
   buildHubHandoffUri,
   type HubHandoffPushResult,
   type HubHandoffReceiveCodeResponse,
@@ -200,7 +201,7 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
       "https://mac-mini.ts.net:7420",
     ]);
     expect(uri).toBe(
-      "vael-handoff://100.64.0.12:7420?alt=192.168.1.50:7420,https://mac-mini.ts.net:7420#ABCD-2345-EFGH",
+      `${BRAND.cli}-handoff://100.64.0.12:7420?alt=192.168.1.50:7420,https://mac-mini.ts.net:7420#ABCD-2345-EFGH`,
     );
     const parsed = parseHubHandoffInput(uri);
     expect(parsed.matchedCombined).toBe(true);
@@ -213,7 +214,7 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
     ]);
 
     const httpsUri = buildHubHandoffUri("https://hub.example.com", "2345-6789-ABCD");
-    expect(httpsUri).toBe("vael-handoffs://hub.example.com#2345-6789-ABCD");
+    expect(httpsUri).toBe(`${BRAND.cli}-handoffs://hub.example.com#2345-6789-ABCD`);
     const parsedHttps = parseHubHandoffInput(httpsUri);
     expect(parsedHttps.url).toBe("https://hub.example.com");
     expect(parsedHttps.code).toBe("2345-6789-ABCD");
@@ -276,7 +277,7 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
       const statusBefore = (await statusBeforeRes.json()) as HubHandoffStatusResponse;
       expect(statusBefore.migrated).toBeNull();
       const machineBHint = statusBefore.pairedMachines.find((m) => m.nodeId === nodeIdB);
-      expect(machineBHint?.suggestedHubUrl).toBe("http://192.168.1.88:7420");
+      expect(machineBHint?.suggestedHubUrl).toBe(`http://192.168.1.88:${BRAND.defaultHubPort}`);
 
       // 1. Hub B generates a one-time handoff receive code (authenticated with Hub B's Bearer token)
       const receiveRes = await fetch(`${boundB.url}/api/system/hub-handoff/receive-code`, {
@@ -314,7 +315,9 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
       expect(pushed.tasksImported).toBe(1);
       expect(pushed.attachmentsRestored).toBe(1);
       expect(pushed.migrated?.migratedToUrl).toBe(boundB.url);
-      expect(pushed.reattachCommand).toContain(`vael down && vael node join ${boundB.url}`);
+      expect(pushed.reattachCommand).toContain(
+        `${BRAND.cli} down && ${BRAND.cli} node join ${boundB.url}`,
+      );
       expect(pushed.reattachCommand).toContain(`--code ${pushed.reattachPairingCode}`);
       expect(pushed.reattachCommand).toContain(`--data-dir ${dirA}`);
 

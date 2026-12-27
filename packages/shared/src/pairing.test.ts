@@ -144,7 +144,7 @@ describe("pairing helpers", () => {
         nodeId: "node_macbook_1",
       }),
     ).toBe(
-      "vael down && vael node join https://mac-mini.ts.net:7420 --code ABCD-EFGH-JKLM --id node_macbook_1 --data-dir ~/.vael",
+      `${BRAND.cli} down && ${BRAND.cli} node join https://mac-mini.ts.net:7420 --code ABCD-EFGH-JKLM --id node_macbook_1 --data-dir ~/${BRAND.dataDirName}`,
     );
 
     expect(
@@ -154,13 +154,15 @@ describe("pairing helpers", () => {
         stopLocalHub: false,
         dataDir: "/srv/vael",
       }),
-    ).toBe("vael node join http://10.0.0.2:7420 --code ABCD-EFGH-JKLM --data-dir /srv/vael");
+    ).toBe(
+      `${BRAND.cli} node join http://10.0.0.2:7420 --code ABCD-EFGH-JKLM --data-dir /srv/vael`,
+    );
 
     const handoff = buildHubHandoffUri("https://mac-mini.ts.net:7420", "ABCD-EFGH-JKLM", [
       "http://192.168.1.50:7420",
     ]);
     expect(handoff).toBe(
-      "vael-handoffs://mac-mini.ts.net:7420?alt=192.168.1.50:7420#ABCD-EFGH-JKLM",
+      `${BRAND.cli}-handoffs://mac-mini.ts.net:7420?alt=192.168.1.50:7420#ABCD-EFGH-JKLM`,
     );
     expect(parseHubHandoffInput(handoff)).toEqual({
       url: "https://mac-mini.ts.net:7420",

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createTestEnv } from "@sovea/electron-ipc-service/testing";
 import { createTestRuntime } from "@sovea/mirel/testing";
+import { BRAND } from "@vael/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DESKTOP_IPC_NAMESPACE,
@@ -211,6 +212,7 @@ describe("version assessment, 4-quadrant role model, and SidecarSupervisor", () 
     }) as unknown as SpawnLike;
 
     let localHubLive = false;
+    const localHubUrl = `http://127.0.0.1:${BRAND.defaultHubPort}`;
     const supervisor = new SidecarSupervisor({
       sidecar: {
         kind: "bundled",
@@ -230,8 +232,8 @@ describe("version assessment, 4-quadrant role model, and SidecarSupervisor", () 
         status: localHubLive ? "ready" : "unreachable",
         authRequired: false,
         authHint: null,
-        url: "http://127.0.0.1:7420",
-        resolvedUrl: "http://127.0.0.1:7420",
+        url: localHubUrl,
+        resolvedUrl: localHubUrl,
         redirectTarget: null,
         httpStatus: localHubLive ? 200 : null,
         latencyMs: localHubLive ? 4 : null,
@@ -243,7 +245,7 @@ describe("version assessment, 4-quadrant role model, and SidecarSupervisor", () 
         error: localHubLive ? null : "ECONNREFUSED",
       }),
       probeHubFn: async (url) => {
-        if (url === "http://127.0.0.1:7420") {
+        if (url === localHubUrl) {
           localHubLive = true;
           return {
             reachable: true,
@@ -308,9 +310,9 @@ describe("version assessment, 4-quadrant role model, and SidecarSupervisor", () 
     expect(spawnCalls[0]?.args).not.toContain("--no-local-node");
 
     // 2. Anti-duplicate guard blocks starting standalone node against local embedded Hub
-    await expect(
-      supervisor.startManagedNodeForHub({ hubUrl: "http://127.0.0.1:7420" }),
-    ).rejects.toThrow(/already includes an embedded execution node/);
+    await expect(supervisor.startManagedNodeForHub({ hubUrl: localHubUrl })).rejects.toThrow(
+      /already includes an embedded execution node/,
+    );
 
     // 3. One-click remote Hub auto-join mints code, exchanges token, spawns vael-node --mode join
     const nodeInfo = await supervisor.startManagedNodeForHub({
