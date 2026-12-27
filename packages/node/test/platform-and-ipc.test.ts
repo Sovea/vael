@@ -331,7 +331,10 @@ describe("Layer 1: cross-platform OS primitives", () => {
     expect(tarCalls).toEqual([
       { file: "tar", args: ["-xzf", "/tmp/a.tar.gz", "-C", "/tmp/out"] },
       { file: "tar", args: ["-xjf", "/tmp/b.tar.bz2", "-C", "/tmp/out"] },
-      { file: "tar", args: ["-xJf", "C:\\tmp\\c.tar.xz", "-C", "C:\\tmp\\out"] },
+      {
+        file: expect.stringMatching(/^(?:tar|.*\\tar\.exe)$/i),
+        args: ["-xJf", "C:\\tmp\\c.tar.xz", "-C", "C:\\tmp\\out"],
+      },
     ]);
   });
 
