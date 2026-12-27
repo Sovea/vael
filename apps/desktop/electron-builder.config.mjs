@@ -4,13 +4,22 @@ import path from "node:path";
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
 function loadBrand() {
-  const brandPath = path.join(repoRoot, "brand.json");
+  const envFile = process.env.VAEL_BRAND_FILE?.trim();
+  const candidates = [
+    ...(envFile ? [path.resolve(envFile), path.resolve(repoRoot, envFile)] : []),
+    path.join(repoRoot, "brand.json"),
+  ];
   let raw = {};
-  if (existsSync(brandPath)) {
-    try {
-      raw = JSON.parse(readFileSync(brandPath, "utf8"));
-    } catch {
-      raw = {};
+  let brandBaseDir = repoRoot;
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      try {
+        raw = JSON.parse(readFileSync(candidate, "utf8"));
+        brandBaseDir = path.dirname(candidate);
+        break;
+      } catch {
+        raw = {};
+      }
     }
   }
   const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "Vael";
@@ -28,7 +37,11 @@ function loadBrand() {
       : `${cli}-pair`;
   const iconsDir =
     typeof raw.iconsDir === "string" && raw.iconsDir.trim()
-      ? path.resolve(repoRoot, raw.iconsDir.trim())
+      ? path.isAbsolute(raw.iconsDir.trim())
+        ? raw.iconsDir.trim()
+        : existsSync(path.resolve(brandBaseDir, raw.iconsDir.trim()))
+          ? path.resolve(brandBaseDir, raw.iconsDir.trim())
+          : path.resolve(repoRoot, raw.iconsDir.trim())
       : path.join(repoRoot, "packages/web/public/icons");
 
   return { name, cli, reverseDomain, pairScheme, iconsDir };

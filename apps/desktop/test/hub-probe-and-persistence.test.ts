@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -316,5 +316,32 @@ describe("hub-probe and DesktopConfigStore", () => {
       localHubIncompatible: false,
     });
     expect(localAttach?.id).toBe(LOCAL_HUB_ID);
+  });
+
+  it("strips custom branded product tokens from auth User-Agent and avoids hardcoded brand copy in Desktop UI", async () => {
+    const ua =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Forge/0.4.2 Chrome/136.0.0.0 Electron/43.10.1 Safari/537.36";
+    const cleaned = sanitizeAuthUserAgent(ua, "Forge");
+    expect(cleaned).not.toContain("Electron/");
+    expect(cleaned).not.toContain("Forge/");
+    expect(cleaned).toContain("Chrome/136.0.0.0");
+
+    const desktopRoot = path.resolve(import.meta.dirname, "..");
+    const launcherSrc = await readFile(
+      path.join(desktopRoot, "src/renderer/pages/index/LauncherApp.tsx"),
+      "utf8",
+    );
+    const probeSrc = await readFile(
+      path.join(desktopRoot, "src/main/runtime/hub-probe.ts"),
+      "utf8",
+    );
+    const viteSrc = await readFile(path.join(desktopRoot, "vite.config.mts"), "utf8");
+
+    expect(launcherSrc).not.toContain("vael.example.com");
+    expect(probeSrc).not.toContain("Vael /health");
+    expect(probeSrc).not.toContain("not a Vael Hub");
+    expect(probeSrc).toContain("BRAND.name");
+    expect(viteSrc).toContain("__VAEL_BRAND__");
+    expect(viteSrc).toContain("__VAEL_BRAND_MARK_URL__");
   });
 });

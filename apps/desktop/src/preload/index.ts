@@ -48,6 +48,7 @@ if (isLauncherPage()) {
     platform: hostPlatform,
     appVersion: process.env.npm_package_version ?? "0.1.0",
     brandName: BRAND.name,
+    brandCli: BRAND.cli,
     defaultHubPort: BRAND.defaultHubPort,
     mirel: createBridge({ namespace: DESKTOP_MIREL_NAMESPACE }),
     probeHub: (url, hubId) => ipc.invoke("admin:probeHub", url, hubId),

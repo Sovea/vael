@@ -1,4 +1,4 @@
-import { COUNSEL_SECTIONS, type CounselAdviser, modelFamilyOf } from "@vael/shared";
+import { BRAND, COUNSEL_SECTIONS, type CounselAdviser, modelFamilyOf } from "@vael/shared";
 import type { ReviewerCandidate } from "./review-policy.js";
 
 /**
@@ -82,7 +82,7 @@ const SECTION_GUIDANCE = {
 export function buildAdviserPrompt(question: string): string {
   return [
     "You are an independent adviser. Another coding agent has already answered the question below. You are not shown its answer, so do not guess at it: reach your own position.",
-    "Check your reasoning against the workspace where that helps. Do not modify files, run mutating commands, or commit. Vael's `vael_*` tools are not available in this run. Recent or uncommitted changes in the workspace may come from the other agent: treat them as one proposal, not as the right answer.",
+    `Check your reasoning against the workspace where that helps. Do not modify files, run mutating commands, or commit. ${BRAND.name}'s \`${BRAND.mcpToolPrefix}*\` tools are not available in this run. Recent or uncommitted changes in the workspace may come from the other agent: treat them as one proposal, not as the right answer.`,
     ["## Question", quote(question)].join("\n"),
     [
       "## How to answer",

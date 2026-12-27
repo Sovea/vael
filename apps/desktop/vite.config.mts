@@ -1,15 +1,94 @@
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { type BrandConfig, type BrandConfigInput, resolveBrandConfig } from "@vael/shared";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import electron from "vite-plugin-electron/simple";
 
 const projectRoot = import.meta.dirname;
+const repoRoot = path.resolve(projectRoot, "../..");
 let electronStarted = false;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function loadDesktopBuildBrand(): { brand: BrandConfig; brandBaseDir: string | null } {
+  const envFile = process.env.VAEL_BRAND_FILE?.trim();
+  const candidates = [
+    ...(envFile ? [path.resolve(envFile), path.resolve(repoRoot, envFile)] : []),
+    path.join(repoRoot, "brand.json"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8")) as BrandConfigInput;
+      return {
+        brand: resolveBrandConfig(parsed),
+        brandBaseDir: path.dirname(candidate),
+      };
+    }
+  }
+  return {
+    brand: resolveBrandConfig(),
+    brandBaseDir: null,
+  };
+}
+
+function resolveDesktopBrandMarkDataUrl(
+  brand: BrandConfig,
+  brandBaseDir: string | null,
+): string | null {
+  const rawDir = brand.iconsDir?.trim();
+  if (!rawDir) return null;
+  const dirs = path.isAbsolute(rawDir)
+    ? [rawDir]
+    : [
+        ...(brandBaseDir ? [path.resolve(brandBaseDir, rawDir)] : []),
+        path.resolve(repoRoot, rawDir),
+      ];
+  for (const dir of dirs) {
+    const svgPath = path.join(dir, "icon.svg");
+    if (existsSync(svgPath)) {
+      const encoded = readFileSync(svgPath).toString("base64");
+      return `data:image/svg+xml;base64,${encoded}`;
+    }
+    for (const pngName of ["icon-512.png", "icon-192.png"]) {
+      const pngPath = path.join(dir, pngName);
+      if (existsSync(pngPath)) {
+        const encoded = readFileSync(pngPath).toString("base64");
+        return `data:image/png;base64,${encoded}`;
+      }
+    }
+  }
+  return null;
+}
+
+const { brand, brandBaseDir } = loadDesktopBuildBrand();
+const brandMarkDataUrl = resolveDesktopBrandMarkDataUrl(brand, brandBaseDir);
+const brandDefines = {
+  __VAEL_BRAND__: JSON.stringify(brand),
+  __VAEL_BRAND_MARK_URL__: JSON.stringify(brandMarkDataUrl),
+};
+
+function desktopBrandHtmlPlugin(): Plugin {
+  return {
+    name: "vael-desktop-brand-html",
+    transformIndexHtml(html) {
+      return html.replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(brand.name)}</title>`);
+    },
+  };
+}
 
 export default defineConfig({
   base: "./",
+  define: brandDefines,
   plugins: [
     react(),
+    desktopBrandHtmlPlugin(),
     electron({
       main: {
         entry: path.join(projectRoot, "src/main/index.ts"),
@@ -17,6 +96,7 @@ export default defineConfig({
           electronStarted = await startup(undefined, { cwd: projectRoot });
         },
         vite: {
+          define: brandDefines,
           build: {
             outDir: path.join(projectRoot, "dist/main"),
             emptyOutDir: true,
@@ -46,6 +126,7 @@ export default defineConfig({
           electronStarted = await startup(undefined, { cwd: projectRoot });
         },
         vite: {
+          define: brandDefines,
           build: {
             outDir: path.join(projectRoot, "dist/preload"),
             emptyOutDir: true,

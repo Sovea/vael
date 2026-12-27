@@ -1,3 +1,4 @@
+import { BRAND } from "@vael/shared";
 import {
   ArrowRight,
   ArrowRightLeft,
@@ -45,6 +46,35 @@ function getSystemLauncherTheme(): LauncherTheme {
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
   return "dark";
+}
+
+declare const __VAEL_BRAND_MARK_URL__: string | null | undefined;
+
+function BrandMark({ size = 34, label }: { readonly size?: number; readonly label: string }) {
+  const customMarkUrl =
+    typeof __VAEL_BRAND_MARK_URL__ === "string" && __VAEL_BRAND_MARK_URL__.length > 0
+      ? __VAEL_BRAND_MARK_URL__
+      : null;
+
+  if (customMarkUrl) {
+    return (
+      <img
+        src={customMarkUrl}
+        alt={label}
+        width={size}
+        height={size}
+        style={{
+          width: size,
+          height: size,
+          flexShrink: 0,
+          borderRadius: Math.round(size * 0.25),
+          objectFit: "cover",
+        }}
+      />
+    );
+  }
+
+  return <AstralVeilMark size={size} />;
 }
 
 function AstralVeilMark({ size = 34 }: { readonly size?: number }) {
@@ -227,6 +257,9 @@ export function LauncherApp() {
     void useDesktopPrefs.actions.updatePrefs({ theme: next });
   };
 
+  const brandName = adminApi?.brandName ?? BRAND.name;
+  const brandCli = adminApi?.brandCli ?? BRAND.cli;
+  const defaultHubPort = adminApi?.defaultHubPort ?? BRAND.defaultHubPort;
   const localHub = hubsState.hubs.find((h) => h.kind === "local");
   const remoteHubs = hubsState.hubs.filter((h) => h.kind !== "local");
   const localHubRunning =
@@ -474,10 +507,10 @@ export function LauncherApp() {
       {/* Left Instrument Rail */}
       <aside className="launcher-rail">
         <div className="rail-brand">
-          <AstralVeilMark size={34} />
+          <BrandMark size={34} label={brandName} />
           <div className="brand-copy">
             <div className="brand-name-row">
-              <span className="brand-name">{adminApi?.brandName ?? "Vael"}</span>
+              <span className="brand-name">{brandName}</span>
               <span className="role-pill">{ROLE_LABELS[runtimeState.roleSummary]}</span>
             </div>
             <span className="brand-sub">Desktop Workspace</span>
@@ -892,7 +925,7 @@ export function LauncherApp() {
                   ref={urlInputRef}
                   className="connect-input"
                   type="text"
-                  placeholder="vael.example.com, mac-mini.ts.net, or 192.168.1.20:7420"
+                  placeholder={`${brandCli}.example.com, mac-mini.ts.net, or 192.168.1.20:${defaultHubPort}`}
                   value={hubUrlInput}
                   onChange={(e) => {
                     setHubUrlInput(e.target.value);
@@ -1164,7 +1197,7 @@ export function LauncherApp() {
                       Cloudflare Access, Authelia, Authentik, or Basic Auth with isolated per-Hub
                       sessions.
                     </span>
-                    <span className="topo-example">vael.example.com</span>
+                    <span className="topo-example">{`${brandCli}.example.com`}</span>
                   </button>
 
                   <button
@@ -1182,7 +1215,7 @@ export function LauncherApp() {
                     <span className="topo-desc">
                       Connect directly to an always-on Mac mini, Linux server, or GPU workstation.
                     </span>
-                    <span className="topo-example">mac-mini.ts.net · :7420</span>
+                    <span className="topo-example">{`mac-mini.ts.net · :${defaultHubPort}`}</span>
                   </button>
 
                   <button
@@ -1199,7 +1232,7 @@ export function LauncherApp() {
                       Run an embedded Hub on this machine — review options on the left and start
                       anytime.
                     </span>
-                    <span className="topo-example">127.0.0.1:7420</span>
+                    <span className="topo-example">{`127.0.0.1:${defaultHubPort}`}</span>
                   </button>
                 </div>
               </section>

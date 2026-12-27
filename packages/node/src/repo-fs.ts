@@ -2,6 +2,7 @@ import { access, lstat, mkdir, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import {
+  BRAND,
   type BrowseDirectoryResult,
   type DirectoryEntry,
   type InspectedLocalRepo,
@@ -259,9 +260,9 @@ export async function createLocalRepo(input: NodeCreateRepoRequest): Promise<Ins
     await execGit(
       [
         "-c",
-        "user.name=Vael",
+        `user.name=${BRAND.name}`,
         "-c",
-        "user.email=vael@local",
+        `user.email=${BRAND.cli}@local`,
         "commit",
         "--allow-empty",
         "-m",

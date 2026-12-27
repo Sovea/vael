@@ -495,7 +495,7 @@ export function UiKitShowcase({ onExit }: { onExit: () => void }) {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         eyebrow="Design System · Modal"
-        title="Standard Vael Dialog"
+        title={`Standard ${BRAND.name} Dialog`}
         description="Built on Base UI Dialog with calibrated backdrop blur, smooth scale transitions, and Escape / outside-click dismissal."
         footer={
           <>

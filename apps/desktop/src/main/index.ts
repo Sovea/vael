@@ -513,8 +513,13 @@ app.whenReady().then(async () => {
       const parent = windowManager.getWindowByWebContentsId(webContentsId);
       const saveOptions = {
         title: `Export ${BRAND.name} Hub Bundle`,
-        defaultPath: `${BRAND.cli}-hub-${new Date().toISOString().slice(0, 10)}.vael-hub`,
-        filters: [{ name: `${BRAND.name} Hub Bundle`, extensions: ["vael-hub"] }],
+        defaultPath: `${BRAND.cli}-hub-${new Date().toISOString().slice(0, 10)}.${BRAND.cli}-hub`,
+        filters: [
+          {
+            name: `${BRAND.name} Hub Bundle`,
+            extensions: BRAND.cli === "vael" ? ["vael-hub"] : [`${BRAND.cli}-hub`, "vael-hub"],
+          },
+        ],
       };
       const picked = parent
         ? await dialog.showSaveDialog(parent, saveOptions)

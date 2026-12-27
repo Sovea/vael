@@ -26,6 +26,7 @@ import type {
 } from "@vael/shared";
 import {
   assessTransportSecurity,
+  BRAND,
   buildNodeProxyChildEnv,
   createPrefixedId,
   DEFAULT_MAX_PORT_SLOTS,
@@ -1052,7 +1053,7 @@ export class NodeRegistry extends ControlPlaneService {
       if (!codeRow || codeRow.usedAt !== null || codeRow.expiresAt <= now) {
         throw new VaelError(
           "UNAUTHORIZED",
-          "Pairing code is invalid or expired. Generate a new code from Vael Hub Machines settings.",
+          `Pairing code is invalid or expired. Generate a new code from ${BRAND.name} Hub Machines settings.`,
         );
       }
 

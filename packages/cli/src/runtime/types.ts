@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ProcessLivenessState } from "@vael/node";
+import { BRAND } from "@vael/shared";
 
 export type RuntimeBackend = "systemd-user" | "launchd" | "windows-task" | "detached";
 
@@ -176,7 +177,7 @@ export function isUsingDefaultDataDir(spec: ManagedServiceSpec): boolean {
 export function resolveWindowsTaskName(spec: ManagedServiceSpec): string {
   if (spec.windowsTaskName?.trim()) return spec.windowsTaskName.trim();
   const base = spec.systemdUnit.replace(/\.service$/i, "");
-  return `Vael-${base}`;
+  return `${BRAND.name}-${base}`;
 }
 
 export function defaultSleep(ms: number): Promise<void> {

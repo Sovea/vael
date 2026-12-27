@@ -7,7 +7,7 @@ import type {
   RunStatus,
   WaitRunsInput,
 } from "@vael/shared";
-import { createPrefixedId, VaelError } from "@vael/shared";
+import { BRAND, createPrefixedId, VaelError } from "@vael/shared";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { decisions, runs, tasks } from "../db/index.js";
 import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-lifecycle.js";
@@ -109,8 +109,7 @@ export class DecisionService extends ControlPlaneService {
       status: "waiting",
       runIds: uniqueRunIds,
       runs: summaries,
-      instruction:
-        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.",
+      instruction: `Stop your turn cleanly now. ${BRAND.name} has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.`,
     };
   }
 
@@ -254,8 +253,7 @@ export class DecisionService extends ControlPlaneService {
     return {
       decision: this.getDecision(decisionId),
       status: "pending",
-      instruction:
-        "Decision card submitted to the human Decision Inbox. End your current turn cleanly; Vael will automatically resume your session with the user's decision.",
+      instruction: `Decision card submitted to the human Decision Inbox. End your current turn cleanly; ${BRAND.name} will automatically resume your session with the user's decision.`,
     };
   }
 

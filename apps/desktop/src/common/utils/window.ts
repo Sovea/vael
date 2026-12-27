@@ -1,3 +1,4 @@
+import { BRAND } from "@vael/shared";
 import { APP_SCHEMA, APP_SCHEMA_HOST, type AppSchemaHost } from "../constants/window.js";
 
 export function getAppSchemaUrl(host: AppSchemaHost, pathname: string): string {
@@ -74,14 +75,24 @@ export function hubPartitionName(hubId: string): string {
   return `persist:vael-hub-${safe || "default"}`;
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
- * Strips the `Electron/x.y.z` token from a Chromium user-agent string so strict OAuth IdPs
+ * Strips Electron and branded app tokens from a Chromium user-agent string so strict OAuth IdPs
  * (e.g. Google Sign-In behind Cloudflare Access / OAuth2-Proxy) do not reject the sign-in flow.
  */
-export function sanitizeAuthUserAgent(rawUa: string): string {
+export function sanitizeAuthUserAgent(rawUa: string, brandName = BRAND.name): string {
+  const brandTokens = new Set<string>(["Electron", "Vael"]);
+  const trimmedName = brandName.trim();
+  if (trimmedName) {
+    brandTokens.add(trimmedName);
+    brandTokens.add(trimmedName.replace(/\s+/g, ""));
+  }
+  const tokenPattern = [...brandTokens].map(escapeRegExp).join("|");
   return rawUa
-    .replace(/\s+Electron\/[^\s]+/gi, "")
-    .replace(/\s+Vael\/[^\s]+/gi, "")
+    .replace(new RegExp(`\\s+(?:${tokenPattern})/[^\\s]+`, "gi"), "")
     .replace(/\s{2,}/g, " ")
     .trim();
 }

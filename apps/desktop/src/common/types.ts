@@ -205,6 +205,7 @@ export interface DesktopAdminApi {
   readonly platform: HostPlatform;
   readonly appVersion: string;
   readonly brandName: string;
+  readonly brandCli: string;
   readonly defaultHubPort: number;
   readonly mirel: MirelBridge;
   probeHub(url: string, hubId?: string): Promise<HubProbeResult>;

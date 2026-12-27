@@ -279,8 +279,7 @@ export async function probeHubHealth(
           redirectTarget: redirectedAwayFromHealth ? finalUrlRaw : null,
           httpStatus: res.status,
           latencyMs,
-          error:
-            "Authentication required — upstream proxy returned a sign-in page instead of Vael /health.",
+          error: `Authentication required — upstream proxy returned a sign-in page instead of ${BRAND.name} /health.`,
         });
       }
 
@@ -292,8 +291,7 @@ export async function probeHubHealth(
         resolvedUrl,
         httpStatus: res.status,
         latencyMs,
-        error:
-          "Endpoint returned HTML instead of Vael /health. It may be behind a login gateway or not a Vael Hub.",
+        error: `Endpoint returned HTML instead of ${BRAND.name} /health. It may be behind a login gateway or not a ${BRAND.name} Hub.`,
       });
     }
 
@@ -303,7 +301,7 @@ export async function probeHubHealth(
       resolvedUrl,
       httpStatus: res.status,
       latencyMs,
-      error: "Endpoint did not return a valid Vael /health response.",
+      error: `Endpoint did not return a valid ${BRAND.name} /health response.`,
     });
   } catch (err) {
     if (isTlsCertificateError(err)) {
