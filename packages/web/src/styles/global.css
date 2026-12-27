@@ -163,12 +163,19 @@ pre,
 /* Unified Electron custom-titlebar drag region primitive */
 html[data-host-titlebar="custom"] [data-titlebar-drag="true"] {
   -webkit-app-region: drag;
+  user-select: none;
 }
 
 html[data-host-titlebar="custom"]
   [data-titlebar-drag="true"]
   :is(button, a, input, textarea, select, [role="button"], [role="tab"], [contenteditable]) {
   -webkit-app-region: no-drag;
+}
+
+html[data-host-titlebar="custom"]
+  [data-titlebar-drag="true"]
+  :is(input, textarea, [contenteditable]) {
+  user-select: text;
 }
 
 @media (prefers-reduced-motion: reduce) {

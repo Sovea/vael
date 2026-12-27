@@ -99,7 +99,7 @@ describe("Vael Design System guardrails", () => {
       "styles/auth-gate.module.css",
     ];
     for (const file of cssModules) {
-      const css = readFileSync(path.join(webSrcDir, file), "utf8");
+      const css = readFileSync(path.join(webSrcDir, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
       expect(css, `${file} must delegate drag regions to global.css`).not.toContain(
         "-webkit-app-region:",
       );
@@ -137,5 +137,13 @@ describe("Vael Design System guardrails", () => {
     expect(layoutCss).toContain("top: calc(var(--safe-top) + 52px);");
     expect(layoutCss).toContain("pointer-events: none;");
     expect(layoutCss).not.toContain(".draftTopBar");
+  });
+
+  it("keeps .railInner free of container-type so sidebar titlebar drag regions remain interactive in Chromium", () => {
+    const layoutCss = readFileSync(path.join(webSrcDir, "styles/layout.module.css"), "utf8");
+    const railInnerBlock = layoutCss.match(/\.railInner\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(railInnerBlock).not.toBe("");
+    expect(railInnerBlock).not.toContain("container-type:");
+    expect(railInnerBlock).not.toContain("contain:");
   });
 });

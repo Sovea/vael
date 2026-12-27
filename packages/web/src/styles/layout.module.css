@@ -42,6 +42,8 @@
   flex-direction: column;
 }
 
+/* Avoid container-type / layout containment on .railInner: Chromium drops titlebar
+   drag-region hit-testing inside layout-contained ancestors (.brandRow / .railTopRow). */
 .railInner {
   width: 100%;
   min-width: 200px;
@@ -49,10 +51,8 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 12px 10px 10px;
+  padding: 0 10px 10px;
   gap: 0;
-  container-type: inline-size;
-  container-name: rail;
 }
 
 .shell[data-sidebar-collapsed="true"] .railInner {
@@ -71,14 +71,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 30px;
-  padding: 0 2px 0 6px;
-  margin-bottom: 10px;
+  height: 44px;
+  margin: 0 -10px 6px;
+  padding: 0 12px 0 16px;
   flex-shrink: 0;
 }
 
 :global(html[data-host-titlebar="custom"]) .brandRow {
-  padding-left: calc(6px + var(--host-inset-left, 0px));
+  padding-left: calc(16px + var(--host-inset-left, 0px));
 }
 
 .brandActions {
@@ -1259,6 +1259,8 @@
   gap: 4px;
   flex-shrink: 0;
   min-width: 0;
+  container-type: inline-size;
+  container-name: rail-footer;
 }
 
 .footerActions {
@@ -1335,7 +1337,7 @@
   flex-shrink: 0;
 }
 
-@container rail (max-width: 224px) {
+@container rail-footer (max-width: 220px) {
   .footerSettingsLabel {
     display: none;
   }
@@ -1837,6 +1839,12 @@
     padding: calc(14px + var(--safe-top)) 12px max(12px, var(--safe-bottom))
       calc(12px + var(--safe-left));
     gap: 0;
+  }
+
+  .brandRow {
+    height: 30px;
+    margin: 0 0 10px;
+    padding: 0 2px 0 6px;
   }
 
   .splitSash {
