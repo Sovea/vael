@@ -11,6 +11,7 @@ import {
   Menu,
   type MenuItemConstructorOptions,
   Notification,
+  nativeTheme,
   safeStorage,
   shell,
 } from "electron";
@@ -174,6 +175,7 @@ app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
   const configStore = new DesktopConfigStore(userDataDir);
   const persisted = configStore.load();
+  nativeTheme.themeSource = persisted.prefs.theme;
   const keychainStore = new HubKeychainStore(userDataDir, safeStorage);
   const certTrustStore = new CertTrustStore(userDataDir);
 
@@ -259,6 +261,9 @@ app.whenReady().then(async () => {
     globalShortcut: null,
     onPersist: (snapshot) => {
       configStore.save(snapshot);
+    },
+    onThemeChange: (nextTheme) => {
+      nativeTheme.themeSource = nextTheme;
     },
   });
   storesRef = stores;
@@ -624,8 +629,17 @@ app.whenReady().then(async () => {
       windowManager.connectWindowToHub(webContentsId, hub),
     openLauncherInWindow: (webContentsId) => windowManager.openLauncherInWindow(webContentsId),
     getWindowChromeState: (webContentsId) => windowManager.getChromeState(webContentsId),
-    setWindowTitleBarTheme: (webContentsId, input) =>
-      windowManager.setTitleBarTheme(webContentsId, input),
+    setWindowTitleBarTheme: (webContentsId, input) => {
+      windowManager.setTitleBarTheme(webContentsId, input);
+      // Keep the Desktop Launcher & future BrowserWindows aligned with the Hub workspace's active theme.
+      if (
+        windowManager.getHubIdByWebContentsId(webContentsId) !== null &&
+        (input.theme === "dark" || input.theme === "light") &&
+        stores.prefsStore.getState().theme !== input.theme
+      ) {
+        stores.prefsStore.actions.updatePrefs({ theme: input.theme });
+      }
+    },
     openExternalUrl: (url) => shell.openExternal(url),
     showNotification: async (webContentsId, input) => {
       if (!Notification.isSupported()) return;

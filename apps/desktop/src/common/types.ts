@@ -85,10 +85,13 @@ export interface DesktopHubsState {
   readonly lastError: string | null;
 }
 
+export type DesktopThemePreference = "system" | "dark" | "light";
+
 export interface DesktopPrefsState {
   readonly closeToTray: boolean;
   readonly keepLocalServiceOnQuit: boolean;
   readonly reopenLastHubOnStartup: boolean;
+  readonly theme: DesktopThemePreference;
   readonly preferredEditor: string;
 }
 

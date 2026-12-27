@@ -2,7 +2,7 @@ import path from "node:path";
 import type { MainService } from "@sovea/electron-ipc-service/main";
 import type { MirelRuntime } from "@sovea/mirel/main";
 import { BRAND, type HostTitleBarThemeInput, type HostWindowChromeState } from "@vael/shared";
-import { BrowserWindow, shell } from "electron";
+import { BrowserWindow, nativeTheme, shell } from "electron";
 import type { DesktopIpcSchema } from "../../common/ipc-schema.js";
 import type { DesktopHubEntry } from "../../common/types.js";
 import {
@@ -197,6 +197,10 @@ export class DesktopWindowManager {
       this.options.onPrepareHubSession?.(initialTarget.hub);
     }
 
+    const prefTheme = this.options.stores.prefsStore.getState().theme;
+    const isInitialLight =
+      prefTheme === "light" || (prefTheme === "system" && !nativeTheme.shouldUseDarkColors);
+
     const win = new BrowserWindow({
       title: BRAND.name,
       width: options?.bounds?.width ?? 1320,
@@ -205,7 +209,7 @@ export class DesktopWindowManager {
       minWidth: 880,
       minHeight: 560,
       show: false,
-      backgroundColor: "#0e0f14",
+      backgroundColor: isInitialLight ? "#fdfdff" : "#0e0f14",
       ...(isMac
         ? {
             titleBarStyle: "hiddenInset" as const,
@@ -217,7 +221,7 @@ export class DesktopWindowManager {
               titleBarOverlay: {
                 // Transparent backdrop blends natively over Light, Dark, and custom OKLCH surfaces.
                 color: "#00000000",
-                symbolColor: "#a2a0b8",
+                symbolColor: isInitialLight ? "#151422" : "#a2a0b8",
                 height: initialTarget ? 44 : 38,
               },
             }

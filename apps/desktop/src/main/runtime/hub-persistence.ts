@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DesktopHubEntry, DesktopPrefsState, HubProbeResult } from "../../common/types.js";
+import type {
+  DesktopHubEntry,
+  DesktopPrefsState,
+  DesktopThemePreference,
+  HubProbeResult,
+} from "../../common/types.js";
 import { normalizeHubUrl } from "../../common/utils/window.js";
 import { defaultLocalHubUrl } from "./hub-probe.js";
 
@@ -11,8 +16,13 @@ export const DEFAULT_DESKTOP_PREFS: DesktopPrefsState = {
   closeToTray: true,
   keepLocalServiceOnQuit: false,
   reopenLastHubOnStartup: true,
+  theme: "system",
   preferredEditor: "vscode",
 };
+
+function isDesktopThemePreference(value: unknown): value is DesktopThemePreference {
+  return value === "system" || value === "dark" || value === "light";
+}
 
 export interface StartupHubResolutionInput {
   readonly forceLauncher: boolean;
@@ -154,6 +164,9 @@ export class DesktopConfigStore {
           typeof rawPrefs?.reopenLastHubOnStartup === "boolean"
             ? rawPrefs.reopenLastHubOnStartup
             : DEFAULT_DESKTOP_PREFS.reopenLastHubOnStartup,
+        theme: isDesktopThemePreference(rawPrefs?.theme)
+          ? rawPrefs.theme
+          : DEFAULT_DESKTOP_PREFS.theme,
         preferredEditor:
           typeof rawPrefs?.preferredEditor === "string" && rawPrefs.preferredEditor.trim()
             ? rawPrefs.preferredEditor.trim()

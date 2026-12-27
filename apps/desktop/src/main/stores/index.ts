@@ -52,6 +52,7 @@ export interface CreateDesktopStoresOptions {
     lastActiveHubId: string | null;
     prefs: DesktopPrefsState;
   }) => void;
+  readonly onThemeChange?: (theme: DesktopPrefsState["theme"]) => void;
 }
 
 export function createDesktopStores(options: CreateDesktopStoresOptions) {
@@ -179,10 +180,16 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
           if (typeof patch.reopenLastHubOnStartup === "boolean") {
             draft.reopenLastHubOnStartup = patch.reopenLastHubOnStartup;
           }
+          if (patch.theme === "system" || patch.theme === "dark" || patch.theme === "light") {
+            draft.theme = patch.theme;
+          }
           if (typeof patch.preferredEditor === "string" && patch.preferredEditor.trim()) {
             draft.preferredEditor = patch.preferredEditor.trim();
           }
         });
+        if (patch.theme === "system" || patch.theme === "dark" || patch.theme === "light") {
+          options.onThemeChange?.(patch.theme);
+        }
         persist();
         return get();
       },

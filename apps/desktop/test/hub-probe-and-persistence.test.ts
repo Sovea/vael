@@ -95,6 +95,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(initial.prefs.closeToTray).toBe(true);
     expect(initial.prefs.keepLocalServiceOnQuit).toBe(false);
     expect(initial.prefs.reopenLastHubOnStartup).toBe(true);
+    expect(initial.prefs.theme).toBe("system");
 
     store.save({
       hubs: [
@@ -114,6 +115,7 @@ describe("hub-probe and DesktopConfigStore", () => {
         closeToTray: false,
         keepLocalServiceOnQuit: true,
         reopenLastHubOnStartup: false,
+        theme: "light",
         preferredEditor: "cursor",
       },
     });
@@ -124,6 +126,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(reloaded.prefs.closeToTray).toBe(false);
     expect(reloaded.prefs.keepLocalServiceOnQuit).toBe(true);
     expect(reloaded.prefs.reopenLastHubOnStartup).toBe(false);
+    expect(reloaded.prefs.theme).toBe("light");
     expect(reloaded.prefs.preferredEditor).toBe("cursor");
 
     await writeFile(path.join(dir, "vael-desktop.json"), "{corrupt", "utf8");

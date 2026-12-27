@@ -66,6 +66,7 @@ export const useDesktopPrefs = createStore<DesktopPrefsStoreContract>(DESKTOP_PR
     closeToTray: true,
     keepLocalServiceOnQuit: false,
     reopenLastHubOnStartup: true,
+    theme: "system",
     preferredEditor: "vscode",
   },
 });

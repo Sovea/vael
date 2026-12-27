@@ -25,6 +25,7 @@ import {
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DesktopRoleSummary,
+  DesktopThemePreference,
   HubProbeResult,
   MigrateHubToRemoteResult,
 } from "../../../common/types.js";
@@ -37,18 +38,11 @@ import {
   useDesktopRuntime,
 } from "../../stores/desktop-stores.js";
 
-const LAUNCHER_THEME_KEY = "vael.launcher.theme.v1";
 type LauncherTheme = "dark" | "light";
 
-function resolveInitialLauncherTheme(): LauncherTheme {
-  try {
-    const stored = window.localStorage.getItem(LAUNCHER_THEME_KEY);
-    if (stored === "dark" || stored === "light") return stored;
-  } catch {
-    // Ignore storage failures
-  }
+function getSystemLauncherTheme(): LauncherTheme {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
   return "dark";
 }
@@ -129,6 +123,12 @@ const EDITOR_OPTIONS = [
   { value: "windsurf", label: "Windsurf" },
 ] as const;
 
+const THEME_OPTIONS: ReadonlyArray<{ value: DesktopThemePreference; label: string }> = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
+
 function formatShortcutDisplay(raw: string | null, platform: string | undefined): string {
   if (!raw) return "Unavailable";
   if (platform === "macos") {
@@ -143,7 +143,8 @@ export function LauncherApp() {
   const runtimeState = useDesktopRuntime();
   const prefsState = useDesktopPrefs();
 
-  const [theme, setTheme] = useState<LauncherTheme>(() => resolveInitialLauncherTheme());
+  const [systemTheme, setSystemTheme] = useState<LauncherTheme>(() => getSystemLauncherTheme());
+  const theme: LauncherTheme = prefsState.theme === "system" ? systemTheme : prefsState.theme;
   const [prefsOpen, setPrefsOpen] = useState(false);
 
   const [hubUrlInput, setHubUrlInput] = useState("");
@@ -181,6 +182,17 @@ export function LauncherApp() {
   const [migrationResult, setMigrationResult] = useState<MigrateHubToRemoteResult | null>(null);
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) => {
+      setSystemTheme(event.matches ? "dark" : "light");
+    };
+    setSystemTheme(mql.matches ? "dark" : "light");
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.style.colorScheme = theme;
     void adminApi?.setTitleBarTheme({
@@ -212,12 +224,7 @@ export function LauncherApp() {
 
   const toggleTheme = () => {
     const next: LauncherTheme = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    try {
-      window.localStorage.setItem(LAUNCHER_THEME_KEY, next);
-    } catch {
-      // Ignore storage failures
-    }
+    void useDesktopPrefs.actions.updatePrefs({ theme: next });
   };
 
   const localHub = hubsState.hubs.find((h) => h.kind === "local");
@@ -1222,6 +1229,21 @@ export function LauncherApp() {
               </button>
             </div>
             <div className="prefs-body">
+              <div className="pref-row">
+                <span className="pref-label">Appearance</span>
+                <DesktopSelect
+                  ariaLabel="Appearance"
+                  placement="bottom"
+                  value={prefsState.theme}
+                  options={THEME_OPTIONS}
+                  onChange={(next) => {
+                    if (next === "system" || next === "light" || next === "dark") {
+                      void useDesktopPrefs.actions.updatePrefs({ theme: next });
+                    }
+                  }}
+                />
+              </div>
+
               <div className="pref-row">
                 <span className="pref-label">Default external editor</span>
                 <DesktopSelect
