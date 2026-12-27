@@ -40,6 +40,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -49,7 +50,6 @@ import { AdaptiveOverlay } from "./components/AdaptiveOverlay.js";
 import { AttentionTriageView } from "./components/AttentionTriageView.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
-import { StageTopBar } from "./components/PageShell.js";
 import {
   type PwaGuideTarget,
   PwaInstallGuideDialog,
@@ -93,6 +93,7 @@ const TaskTerminalWorkbench = lazy(() =>
 );
 
 import { getHostBridge, installHostDocumentSync } from "./host/index.js";
+import { dismissBootSplash, updateBootSplashLabel } from "./lib/boot-splash.js";
 import { deleteComposerDraft } from "./lib/composer-drafts.js";
 import {
   getVisibleInspectorTabs,
@@ -1547,6 +1548,23 @@ export function App() {
     [setUiPreferences],
   );
 
+  const bootSplashReady =
+    bootstrapped || uiKitOpen || hubAuthStatus === "required" || hubAuthStatus === "mismatch";
+
+  useLayoutEffect(() => {
+    if (bootSplashReady) {
+      dismissBootSplash();
+      return;
+    }
+    const label =
+      connection === "reconnecting"
+        ? `Reconnecting to ${BRAND.name}…`
+        : connection === "connecting"
+          ? `Connecting to ${BRAND.name}…`
+          : "Loading workspace…";
+    updateBootSplashLabel(label);
+  }, [bootSplashReady, connection]);
+
   if (uiKitOpen) {
     return (
       <Suspense fallback={null}>
@@ -2678,32 +2696,7 @@ export function App() {
       />
     </div>
   ) : !bootstrapped ? (
-    <div className={layout.stageSkeleton} role="status" aria-live="polite">
-      <StageTopBar
-        sidebarCollapsed={effectiveSidebarCollapsed}
-        hasSidebarAlert={allNeedsAttentionTasks.length > 0}
-        sidebarAlertTone={sidebarAlertTone}
-        onToggleSidebar={toggleSidebar}
-      />
-      <div className={layout.stageBootstrapCenter}>
-        <div className={layout.stageBootstrapMark}>
-          <VaelBrandMark size={22} />
-        </div>
-        <div className={layout.stageBootstrapStatus}>
-          <span className={layout.connDot} data-state={connection} />
-          <span>
-            {connection === "reconnecting"
-              ? `Reconnecting to ${BRAND.name}…`
-              : connection === "connecting"
-                ? `Connecting to ${BRAND.name}…`
-                : "Loading workspace…"}
-          </span>
-        </div>
-        <div className={layout.stageBootstrapTrack} aria-hidden="true">
-          <span className={layout.stageBootstrapBar} />
-        </div>
-      </div>
-    </div>
+    <div className={layout.stageSkeleton} aria-hidden="true" />
   ) : (
     <DraftTaskView
       sidebarCollapsed={effectiveSidebarCollapsed}
