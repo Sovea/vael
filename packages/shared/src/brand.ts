@@ -30,7 +30,7 @@ export const BrandConfigInputSchema = z.object({
     .string()
     .regex(/^[a-z][a-z0-9-]{0,31}$/)
     .optional(),
-  /** Published npm package name, e.g. "vael" or "@acme/forge". */
+  /** Published npm package name, e.g. "@sovea/vael" or "@acme/forge". */
   packageName: z.string().min(1).max(128).optional(),
   /** Optional default npm registry written into publishConfig.registry. */
   publishRegistry: z.string().nullable().optional(),
@@ -135,7 +135,8 @@ export function resolveBrandConfig(input?: BrandConfigInput | null): BrandConfig
 
   const daemonBin = parsed.daemonBin ?? `${cli}d`;
   const nodeBin = parsed.nodeBin ?? `${cli}-node`;
-  const packageName = parsed.packageName?.trim() || cli;
+  const packageName =
+    parsed.packageName?.trim() || (name === "Vael" && cli === "vael" ? "@sovea/vael" : cli);
   const publishRegistry = normalizeRegistryUrl(parsed.publishRegistry ?? null);
   const reverseDomain = parsed.reverseDomain ?? `io.${cli}`;
   const dataDirName = parsed.dataDirName ?? `.${cli}`;

@@ -32,20 +32,19 @@ Vael separates the durable task ledger (`vaeld`), interchangeable coding agents 
 
 ## Quick start
 
-Requires **Node.js `>= 22`** (tested on Node 24 LTS), **pnpm**, and **git**. Runs on macOS, Linux, and Windows.
+Requires **Node.js `>= 22`** (tested on Node 24 LTS) and **git**. Runs on macOS, Linux, and Windows.
 
 ```bash
-pnpm install
-pnpm build
-pnpm vael daemon start
+npm install -g @sovea/vael
+vael daemon start
 ```
 
 Open **`http://127.0.0.1:7420`** in your browser. `vael daemon start` bundles a built-in local execution node and registers a background service (`launchd`, `systemd --user`, Windows Task Scheduler, or detached).
 
-- **Expose across LAN / Tailscale / VPS**: start with `pnpm vael daemon start --host 0.0.0.0` and print the generated login token with `pnpm vael daemon token`.
+- **Expose across LAN / Tailscale / VPS**: start with `vael daemon start --host 0.0.0.0` and print the generated login token with `vael daemon token`.
 - **Enable native HTTPS / WSS** (for LAN PWA install & Web Push without an external proxy): pass `--tls-cert <fullchain.pem> --tls-key <privkey.pem>` (optional `--tls-ca <ca.pem>`, or `--no-tls` to revert). Renewed certificates hot-reload automatically without dropping connections (`SIGHUP` and **Settings → General → Reload cert** are also supported).
-- **Operate the hub**: `pnpm vael daemon status | logs -f | restart | stop` (pass `--foreground` in containers).
-- **Upgrade a global install**: run `vael update` to install from npm and restart active services cleanly.
+- **Operate the hub**: `vael daemon status | logs -f | restart | stop` (pass `--foreground` in containers).
+- **Upgrade a global install**: run `vael update` (or `vael update next` for prereleases) to install from npm and restart active services cleanly.
 
 ---
 
@@ -54,17 +53,18 @@ Open **`http://127.0.0.1:7420`** in your browser. `vael daemon start` bundles a 
 On any VPS, GPU workstation, or Tailscale host:
 
 ```bash
-pnpm vael node serve
+npm install -g @sovea/vael
+vael node serve
 ```
 
 This starts `vael-node` in the background and prints ranked candidate endpoints, a scannable terminal QR code, a one-time pairing code, and a `vael-pair://...` URI. Open **Settings → Machines → Connect machine** in the Hub UI to scan or paste it—or run:
 
 ```bash
-pnpm vael node connect <vael-pair://...>
+vael node connect <vael-pair://...>
 ```
 
-- **Machine behind NAT**: generate an outbound join code in **Settings → Machines → Connect machine → Behind NAT**, then run `pnpm vael node join <hubUrl> --code <CODE>` on the remote host.
-- **Manage a node**: `pnpm vael node pair | status | logs -f | restart | stop | leave`.
+- **Machine behind NAT**: generate an outbound join code in **Settings → Machines → Connect machine → Behind NAT**, then run `vael node join <hubUrl> --code <CODE>` on the remote host.
+- **Manage a node**: `vael node pair | status | logs -f | restart | stop | leave`.
 
 ---
 
@@ -97,23 +97,36 @@ apps/
 └── desktop/  # Optional Electron shell (multi-Hub Launcher, sidecar supervisor, OS keychain)
 ```
 
+Run from source (requires **pnpm**):
+
+```bash
+pnpm install
+pnpm build
+pnpm vael daemon start
+```
+
 Run the full verification suite before submitting changes:
 
 ```bash
-pnpm format     # Biome format
-pnpm build      # Build core packages and Web UI
-pnpm typecheck  # Strict TypeScript check
-pnpm lint       # Biome lint
-pnpm test       # Deterministic zero-token Vitest suite
+pnpm version:check  # Verify all workspace manifests share one version
+pnpm format         # Biome format
+pnpm build          # Build core packages and Web UI
+pnpm typecheck      # Strict TypeScript check
+pnpm lint           # Biome lint
+pnpm test           # Deterministic zero-token Vitest suite
+pnpm pack:npm       # Stage minified single-package npm bundle into dist-pkg/
+pnpm pack:smoke     # Verify tarball manifest, static import closure, and isolated install E2E
 ```
 
 - **Isolated dev instance**: `pnpm dev:isolated` runs a separate hub on port `7421` against `~/.vael-dev`.
-- **Single-package npm build & rebranding**: `pnpm pack:npm` bundles the CLI, daemon, node, MCP bridge, and Web UI into `dist-pkg/`. Copy [`brand.example.json`](brand.example.json) to `brand.json` (with optional `iconsDir`) to produce a white-labeled distribution without editing source code.
+- **Single-package npm build & rebranding**: `pnpm pack:npm` bundles and minifies the CLI, daemon, node, MCP bridge, and Web UI into `dist-pkg/` (pass `VAEL_PACK_MINIFY=0` for unminified debugging). Copy [`brand.example.json`](brand.example.json) to `brand.json` (with optional `iconsDir`) to produce a white-labeled distribution without editing source code.
+- **Releases**: Bump all manifests with `pnpm version:set <x.y.z>`, commit to `main`, and publish a GitHub Release tagged `v<x.y.z>` (or `v<x.y.z>-rc.1` marked as pre-release without modifying source) to trigger OIDC Trusted Publishing to `@sovea/vael`.
 
 ---
 
-## Documentation
+## Documentation & License
 
 - [Architecture Blueprint](docs/architecture.md)
 - [Tech Stack & ADRs](docs/tech-stack.md)
 - [Agent Guidelines](AGENTS.md)
+- [MIT License](LICENSE)

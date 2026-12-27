@@ -20,7 +20,7 @@ describe("brand configuration", () => {
       cli: "vael",
       daemonBin: "vaeld",
       nodeBin: "vael-node",
-      packageName: "vael",
+      packageName: "@sovea/vael",
       publishRegistry: null,
       reverseDomain: "io.vael",
       dataDirName: ".vael",
@@ -79,6 +79,10 @@ describe("brand configuration", () => {
     expect(mcpToolName("mount_repo", custom)).toBe("forge_mount_repo");
     expect(daemonServiceName(custom)).toBe("forged.service");
     expect(nodeServiceName(custom)).toBe("forge-node.service");
+
+    const derivedOnly = resolveBrandConfig({ name: "Forge" });
+    expect(derivedOnly.cli).toBe("forge");
+    expect(derivedOnly.packageName).toBe("forge");
   });
 
   it("matches read-only MCP tool titles for both active brand and legacy vael_ prefix", () => {

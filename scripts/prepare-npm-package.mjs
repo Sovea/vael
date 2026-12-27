@@ -12,6 +12,7 @@ const outDir = path.join(repoRoot, "dist-pkg");
 
 const INTERNAL_PACKAGES = ["shared", "node", "mcp", "daemon", "cli"];
 const NODE_BUILTINS = new Set(builtinModules);
+const DEFAULT_PUBLIC_REGISTRY = "https://registry.npmjs.org/";
 
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
@@ -26,6 +27,20 @@ function readGitOriginUrl() {
     }).trim();
   } catch {
     return null;
+  }
+}
+
+function mergeDependencyMap(target, sources, sectionName, pkgName, depMap) {
+  for (const [dep, range] of Object.entries(depMap ?? {})) {
+    if (dep.startsWith("@vael/")) continue;
+    const existing = target[dep];
+    if (existing !== undefined && existing !== range) {
+      throw new Error(
+        `Conflicting ${sectionName} range for "${dep}": @vael/${sources.get(dep)} declares "${existing}", but @vael/${pkgName} declares "${range}". Align dependency ranges before packing.`,
+      );
+    }
+    target[dep] = range;
+    sources.set(dep, pkgName);
   }
 }
 
@@ -65,10 +80,17 @@ async function main() {
 
   const brand = await loadBrandConfig();
 
-  const pkgName = (process.env.VAEL_PKG_NAME || brand.packageName || "vael").trim();
-  const version = (process.env.VAEL_PKG_VERSION || cliPkg.version || "0.1.0").trim();
+  const pkgName = (process.env.VAEL_PKG_NAME || brand.packageName || "@sovea/vael").trim();
+  const version = (
+    process.env.VAEL_PKG_VERSION ||
+    rootPkg.version ||
+    cliPkg.version ||
+    "0.1.0"
+  ).trim();
   const publishRegistry =
     (process.env.VAEL_PUBLISH_REGISTRY || brand.publishRegistry || "").trim() || null;
+  const shouldMinify = process.env.VAEL_PACK_MINIFY !== "0";
+  const isDefaultPublicPackage = !publishRegistry && brand.name === "Vael" && brand.cli === "vael";
 
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(path.join(outDir, "bin"), { recursive: true });
@@ -76,19 +98,21 @@ async function main() {
 
   const mergedDeps = {};
   const mergedOptionalDeps = {};
+  const depSources = new Map();
+  const optionalDepSources = new Map();
 
   for (const name of INTERNAL_PACKAGES) {
     const srcPkgDir = path.join(repoRoot, "packages", name);
     const srcPkg = readJson(path.join(srcPkgDir, "package.json"));
 
-    for (const [dep, range] of Object.entries(srcPkg.dependencies ?? {})) {
-      if (dep.startsWith("@vael/")) continue;
-      mergedDeps[dep] = range;
-    }
-    for (const [dep, range] of Object.entries(srcPkg.optionalDependencies ?? {})) {
-      if (dep.startsWith("@vael/")) continue;
-      mergedOptionalDeps[dep] = range;
-    }
+    mergeDependencyMap(mergedDeps, depSources, "dependencies", name, srcPkg.dependencies);
+    mergeDependencyMap(
+      mergedOptionalDeps,
+      optionalDepSources,
+      "optionalDependencies",
+      name,
+      srcPkg.optionalDependencies,
+    );
   }
 
   const thirdPartyExternals = [
@@ -116,6 +140,9 @@ async function main() {
       format: "esm",
       entryFileNames: "[name].js",
       chunkFileNames: "chunk-[hash].js",
+      minify: shouldMinify,
+      sourcemap: false,
+      comments: !shouldMinify,
     },
   });
 
@@ -178,11 +205,32 @@ async function main() {
     );
   }
 
+  // Stage LICENSE for default public builds without leaking upstream license into private rebrands.
+  const licensePath = path.join(repoRoot, "LICENSE");
+  if (isDefaultPublicPackage && existsSync(licensePath)) {
+    cpSync(licensePath, path.join(outDir, "LICENSE"));
+    stagedFiles.push("LICENSE");
+  }
+
+  const publishConfig = publishRegistry
+    ? { registry: publishRegistry }
+    : isDefaultPublicPackage
+      ? { access: "public", registry: DEFAULT_PUBLIC_REGISTRY }
+      : undefined;
+
   const outPkg = {
     name: pkgName,
     version,
     description: brand.description,
     type: "module",
+    ...(isDefaultPublicPackage && rootPkg.author ? { author: rootPkg.author } : {}),
+    ...(isDefaultPublicPackage && rootPkg.license ? { license: rootPkg.license } : {}),
+    ...(isDefaultPublicPackage && Array.isArray(rootPkg.keywords)
+      ? { keywords: rootPkg.keywords }
+      : {}),
+    ...(isDefaultPublicPackage && rootPkg.homepage ? { homepage: rootPkg.homepage } : {}),
+    ...(isDefaultPublicPackage && rootPkg.repository ? { repository: rootPkg.repository } : {}),
+    ...(isDefaultPublicPackage && rootPkg.bugs ? { bugs: rootPkg.bugs } : {}),
     engines: rootPkg.engines ?? { node: ">=22.0.0" },
     bin: binManifest,
     files: stagedFiles,
@@ -196,13 +244,7 @@ async function main() {
           ),
         }
       : {}),
-    ...(publishRegistry
-      ? {
-          publishConfig: {
-            registry: publishRegistry,
-          },
-        }
-      : {}),
+    ...(publishConfig ? { publishConfig } : {}),
   };
 
   writeFileSync(path.join(outDir, "package.json"), `${JSON.stringify(outPkg, null, 2)}\n`, "utf8");
@@ -216,11 +258,12 @@ async function main() {
   }
   console.log(`  Name:     ${pkgName}@${version}`);
   console.log(`  Bins:     ${Object.keys(binManifest).join(", ")}`);
-  console.log(`  Registry: ${publishRegistry ?? "https://registry.npmjs.org (default)"}`);
+  console.log(`  Minify:   ${shouldMinify ? "enabled" : "disabled (VAEL_PACK_MINIFY=0)"}`);
+  console.log(`  Registry: ${publishRegistry ?? `${DEFAULT_PUBLIC_REGISTRY} (default)`}`);
   console.log(
     `  README:   ${readmeAssetPlan.baseUrl ? `${readmeAssetPlan.mode} (${readmeAssetPlan.baseUrl})` : `${readmeAssetPlan.mode} (web/icons + docs/assets)`}`,
   );
-  console.log(`  Next:     cd dist-pkg && npm publish`);
+  console.log(`  Next:     pnpm pack:check`);
 }
 
 await main();

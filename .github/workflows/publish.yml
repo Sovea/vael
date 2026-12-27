@@ -1,0 +1,201 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  CI: true
+  NODE_VERSION: 24.15.0
+  NPM_VERSION: 11.18.0
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      dist_tag: ${{ steps.release.outputs.dist_tag }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Validate release metadata
+        id: release
+        shell: bash
+        env:
+          RELEASE_IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$RELEASE_TAG" != v* ]]; then
+            echo "Release tag must start with v: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          version="${RELEASE_TAG#v}"
+          base_version="${version%%-*}"
+          stable_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+          if [[ "$version" =~ $stable_pattern ]]; then
+            expected_prerelease=false
+            dist_tag=latest
+          else
+            if [[ "$base_version" == "$version" ]] ||
+               [[ ! "$base_version" =~ $stable_pattern ]]; then
+              echo "Release tag is not valid SemVer: $RELEASE_TAG" >&2
+              exit 1
+            fi
+
+            prerelease="${version#*-}"
+            prerelease_pattern='^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
+            if [[ ! "$prerelease" =~ $prerelease_pattern ]]; then
+              echo "Release tag has an invalid prerelease suffix: $RELEASE_TAG" >&2
+              exit 1
+            fi
+
+            IFS='.' read -ra identifiers <<< "$prerelease"
+            for identifier in "${identifiers[@]}"; do
+              if [[ "$identifier" =~ ^[0-9]+$ ]] &&
+                 [[ ${#identifier} -gt 1 ]] &&
+                 [[ "$identifier" == 0* ]]; then
+                echo "Numeric prerelease identifiers must not have leading zeroes: $RELEASE_TAG" >&2
+                exit 1
+              fi
+            done
+
+            expected_prerelease=true
+            dist_tag=next
+          fi
+
+          if [[ "$RELEASE_IS_PRERELEASE" != "$expected_prerelease" ]]; then
+            echo "GitHub prerelease flag does not match tag $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Verify committed version discipline
+        shell: bash
+        env:
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$DIST_TAG" == "latest" ]]; then
+            node scripts/version.mjs check --expect "$RELEASE_VERSION"
+          else
+            node scripts/version.mjs check --not-equal "$RELEASE_VERSION"
+          fi
+
+      - name: Install dependencies (with native modules for full tests)
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify lint, build, typecheck, and unit tests
+        run: |
+          pnpm lint
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Stage and run isolated tarball E2E smoke test
+        env:
+          VAEL_PKG_VERSION: ${{ needs.validate.outputs.version }}
+          VAEL_README_ASSET_REF: ${{ needs.validate.outputs.tag }}
+        run: |
+          pnpm pack:npm
+          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael" --expect-version "$VAEL_PKG_VERSION"
+
+  publish:
+    needs: [validate, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org/
+          package-manager-cache: false
+
+      - name: Pin npm for trusted publishing
+        shell: bash
+        run: |
+          npm install --global "npm@$NPM_VERSION" --ignore-scripts
+          [[ "$(npm --version)" == "$NPM_VERSION" ]]
+
+      - name: Verify committed version discipline
+        shell: bash
+        env:
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$DIST_TAG" == "latest" ]]; then
+            node scripts/version.mjs check --expect "$RELEASE_VERSION"
+          else
+            node scripts/version.mjs check --not-equal "$RELEASE_VERSION"
+          fi
+
+      - name: Install dependencies without lifecycle scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build and stage publishable package
+        env:
+          VAEL_PKG_VERSION: ${{ needs.validate.outputs.version }}
+          VAEL_README_ASSET_REF: ${{ needs.validate.outputs.tag }}
+        run: |
+          pnpm build
+          pnpm pack:npm
+          node scripts/check-npm-package.mjs --expect-name "@sovea/vael" --expect-version "$VAEL_PKG_VERSION"
+
+      - name: Publish to npm with trusted publishing
+        working-directory: dist-pkg
+        env:
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+        run: npm publish --access public --tag "$DIST_TAG" --ignore-scripts
