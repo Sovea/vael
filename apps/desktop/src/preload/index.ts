@@ -66,6 +66,8 @@ if (isLauncherPage()) {
     trustPendingCertificate: () => ipc.invoke("admin:trustPendingCertificate"),
     dismissPendingCertificate: () => ipc.invoke("admin:dismissPendingCertificate"),
     revokeCertificate: (origin) => ipc.invoke("admin:revokeCertificate", origin),
+    exportLocalHubBundle: () => ipc.invoke("admin:exportLocalHubBundle"),
+    migrateLocalHubToRemote: (input) => ipc.invoke("admin:migrateLocalHubToRemote", input),
     openExternalUrl: (url) => ipc.invoke("host:openExternalUrl", url),
   };
 

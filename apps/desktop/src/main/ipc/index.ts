@@ -10,7 +10,10 @@ import type {
   AddHubInput,
   DesktopHubEntry,
   EnableLocalNodeForHubInput,
+  ExportHubBundleUiResult,
   HubProbeResult,
+  MigrateHubToRemoteInput,
+  MigrateHubToRemoteResult,
   SetHubTokenInput,
   StartLocalHubInput,
   UpgradeLocalServiceResult,
@@ -49,6 +52,15 @@ export interface RegisterDesktopIpcDeps {
   readonly trustPendingCertificate?: () => Promise<void>;
   readonly dismissPendingCertificate?: () => void;
   readonly revokeCertificate?: (origin: string) => void;
+  readonly exportLocalHubBundle?: (
+    webContentsId: number,
+    signal?: AbortSignal,
+  ) => Promise<ExportHubBundleUiResult>;
+  readonly migrateLocalHubToRemote?: (
+    targetHub: DesktopHubEntry,
+    input: MigrateHubToRemoteInput,
+    signal?: AbortSignal,
+  ) => Promise<MigrateHubToRemoteResult>;
   readonly pickLocalDirectory?: (
     webContentsId: number,
     options?: { readonly title?: string },
@@ -436,6 +448,29 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       throw new TypeError("Origin must be a non-empty string.");
     }
     deps.revokeCertificate(origin.trim());
+  });
+
+  ipc.handle("admin:exportLocalHubBundle", async (ctx) => {
+    if (!deps.exportLocalHubBundle) {
+      throw new Error("Hub export is not configured.");
+    }
+    return deps.exportLocalHubBundle(ctx.source.webContentsId, ctx.signal);
+  });
+
+  ipc.handle("admin:migrateLocalHubToRemote", async (ctx, input: MigrateHubToRemoteInput) => {
+    if (!deps.migrateLocalHubToRemote) {
+      throw new Error("Hub migration is not configured.");
+    }
+    if (!input || typeof input !== "object" || typeof input.targetHubId !== "string") {
+      throw new TypeError("Target Hub ID is required.");
+    }
+    const targetHub = stores.hubsStore
+      .getState()
+      .hubs.find((h) => h.id === input.targetHubId.trim() && h.kind === "remote");
+    if (!targetHub) {
+      throw new Error("Selected target remote Hub was not found.");
+    }
+    return deps.migrateLocalHubToRemote(targetHub, input, ctx.signal);
   });
 
   ipc.handle("host:getChromeState", (ctx) => {

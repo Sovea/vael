@@ -124,6 +124,31 @@ export interface SetHubTokenInput {
   readonly token: string;
 }
 
+export interface ExportHubBundleUiResult {
+  readonly canceled: boolean;
+  readonly savedPath: string | null;
+  readonly bytes: number;
+  readonly sourceNodeId: string | null;
+  readonly remappedFromLegacy: boolean;
+}
+
+export interface MigrateHubToRemoteInput {
+  readonly targetHubId: string;
+  readonly force?: boolean;
+}
+
+export interface MigrateHubToRemoteResult {
+  readonly targetHubUrl: string;
+  readonly importedSourceNodeId: string | null;
+  readonly newMachineNodeId: string;
+  readonly reattachPairingCode: string;
+  readonly tasksImported: number;
+  readonly reposImported: number;
+  readonly nodesImported: number;
+  readonly attachmentsRestored: number;
+  readonly restartRequired: boolean;
+}
+
 export interface DesktopAdminApi {
   readonly platform: HostPlatform;
   readonly appVersion: string;
@@ -146,5 +171,7 @@ export interface DesktopAdminApi {
   trustPendingCertificate(): Promise<void>;
   dismissPendingCertificate(): Promise<void>;
   revokeCertificate(origin: string): Promise<void>;
+  exportLocalHubBundle(): Promise<ExportHubBundleUiResult>;
+  migrateLocalHubToRemote(input: MigrateHubToRemoteInput): Promise<MigrateHubToRemoteResult>;
   openExternalUrl(url: string): Promise<void>;
 }

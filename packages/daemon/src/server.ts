@@ -86,6 +86,7 @@ import { ZodError } from "zod";
 import { isInlineSafeMimeType, parseByteRangeHeader } from "./attachments.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { exportHubBundle, importHubBundle } from "./hub-migration.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { UpdateService } from "./services/update-service.js";
@@ -369,6 +370,51 @@ export class VaelServer {
         mode: health.mode,
       });
       return c.json({ result });
+    });
+
+    // --- Hub Migration Bundle Export / Import (Handoff) ---
+    app.post("/api/system/hub-bundle/export", async (c) => {
+      const allowActiveRuns = c.req.query("allowActiveRuns") === "1";
+      const exported = exportHubBundle({
+        dataDir: this.controlPlane.dataDir,
+        sqlite: this.controlPlane.sqlite,
+        allowActiveRuns,
+      });
+      const headers: Record<string, string> = {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${BRAND.cli}-hub.vael-hub"`,
+        "Content-Length": String(exported.bundleBytes),
+        "X-Vael-Bundle-Sha256": exported.bundleSha256,
+        "X-Vael-Remapped-Legacy": exported.manifest.remappedFromLegacy ? "1" : "0",
+      };
+      if (exported.manifest.sourceNodeId) {
+        headers["X-Vael-Source-Node-Id"] = exported.manifest.sourceNodeId;
+      }
+      return new Response(new Uint8Array(exported.buffer), {
+        status: 200,
+        headers,
+      });
+    });
+
+    app.post("/api/system/hub-bundle/import", async (c) => {
+      const health = this.controlPlane.getRuntimeHealth();
+      if (health.activeRuns > 0) {
+        throw new VaelError(
+          "CONFLICT",
+          `Cannot import Hub bundle while ${health.activeRuns} run(s) are active on this Hub.`,
+        );
+      }
+      const force = c.req.query("force") === "1";
+      const arrayBuf = await c.req.arrayBuffer();
+      if (arrayBuf.byteLength === 0) {
+        throw new VaelError("VALIDATION_ERROR", "Request body must contain a .vael-hub bundle.");
+      }
+      const result = importHubBundle({
+        targetDataDir: this.controlPlane.dataDir,
+        bundleBuffer: Buffer.from(arrayBuf),
+        force,
+      });
+      return c.json({ ...result, restartRequired: true }, 201);
     });
 
     // --- Settings & ACP Agent Catalog ---

@@ -1,7 +1,9 @@
 import {
   ArrowRight,
+  ArrowRightLeft,
   ArrowUpCircle,
   Cpu,
+  Download,
   ExternalLink,
   Globe,
   KeyRound,
@@ -15,7 +17,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { type FormEvent, useState } from "react";
-import type { DesktopRoleSummary, HubProbeResult } from "../../../common/types.js";
+import type {
+  DesktopRoleSummary,
+  HubProbeResult,
+  MigrateHubToRemoteResult,
+} from "../../../common/types.js";
 import {
   getDesktopAdminApi,
   useDesktopHubs,
@@ -60,6 +66,12 @@ export function LauncherApp() {
   const [nodePairingCode, setNodePairingCode] = useState("");
   const [nodeHubToken, setNodeHubToken] = useState("");
   const [nodeJoinBusy, setNodeJoinBusy] = useState(false);
+
+  // Hub Handoff / Migration state
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [migrationTargetHubId, setMigrationTargetHubId] = useState("");
+  const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
+  const [migrationResult, setMigrationResult] = useState<MigrateHubToRemoteResult | null>(null);
 
   const localHub = hubsState.hubs.find((h) => h.kind === "local");
   const remoteHubs = hubsState.hubs.filter((h) => h.kind !== "local");
@@ -204,6 +216,49 @@ export function LauncherApp() {
       await adminApi.removeHub(hubId);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportLocalHub = async () => {
+    if (!adminApi) return;
+    setMigrationBusy(true);
+    setFormError(null);
+    setMigrationNotice(null);
+    try {
+      const res = await adminApi.exportLocalHubBundle();
+      if (!res.canceled && res.savedPath) {
+        setMigrationNotice(
+          `Saved ${(res.bytes / 1024).toFixed(1)} KB bundle to ${res.savedPath}${res.sourceNodeId ? ` (preserved nodeId: ${res.sourceNodeId})` : ""}.`,
+        );
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMigrationBusy(false);
+    }
+  };
+
+  const handleMigrateToRemote = async () => {
+    if (!adminApi) return;
+    const targetId = migrationTargetHubId || remoteHubs[0]?.id || "";
+    if (!targetId) return;
+    setMigrationBusy(true);
+    setFormError(null);
+    setMigrationNotice(null);
+    setMigrationResult(null);
+    try {
+      const res = await adminApi.migrateLocalHubToRemote({
+        targetHubId: targetId,
+        force: true,
+      });
+      setMigrationResult(res);
+      setMigrationNotice(
+        `Migrated ${res.tasksImported} task(s), ${res.reposImported} repo(s), and ${res.attachmentsRestored} attachment(s) to ${res.targetHubUrl}.`,
+      );
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMigrationBusy(false);
     }
   };
 
@@ -397,6 +452,69 @@ export function LauncherApp() {
             </div>
           )}
         </section>
+
+        {localHubRunning && (
+          <section className="panel">
+            <div className="panel-header">
+              <div className="panel-title">
+                <ArrowRightLeft size={15} />
+                <span>Hub Handoff &amp; Backup</span>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                disabled={!adminApi || migrationBusy}
+                onClick={() => void handleExportLocalHub()}
+              >
+                <Download size={13} />
+                {migrationBusy ? "Exporting…" : "Export .vael-hub"}
+              </button>
+            </div>
+            <div className="muted">
+              Move this machine&apos;s Hub ledger and attachments to an always-on Mac mini or VPS
+              without copying local Git repositories or task workspaces.
+            </div>
+            {remoteHubs.length > 0 && (
+              <div className="row">
+                <select
+                  className="input input-compact"
+                  value={migrationTargetHubId || remoteHubs[0]?.id || ""}
+                  onChange={(e) => setMigrationTargetHubId(e.target.value)}
+                >
+                  {remoteHubs.map((hub) => (
+                    <option key={hub.id} value={hub.id}>
+                      {hub.label} ({hub.url})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!adminApi || migrationBusy}
+                  onClick={() => void handleMigrateToRemote()}
+                >
+                  <ArrowRightLeft size={13} />
+                  {migrationBusy ? "Migrating…" : "Migrate Hub to Target"}
+                </button>
+              </div>
+            )}
+            {migrationNotice && (
+              <div className="notice" data-tone="ok">
+                {migrationNotice}
+              </div>
+            )}
+            {migrationResult && (
+              <div className="notice" data-tone="warn">
+                <div>
+                  Restart the target Hub so it loads the imported database, then re-attach this
+                  machine as node{" "}
+                  <span className="mono">{migrationResult.importedSourceNodeId}</span> with pairing
+                  code <span className="mono">{migrationResult.reattachPairingCode}</span>.
+                </div>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="panel">
           <div className="panel-header">

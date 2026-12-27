@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   daemonConfigFilePath,
   daemonLogFilePath,
+  exportHubBundle,
+  importHubBundle,
   loadAndValidateTlsMaterial,
   readDaemonConfig,
   readDaemonPidFile,
@@ -2488,6 +2490,103 @@ function createProgram(): Command {
         );
       },
     );
+
+  // --- hub (migration / handoff) ---
+  const hubCmd = program
+    .command("hub")
+    .description("Export or import Hub state bundles for machine-to-machine migration");
+
+  hubCmd
+    .command("export [outputPath]")
+    .description("Export Hub ledger & attachments into a portable .vael-hub bundle")
+    .option("--data-dir <dir>", "Hub data directory", DEFAULT_DAEMON_DATA_DIR)
+    .option("--allow-active-runs", "Allow export even while runs are active", false)
+    .action(
+      async (
+        outputPath: string | undefined,
+        opts: { dataDir: string; allowActiveRuns: boolean },
+      ) => {
+        const defaultName = `${BRAND.cli}-hub-${new Date().toISOString().slice(0, 10)}.vael-hub`;
+        const targetOut = path.resolve(outputPath ?? defaultName);
+        const exported = exportHubBundle({
+          dataDir: opts.dataDir,
+          outputPath: targetOut,
+          allowActiveRuns: opts.allowActiveRuns,
+        });
+        printOutput(
+          {
+            ok: true,
+            outputPath: exported.outputPath,
+            bundleBytes: exported.bundleBytes,
+            bundleSha256: exported.bundleSha256,
+            manifest: exported.manifest,
+          },
+          () => {
+            console.log(`Exported Hub bundle to ${exported.outputPath}`);
+            console.log(
+              `  Size: ${(exported.bundleBytes / 1024).toFixed(1)} KB · Attachments: ${exported.manifest.attachmentCount}`,
+            );
+            if (exported.manifest.sourceNodeId) {
+              console.log(
+                `  Preserved source machine nodeId: ${exported.manifest.sourceNodeId}${exported.manifest.remappedFromLegacy ? " (remapped from legacy node_local)" : ""}`,
+              );
+            }
+            console.log("");
+            console.log("Next steps:");
+            console.log(
+              `  1. Copy ${path.basename(targetOut)} to the new Hub machine (e.g. Mac mini) and run:`,
+            );
+            console.log(`     ${BRAND.cli} hub import ${path.basename(targetOut)}`);
+            console.log(
+              `  2. Keep this machine's ${opts.dataDir}/tasks/ intact, then re-attach it as a worker node using the printed '${BRAND.cli} node join' command.`,
+            );
+          },
+        );
+      },
+    );
+
+  hubCmd
+    .command("import <bundlePath>")
+    .description("Import a .vael-hub migration bundle onto this Hub machine")
+    .option("--data-dir <dir>", "Target Hub data directory", DEFAULT_DAEMON_DATA_DIR)
+    .option("--force", "Back up and replace an existing Hub database in --data-dir", false)
+    .action(async (bundlePath: string, opts: { dataDir: string; force: boolean }) => {
+      const spec = buildDaemonServiceSpec(opts.dataDir);
+      const status = await getManagedStatus(spec);
+      if (status.running) {
+        throw new Error(
+          `Stop the running local ${BRAND.daemonBin} first ('${BRAND.cli} down') before importing a Hub bundle.`,
+        );
+      }
+
+      const imported = importHubBundle({
+        targetDataDir: opts.dataDir,
+        bundlePath,
+        force: opts.force,
+      });
+
+      printOutput({ ok: true, ...imported }, () => {
+        console.log(`Imported Hub bundle into ${imported.targetDataDir}`);
+        console.log(
+          `  Tasks: ${imported.tasksImported} · Repos: ${imported.reposImported} · Nodes: ${imported.nodesImported} · Attachments: ${imported.attachmentsRestored}`,
+        );
+        console.log(`  New Hub machine nodeId: ${imported.newMachineNodeId}`);
+        if (imported.backupDbPath) {
+          console.log(`  Previous DB backed up to: ${imported.backupDbPath}`);
+        }
+        console.log("");
+        console.log("Next steps:");
+        console.log(`  1. Start this new Hub:  ${BRAND.cli} up`);
+        if (imported.importedSourceNodeId) {
+          console.log(
+            "  2. On the old machine, stop its local Hub and attach it as a worker node:",
+          );
+          console.log(
+            `     ${BRAND.cli} down && ${BRAND.cli} node join <NEW_HUB_URL> --id ${imported.importedSourceNodeId} --code ${imported.reattachPairingCode} --data-dir ${DEFAULT_DAEMON_DATA_DIR}`,
+          );
+        }
+      });
+    });
 
   // --- reconcile ---
   program

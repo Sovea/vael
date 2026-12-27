@@ -7,7 +7,10 @@ import type {
   AddHubInput,
   DesktopHubEntry,
   EnableLocalNodeForHubInput,
+  ExportHubBundleUiResult,
   HubProbeResult,
+  MigrateHubToRemoteInput,
+  MigrateHubToRemoteResult,
   SetHubTokenInput,
   StartLocalHubInput,
   UpgradeLocalServiceResult,
@@ -39,6 +42,8 @@ export interface DesktopIpcSchema {
       "admin:trustPendingCertificate": () => void;
       "admin:dismissPendingCertificate": () => void;
       "admin:revokeCertificate": (origin: string) => void;
+      "admin:exportLocalHubBundle": () => ExportHubBundleUiResult;
+      "admin:migrateLocalHubToRemote": (input: MigrateHubToRemoteInput) => MigrateHubToRemoteResult;
       "host:getChromeState": () => HostWindowChromeState;
       "host:openExternalUrl": (url: string) => void;
       "host:notify": (input: HostNotificationInput) => void;
@@ -93,4 +98,6 @@ export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "admin:trustPendingCertificate",
   "admin:dismissPendingCertificate",
   "admin:revokeCertificate",
+  "admin:exportLocalHubBundle",
+  "admin:migrateLocalHubToRemote",
 ]);

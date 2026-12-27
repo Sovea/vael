@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { createService, type MainService } from "@sovea/electron-ipc-service/main";
 import { createRuntime } from "@sovea/mirel/main";
@@ -29,6 +30,7 @@ import {
   validateExistingAbsolutePath,
 } from "./native/external-apps.js";
 import { getRendererDevUrl } from "./runtime/dev-server.js";
+import { downloadHubBundle, uploadHubBundle } from "./runtime/hub-migration-client.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
 import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
@@ -356,6 +358,72 @@ app.whenReady().then(async () => {
       stores.runtimeStore.actions.updateLocalProbe({
         trustedCerts: certTrustStore.listTrusted(),
       });
+    },
+    exportLocalHubBundle: async (webContentsId, signal) => {
+      const localHubUrl = stores.runtimeStore.getState().localHubUrl;
+      const exported = await downloadHubBundle(localHubUrl, {
+        token: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
+        signal,
+      });
+      const parent = windowManager.getWindowByWebContentsId(webContentsId);
+      const saveOptions = {
+        title: `Export ${BRAND.name} Hub Bundle`,
+        defaultPath: `${BRAND.cli}-hub-${new Date().toISOString().slice(0, 10)}.vael-hub`,
+        filters: [{ name: `${BRAND.name} Hub Bundle`, extensions: ["vael-hub"] }],
+      };
+      const picked = parent
+        ? await dialog.showSaveDialog(parent, saveOptions)
+        : await dialog.showSaveDialog(saveOptions);
+      if (picked.canceled || !picked.filePath) {
+        return {
+          canceled: true,
+          savedPath: null,
+          bytes: exported.buffer.length,
+          sourceNodeId: exported.sourceNodeId,
+          remappedFromLegacy: exported.remappedFromLegacy,
+        };
+      }
+      writeFileSync(picked.filePath, exported.buffer, { mode: 0o600 });
+      return {
+        canceled: false,
+        savedPath: picked.filePath,
+        bytes: exported.buffer.length,
+        sourceNodeId: exported.sourceNodeId,
+        remappedFromLegacy: exported.remappedFromLegacy,
+      };
+    },
+    migrateLocalHubToRemote: async (targetHub, input, signal) => {
+      const localHubUrl = stores.runtimeStore.getState().localHubUrl;
+      const exported = await downloadHubBundle(localHubUrl, {
+        token: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
+        signal,
+      });
+      const uploaded = await uploadHubBundle(targetHub.url, exported.buffer, {
+        token: keychainStore.getHubToken(targetHub.id) ?? undefined,
+        force: input.force ?? true,
+        signal,
+      });
+      // Stop managed local server if desktop owns it so the machine cleanly transitions to remote Hub
+      if (sidecarSupervisor.getManagedServer()) {
+        await sidecarSupervisor.stopManagedServer();
+        stores.runtimeStore.actions.updateLocalProbe({
+          localHubStatus: "unavailable",
+          localHubSource: null,
+          localHubMode: null,
+          localNodeStatus: "idle",
+        });
+      }
+      return {
+        targetHubUrl: targetHub.url,
+        importedSourceNodeId: uploaded.importedSourceNodeId,
+        newMachineNodeId: uploaded.newMachineNodeId,
+        reattachPairingCode: uploaded.reattachPairingCode,
+        tasksImported: uploaded.tasksImported,
+        reposImported: uploaded.reposImported,
+        nodesImported: uploaded.nodesImported,
+        attachmentsRestored: uploaded.attachmentsRestored,
+        restartRequired: uploaded.restartRequired,
+      };
     },
     pickLocalDirectory: async (webContentsId, options) => {
       const parent = windowManager.getWindowByWebContentsId(webContentsId);
