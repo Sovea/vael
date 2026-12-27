@@ -776,6 +776,96 @@
   color: var(--text-secondary);
 }
 
+.attentionGroupBtn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  margin-bottom: 2px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    background 130ms var(--ease-out),
+    box-shadow 130ms var(--ease-out);
+}
+
+.attentionGroupBtn:hover {
+  background: color-mix(in srgb, var(--text-primary) 4.2%, transparent);
+}
+
+.attentionGroupBtn[data-active="true"] {
+  background: color-mix(in srgb, var(--bg-surface-hover) 55%, var(--bg-task-selected));
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    inset 0 0 0 1px rgba(242, 240, 255, 0.085);
+}
+
+:global([data-theme="light"]) .attentionGroupBtn[data-active="true"] {
+  background: var(--bg-task-selected);
+  box-shadow:
+    0 2px 7px rgba(18, 16, 40, 0.085),
+    0 0.5px 1.5px rgba(18, 16, 40, 0.08),
+    inset 0 0 0 1px rgba(18, 16, 40, 0.065);
+}
+
+.attentionGroupMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.attentionGroupCue {
+  color: var(--text-secondary);
+}
+
+.attentionGroupBtn[data-active="true"] .attentionGroupCue {
+  color: var(--accent-theme);
+}
+
+.attentionGroupKbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.attentionSubsplit {
+  margin: 4px 9px 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.taskRowWhy {
+  padding-left: 15px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .groupChevron {
   flex-shrink: 0;
   color: var(--text-muted);

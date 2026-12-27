@@ -3,7 +3,9 @@ import {
   deriveTaskAttention,
   getHighestAttentionKind,
   pickPriorityAttentionTask,
+  sortTasksByAttention,
   TASK_ATTENTION_META,
+  type TaskAttentionAnchor,
   type TaskDetail,
   taskNeedsAttention,
 } from "@vael/shared";
@@ -44,6 +46,7 @@ import {
 } from "react";
 import { ApiError, vaelApi } from "./api/client.js";
 import { AdaptiveOverlay } from "./components/AdaptiveOverlay.js";
+import { AttentionTriageView } from "./components/AttentionTriageView.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
 import { StageTopBar } from "./components/PageShell.js";
@@ -364,6 +367,11 @@ function SidebarTaskRow({
               </span>
               <span className={layout.taskRowTitle}>{task.title}</span>
             </div>
+            {display.whyNow && (
+              <div className={layout.taskRowWhy} title={display.whyNow}>
+                {display.whyNow}
+              </div>
+            )}
             {(hasMetaLeft || timeText) && (
               <div className={layout.taskRowMeta}>
                 <span className={layout.taskRowMetaLeft}>
@@ -489,6 +497,7 @@ export function App() {
   const taskDetailErrors = useVaelStore((s) => s.taskDetailErrors);
   const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
   const prefetchTask = useVaelStore((s) => s.prefetchTask);
   const syncFromBrowserLocation = useVaelStore((s) => s.syncFromBrowserLocation);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
@@ -508,6 +517,8 @@ export function App() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [mountOpen, setMountOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [triageOpen, setTriageOpen] = useState(false);
+  const cameFromTriageRef = useRef(false);
   const [archiveLimit, setArchiveLimit] = useState(ARCHIVE_PAGE_SIZE);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addRepoOpen, setAddRepoOpen] = useState(false);
@@ -899,6 +910,8 @@ export function App() {
 
   const selectTaskAndCloseDrawer = useCallback(
     (taskId: string) => {
+      cameFromTriageRef.current = false;
+      setTriageOpen(false);
       selectTask(taskId);
       if (isCompactViewport) {
         setMobileDrawerOpen(false);
@@ -906,6 +919,29 @@ export function App() {
     },
     [selectTask, isCompactViewport],
   );
+
+  const openTaskWithAnchor = useCallback(
+    (taskId: string, anchor: TaskAttentionAnchor | null, fromTriage = false) => {
+      cameFromTriageRef.current = fromTriage;
+      setTriageOpen(false);
+      selectTask(taskId);
+      if (anchor?.runId) {
+        focusTimelineRun(taskId, anchor.runId);
+      }
+      if (isCompactViewport) {
+        setMobileDrawerOpen(false);
+      }
+    },
+    [selectTask, focusTimelineRun, isCompactViewport],
+  );
+
+  const openTriageView = useCallback(() => {
+    setNav("tasks");
+    setTriageOpen(true);
+    if (isCompactViewport) {
+      setMobileDrawerOpen(false);
+    }
+  }, [setNav, isCompactViewport]);
 
   const openSettingsAndCloseDrawer = useCallback(
     (tab: Parameters<typeof openSettings>[0], options?: Parameters<typeof openSettings>[1]) => {
@@ -982,7 +1018,10 @@ export function App() {
     };
   }, [handleNewTaskClick, toggleSidebar]);
 
-  const allNeedsAttentionTasks = useMemo(() => tasks.filter((t) => taskNeedsAttention(t)), [tasks]);
+  const allNeedsAttentionTasks = useMemo(
+    () => sortTasksByAttention(tasks.filter((t) => taskNeedsAttention(t))),
+    [tasks],
+  );
   const sidebarAlertKind = useMemo(
     () => getHighestAttentionKind(allNeedsAttentionTasks),
     [allNeedsAttentionTasks],
@@ -1074,7 +1113,7 @@ export function App() {
   }, [tasks, machineFilterId, scopeFilter, normalizedSearch, nodeById]);
 
   const needsAttentionTasks = useMemo(
-    () => filteredTasks.filter((t) => taskNeedsAttention(t)),
+    () => sortTasksByAttention(filteredTasks.filter((t) => taskNeedsAttention(t))),
     [filteredTasks],
   );
   const attentionHeaderColor = useMemo(() => {
@@ -1426,14 +1465,64 @@ export function App() {
     () => pickPriorityAttentionTask(allNeedsAttentionTasks, selectedTask?.id),
     [allNeedsAttentionTasks, selectedTask?.id],
   );
+  const nextAttentionSummary = useMemo(
+    () => (nextAttentionTask ? deriveTaskAttention(nextAttentionTask) : null),
+    [nextAttentionTask],
+  );
   const nextAttentionMeta = useMemo(() => {
-    if (!nextAttentionTask) return null;
-    const primary = deriveTaskAttention(nextAttentionTask).primaryKind;
+    const primary = nextAttentionSummary?.primaryKind;
     return primary ? TASK_ATTENTION_META[primary] : null;
-  }, [nextAttentionTask]);
+  }, [nextAttentionSummary]);
+  const isTriageActive = triageOpen && !isSettingsView && !draftMode;
   const showAttentionBar =
+    !isTriageActive &&
     allNeedsAttentionTasks.length > 0 &&
     (allNeedsAttentionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
+
+  useEffect(() => {
+    if (isSettingsView || draftMode) {
+      setTriageOpen(false);
+    }
+  }, [isSettingsView, draftMode]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable ||
+          target.closest("[role='dialog']"))
+      ) {
+        return;
+      }
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "i" &&
+        allNeedsAttentionTasks.length > 0
+      ) {
+        e.preventDefault();
+        openTriageView();
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        !isTriageActive &&
+        !isSettingsView &&
+        !draftMode &&
+        cameFromTriageRef.current &&
+        allNeedsAttentionTasks.length > 0
+      ) {
+        cameFromTriageRef.current = false;
+        setTriageOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [allNeedsAttentionTasks.length, isTriageActive, isSettingsView, draftMode, openTriageView]);
 
   const effectiveArchiveOpen =
     archiveOpen || (normalizedSearch.length > 0 && archivedTasks.length > 0);
@@ -1494,6 +1583,7 @@ export function App() {
       showWorkingLabel?: boolean;
       showFailedLabel?: boolean;
       machineName?: string | null;
+      focusAttentionAnchor?: boolean;
     } = {},
   ) => (
     <SidebarTaskRow
@@ -1509,8 +1599,15 @@ export function App() {
       busy={busyTaskIds.has(t.id)}
       renaming={renamingTaskId === t.id}
       menuOpen={taskContextMenu?.taskId === t.id}
-      selected={!isSettingsView && selectedTask?.id === t.id}
-      onSelect={() => selectTaskAndCloseDrawer(t.id)}
+      selected={!isSettingsView && !isTriageActive && selectedTask?.id === t.id}
+      onSelect={() => {
+        if (opts.focusAttentionAnchor) {
+          const anchor = deriveTaskAttention(t).primaryReason?.anchor ?? null;
+          openTaskWithAnchor(t.id, anchor, false);
+        } else {
+          selectTaskAndCloseDrawer(t.id);
+        }
+      }}
       onPrefetch={() => prefetchTask(t.id)}
       onArchive={() => void handleSidebarArchiveTask(t, false)}
       onReopen={() => void handleSidebarReopenTask(t)}
@@ -1521,6 +1618,75 @@ export function App() {
       onCancelRename={() => setRenamingTaskId((curr) => (curr === t.id ? null : curr))}
     />
   );
+
+  const renderAttentionSection = (
+    attentionList: readonly TaskDetail[],
+    resolveMachineName: (t: TaskDetail) => string | null,
+  ) => {
+    if (attentionList.length === 0) return null;
+    const blockedRows: TaskDetail[] = [];
+    const resultRows: TaskDetail[] = [];
+    for (const t of attentionList) {
+      if (deriveTaskAttention(t).tier === "blocked") {
+        blockedRows.push(t);
+      } else {
+        resultRows.push(t);
+      }
+    }
+    return (
+      <div className={layout.groupSection}>
+        <button
+          type="button"
+          className={layout.attentionGroupBtn}
+          data-active={isTriageActive ? "true" : "false"}
+          title="Open focused triage view for tasks needing attention (I)"
+          onClick={openTriageView}
+        >
+          <span className={ui.row} style={{ gap: 7, flexWrap: "nowrap", minWidth: 0 }}>
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: attentionHeaderColor,
+                flexShrink: 0,
+              }}
+            />
+            <span>Needs attention</span>
+          </span>
+          <span className={layout.attentionGroupMeta}>
+            <span className={layout.attentionGroupCue}>
+              {isTriageActive ? "Viewing" : "Triage"}
+            </span>
+            <span className={layout.groupCount} data-alert="true">
+              {attentionList.length}
+            </span>
+            <span className={layout.attentionGroupKbd} aria-hidden="true">
+              I
+            </span>
+          </span>
+        </button>
+        {blockedRows.map((t) =>
+          renderSidebarTaskRow(t, {
+            machineName: resolveMachineName(t),
+            focusAttentionAnchor: true,
+          }),
+        )}
+        {blockedRows.length > 0 && resultRows.length > 0 && (
+          <div className={layout.attentionSubsplit}>
+            <span>Results ready</span>
+            <span>no badge</span>
+          </div>
+        )}
+        {resultRows.map((t) =>
+          renderSidebarTaskRow(t, {
+            machineName: resolveMachineName(t),
+            focusAttentionAnchor: true,
+          }),
+        )}
+      </div>
+    );
+  };
 
   const sidebarContent = (
     <>
@@ -1904,23 +2070,11 @@ export function App() {
           </div>
         ) : effectiveGroupBy === "machine" ? (
           <>
-            {machineGroupedView.attention.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {machineGroupedView.attention.length}
-                  </span>
-                </div>
-                {machineGroupedView.attention.map((t) => {
-                  const nid = getTaskPrimaryNodeId(t);
-                  const mName = nid ? (nodeById.get(nid)?.name ?? null) : null;
-                  return renderSidebarTaskRow(t, {
-                    machineName: hasMultipleMachines ? mName : null,
-                  });
-                })}
-              </div>
-            )}
+            {renderAttentionSection(machineGroupedView.attention, (t) => {
+              const nid = getTaskPrimaryNodeId(t);
+              const mName = nid ? (nodeById.get(nid)?.name ?? null) : null;
+              return hasMultipleMachines ? mName : null;
+            })}
 
             {machineGroupedView.buckets.length === 0 &&
             machineGroupedView.attention.length === 0 ? (
@@ -1994,19 +2148,7 @@ export function App() {
           </>
         ) : effectiveGroupBy === "repo" ? (
           <>
-            {repoGroupedView.attention.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {repoGroupedView.attention.length}
-                  </span>
-                </div>
-                {repoGroupedView.attention.map((t) =>
-                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
-                )}
-              </div>
-            )}
+            {renderAttentionSection(repoGroupedView.attention, getRowMachineName)}
 
             {repoGroupedView.buckets.length === 0 && repoGroupedView.attention.length === 0 ? (
               <div className={layout.emptyGroupNote}>No active tasks</div>
@@ -2087,19 +2229,7 @@ export function App() {
           </>
         ) : (
           <>
-            {needsAttentionTasks.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {needsAttentionTasks.length}
-                  </span>
-                </div>
-                {needsAttentionTasks.map((t) =>
-                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
-                )}
-              </div>
-            )}
+            {renderAttentionSection(needsAttentionTasks, getRowMachineName)}
 
             {runningTasks.length > 0 && (
               <div className={layout.groupSection}>
@@ -2437,20 +2567,37 @@ export function App() {
                 aria-hidden="true"
               />
               <span className={layout.bannerCopy}>
-                <strong>
-                  {allNeedsAttentionTasks.length === 1
-                    ? nextAttentionMeta.singleBannerTitle
-                    : `${allNeedsAttentionTasks.length} tasks need attention`}
-                </strong>
-                <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
+                <strong>{nextAttentionMeta.shortLabel}</strong>
+                <span>{nextAttentionTask.title}</span>
+                {nextAttentionSummary?.primaryReason?.whyNow && (
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    — {nextAttentionSummary.primaryReason.whyNow}
+                  </span>
+                )}
               </span>
             </span>
             <span className={layout.bannerActions}>
+              {allNeedsAttentionTasks.length > 1 && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 9px", fontSize: 12 }}
+                  onClick={openTriageView}
+                >
+                  All ({allNeedsAttentionTasks.length})
+                </button>
+              )}
               <button
                 type="button"
                 className={`${ui.btn} ${ui.btnPrimary}`}
                 style={{ padding: "4px 10px", fontSize: 12 }}
-                onClick={() => selectTask(nextAttentionTask.id)}
+                onClick={() =>
+                  openTaskWithAnchor(
+                    nextAttentionTask.id,
+                    nextAttentionSummary?.primaryReason?.anchor ?? null,
+                    false,
+                  )
+                }
               >
                 {nextAttentionMeta.reviewActionLabel}
               </button>
@@ -2486,7 +2633,18 @@ export function App() {
     </Suspense>
   ) : undefined;
 
-  const stageContent = stageTask ? (
+  const stageContent = isTriageActive ? (
+    <AttentionTriageView
+      tasks={allNeedsAttentionTasks}
+      getMachineName={getRowMachineName}
+      sidebarCollapsed={effectiveSidebarCollapsed}
+      hasSidebarAlert={allNeedsAttentionTasks.length > 0}
+      sidebarAlertTone={sidebarAlertTone}
+      onToggleSidebar={toggleSidebar}
+      onOpenTask={(taskId, anchor) => openTaskWithAnchor(taskId, anchor, true)}
+      onRefreshTasks={refreshTasks}
+    />
+  ) : stageTask ? (
     <div
       style={{
         flex: 1,

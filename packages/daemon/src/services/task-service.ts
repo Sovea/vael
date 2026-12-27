@@ -42,8 +42,10 @@ import type {
 import {
   createPrefixedId,
   createTaskId,
+  isSideRunTrigger,
   portRangeForSlot,
   slugify,
+  sortTasksByAttention,
   taskNeedsAttention,
   VaelError,
 } from "@vael/shared";
@@ -550,6 +552,16 @@ export class TaskService extends ControlPlaneService {
       .orderBy(asc(runs.createdAt), asc(runs.id))
       .all();
     const totalRuns = allRunRows.length;
+    let consecutiveFailures = 0;
+    for (let i = allRunRows.length - 1; i >= 0; i -= 1) {
+      const r = allRunRows[i];
+      if (!r || r.parentRunId || isSideRunTrigger(r.triggerKind)) continue;
+      if (r.status === "failed") {
+        consecutiveFailures += 1;
+      } else {
+        break;
+      }
+    }
     const taskDecisions = this.services.decisions.listDecisions(taskId);
     const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
     const activeRewinds = options?.summary
@@ -580,6 +592,29 @@ export class TaskService extends ControlPlaneService {
         this.services.runs.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
       );
 
+      // Include only pending actionable reviews and ready counsels in summary mode so global
+      // attention triage stays accurate without hydrating historical review/counsel payloads.
+      const pendingReviews = this.services.reviews
+        .listReviews(taskId)
+        .filter(
+          (r) =>
+            r.outcome === "pending" &&
+            r.verdict !== null &&
+            r.verdict !== "clean" &&
+            Boolean(r.findings?.trim()),
+        );
+      const readyCounsels = this.services.counsel
+        .listCounsels(taskId)
+        .filter(
+          (c) =>
+            c.outcome === "pending" &&
+            c.answers.length > 0 &&
+            c.answers.some((a) => a.answer !== null) &&
+            c.answers.every(
+              (a) => a.answer !== null || a.status === "failed" || a.status === "cancelled",
+            ),
+        );
+
       const queuedMessages = this.services.runQueue.listQueuedMessages(taskId);
       return {
         ...this.mapTaskRow(row),
@@ -590,9 +625,10 @@ export class TaskService extends ControlPlaneService {
         pendingPermissions,
         artifacts: [],
         rewinds: [],
-        reviews: [],
-        counsels: [],
+        reviews: pendingReviews,
+        counsels: readyCounsels,
         queuedMessages,
+        consecutiveFailures,
         totalRuns,
         hasMoreRuns: totalRuns > summaryRuns.length,
       };
@@ -654,6 +690,7 @@ export class TaskService extends ControlPlaneService {
       reviews: this.services.reviews.listReviews(taskId),
       counsels: this.services.counsel.listCounsels(taskId),
       queuedMessages: this.services.runQueue.listQueuedMessages(taskId),
+      consecutiveFailures,
       totalRuns,
       hasMoreRuns,
       ...(runIndex ? { runIndex } : {}),
@@ -680,11 +717,11 @@ export class TaskService extends ControlPlaneService {
     active: TaskDetail[];
   } {
     const all = this.listTasks();
-    const needsAttention = all.filter((t) => taskNeedsAttention(t));
+    const needsAttention = sortTasksByAttention(all.filter((t) => taskNeedsAttention(t)));
     return {
       needsAttention,
       needsDecision: all.filter((t) => t.status === "needs_decision"),
-      failed: all.filter((t) => t.status === "failed" && !taskNeedsAttention(t)),
+      failed: all.filter((t) => t.status === "failed"),
       active: all.filter((t) => t.status === "active" && !taskNeedsAttention(t)),
     };
   }

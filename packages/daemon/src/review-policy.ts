@@ -163,11 +163,11 @@ export function buildReviewPrompt(input: {
     ].join("\n"),
     [
       "## How to report",
-      "Look for correctness bugs, regressions, security problems, and requirements the change misses. Skip style preferences unless they hide a bug. For each finding, give the file and line, what is wrong, and a concrete scenario where it fails. If nothing is worth acting on, say so in one sentence.",
+      "Look for concrete correctness bugs, regressions, data loss or security problems, and clear requirement misses. Skip style preferences and speculative defensive checks unless you can show a concrete failure scenario. For each finding, give the file and line, what is wrong, and the exact scenario where it fails. If nothing is worth acting on, say so in one sentence.",
       "",
       "End your reply with exactly one line:",
       "VERDICT: clean | issues | blocking",
-      "(blocking: must be fixed before this change is used; issues: worth fixing; clean: nothing worth acting on)",
+      "(blocking: ONLY for concrete correctness bugs, data loss/security flaws, or requirement regressions with a clear failure path; issues: non-blocking flaws or worthwhile follow-ups; clean: nothing worth acting on — never mark speculative defensive checks as blocking)",
     ].join("\n"),
   ];
   return sections.join("\n\n");

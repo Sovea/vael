@@ -684,6 +684,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   reviews: z.array(ReviewRecordSchema).default([]),
   counsels: z.array(CounselRecordSchema).default([]),
   queuedMessages: z.array(QueuedMessageRecordSchema).default([]),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),
