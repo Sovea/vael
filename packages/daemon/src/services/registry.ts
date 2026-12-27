@@ -10,6 +10,8 @@ import { PromptComposer } from "./prompt-composer.js";
 import { RepoService } from "./repo-service.js";
 import { ReviewService } from "./review-service.js";
 import { RewindService } from "./rewind-service.js";
+import { RunQueueService } from "./run-queue-service.js";
+import { RunRecoveryService } from "./run-recovery-service.js";
 import { RunService } from "./run-service.js";
 import { TaskService } from "./task-service.js";
 import { TaskTitleService } from "./task-title-service.js";
@@ -27,6 +29,8 @@ export interface ServiceRegistry {
   readonly tasks: TaskService;
   readonly titles: TaskTitleService;
   readonly runs: RunService;
+  readonly runQueue: RunQueueService;
+  readonly runRecovery: RunRecoveryService;
   readonly stats: OrchestrationStatsService;
   readonly reviews: ReviewService;
   readonly counsel: CounselService;
@@ -45,6 +49,8 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     tasks: new TaskService(ctx),
     titles: new TaskTitleService(ctx),
     runs: new RunService(ctx),
+    runQueue: new RunQueueService(ctx),
+    runRecovery: new RunRecoveryService(ctx),
     stats: new OrchestrationStatsService(ctx),
     reviews: new ReviewService(ctx),
     counsel: new CounselService(ctx),

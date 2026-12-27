@@ -161,7 +161,7 @@ export class NodeRegistry extends ControlPlaneService {
         .all()
         .filter((r) => !undelivered.has(r.id));
       for (const r of orphaned) {
-        this.services.runs.markRunInterrupted(
+        this.services.runRecovery.markRunInterrupted(
           r.id,
           reason,
           reason === "node_disconnected"

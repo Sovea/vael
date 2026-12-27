@@ -300,7 +300,7 @@ export class VaelControlPlane {
 
   async start(): Promise<void> {
     this.services.outbox.recoverInFlightOutboxCommands();
-    this.services.runs.reconcileOrphanedRunsOnStartup();
+    this.services.runRecovery.reconcileOrphanedRunsOnStartup();
     if (!this.ctx.disableLocalNode && this.ctx.executors.has(this.ctx.localNodeId)) {
       await this.services.tasks.reconcileNode(this.ctx.localNodeId);
     }
@@ -323,6 +323,7 @@ export class VaelControlPlane {
     }
     this.services.titles.dispose();
     this.services.nodes.dispose();
+    this.services.runRecovery.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();
   }
@@ -1061,7 +1062,7 @@ export class VaelControlPlane {
       draining?: boolean;
     },
   ): Promise<void> {
-    return this.services.runs.reattachRunsForNode(nodeId, reportedRuns, options);
+    return this.services.runRecovery.reattachRunsForNode(nodeId, reportedRuns, options);
   }
 
   waitForRun(runId: string): Promise<RunRecord> {
@@ -1125,7 +1126,7 @@ export class VaelControlPlane {
   }
 
   listQueuedMessages(taskId: string): QueuedMessageRecord[] {
-    return this.services.runs.listQueuedMessages(taskId);
+    return this.services.runQueue.listQueuedMessages(taskId);
   }
 
   enqueueMessage(
@@ -1136,7 +1137,7 @@ export class VaelControlPlane {
     run: RunRecord | null;
     task: TaskDetail;
   }> {
-    return this.services.runs.enqueueMessage(taskId, input);
+    return this.services.runQueue.enqueueMessage(taskId, input);
   }
 
   updateQueuedMessage(
@@ -1144,33 +1145,33 @@ export class VaelControlPlane {
     itemId: string,
     input: UpdateQueuedMessageInput,
   ): Promise<TaskDetail> {
-    return this.services.runs.updateQueuedMessage(taskId, itemId, input);
+    return this.services.runQueue.updateQueuedMessage(taskId, itemId, input);
   }
 
   deleteQueuedMessage(taskId: string, itemId: string): Promise<TaskDetail> {
-    return this.services.runs.deleteQueuedMessage(taskId, itemId);
+    return this.services.runQueue.deleteQueuedMessage(taskId, itemId);
   }
 
   clearQueuedMessages(taskId: string): Promise<TaskDetail> {
-    return this.services.runs.clearQueuedMessages(taskId);
+    return this.services.runQueue.clearQueuedMessages(taskId);
   }
 
   resumeQueuedMessages(taskId: string): Promise<{ run: RunRecord | null; task: TaskDetail }> {
-    return this.services.runs.resumeQueuedMessages(taskId);
+    return this.services.runQueue.resumeQueuedMessages(taskId);
   }
 
   steerFromQueuedMessage(
     taskId: string,
     itemId: string,
   ): Promise<{ run: RunRecord; redirectedRunId: string | null; task: TaskDetail }> {
-    return this.services.runs.steerFromQueuedMessage(taskId, itemId);
+    return this.services.runQueue.steerFromQueuedMessage(taskId, itemId);
   }
 
   steerTask(
     taskId: string,
     input: SteerTaskInput,
   ): Promise<{ run: RunRecord; redirectedRunId: string | null }> {
-    return this.services.runs.steerTask(taskId, input);
+    return this.services.runQueue.steerTask(taskId, input);
   }
 
   getRunRewindPreview(runId: string): Promise<RunRewindPreview> {

@@ -580,7 +580,7 @@ export class TaskService extends ControlPlaneService {
         this.services.runs.mapRunRow(r, false, summaryAttMap.get(r.id) ?? []),
       );
 
-      const queuedMessages = this.services.runs.listQueuedMessages(taskId);
+      const queuedMessages = this.services.runQueue.listQueuedMessages(taskId);
       return {
         ...this.mapTaskRow(row),
         mounts,
@@ -653,7 +653,7 @@ export class TaskService extends ControlPlaneService {
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
       counsels: this.services.counsel.listCounsels(taskId),
-      queuedMessages: this.services.runs.listQueuedMessages(taskId),
+      queuedMessages: this.services.runQueue.listQueuedMessages(taskId),
       totalRuns,
       hasMoreRuns,
       ...(runIndex ? { runIndex } : {}),
